@@ -923,7 +923,7 @@ fn closeActiveSession(state: *ServerState) !void {
 /// `closeActiveSession`.
 pub fn stopSubagentsForSwitch(state: *ServerState) void {
     const active = if (state.active_session) |*session| session else return;
-    if (state.subagent_host) |host| host.closeTree();
+    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |host| host.closeTree();
     disableSubagentHost(state);
     dropQueuedMail(state, active.session_id, .all, "session_switch");
 }

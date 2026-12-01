@@ -331,7 +331,7 @@ fn runAskChild(
     var tool_context = child_setup.tool_context;
     sign_in.apply(&tool_context);
     return subagent_agent_adapter.run(.{
-        .toolbox_behind = ctx.toolbox_behind.slice(),
+        .toolbox_behind = child_projection.toolbox_builtins,
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
         .provider_set = ctx.cfg.provider_set,
@@ -608,6 +608,7 @@ const PermissionApprovalPromptResult = enum {
 const NotifyAttentionFn = *const fn (?*anyopaque) void;
 const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn) anyerror!PermissionApprovalPromptResult;
 const IsTtyFn = *const fn (?*anyopaque) bool;
+const ReadStdinLineFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
 /// The final `?[]const u8` is the run's --model, which stands in for a provider without a saved model.
 const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!app_lifecycle.StartupState;
 const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!app_lifecycle.StartupState;
@@ -629,6 +630,7 @@ const RunDeps = struct {
     write_stderr: WriteFn = writeRealStderr,
     permission_approval_prompt: PermissionApprovalPromptFn = promptRealPermissionApproval,
     stdin_is_tty: IsTtyFn = realStdinIsTty,
+    read_stdin_line: ReadStdinLineFn = readOwnedStdinLine,
     stdout_is_tty: IsTtyFn = realStdoutIsTty,
     stderr_is_tty: IsTtyFn = realStderrIsTty,
     load_startup_state: LoadStartupStateFn = loadStartupStateDefault,
@@ -929,6 +931,10 @@ const AskContext = struct {
     }
 
     fn deinit(self: *AskContext) void {
+        // The subagents joined below push tool events to the presenter, so it must still be alive here.
+        if (self.presenter) |presenter| {
+            if (presenter.freed) debug_trace.logf("ask", "the presentation was freed before the ask's subagents were joined", .{});
+        }
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
@@ -1970,12 +1976,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     var owned_resumed_model: ?[]u8 = null;
     defer if (owned_resumed_model) |model| alloc.free(model);
+    // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
+    var presenter: ?ask_presentation.Runtime = null;
+    defer if (presenter) |*value| value.deinit();
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
     defer ctx.deinit();
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
-    var presenter: ?ask_presentation.Runtime = null;
-    defer if (presenter) |*value| value.deinit();
     var worker_events_drained = false;
     ctx.workspace_access = startup.takeWorkspaceAccess();
     ctx.output_mode = options.output_mode;
@@ -2297,7 +2304,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,
-        .toolbox_behind = ctx.toolbox_behind.slice(),
+        .toolbox_behind = tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
         .gateway_chat_url = cfg.gateway_chat_url,
         .advertised_tool_names = tool_projection.advertised_names,
@@ -2341,7 +2348,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // When fx ask's own turn ended because its retry budget ran out, stop
     // waiting and let `ctx.deinit()` cancel and join any running subagents.
     while (ctx.subagent_host) |tree| {
-        try stopTreeOnTerminalHangUp(&ctx, tree);
+        try stopTreeOnTerminalHangUp(&ctx, tree, false);
         if (ctx.retry_budget_exhausted) {
             tree.closeTree();
             break;
@@ -2383,7 +2390,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.authorized_image_catalog = &.{};
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
-        try stopTreeOnTerminalHangUp(&ctx, tree);
+        try stopTreeOnTerminalHangUp(&ctx, tree, true);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
         turn_marked = false;
@@ -2398,6 +2405,15 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     return takePromptRunResult(&ctx, alloc);
 }
 
+/// A terminal that hung up at a tool question ends the whole ask, not only the
+/// child that asked (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: *subagent_tool_host.Runtime, queued_prompt_taken: bool) error{TerminalHungUp}!void {
+    if (!ctx.mcp_terminal_hung_up.load(.acquire)) return;
+    tree.closeTree();
+    debug_trace.logf("cli_ask", "terminal hung up: closed the subagent tree, queued_prompt_dropped={} reason=terminal_hung_up", .{queued_prompt_taken});
+    return error.TerminalHungUp;
+}
+
 /// Starts background title generation for a fresh saved session. The task runs
 /// concurrently with the first turn and is applied by `completeAskTitleTask`
 /// on every exit path. The locally derived title remains when generation is
@@ -2406,14 +2422,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 /// it early: a permission it cannot ask for, or a failure in JSON output.
 /// `marked` says the worker already marks the turn, as the take of its mail
 /// did; the turn then ends it.
-/// A terminal that hung up at a tool question ends the whole ask, not only the
-/// child that asked (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
-fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: *subagent_tool_host.Runtime) error{TerminalHungUp}!void {
-    if (!ctx.mcp_terminal_hung_up.load(.acquire)) return;
-    tree.closeTree();
-    return error.TerminalHungUp;
-}
-
 fn runAskTurn(
     ctx: *AskContext,
     alloc: Allocator,
@@ -2690,6 +2698,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
         .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
         .record_usage = if (ctx.v2 != null) recordUsage else null,
         .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
@@ -2942,7 +2951,8 @@ fn cliAdmissionContext(
         advertised_dynamic_tool_names,
     );
     tool_ctx.permission_review_turn = review_turn;
-    if (cliContextPermissionPromptAllowed(ctx)) {
+    const hung_up_prompt = cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle);
+    if (cliContextPermissionPromptAllowed(ctx) or hung_up_prompt) {
         tool_ctx.permission_prompter = .{
             .context = @ptrCast(ctx),
             .request_fn = requestCliPermission,
@@ -3145,6 +3155,7 @@ fn promptCliPermissionApproval(
     ctx: *AskContext,
     label: []const u8,
 ) !PermissionApprovalPromptResult {
+    if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
@@ -3175,6 +3186,13 @@ fn cliPermissionPromptAllowed(
         .raw, .terminal, .terminal_no_color => true,
         .json, .stream_events, .quiet => prompt_permissions and stdin_is_tty,
     };
+}
+
+/// Whether a permission prompt that would be allowed on a terminal stdin finds
+/// stdin hung up. Such a prompt ends the run quietly instead of refusing the
+/// action as noninteractive (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn cliPermissionPromptHungUp(output_mode: OutputMode, prompt_permissions: bool, stdin_fd: std.posix.fd_t) bool {
+    return cliPermissionPromptAllowed(output_mode, prompt_permissions, true) and ui_terminal.terminalHungUp(stdin_fd);
 }
 
 fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
@@ -4527,10 +4545,11 @@ fn askTerminalMcpQuestionAnswers(
     if (!ctx.mcp_elicitation_capabilities.any()) return null;
     const answers = try alloc.alloc([]u8, entries.len);
     var answered: usize = 0;
-    errdefer {
+    var keep = false;
+    defer if (!keep) {
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
-    }
+    };
     // The prompt writes rows the presentation does not track, so the presentation
     // draws first and restarts below the prompt once the answers are read.
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
@@ -4540,7 +4559,9 @@ fn askTerminalMcpQuestionAnswers(
         if (err == error.TerminalHungUp) ctx.mcp_terminal_hung_up.store(true, .release);
         return err;
     };
-    return if (complete) answers else null;
+    if (!complete) return null;
+    keep = true;
+    return answers;
 }
 
 /// Asks each entry on the terminal and stores its answer in `answers`. Returns false when the input ends with no answer.
@@ -4674,7 +4695,7 @@ fn readAskTerminalLine(
         .deadline_ms = deadline_ms,
         .lifecycle_cancel_flag = lifecycle_cancel_flag,
     } });
-    select.concurrent(.line, readOwnedStdinLine, .{alloc}) catch |err| {
+    select.concurrent(.line, readAskStdinLine, .{ ctx.deps.read_stdin_line, ctx.deps.stdin_ctx, alloc }) catch |err| {
         watch.finish(&select);
         return err;
     };
@@ -4695,7 +4716,11 @@ fn readAskTerminalLine(
     };
 }
 
-fn readOwnedStdinLine(alloc: Allocator) anyerror![]u8 {
+fn readAskStdinLine(read: ReadStdinLineFn, stdin_ctx: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
+    return read(stdin_ctx, alloc);
+}
+
+fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
     return readOwnedLine(alloc, std.Io.File.stdin());
 }
 
@@ -5067,37 +5092,21 @@ fn readPromptFromStdin(alloc: Allocator, resource_byte_limit: usize) ![]u8 {
 }
 
 fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: usize) ![]u8 {
-    const zio = io_mod.getIo();
-    var read_buf: [8192]u8 = undefined;
-    var r = file.reader(zio, &read_buf);
-    const input = readPromptFromReader(alloc, &r.interface, resource_byte_limit) catch |err| {
-        if (err == error.PromptInputReadFailed and ui_terminal.lineReadGone(file.handle, error.ReadFailed, r.err)) {
-            return error.TerminalHungUp;
-        }
-        return err;
+    const detection_limit = std.math.add(usize, resource_byte_limit, 1) catch
+        return error.PromptResourceLimitExceeded;
+    var prompt_file = file;
+    var reader_err: ?anyerror = null;
+    const input = io_mod.readFileToEndWithReaderErr(alloc, &prompt_file, detection_limit, &reader_err) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => return error.PromptResourceLimitExceeded,
+        else => {
+            if (ui_terminal.lineReadGone(file.handle, error.ReadFailed, reader_err)) return error.TerminalHungUp;
+            return error.PromptInputReadFailed;
+        },
     };
     if (input.len == 0 and ui_terminal.terminalInputGone(file.handle)) {
         alloc.free(input);
         return error.TerminalHungUp;
-    }
-    return input;
-}
-
-fn readPromptFromReader(
-    alloc: Allocator,
-    reader: *std.Io.Reader,
-    resource_byte_limit: usize,
-) ![]u8 {
-    const detection_limit = std.math.add(usize, resource_byte_limit, 1) catch
-        return error.PromptResourceLimitExceeded;
-    const input = reader.allocRemaining(alloc, .limited(detection_limit)) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.StreamTooLong => return error.PromptResourceLimitExceeded,
-        else => return error.PromptInputReadFailed,
-    };
-    if (input.len > resource_byte_limit) {
-        alloc.free(input);
-        return error.PromptResourceLimitExceeded;
     }
     return input;
 }
@@ -5646,7 +5655,7 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     // One-second refreshes of the same kind print once.
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 });
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying · attempt 2 · 2s"), .attempt = 2 });
+    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying (try 2) · 2s"), .attempt = 2 });
     try deps.push_event(deps.ctx, .clear_route_recovery_status);
     try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
     try testPushAssistantText(deps, "assistant text");
@@ -7058,17 +7067,50 @@ test "parse options names a missing flag value and reports empty tty input as mi
     try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
 }
 
-test "stdin prompt resource limit accepts exact bytes and rejects one over without a partial prompt" {
+fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limit: usize) ![]u8 {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer read_end.close(io_mod.getIo());
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try write_end.writeStreamingAll(io_mod.getIo(), bytes);
+    write_end.close(io_mod.getIo());
+    return readPromptFromFile(alloc, read_end, resource_byte_limit);
+}
+
+test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
+    defer file.close(io_mod.getIo());
+    const input = try readPromptFromFile(std.testing.allocator, file, 1 << 20);
+    defer std.testing.allocator.free(input);
+    try std.testing.expect(std.mem.startsWith(u8, input, "Name:"));
+}
+
+test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
     const alloc = std.testing.allocator;
-    var exact_reader = std.Io.Reader.fixed("12345678");
-    const exact = try readPromptFromReader(alloc, &exact_reader, 8);
+    const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
+    defer alloc.free(piped);
+    try std.testing.expectEqualStrings("piped prompt\n", piped);
+
+    const exact = try promptFromPipeForTest(alloc, "12345678", 8);
     defer alloc.free(exact);
     try std.testing.expectEqualStrings("12345678", exact);
 
-    var over_reader = std.Io.Reader.fixed("123456789");
     try std.testing.expectError(
         error.PromptResourceLimitExceeded,
-        readPromptFromReader(alloc, &over_reader, 8),
+        promptFromPipeForTest(alloc, "123456789", 8),
+    );
+}
+
+test "stdin prompt resource limit accepts exact bytes and rejects one over without a partial prompt" {
+    const alloc = std.testing.allocator;
+    const exact = try promptFromPipeForTest(alloc, "12345678", 8);
+    defer alloc.free(exact);
+    try std.testing.expectEqualStrings("12345678", exact);
+
+    try std.testing.expectError(
+        error.PromptResourceLimitExceeded,
+        promptFromPipeForTest(alloc, "123456789", 8),
     );
 
     try std.testing.expectError(
@@ -7086,10 +7128,9 @@ test "stdin prompt reader propagates allocation failure" {
         testing_allocator.no_resize,
         .{ .fail_index = 0 },
     );
-    var reader = std.Io.Reader.fixed("prompt");
     try std.testing.expectError(
         error.OutOfMemory,
-        readPromptFromReader(failing.allocator(), &reader, 8),
+        promptFromPipeForTest(failing.allocator(), "prompt", 8),
     );
 }
 
@@ -8242,6 +8283,23 @@ test "fx ask permission prompt policy requires explicit captured-mode opt in and
             ),
         );
     }
+}
+
+test "a permission prompt that stdin would allow is a hang-up only when stdin hung up" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, true, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(cliPermissionPromptHungUp(.json, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.stream_events, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.quiet, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.terminal, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.quiet, false, pty.slave));
 }
 
 test "fx ask captured permission prompt opt in uses the existing prompter" {
@@ -10384,7 +10442,7 @@ test "fx ask JSON recovery keeps stdout structured and reports progress on stder
     try std.testing.expect(recovery.get("message") == null);
     // A host that cannot redraw prints a status only when its kind or attempt changes.
     try std.testing.expectEqualStrings(
-        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying · attempt 2 · 2s\n",
+        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
         stderr_capture.bytes.items,
     );
 }
@@ -11227,6 +11285,40 @@ test "an MCP question that waits for the presentation lock after a hang-up write
     try std.testing.expectError(error.TerminalHungUp, second_result);
     try std.testing.expectEqual(@as(usize, 0), race.leaked_writes.load(.seq_cst));
     try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+/// Answers an MCP question from a script in place of stdin, then reports end of input.
+const ScriptedStdin = struct {
+    lines: []const []const u8,
+    next: usize = 0,
+
+    fn read(raw_ctx: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
+        const self: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.next >= self.lines.len) return error.EndOfStream;
+        defer self.next += 1;
+        return alloc.dupe(u8, self.lines[self.next]);
+    }
+};
+
+test "an MCP question that ends before its last answer returns null and frees the answers it read" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{"design"} };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null);
+    try std.testing.expect(answers == null);
+    try std.testing.expectEqual(@as(usize, 1), stdin.next);
 }
 
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {

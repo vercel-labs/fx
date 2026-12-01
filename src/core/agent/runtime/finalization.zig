@@ -68,6 +68,14 @@ pub const TurnFinalizationGuard = struct {
     /// `lease_allocator`.
     model_calls: std.ArrayList(types.ModelCallRecord) = .empty,
     stamped_model_calls: usize = 0,
+    /// Some of the turn reached the session log, which keeps it open until
+    /// its end is written, so a failure that ends it must end it there too
+    /// (`AgentRuntimeDeps.session_log_turns`).
+    turn_saved: bool = false,
+    /// The step an error ended had its request closed for a closed window,
+    /// whose clean record keeps the turn open for the next launch
+    /// (`tests/tla/recovery/Resume.tla` Close).
+    request_closed: bool = false,
 
     pub fn init(
         deps: *const AgentRuntimeDeps,

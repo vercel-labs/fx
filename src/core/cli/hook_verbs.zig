@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const cli_flags = @import("cli_flags.zig");
@@ -450,7 +451,9 @@ fn hookEventNamed(name: []const u8) ?hook_engine.EventName {
 }
 
 /// Reads `--input`: a JSON object whose keys become the event's fields. Each value keeps its raw JSON text.
+/// Text nested past what Stringify takes is refused before it is parsed, since each value is stringified below.
 fn parseHookInput(arena: Allocator, text: []const u8) ![]hook_engine.Field {
+    if (json_depth.exceedsDepth(text, json_depth.stringify_max_depth)) return error.HookInputTooDeep;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidHookInput,
@@ -489,6 +492,10 @@ fn runHookTest(
     const fields = parseHookInput(arena, test_opts.input orelse "{}") catch |err| switch (err) {
         error.InvalidHookInput => {
             _ = try writeHookFailure(alloc, ctx, json, "hook_test", "InvalidHookInput", "fx hook test: --input must be a JSON object");
+            return exit_usage;
+        },
+        error.HookInputTooDeep => {
+            _ = try writeHookFailure(alloc, ctx, json, "hook_test", "HookInputTooDeep", "fx hook test: --input nests too deeply");
             return exit_usage;
         },
         else => return err,
@@ -945,6 +952,27 @@ test "fx hook test reads --input as a JSON object of raw fields" {
     try std.testing.expectEqualStrings("{\"command\":\"rm -rf x\"}", fields[1].value.json);
     try std.testing.expectError(error.InvalidHookInput, parseHookInput(arena, "[1]"));
     try std.testing.expectError(error.InvalidHookInput, parseHookInput(arena, "not json"));
+}
+
+test "fx hook test refuses an --input nested past the stringify limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The object is one level, so 255 arrays in it make the 256 levels Stringify takes, and 256 arrays make 257.
+    const at_limit = try arena.print("{{\"a\":{s}}}", .{try nestedHookInputArrays(arena, 255)});
+    const fields = try parseHookInput(arena, at_limit);
+    try std.testing.expectEqual(@as(usize, 1), fields.len);
+
+    const past_limit = try arena.print("{{\"a\":{s}}}", .{try nestedHookInputArrays(arena, 256)});
+    try std.testing.expectError(error.HookInputTooDeep, parseHookInput(arena, past_limit));
+}
+
+fn nestedHookInputArrays(arena: Allocator, count: usize) ![]u8 {
+    const text = try arena.alloc(u8, 2 * count);
+    @memset(text[0..count], '[');
+    @memset(text[count..], ']');
+    return text;
 }
 
 test "fx hook parses trust, enable, and disable" {

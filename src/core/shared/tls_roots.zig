@@ -76,6 +76,12 @@ fn addRoots(gpa: std.mem.Allocator, into: *Bundle, from: *const Bundle, now_sec:
         if (cert.slice.end > from.bytes.items.len) return error.SslCertFileUnusable;
         const decoded_start = std.math.cast(u32, into.bytes.items.len) orelse return error.SslCertFileUnusable;
         try into.bytes.appendSlice(gpa, from.bytes.items[start.*..cert.slice.end]);
+        // Defense in depth: addPemCertificates checks each certificate first, and
+        // std's parser panics on a short copy, so this copy is checked too.
+        if (!cert_der_check.certificateFits(into.bytes.items[decoded_start..])) {
+            into.bytes.items.len = decoded_start;
+            return error.SslCertFileUnusable;
+        }
         into.parseCert(gpa, decoded_start, now_sec) catch |err| return fileError(err);
     }
 }
@@ -368,6 +374,47 @@ test "an SSL_CERT_FILE with a good certificate and a one-byte block is a named e
 
 test "an SSL_CERT_FILE with a well-formed but short DER certificate is a named error" {
     try expectUnusableFile(short_der_pem);
+}
+
+/// The test CA with the high byte of its outer SEQUENCE length set to zero,
+/// so the length is 154 and the certificate is 414 bytes. Every inner element
+/// still fits the whole block.
+const short_outer_pem =
+    \\-----BEGIN CERTIFICATE-----
+    \\MIIAmjCCAUGgAwIBAgIUKkG0GxvngvVvda2TSJMJ6MYpsvswCgYIKoZIzj0EAwIw
+    \\GjEYMBYGA1UEAwwPZnggdW5pdCB0ZXN0IENBMCAXDTI2MTEyODIzMjExM1oYDzIx
+    \\MjYxMTA0MjMyMTEzWjAaMRgwFgYDVQQDDA9meCB1bml0IHRlc3QgQ0EwWTATBgcq
+    \\hkjOPQIBBggqhkjOPQMBBwNCAARZZx/cXDSxUILs/br6W1Wvrx3IbCtNb8qy3eIC
+    \\Hv7L2Jgav2dX+C6Vt70L9KWFLvFeJN1UezUExktV6OFb7cruo2MwYTAdBgNVHQ4E
+    \\FgQUrGm2MnbtPqb1Jys6bhAKWW0j8t4wHwYDVR0jBBgwFoAUrGm2MnbtPqb1Jys6
+    \\bhAKWW0j8t4wDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwCgYIKoZI
+    \\zj0EAwIDRwAwRAIgaK9x8JN+LF+/b1zV30Xn5mS7wjd639ezPWhUETbtfp4CIANt
+    \\Mb0GhjYJ6qWS5jSZaIUmEkcM2w3ktNZiv6IReQa0
+    \\-----END CERTIFICATE-----
+    \\
+;
+
+test "an SSL_CERT_FILE whose certificate has a short outer length is a named error" {
+    try expectUnusableFile(short_outer_pem);
+}
+
+test "addRoots refuses a root whose outer length is short, even after the file check" {
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try writeTestFile(&tmp, "ca.pem", test_ca_pem);
+    defer gpa.free(path);
+
+    var from: Bundle = .empty;
+    defer from.deinit(gpa);
+    try from.addCertsFromFilePathAbsolute(gpa, std.testing.io, std.Io.Timestamp.zero, path);
+    from.bytes.items[2] = 0x00;
+
+    var into: Bundle = .empty;
+    defer into.deinit(gpa);
+    try std.testing.expectError(error.SslCertFileUnusable, addRoots(gpa, &into, &from, 0));
+    try std.testing.expectEqual(@as(usize, 0), into.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), into.map.count());
 }
 
 test "a system scan that runs out of memory fails the load even with a good SSL_CERT_FILE" {

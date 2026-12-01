@@ -1385,6 +1385,10 @@ fn skipJsonValue(json: []const u8, start: usize) ?usize {
     switch (json[start]) {
         '"' => return skipJsonString(json, start),
         '{', '[' => {
+            // Bit `d` of `arrays` is 1 when the bracket open at depth `d` is `[`.
+            // Kinds are checked for the outer 64 levels; deeper brackets only count depth.
+            const max_checked = @bitSizeOf(u64);
+            var arrays: u64 = 0;
             var depth: usize = 0;
             var index = start;
             while (index < json.len) {
@@ -1393,9 +1397,19 @@ fn skipJsonValue(json: []const u8, start: usize) ?usize {
                         index = skipJsonString(json, index) orelse return null;
                         continue;
                     },
-                    '{', '[' => depth += 1,
+                    '{', '[' => {
+                        if (depth < max_checked) {
+                            const bit = @as(u64, 1) << @intCast(depth);
+                            arrays = if (json[index] == '[') arrays | bit else arrays & ~bit;
+                        }
+                        depth += 1;
+                    },
                     '}', ']' => {
                         depth -= 1;
+                        if (depth < max_checked) {
+                            const opened_array = (arrays & (@as(u64, 1) << @intCast(depth))) != 0;
+                            if (opened_array != (json[index] == ']')) return null;
+                        }
                         if (depth == 0) return index + 1;
                     },
                     else => {},
@@ -13619,6 +13633,52 @@ test "story fields come from a JSON scan that skips values it does not need" {
     try std.testing.expect(jsonField(arena, "not json", "path") == null);
     try std.testing.expect(jsonField(arena, "{\"line_count\":1.5}", "line_count").? == .other);
     try std.testing.expectError(error.NotObject, jsonObjectField(arena, "\"text\"", "path"));
+}
+
+/// A valid tool argument whose `a` holds `levels` nested values, arrays and
+/// objects in turn around `1`, followed by `"k":"v"`.
+fn nestedArgument(comptime levels: usize) []const u8 {
+    @setEvalBranchQuota(10_000);
+    var open: []const u8 = "";
+    var close: []const u8 = "";
+    for (0..levels) |d| {
+        if (d % 2 == 0) {
+            open = open ++ "[";
+            close = "]" ++ close;
+        } else {
+            open = open ++ "{\"b\":";
+            close = "}" ++ close;
+        }
+    }
+    return "{\"a\":" ++ open ++ "1" ++ close ++ ",\"k\":\"v\"}";
+}
+
+test "a damaged argument with a closer of the wrong kind gives no field, and valid arguments read as before" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A closer of the wrong kind ends the value early, so the key after it
+    // must give no field rather than the value that follows.
+    try std.testing.expect(jsonField(arena, "{\"a\":[1},\"k\":\"v\"}", "k") == null);
+    try std.testing.expect(jsonField(arena, "{\"a\":{\"b\":1],\"k\":\"v\"}", "k") == null);
+    try std.testing.expect(jsonField(arena, "{\"a\":[{\"b\":1]],\"k\":\"v\"}", "k") == null);
+    try std.testing.expect(jsonField(arena, "{\"a\":[[1}],\"k\":\"v\"}", "k") == null);
+    // Brackets and escaped quotes inside strings are not structure.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":\"[}{]\\\"\",\"k\":\"v\"}", "k").?.string);
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[\"[}{]\\\"\",1],\"k\":\"v\"}", "k").?.string);
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[{\"b\":[1,{\"c\":2}]}],\"k\":\"v\"}", "k").?.string);
+    // Arrays and objects alternate, so each closer must match its own opener at every level.
+    const nested64 = comptime nestedArgument(64);
+    const nested70 = comptime nestedArgument(70);
+    try std.testing.expectEqualStrings("v", jsonField(arena, nested64, "k").?.string);
+    try std.testing.expectEqualStrings("v", jsonField(arena, nested70, "k").?.string);
+    // An object after an array at the same level must not inherit the array's kind.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[[1],{\"b\":1}],\"k\":\"v\"}", "k").?.string);
+    // The 64th level is still checked: this closer is the wrong kind for it.
+    try std.testing.expect(jsonField(arena, "{\"a\":" ++ text_utils.repeat("[", 64) ++ "}" ++ text_utils.repeat("]", 63) ++ ",\"k\":\"v\"}", "k") == null);
+    // Only the outer 64 levels have their kinds checked. This closer sits at
+    // level 69, so it is not caught, and the key reads "v" as head does.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":" ++ text_utils.repeat("[", 70) ++ "}" ++ text_utils.repeat("]", 69) ++ ",\"k\":\"v\"}", "k").?.string);
 }
 
 test "session input alone gives no command count in the turn recap" {

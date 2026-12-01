@@ -287,9 +287,9 @@ pub const Context = struct {
     /// False for a sub-agent's tool context, so its calls never start remote
     /// setup (spec U2). Main conversations keep the default.
     remote_setup_allowed: bool = true,
-    /// Lets a turn that is not interactive still ask the user questions: a
-    /// subagent's, whose questions show on its own screen and on main's.
-    ask_user_questions: bool = false,
+    /// A subagent's context: its questions go to its parent as its own
+    /// message, never to the user (`tests/tla/subagent/QuestionRoute.tla`).
+    questions_go_to_parent: bool = false,
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
         .kind = .interactive,
@@ -962,6 +962,7 @@ fn executeRegisteredTool(
         .runtime = ctx,
         .call = call,
         .completion_sink = &dispatch_metadata.subagent_completion,
+        .authorized_image_catalog = authorized_image_catalog,
     };
     var mcp_call_bridge = McpCallBridgeState{ .runtime = ctx };
     var toolbox_run = ToolboxRunState{ .runtime = ctx };
@@ -1251,6 +1252,9 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
             null,
     };
     if (!spec.model_visible) return null;
+    // Toolbox opens only the built-ins its menu lists: the ones this agent
+    // is offered behind toolbox.
+    if (!containsName(state.runtime.toolbox_behind, tool)) return null;
     return .{ .definition = .{ .json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema) } };
 }
 
@@ -2181,8 +2185,9 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
-        .ask_question_ctx = if (builtin_tools_built and (ctx.interactive or ctx.ask_user_questions)) ctx.worker else null,
-        .ask_question_batch = if (builtin_tools_built and (ctx.interactive or ctx.ask_user_questions)) requestQuestionBatchWithWorker else null,
+        .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
+        .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
+        .questions_go_to_parent = ctx.questions_go_to_parent,
         .web_fetch_runtime = ctx.web_fetch_runtime,
         .web_fetch_artifact_store = ctx.web_fetch_artifact_store,
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
@@ -3066,6 +3071,9 @@ const SubagentProviderState = struct {
     runtime: Context,
     call: ToolCall,
     completion_sink: *?types.SubagentStatus,
+    /// The images the caller's session holds, which its messages to its
+    /// subagents name by their saved files.
+    authorized_image_catalog: []const types.ImageAttachment = &.{},
 };
 
 fn requestDerivedSubagentSessionTitle(alloc: Allocator, call: ToolCall) Allocator.Error!?[]u8 {
@@ -3235,6 +3243,52 @@ pub fn checkSubagentApprovalCall(
     return SubagentApprovalCheck.check(&approval_check, arena, call);
 }
 
+/// A message to a subagent with each `[Image #N]` of the caller's images
+/// named by its saved file, since the subagent cannot see the caller's
+/// images. A message to "parent" goes up, where the images are already its
+/// parent's own, and one the names would make too long keeps its text. The
+/// copy borrows `request` and `arena`; the host keeps nothing of it.
+fn withSavedImagesNamed(
+    arena: Allocator,
+    request: subagent_model_contract.Request,
+    catalog: []const types.ImageAttachment,
+) Allocator.Error!subagent_model_contract.Request {
+    var routed = request;
+    switch (routed) {
+        .message => |*message| {
+            if (std.mem.eql(u8, message.agent, subagent_model_contract.parent_agent)) return routed;
+            const named = try image_attachments.nameSavedImages(arena, message.message, catalog);
+            if (named.ptr == message.message.ptr) return routed;
+            if (named.len > subagent_model_contract.max_message_bytes) {
+                debug_trace.logf("subagent", "image names left out agent={s} reason=too_long bytes={d}", .{ message.agent, named.len });
+                return routed;
+            }
+            message.message = @constCast(named);
+        },
+        else => {},
+    }
+    return routed;
+}
+
+test "a message to a subagent names the caller's saved images, and one to the parent keeps its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
+    }};
+    const down = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("polish"), .message = @constCast("Fix [Image #1].") } }, &catalog);
+    try std.testing.expectEqualStrings("Fix [Image #1 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/b1\".].", down.message.message);
+    const up_text = "See [Image #1].";
+    const up = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("parent"), .message = @constCast(up_text) } }, &catalog);
+    try std.testing.expectEqual(up_text.ptr, up.message.message.ptr);
+    const status = try withSavedImagesNamed(arena, .{ .status = .{} }, &catalog);
+    try std.testing.expect(status == .status);
+}
+
 fn executeSubagentProvider(
     raw_context: ?*anyopaque,
     arena: Allocator,
@@ -3258,7 +3312,8 @@ fn executeSubagentProvider(
             else => "",
         },
     };
-    const output = host.executeManaged(arena, request, .{
+    var routed = try withSavedImagesNamed(arena, request.*, state.authorized_image_catalog);
+    const output = host.executeManaged(arena, &routed, .{
         .observer = ctx.observer,
         .caller_id = caller_id,
         .invocation_id = invocation_id,

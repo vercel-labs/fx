@@ -1184,6 +1184,7 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
     defer p.deinit();
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
+    if (child <= 0) return error.TestUnexpectedResult;
     defer std.posix.kill(child, .KILL) catch {};
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     try expectState(&p, .backoff);
@@ -1199,13 +1200,18 @@ test "a stop signals the server's whole process group, so its children stop too"
     defer p.deinit();
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
+    if (child <= 0) return error.TestUnexpectedResult;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     try p.stop();
     try expectState(&p, .stopped);
     try testing.expect(p.conn.term_sent);
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -1277,11 +1283,16 @@ test "deinit kills the server's whole process group, so its children stop too" {
     initTest(&p, &argv);
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
     p.deinit();
+    if (child <= 0) return error.TestUnexpectedResult;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(10), .awake);

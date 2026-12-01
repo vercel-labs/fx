@@ -688,6 +688,8 @@ pub const ask_user_question = ToolSpec{
     .decode = ask_user_question_impl.decode,
     .validate = ask_user_question_impl.validate,
     .call = ask_user_question_impl.call,
+    // A subagent's questions go to its parent as a `message` to "parent".
+    .runtime_provider = .subagent,
     .cancel_if_requested_after_call = true,
     .reads_only_fn = ask_user_question_impl.readsOnly,
     .irreversible_fn = ask_user_question_impl.isIrreversible,

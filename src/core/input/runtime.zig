@@ -50,6 +50,11 @@ pub const Runtime = struct {
     workspace_menu: workspace_menu.State = .{},
     composer_history: composer_history.State = .{},
     paste: paste_framing.State = .{},
+    /// Set while the sign-in or key picker reads a bracketed paste as its
+    /// own keys: it took the paste start, so no paste capture opened. The
+    /// rest of the paste stays the picker's until its end marker, even when
+    /// a prompt shows meanwhile.
+    auth_picker_paste: bool = false,
     entities: registered_entities.State = .{},
     text_scalar: text_scalar.State = .{},
     gestures: gesture_state.State = .{},
@@ -114,14 +119,12 @@ pub const Runtime = struct {
         self.help_menu.open();
     }
 
-    /// Closes the help menu. Its query is cleared when `clear_query` is set,
-    /// as Esc does, and whenever the menu set a draft aside, which then comes
-    /// back, so the query is never kept as the draft. False when the menu
-    /// was not open.
-    pub fn closeHelpMenu(self: *Runtime, alloc: Allocator, reason: []const u8, clear_query: bool) bool {
+    /// Closes the help menu and clears its query, so the query is never kept
+    /// as the draft, and gives back a draft the menu set aside. False when
+    /// the menu was not open.
+    pub fn closeHelpMenu(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
         if (!self.help_menu.active) return false;
         self.help_menu.close();
-        if (!clear_query and self.help_menu_draft == null) return true;
         debug_trace.logf("input", "menu closed and its query cleared reason={s} menu=help query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
             reason,
             self.edit_state.input.items.len,

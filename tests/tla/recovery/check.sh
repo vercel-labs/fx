@@ -30,7 +30,7 @@
 #
 #   unbounded-wait      a Retry-After past the 30-second cap               WaitBounded
 #   frozen-countdown    the countdown stops changing every second          StatusFresh
-#   no-handoff          a retry status left over a model thinking quietly  HandsOff
+#   handoff             a resend shown as plain thinking after two seconds RetryStaysUntilAnswer
 #
 # Resume.tla models the app around the module across process exits,
 # including the restart Ctrl+G makes for an upgrade.
@@ -74,6 +74,8 @@
 #   auto-ignores-draft  the automatic restart fires with a draft open      AutoRestartOnlyWhenIdle
 #   screen-mail-ignored Ctrl+G skips a message waiting for the subagent on screen  NoMailLostAtExit
 #   admits-during-wait  a subagent not yet opened takes a message while the restart waits  NoTurnPassesBoundaryWhileWaiting
+#   queue-skips-wait    a message admitted before Ctrl+G queues during the wait  NoMailLostAtExit
+#   ctrlg-no-recheck    Ctrl+G waits for the turns though a message queued after its check  NoMailLostAtExit
 #
 # The two restart-wait-simulate-*.cfg run random behaviors with and
 # without faults.
@@ -131,7 +133,7 @@ Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
-RecoveryTimed recovery-mutation-no-handoff HandsOff
+RecoveryTimed recovery-mutation-handoff RetryStaysUntilAnswer
 RecoveryTimed recovery-mutation-poll-hot PollWaits
 RecoveryTimed recovery-mutation-never-poll PollBounded
 Resume resume -
@@ -167,6 +169,8 @@ RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWai
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle
 RestartWait restart-wait-mutation-screen-mail-ignored NoMailLostAtExit
 RestartWait restart-wait-mutation-admits-during-wait NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-mutation-queue-skips-wait NoMailLostAtExit
+RestartWait restart-wait-mutation-ctrlg-no-recheck NoMailLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
