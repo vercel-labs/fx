@@ -2246,6 +2246,12 @@ fn applySoundLevelNow(app: anytype, level: SoundLevel) !void {
 }
 
 pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
+    return settingsCatalogSnapshotFrom(app, null);
+}
+
+/// The settings snapshot. `screen_capabilities` is the screen model's capabilities when the caller already read them, or
+/// null to read them here.
+pub fn settingsCatalogSnapshotFrom(app: anytype, screen_capabilities: ?model_capabilities.Capabilities) settings_catalog.Snapshot {
     const App = @TypeOf(app.*);
     var snapshot: settings_catalog.Snapshot = .{};
     if (comptime provider_runtime.supported(App)) snapshot.model = provider_runtime.model(app);
@@ -2257,7 +2263,7 @@ pub fn settingsCatalogSnapshot(app: anytype) settings_catalog.Snapshot {
         snapshot.ultrafast_mode = agents.screenAgentOf(app).worker.agent_turn_settings.ultrafast_mode;
     }
     if (comptime @hasDecl(App, "resolvedModelCapabilities") and provider_runtime.supported(App)) {
-        const capabilities = app.resolvedModelCapabilities(provider_runtime.model(app));
+        const capabilities = screen_capabilities orelse app.resolvedModelCapabilities(provider_runtime.model(app));
         snapshot.reasoning_efforts = capabilities.reasoning_efforts;
         snapshot.supports_fast_mode = capabilities.supports_fast_mode;
         snapshot.supports_ultrafast_mode = capabilities.supports_ultrafast_mode;
