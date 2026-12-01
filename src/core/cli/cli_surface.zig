@@ -4655,7 +4655,7 @@ fn runSessionRecovery(alloc: Allocator, deps: RunDeps, recovery: SessionRecovery
             defer alloc.free(message);
             if (recovery.format == .json) {
                 try writeJsonCommandFailure(alloc, deps, "session", failure, message);
-            } else try writeStderrLine(alloc, deps, "fx session: {s}\n", message);
+            } else try writeSessionReasonLine(alloc, deps, message);
             return .handled_failure;
         }
         try writeLookupFailure(alloc, deps, "session", failure, recovery.format);
@@ -4850,9 +4850,16 @@ fn writeSessionDetailFailure(
             message,
         );
     }
-    try writeStderr(deps, "fx session: ");
-    try writeStderr(deps, message);
-    try writeStderr(deps, "\n");
+    try writeSessionReasonLine(alloc, deps, message);
+}
+
+/// `message` can name a file in a v1 session's folder, which may hold any
+/// bytes, so its line shows them as text (R4.6). JSON keeps the name as it
+/// is: its encoder escapes the bytes below U+0020, and a reader decodes it.
+fn writeSessionReasonLine(alloc: Allocator, deps: RunDeps, message: []const u8) !void {
+    const line = try alloc.print("fx session: {f}\n", .{text_utils.terminalSafeTextLine(message)});
+    defer alloc.free(line);
+    try writeStderr(deps, line);
 }
 
 fn commandFailureMessage(err: anyerror) ?[]const u8 {
@@ -4909,6 +4916,25 @@ test "session detail failure names an older fx's damaged file and points at doct
     try writeSessionDetailFailure(std.testing.allocator, json.deps(), "old-session", error.InvalidSessionFormat, "events.jsonl can't be read (AccessDenied)", .json);
     try std.testing.expect(std.mem.find(u8, json.stdout.written(), "\"code\":\"InvalidSessionFormat\"") != null);
     try std.testing.expect(std.mem.find(u8, json.stdout.written(), "run `fx doctor`") != null);
+}
+
+test "session detail failure shows a v1 file name's escape bytes as text and keeps them in JSON (R4.6)" {
+    const reason = "images/bad\x1b[31m\x1b]999;owned\x07img \u{1f469}\u{200d}\u{1f4bb}\n.png can't be read (DurablePathUnsafe)";
+    var text = CaptureOutput.init(std.testing.allocator);
+    defer text.deinit();
+    try writeSessionDetailFailure(std.testing.allocator, text.deps(), "old-session", error.InvalidSessionFormat, reason, .text);
+    try std.testing.expectEqualStrings(
+        "fx session: session old-session can't be read: images/bad\\x1b[31m\\x1b]999;owned\\x07img \u{1f469}\u{200d}\u{1f4bb}\\x0a.png can't be read (DurablePathUnsafe); run `fx doctor`\n",
+        text.stderr.written(),
+    );
+
+    var json = CaptureOutput.init(std.testing.allocator);
+    defer json.deinit();
+    try writeSessionDetailFailure(std.testing.allocator, json.deps(), "old-session", error.DurablePathUnsafe, reason, .json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json.stdout.written(), .{});
+    defer parsed.deinit();
+    const message = parsed.value.object.get("error").?.string;
+    try std.testing.expect(std.mem.find(u8, message, reason) != null);
 }
 
 test "session detail failures separate corruption from unsupported schema" {
