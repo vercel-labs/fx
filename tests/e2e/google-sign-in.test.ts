@@ -543,8 +543,6 @@ tmuxTest(
     const providerList = await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
     expect(providerList).not.toContain("Gemini API key");
     await session.sendKeys("Down");
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Enter");
 
     const beforePane = await session.waitForPane(
@@ -594,8 +592,6 @@ tmuxTest(
       (pane) => pane.includes("google · Google AI Ultra plan · current"),
       TIMEOUT,
     );
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     const afterPane = await session.waitForPane(
