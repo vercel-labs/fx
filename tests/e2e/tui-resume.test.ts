@@ -1001,7 +1001,7 @@ test.skipIf(!tmuxAvailable())(
         const stderrPath = join(root, `${mode}.stderr`);
         const tapePath = join(root, `${mode}.fxtape`);
         active = await TmuxSession.create({
-          cmd: mode === "startup" ? `${shellQuote(FX_BIN)} --resume ${sessionId}` : FX_BIN,
+          cmd: mode === "startup" ? `${shellQuote(FX_BIN)} --resume ${sessionId}` : shellQuote(FX_BIN),
           cwd: realpathSync(workspace),
           env: { ...gatewayEnv(home, gateway), FX_RECORD: tapePath },
           stderrPath,
@@ -1270,7 +1270,7 @@ test.skipIf(!tmuxAvailable())(
         const stderrPath = join(root, `turn-${turn}.stderr`);
         writeFileSync(stderrPath, "");
         active = await TmuxSession.create({
-          cmd: index === 0 ? FX_BIN : `${shellQuote(FX_BIN)} --resume ${sessionId}`,
+          cmd: index === 0 ? shellQuote(FX_BIN) : `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: realpathSync(workspace),
           env: gatewayEnv(home, gateway),
           stderrPath,

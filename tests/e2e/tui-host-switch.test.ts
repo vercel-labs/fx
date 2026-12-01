@@ -535,7 +535,7 @@ async function withFx(
   switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
   const launch = async (args = "") => {
     const session = await TmuxSession.create({
-      cmd: args ? `${shellQuote(FX_BIN)} ${args}` : FX_BIN,
+      cmd: args ? `${shellQuote(FX_BIN)} ${args}` : shellQuote(FX_BIN),
       cwd: workspace,
       stderrPath,
       env: {

@@ -6654,16 +6654,16 @@ describe("gateway stream lifecycle", () => {
     const pidPath = join(root.workspace, "escaped-timeout.pid");
     const timeoutCallId = "terminal_timeout_reaps_setsid_1";
     const command = [
-      "python3 -c 'import os,time",
+      "python3 -c 'import os,sys,time",
       "pid=os.fork()",
       "if pid == 0:",
       " os.setsid()",
       " null=os.open(\"/dev/null\",os.O_RDWR)",
       " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)",
-      ` open(${JSON.stringify(pidPath)},\"w\").write(str(os.getpid()))`,
+      ' open(sys.argv[1],\"w\").write(str(os.getpid()))',
       " time.sleep(30)",
       "else:",
-      " while True: time.sleep(1)'",
+      ` while True: time.sleep(1)' ${shellQuote(pidPath)}`,
     ].join("\n");
     let step = 0;
     let escapedPid: number | null = null;
@@ -7455,13 +7455,13 @@ printf '%s' ${shellQuote(trailingMarker)} > ${shellQuote(effectPath)}
       " if os.fork() > 0: os._exit(0)",
       " null=os.open(\"/dev/null\",os.O_RDWR)",
       " os.dup2(null,0); os.dup2(null,1); os.dup2(null,2)",
-      ` with open(${JSON.stringify(daemonPidPath)},\"w\") as f: f.write(str(os.getpid()))`,
+      ' with open(sys.argv[1],\"w\") as f: f.write(str(os.getpid()))',
       " os.write(ready_w,b\"R\"); os.close(ready_w)",
       " time.sleep(30)",
       " os._exit(0)",
       "os.close(ready_w)",
       "if os.read(ready_r,1) != b\"R\": sys.exit(1)",
-      "print(\"DAEMON-STARTED\")'",
+      `print(\"DAEMON-STARTED\")' ${shellQuote(daemonPidPath)}`,
     ].join("\n");
     let step = 0;
     let daemonPid: number | null = null;
