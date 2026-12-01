@@ -51,10 +51,6 @@ pub const Decision = enum {
     caution,
 };
 
-/// Selects whether auto-mode permission review uses a language-model chat
-/// reviewer or a first-class Decision Model provider.
-pub const ReviewMode = types.ReviewMode;
-
 /// Owns `rationale`; call `deinit` or transfer it to the allocator's lifetime.
 pub const Result = struct {
     risk: Risk,
@@ -76,7 +72,7 @@ pub const HostDisposition = enum {
 pub const InvalidReason = enum {
     reviewer_unconfigured,
     decision_provider_unavailable,
-    review_model_mode_mismatch,
+    unsupported_review_model,
     override_context_missing,
     override_failed,
     transport_unconfigured,
@@ -522,9 +518,6 @@ pub const ProviderInput = struct {
     /// Resolved review-model override (`review_model` setting or
     /// FX_REVIEW_MODEL). Empty means the provider's compiled default.
     reviewer_model: []const u8 = "",
-    /// Selects between the language-model reviewer and the Decision Model
-    /// provider (`review_mode` setting or FX_REVIEW_MODE).
-    review_mode: ReviewMode = .language_model,
     cancel_flag: ?*std.atomic.Value(bool) = null,
 };
 
@@ -538,8 +531,12 @@ pub const ProviderFn = *const fn (
 /// Registered implementation of automatic permission review. Core owns the
 /// review policy; providers perform the model transport selected at composition.
 pub const Provider = struct {
+    pub const Route = enum { reviewer, evaluation, unsupported };
+
     context: ?*anyopaque = null,
     review_fn: ProviderFn,
+    /// Only called for explicit overrides. Without a resolver the provider owns its usual review path.
+    resolve_route_fn: ?*const fn (std.mem.Allocator, ProviderInput, std.Io.Clock.Timestamp) anyerror!Route = null,
 };
 
 pub const Reviewer = struct {
@@ -1637,7 +1634,6 @@ fn normalizedEvidenceAlloc(
 pub const Classifier = struct {
     provider: ?Provider = null,
     decision_provider: ?decision_api.Provider = null,
-    default_decision_model: ?[]const u8 = null,
     provider_input: ProviderInput = .{},
     override_ctx: ?*anyopaque = null,
     override_fn: ?OverrideFn = null,
@@ -1654,15 +1650,13 @@ pub const Classifier = struct {
     }
 
     pub fn withProviders(
-        provider: ?Provider,
+        provider: Provider,
         decision_provider: ?decision_api.Provider,
-        default_decision_model: ?[]const u8,
         provider_input: ProviderInput,
     ) Classifier {
         return .{
             .provider = provider,
             .decision_provider = decision_provider,
-            .default_decision_model = default_decision_model,
             .provider_input = provider_input,
         };
     }
@@ -1675,7 +1669,7 @@ pub const Classifier = struct {
     }
 
     pub fn enabled(self: Classifier) bool {
-        return self.override_fn != null or self.provider != null or self.decision_provider != null;
+        return self.override_fn != null or self.provider != null;
     }
 
     pub fn review(
@@ -1693,10 +1687,22 @@ pub const Classifier = struct {
                 else => return .{ .invalid = .override_failed },
             };
         }
-        if (self.provider_input.review_mode == .decision_model) {
-            return self.reviewWithDecisionModel(alloc, request);
-        }
         const provider = self.provider orelse return .{ .invalid = .reviewer_unconfigured };
+        if (self.provider_input.reviewer_model.len != 0) {
+            if (provider.resolve_route_fn) |resolve| {
+                const deadline = reviewAttemptDeadline(Reviewer.default_timeout_ms);
+                const route = resolve(alloc, self.provider_input, deadline) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    error.Cancelled, error.Canceled => return error.Cancelled,
+                    else => return .{ .invalid = .provider_failed },
+                };
+                switch (route) {
+                    .reviewer => {},
+                    .evaluation => return self.reviewWithDecisionModel(alloc, request, deadline),
+                    .unsupported => return .{ .invalid = .unsupported_review_model },
+                }
+            }
+        }
         return provider.review_fn(
             provider.context,
             alloc,
@@ -1713,21 +1719,18 @@ pub const Classifier = struct {
         self: Classifier,
         alloc: std.mem.Allocator,
         request: ReviewRequest,
+        deadline: std.Io.Clock.Timestamp,
     ) error{ OutOfMemory, Cancelled }!ParseOutcome {
         const dp = self.decision_provider orelse return .{ .invalid = .decision_provider_unavailable };
-        const model = if (self.provider_input.reviewer_model.len > 0)
-            self.provider_input.reviewer_model
-        else
-            (self.default_decision_model orelse return .{ .invalid = .reviewer_unconfigured });
+        const model = self.provider_input.reviewer_model;
 
         if (!dp.acceptsModel(model)) {
             debug_trace.logf("permission", "event=auto_review_decision_mismatch model={s}", .{model});
-            return .{ .invalid = .review_model_mode_mismatch };
+            return .{ .invalid = .unsupported_review_model };
         }
 
         var fallback_cancel = std.atomic.Value(bool).init(false);
         const cancel_flag = self.provider_input.cancel_flag orelse &fallback_cancel;
-        const deadline = reviewAttemptDeadline(Reviewer.default_timeout_ms);
         const review_turn = request.review_turn;
         const selected = ReviewSelection.fromRequest(request) orelse return .{ .invalid = .invalid_context };
 
@@ -1849,7 +1852,7 @@ pub const Classifier = struct {
                     .cancelled => return error.Cancelled,
                     .transient => if (attempt == 0) continue else return .{ .invalid = .transport_transient },
                     .timed_out => if (attempt == 0) continue else return .{ .invalid = .transport_timed_out },
-                    .unsupported_model => return .{ .invalid = .review_model_mode_mismatch },
+                    .unsupported_model => return .{ .invalid = .unsupported_review_model },
                     .unconfigured => return .{ .invalid = .transport_unconfigured },
                     .permanent => return .{ .invalid = .transport_permanent },
                     .invalid_request, .unsupported_question_type => return .{ .invalid = .provider_failed },
@@ -3046,6 +3049,7 @@ test "automatic reviewer classifier routes through the registered provider" {
             self.saw_input = std.mem.eql(u8, input.credential, "test-key") and
                 std.mem.eql(u8, input.tenant orelse "", "team_1") and
                 std.mem.eql(u8, input.endpoint, "https://example.test/chat") and
+                std.mem.eql(u8, input.reviewer_model, "custom/reviewer") and
                 std.meta.activeTag(request.action) == .tool;
             return .{ .invalid = .provider_failed };
         }
@@ -3059,6 +3063,7 @@ test "automatic reviewer classifier routes through the registered provider" {
         .credential = "test-key",
         .tenant = "team_1",
         .endpoint = "https://example.test/chat",
+        .reviewer_model = "custom/reviewer",
     });
     const outcome = try classifier.review(std.testing.allocator, .{
         .review_turn = .{
@@ -6370,6 +6375,19 @@ test "decision model budget counts down from one deadline" {
     try std.testing.expectEqual(@as(?u32, null), remainingDecisionMs(retry, deadline));
 }
 
+const test_evaluation_reviewer: Provider = .{
+    .resolve_route_fn = struct {
+        fn resolve(_: std.mem.Allocator, _: ProviderInput, _: std.Io.Clock.Timestamp) !Provider.Route {
+            return .evaluation;
+        }
+    }.resolve,
+    .review_fn = struct {
+        fn review(_: ?*anyopaque, _: std.mem.Allocator, _: ProviderInput, _: ReviewRequest) !ParseOutcome {
+            return error.UnexpectedChatReview;
+        }
+    }.review,
+};
+
 test "decision model retries transient failures only once and honors cancellation" {
     const req = testCommandReviewRequest(.legacy);
     const Probe = struct {
@@ -6384,8 +6402,8 @@ test "decision model retries transient failures only once and honors cancellatio
     };
     var probe: Probe = .{};
     var cancel: std.atomic.Value(bool) = .init(false);
-    const classifier = Classifier.withProviders(null, probe.mock.provider(), "test/decisions", .{
-        .review_mode = .decision_model,
+    const classifier = Classifier.withProviders(test_evaluation_reviewer, probe.mock.provider(), .{
+        .reviewer_model = "test/decisions",
         .cancel_flag = &cancel,
     });
     var held = try classifier.review(std.testing.allocator, req);
@@ -6399,12 +6417,12 @@ test "decision model retries transient failures only once and honors cancellatio
     try std.testing.expectEqual(@as(usize, 2), probe.mock.calls);
 }
 
-test "Classifier in decision_model mode routes through decision.Provider and enforces model compatibility" {
+test "Classifier dispatches a resolved evaluation model and enforces provider compatibility" {
     const alloc = std.testing.allocator;
     var req = testCommandReviewRequest(.legacy);
 
     // 1. Provider without a decision model fails closed.
-    const no_dp = Classifier.withProviders(null, null, null, .{ .review_mode = .decision_model });
+    const no_dp = Classifier.withProviders(test_evaluation_reviewer, null, .{ .reviewer_model = "test/judge" });
     var missing_outcome = try no_dp.review(alloc, req);
     defer missing_outcome.deinit(alloc);
     try std.testing.expectEqual(ParseOutcome{ .invalid = .decision_provider_unavailable }, missing_outcome);
@@ -6427,18 +6445,17 @@ test "Classifier in decision_model mode routes through decision.Provider and enf
         .outcome = .{ .ok = .{ .answers = &answers } },
     };
 
-    const mismatched = Classifier.withProviders(null, mock.provider(), "openai/gpt-6-luna-decisions", .{
-        .review_mode = .decision_model,
+    const mismatched = Classifier.withProviders(test_evaluation_reviewer, mock.provider(), .{
         .reviewer_model = "openai/gpt-5.6-luna",
     });
     var mismatch_outcome = try mismatched.review(alloc, req);
     defer mismatch_outcome.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), mock.calls);
-    try std.testing.expectEqual(ParseOutcome{ .invalid = .review_model_mode_mismatch }, mismatch_outcome);
+    try std.testing.expectEqual(ParseOutcome{ .invalid = .unsupported_review_model }, mismatch_outcome);
 
-    // 3. Default decision model succeeds and clears cleanly.
-    const matched = Classifier.withProviders(null, mock.provider(), "openai/gpt-6-luna-decisions", .{
-        .review_mode = .decision_model,
+    // A compatible evaluation model clears only the reviewed action.
+    const matched = Classifier.withProviders(test_evaluation_reviewer, mock.provider(), .{
+        .reviewer_model = "openai/gpt-6-luna-decisions",
     });
     var ok_outcome = try matched.review(alloc, req);
     defer ok_outcome.deinit(alloc);

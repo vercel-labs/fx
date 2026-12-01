@@ -539,6 +539,7 @@ export type FakeGatewayModelRequest = {
 export type FakeGatewayOptions = {
   // Public /v1/models catalog, distinct from the coding-agent model picker.
   publicModels?: Array<{ id: string; type: string }>;
+  publicModelResponse?: (id: string) => Response;
   models?:
     | FakeGatewayModel[]
     | ((request: Request) =>
@@ -604,10 +605,11 @@ function serveFakeGateway(
     idleTimeout: 0,
     async fetch(req) {
       const pathname = new URL(req.url).pathname;
-      if (req.method === "GET" && options.publicModels && pathname.startsWith("/v1/models/")) {
+      if (req.method === "GET" && pathname.startsWith("/v1/models/")) {
         publicModelRequests.push({ headers: new Headers(req.headers), url: req.url });
         const modelId = pathname.slice("/v1/models/".length);
-        const match = options.publicModels.find((entry) => entry.id === modelId);
+        if (options.publicModelResponse) return options.publicModelResponse(modelId);
+        const match = options.publicModels?.find((entry) => entry.id === modelId);
         return match ? Response.json(match) : new Response("not found", { status: 404 });
       }
       if (req.method === "GET" && pathname === "/v1/models" && options.publicModels) {

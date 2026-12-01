@@ -2084,7 +2084,7 @@ describe("acp: model-independent", () => {
         const root = createIsolatedRoot("fx-acp-decision-review-");
         const model = "fixture/permission-decisions";
         const marker = join(root.workspace, "reviewed.txt");
-        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_mode: "decision_model", review_model: model }));
+        writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ review_model: model }));
         const gateway = startFakeGateway([
           fakeShellRun("reviewed_action", "touch reviewed.txt"),
           finalText("Finished."),
@@ -2103,8 +2103,9 @@ describe("acp: model-independent", () => {
           expect(gateway.classifierRequests).toHaveLength(0);
           expect(gateway.evaluationRequests.map((r) => JSON.parse(r.body).model)).toEqual(hostManaged ? [] : [model]);
           expect(existsSync(marker)).toBe(!hostManaged);
+          expect(gateway.publicModelRequests.map(r => new URL(r.url).pathname)).toEqual([`/v1/models/${model}`]);
+          expect(gateway.publicModelRequests[0]!.headers.has("authorization")).toBe(false);
           if (hostManaged) {
-            expect(gateway.publicModelRequests).toHaveLength(0);
             expect(gateway.requests.at(-1)?.body).toContain("decision_provider_unavailable");
           }
           expect(client.stderr).toBe("");
@@ -2117,6 +2118,42 @@ describe("acp: model-independent", () => {
       TIMEOUT,
     );
   }
+
+  test("ACP subagent inherits the evaluation reviewer and reuses its catalog lookup", async () => {
+    const root = createIsolatedRoot("fx-acp-child-evaluation-");
+    const model = "fixture/reviewer";
+    writeAcpProfile(root.workspace, "runner", { description: "Runs commands", tools: ["shell"], permission_mode: "auto" });
+    let childStep = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      if (!acpOfferedTools(body).includes("subagent")) {
+        childStep++;
+        if (childStep <= 2) return fakeShellRun(`child_${childStep}`, `touch reviewed-${childStep}.txt`);
+        return finalText("CHILD_FINISHED");
+      }
+      if (acpLatestUserIsReport(body) || body.includes("send_to_runner")) return finalText("PARENT_FINISHED");
+      return fakeGatewayToolCall("send_to_runner", "subagent", {
+        request: { action: "message", agent: "runner", message: "Create the two marker files." },
+      });
+    }, { publicModels: [{ id: model, type: "evaluation" }] });
+    try {
+      client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_REVIEW_MODEL: model } });
+      await startAutoSession(client);
+      const run = await runPrompt(client, "Delegate creation of the marker files.", TIMEOUT);
+      expect(run.promptResult.result.stopReason).toBe("end_turn");
+      const reviews = gateway.evaluationRequests.map(r => JSON.parse(r.body));
+      for (const i of [1, 2]) {
+        expect(reviews.find(r => r.state.pending_action_call_id === `child_${i}`)?.model).toBe(model);
+        expect(existsSync(join(root.workspace, `reviewed-${i}.txt`))).toBe(true);
+      }
+      expect(gateway.publicModelRequests.map(r => new URL(r.url).pathname)).toEqual([`/v1/models/${model}`]);
+      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(client.stderr).toBe("");
+    } finally {
+      await client?.close();
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
 
   test(
     "host-managed ACP sessions stream without local credentials",

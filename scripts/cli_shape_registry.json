@@ -109,10 +109,6 @@
       "job": "diagnostics",
       "stability": "stable"
     },
-    "FX_REVIEW_MODE": {
-      "job": "setting-override",
-      "stability": "stable"
-    },
     "FX_REVIEW_MODEL": {
       "job": "setting-override",
       "stability": "stable"

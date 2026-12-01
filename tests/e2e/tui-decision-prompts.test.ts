@@ -4533,11 +4533,11 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
-    "decision_model mode holds a clear when the user's full answers are stored behind a preview",
+    "an evaluation reviewer holds a clear when the user's full answers are stored behind a preview",
     async () => {
       const ctx = await runStoredAnswersScenario(
         storedAnswerBatch(BIG_BATCH_QUESTION_BYTES), STALE_COMMAND, () => "clear", "input",
-        { FX_REVIEW_MODE: "decision_model", FX_REVIEW_MODEL: "test/choice-reviewer" },
+        { FX_REVIEW_MODEL: "test/choice-reviewer" },
       );
       const reviews = ctx.gateway.evaluationRequests.map(({ body }) => JSON.parse(body));
       const pending = reviews.find((review) => review.state.pending_action_call_id === "stored_action_1");

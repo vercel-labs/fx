@@ -92,8 +92,7 @@ fn isSafeModelPath(model: []const u8) bool {
     return true;
 }
 
-fn modelUrl(endpoint: []const u8, model: []const u8, out: []u8) ?[]const u8 {
-    if (!isSafeModelPath(model)) return null;
+pub fn trustedOrigin(endpoint: []const u8) ?[]const u8 {
     const uri = std.Uri.parse(endpoint) catch return null;
     if (uri.query != null or uri.fragment != null or uri.user != null or uri.password != null) return null;
     for ([_][]const u8{ "/v4/ai/language-model", "/v4/ai/evaluation-model" }) |suffix| {
@@ -102,9 +101,15 @@ fn modelUrl(endpoint: []const u8, model: []const u8, out: []u8) ?[]const u8 {
         if (!client.isTrustedGenerationOrigin(origin)) return null;
         const parsed = std.Uri.parse(origin) catch return null;
         if (!parsed.path.isEmpty()) return null;
-        return std.mem.print(out, "{s}{s}{s}", .{ origin, models_prefix, model }) catch null;
+        return origin;
     }
     return null;
+}
+
+fn modelUrl(endpoint: []const u8, model: []const u8, out: []u8) ?[]const u8 {
+    if (!isSafeModelPath(model)) return null;
+    const origin = trustedOrigin(endpoint) orelse return null;
+    return std.mem.print(out, "{s}{s}{s}", .{ origin, models_prefix, model }) catch null;
 }
 
 pub fn lookup(alloc: std.mem.Allocator, endpoint: []const u8, model: []const u8, cancel: *std.atomic.Value(bool), deadline: std.Io.Clock.Timestamp) !?Kind {

@@ -48,9 +48,6 @@ pub const Bundle = struct {
     model_catalog: ?model_catalog.Provider = null,
     permission_reviewer: ?auto_classifier.Provider = null,
     decision_model: ?decision.Provider = null,
-    /// Default model used when `review_mode` is `decision_model` and
-    /// `review_model` is unset. Null when the provider has no decision model.
-    default_decision_model: ?[]const u8 = null,
     credits: ?gateway_provider.CreditsProvider = null,
     fx_search: ?web_search_provider.Provider = null,
 

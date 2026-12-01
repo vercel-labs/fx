@@ -737,8 +737,6 @@ const App = struct {
     /// (`review_model` setting or FX_REVIEW_MODEL). Owned; empty keeps the
     /// reviewer's compiled default.
     review_model: []u8 = &.{},
-    /// Resolved review-mode override (`review_mode` setting or FX_REVIEW_MODE).
-    review_mode: types.ReviewMode = .language_model,
 
     statusline_context: bool = false,
     statusline_session: bool = false,
@@ -2566,12 +2564,6 @@ const App = struct {
         return self.providerSet()
             .select(self.provider_selection.selection().provider)
             .decision_model;
-    }
-
-    pub fn defaultDecisionModel(self: *const App) ?[]const u8 {
-        return self.providerSet()
-            .select(self.provider_selection.selection().provider)
-            .default_decision_model;
     }
 
     pub fn providerSet(self: *const App) provider_set.Set {

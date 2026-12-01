@@ -157,7 +157,6 @@ pub fn run(
     routed_config.tool_context.agent_stream_provider = provider.agent_stream_or_unavailable();
     routed_config.tool_context.permission_reviewer_provider = provider.permission_reviewer;
     routed_config.tool_context.decision_model_provider = provider.decision_model;
-    routed_config.tool_context.default_decision_model = provider.default_decision_model;
     routed_config.tool_context.auto_classifier = auto_classifier.Classifier.disabled();
     if (admission.provider == .configured or !model_provider.authorizesCredential(
         admission.provider,

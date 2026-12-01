@@ -170,7 +170,6 @@ pub const provider_bundle = provider_set.Bundle{
     .model_catalog = model_catalog_provider,
     .permission_reviewer = permission_reviewer.provider,
     .decision_model = decision_provider.provider,
-    .default_decision_model = decision_provider.default_model,
     .credits = credits_provider,
     .fx_search = default_web_search_provider,
 };

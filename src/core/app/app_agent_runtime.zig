@@ -379,7 +379,6 @@ pub fn Runtime(comptime App: type) type {
                 ctx.agent_stream_provider = bundle.agent_stream_or_unavailable();
                 ctx.permission_reviewer_provider = bundle.permission_reviewer;
                 ctx.decision_model_provider = bundle.decision_model;
-                ctx.default_decision_model = bundle.default_decision_model;
             }
             if (run.credential) |credential| {
                 ctx.api_key = credential.token;
@@ -540,7 +539,6 @@ pub fn Runtime(comptime App: type) type {
                     host.unavailable_secret_store,
                 .model = provider_runtime.modelOf(app, agent),
                 .reviewer_model = if (comptime @hasField(App, "review_model")) app.review_model else "",
-                .review_mode = if (comptime @hasField(App, "review_mode")) app.review_mode else .language_model,
                 .gateway_retry_count = gateway_retry_count,
                 .gateway_chat_url = gateway_chat_url,
                 .gateway_models_path = if (comptime @hasField(App, "web_search_models_path")) app.web_search_models_path else "/v1/models",
@@ -594,7 +592,6 @@ pub fn Runtime(comptime App: type) type {
                 } else .none,
                 .permission_reviewer_provider = if (comptime @hasDecl(App, "permissionReviewerProvider")) app.permissionReviewerProvider() else null,
                 .decision_model_provider = if (comptime @hasDecl(App, "decisionModelProvider")) app.decisionModelProvider() else null,
-                .default_decision_model = if (comptime @hasDecl(App, "defaultDecisionModel")) app.defaultDecisionModel() else null,
                 .tracker = &agent.change_tracker,
                 .mcp_progress_ctx = @ptrCast(agent),
                 .on_mcp_progress = app_callbacks.Bindings(App).onMcpProgress,

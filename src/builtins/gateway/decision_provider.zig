@@ -1,8 +1,6 @@
 //! Vercel AI Gateway Decision Model provider backed by `/v4/ai/evaluation-model`.
 //!
-//! Implements `decision.Provider` so callers (such as permissions auto mode in
-//! `decision_model` mode) can evaluate `choice`, `score`, `box`, and `boolean`
-//! questions through AI Gateway without coupling to a chat/tool-call wrapper.
+//! Implements `decision.Provider` for structured questions without a chat/tool-call wrapper.
 
 const std = @import("std");
 const decision = @import("../../core/decision/decision.zig");
@@ -12,12 +10,9 @@ const json_depth = @import("../../core/shared/json_depth.zig");
 const secret = @import("../../core/auth/secret.zig");
 const gateway_client = @import("../../gateway/client.zig");
 const review_model_catalog = @import("review_model_catalog.zig");
+const model_provider = @import("../../core/config/model_provider.zig");
 
 const Allocator = std.mem.Allocator;
-
-/// Default AI Gateway decision model when `review_mode` is `decision_model`
-/// and `review_model` is unset.
-pub const default_model = "openai/gpt-6-luna-decisions";
 
 const max_response_bytes = 1024 * 1024;
 const gateway_eval_suffix = "/v4/ai/evaluation-model";
@@ -37,8 +32,6 @@ pub fn canonicalGatewayModelId(model: []const u8) []const u8 {
 }
 
 fn acceptsModel(_: ?*anyopaque, model: []const u8) bool {
-    // The synchronous hook has no endpoint or deadline. Check header syntax
-    // here; decideGateway checks the selected Gateway's catalog before POST.
     const id = canonicalGatewayModelId(model);
     if (id.len == 0 or id.len > 512) return false;
     for (id) |c| if (!std.ascii.isAlphanumeric(c) and std.mem.findScalar(u8, "-._/:", c) == null) return false;
@@ -79,7 +72,7 @@ fn decideGateway(
     const cancel = input.cancel_flag orelse &fallback_cancel;
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(request.timeout_ms) });
     if (budgetFailure(cancel, deadline)) |failure| return .{ .failed = failure };
-    if (input.credential.len == 0 or input.endpoint.len == 0) {
+    if (input.credential.len == 0 or input.credential_source == .host_managed or !model_provider.authorizesCredential(.gateway, input.credential_source)) {
         return .{ .failed = .{ .kind = .unconfigured, .detail = "missing gateway credential or endpoint" } };
     }
     var endpoint_buf: [4096]u8 = undefined;
@@ -87,12 +80,7 @@ fn decideGateway(
         return .{ .failed = .{ .kind = .unconfigured, .detail = "endpoint is not a gateway evaluation URL" } };
     };
     const wire_model = canonicalGatewayModelId(request.model);
-    const model_kind = review_model_catalog.lookup(alloc, endpoint, wire_model, cancel, deadline) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (budgetFailure(cancel, deadline)) |failure| return .{ .failed = failure };
-        return .{ .failed = .{ .kind = .unconfigured, .detail = "could not verify Gateway review model catalog" } };
-    };
-    if (model_kind != .evaluation) return .{ .failed = .{ .kind = .unsupported_model, .detail = "not a cataloged evaluation model" } };
+    if (review_model_catalog.trustedOrigin(endpoint) == null) return .{ .failed = .{ .kind = .unconfigured, .detail = "untrusted Gateway evaluation endpoint" } };
     const payload = try requestBodyJson(alloc, wire_model, request);
     defer alloc.free(payload);
 
@@ -513,7 +501,7 @@ test "decision preflight checks header syntax and only declares evidenced questi
     try std.testing.expect(provider.acceptsModel("future/judge"));
     try std.testing.expect(!provider.acceptsModel("future/judge\r\nextra"));
     try std.testing.expectEqualStrings("typesafe-ai/jev", canonicalGatewayModelId("typesafeai/jev"));
-    try std.testing.expect(provider.supports(default_model, .choice));
+    try std.testing.expect(provider.supports("future/judge", .choice));
     try std.testing.expect(!provider.supports("liquid/d1.2", .box));
 }
 
@@ -537,7 +525,7 @@ test "parseGatewayResponse parses choice probabilities, rounding, usage, and met
         .{ .id = "decision", .question = .{ .choice = .{ .criteria = &criteria } } },
     };
     const req: decision.Request = .{
-        .model = default_model,
+        .model = "future/judge",
         .state = .{ .text = "git status" },
         .questions = &questions,
     };
@@ -559,7 +547,7 @@ test "parseGatewayResponse parses choice probabilities, rounding, usage, and met
 
 const TestEnvelope = struct {
     const questions = [_]decision.NamedQuestion{.{ .id = "quality", .question = .{ .score = .{ .criteria = &.{ "low", "high" } } } }};
-    const request: decision.Request = .{ .model = default_model, .state = .{ .text = "example" }, .questions = &questions };
+    const request: decision.Request = .{ .model = "future/judge", .state = .{ .text = "example" }, .questions = &questions };
     const answers = "\"answers\":{\"quality\":{\"type\":\"score\",\"score\":1}}";
     const valid = "{" ++ answers ++ "}";
 };

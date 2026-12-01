@@ -778,7 +778,6 @@ const AskContext = struct {
     /// Resolved review-model override borrowed from the startup state for the
     /// duration of the run. Empty keeps the reviewer's compiled default.
     reviewer_model: []const u8 = "",
-    review_mode: types.ReviewMode = .language_model,
     agent_step_limit: usize = 0,
     max_tool_result_bytes: usize = 64 * 1024,
     auto_compact_percent: u8 = compactor.default_percent,
@@ -1252,7 +1251,6 @@ const AskContext = struct {
             .secret_store = self.cfg.secret_store,
             .model = self.model,
             .reviewer_model = self.reviewer_model,
-            .review_mode = self.review_mode,
             .gateway_retry_count = self.cfg.gateway_retry_count,
             .gateway_chat_url = self.cfg.gateway_chat_url,
             .gateway_models_path = self.cfg.gateway_models_path,
@@ -1271,7 +1269,6 @@ const AskContext = struct {
             .subagent_caller_id = self.activeSessionId(),
             .permission_reviewer_provider = bundle.permission_reviewer,
             .decision_model_provider = bundle.decision_model,
-            .default_decision_model = bundle.default_decision_model,
             .auto_classifier = self.auto_classifier,
             .worker = &self.worker,
             .cancel_flag = self.cancelFlag(),
@@ -1990,7 +1987,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.first_call_tool_choice = startup.first_call_tool_choice;
     ctx.permission_mode = permission_mode;
     ctx.reviewer_model = startup.review_model;
-    ctx.review_mode = startup.review_mode;
     ctx.mode_id = mode_id;
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;

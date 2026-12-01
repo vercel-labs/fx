@@ -378,7 +378,6 @@ pub const ServerState = struct {
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
     review_model: []u8 = &.{},
-    review_mode: types.ReviewMode = .language_model,
     process_model_override: bool = false,
     /// Whether the credential's team has Token Pass: the check that asks.
     token_pass_run: ?token_pass_check.Check = null,
@@ -4056,7 +4055,6 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
     if (!try applyUltrafastOverride(state, alloc, msg, state.ultrafast_mode)) return;
 
     state.review_model = startup.takeReviewModel();
-    state.review_mode = startup.review_mode;
     state.terminal_ui = request.terminal_ui;
     state.client_fs_read = request.client_fs_read;
     state.client_fs_write = request.client_fs_write;
