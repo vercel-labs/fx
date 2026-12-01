@@ -223,10 +223,11 @@ fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.D
         .mcp_server => (try openServer(ctx, input)) orelse (try changedServer(ctx, input.target)) orelse nothingNamed(ctx, "MCP server", input.target),
     };
     if (hasSkill(ctx, input.target)) {
-        if (alsoListedAs(ctx, input.target)) |other| return .{ .failure = try ctx.allocator.print(
+        if (alsoListedAs(ctx, input.target)) |other| return tool_dispatch.failureWithScalar(
+            ctx,
             "{f} is in the toolbox menu as a skill and as {s}. Open it again with kind \"skill\" or kind \"{s}\".",
             .{ model_context_encoding.scalar(input.target), if (other == .mcp_server) "an MCP server" else "a tool", @tagName(other) },
-        ) };
+        );
         return openSkillOrNothing(ctx, input);
     }
     if (try openTool(ctx, input)) |result| return result;
@@ -255,17 +256,19 @@ fn changedServer(ctx: tool_dispatch.DispatchContext, name: []const u8) Allocator
         if (std.mem.eql(u8, server, name)) break true;
     } else false;
     if (!listed) return null;
-    return .{ .failure = try ctx.allocator.print(
+    return try tool_dispatch.failureWithScalar(
+        ctx,
         "MCP server {f} is not available to this work: {s}",
         .{ model_context_encoding.scalar(name), tool_mcp_runtime.servers_changed_reason },
-    ) };
+    );
 }
 
 fn nothingNamed(ctx: tool_dispatch.DispatchContext, noun: []const u8, name: []const u8) Allocator.Error!tool_dispatch.ToolResult {
-    return .{ .failure = try ctx.allocator.print(
+    return tool_dispatch.failureWithScalar(
+        ctx,
         "No {s} named {f} is in the toolbox menu. Use toolbox search to find it.",
         .{ noun, model_context_encoding.scalar(name) },
-    ) };
+    );
 }
 
 /// A built-in or MCP tool's definition, or null when no tool has `name`.
@@ -381,10 +384,11 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
     const result = try openSkill(ctx, input);
     if (result != .failure or !skill_invocation.isNotFound(result.failure)) return result;
     result.deinit(ctx.allocator);
-    return .{ .failure = try ctx.allocator.print(
+    return tool_dispatch.failureWithScalar(
+        ctx,
         "Nothing named {f} is in the toolbox menu. Use toolbox search to find it.",
         .{model_context_encoding.scalar(input.target)},
-    ) };
+    );
 }
 
 fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
@@ -442,21 +446,26 @@ fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8)
 /// admitted as that call (`tests/tla/toolbox/Toolbox.tla`
 /// RunNeedsAdmission), so a run that gets here didn't run: this says why.
 fn run(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const runner = ctx.toolbox_run orelse return .{ .failure = try ctx.allocator.print(
+    const runner = ctx.toolbox_run orelse return tool_dispatch.failureWithScalar(
+        ctx,
         "{f} can't run here: this host runs no tools through toolbox.",
         .{model_context_encoding.scalar(input.target)},
-    ) };
+    );
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
-    const why = runner.explain(arena_state.allocator(), input.target) catch |err| switch (err) {
+    const why = runner.explainTexts(arena_state.allocator(), input.target) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return error.Cancelled,
-        else => return .{ .failure = try ctx.allocator.print(
+        else => return tool_dispatch.failureWithScalar(
+            ctx,
             "{f} didn't run ({s}). Open it with toolbox to check its name and arguments, then run it again.",
             .{ model_context_encoding.scalar(input.target), @errorName(err) },
-        ) },
+        ),
     };
-    return .{ .failure = try ctx.allocator.dupe(u8, why) };
+    if (why.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, why.model) };
 }
 
 /// Skills and MCP tools that match the query, with no side effect: nothing
@@ -556,10 +565,11 @@ fn lookupError(ctx: tool_dispatch.DispatchContext, target: []const u8, err: anye
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Cancelled => error.Cancelled,
-        else => .{ .failure = try ctx.allocator.print(
+        else => tool_dispatch.failureWithScalar(
+            ctx,
             "fx couldn't look up {f} ({s}). Its MCP server may be starting, stopped, or signed out. Find it with toolbox search, or ask the user to check it with fx mcp.",
             .{ model_context_encoding.scalar(target), @errorName(err) },
-        ) },
+        ),
     };
 }
 
