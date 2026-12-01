@@ -213,6 +213,10 @@ pub const Session = struct {
     env: *const Env,
     mutex: std.Io.Mutex = .init,
     sync_mutex: std.Io.Mutex = .init,
+    /// Held from an index entry's snapshot until the index has it, so two
+    /// threads' entries reach the index in the order they were read and none
+    /// goes backwards (D107). Taken before `mutex`, never under it.
+    index_mutex: std.Io.Mutex = .init,
 
     identity: Identity,
     /// Under `mutex`.

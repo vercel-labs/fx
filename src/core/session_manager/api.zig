@@ -667,9 +667,14 @@ pub const Session = struct {
     /// as its open time, so `-c` finds the session the host last worked in,
     /// not one it only opened. An import's own lines are no host's work
     /// (D104). The whole entry comes from one read of the session, so it can
-    /// never describe a log at one moment with a time from another (D107).
+    /// never describe a log at one moment with a time from another, and the
+    /// read and the write hold `index_mutex`, so an older read is never
+    /// written after a newer one (D107).
     fn updateIndex(s: Session) void {
         const m = s.manager;
+        const io = s.inner.env.s.io;
+        s.inner.index_mutex.lockUncancelable(io);
+        defer s.inner.index_mutex.unlock(io);
         var arena = std.heap.ArenaAllocator.init(m.gpa);
         defer arena.deinit();
         const snapshot = s.inner.indexSnapshot(arena.allocator()) catch return m.indexStale(s.id());
