@@ -1241,7 +1241,7 @@ test "an upgrade check refuses a redirect that names no location, or one too lon
 
 /// A server that sends `head`, then a few bytes of body, and then nothing:
 /// a transfer that stalls with the socket still open.
-fn serveStalledBody(server: *Io.net.Server, head: []const u8, first: []const u8, answered: *std.Io.Event, released: *std.Io.Event) !void {
+fn serveStalledBody(server: *Io.net.Server, head: []const u8, first: []const u8, answered: *std.Io.Event, released: *std.Io.Event, published: *std.atomic.Value(bool)) !void {
     const stream = try server.accept(std.testing.io);
     defer stream.close(std.testing.io);
     var in: [2048]u8 = undefined;
@@ -1253,6 +1253,7 @@ fn serveStalledBody(server: *Io.net.Server, head: []const u8, first: []const u8,
     try w.interface.writeAll(first);
     try w.interface.flush();
     answered.set(std.testing.io);
+    published.store(true, .release);
     // A cancel from the test's stop ends this wait; the test has its result.
     released.wait(std.testing.io) catch {};
 }
@@ -1274,11 +1275,14 @@ const StalledBody = struct {
     url_buffer: [64]u8 = undefined,
     url: []const u8 = "",
 
+    /// Set once the answer is on the wire.
+    published: std.atomic.Value(bool) = .init(false),
+
     fn start(b: *StalledBody, head: []const u8, first_body: []const u8) !void {
         var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
         b.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .head = head, .first = first_body };
         b.url = try std.mem.print(&b.url_buffer, "http://{f}/latest.txt", .{b.server.socket.address});
-        b.serving = try std.testing.io.concurrent(serveStalledBody, .{ &b.server, head, first_body, &b.answered, &b.released });
+        b.serving = try std.testing.io.concurrent(serveStalledBody, .{ &b.server, head, first_body, &b.answered, &b.released, &b.published });
     }
 
     fn stop(b: *StalledBody) void {
@@ -1382,6 +1386,23 @@ fn serveDelayedRedirect(server: *Io.net.Server, redirects: u32, delay_ms: u32, r
     }
 }
 
+/// Runs a fetch in its own task and waits for the stalled server's answer, so
+/// the test never races the request's head.
+fn fetchTextCall(client: *std.http.Client, alloc: Allocator, url: []const u8) anyerror![]u8 {
+    return fetchTextWithin(client, alloc, url, 1024, .{}, 150);
+}
+
+const DownloadCall = struct {
+    client: *std.http.Client,
+    url: []const u8,
+    dest: []const u8,
+};
+
+/// The same for a download, whose result is passed on.
+fn downloadCall(args: DownloadCall) anyerror!void {
+    return downloadFileWithin(args.client, args.url, args.dest, null, .{}, 150);
+}
+
 test "a transfer the caller left unguarded is still stopped when it stalls" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -1394,8 +1415,12 @@ test "a transfer the caller left unguarded is still stopped when it stalls" {
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    // The call waits for the answer to arrive, so nothing here races its head.
+    var task = try io_mod.getIo().concurrent(fetchTextCall, .{ &client, alloc, stalled.url });
+    // The answer is on the wire, so what follows is the stall, not the request.
+    try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     // It fails, rather than a stall being read as the answer's end.
-    try std.testing.expectError(error.FetchFailed, fetchTextWithin(&client, alloc, stalled.url, 1024, .{}, 150));
+    try std.testing.expectError(error.FetchFailed, task.await(io_mod.getIo()));
     const waited_ms = started.untilNow(io_mod.getIo()).raw.toMilliseconds();
     try std.testing.expect(waited_ms < 3_000);
 }
@@ -1414,7 +1439,11 @@ test "a download the caller left unguarded fails on a stalled body instead of sa
     defer alloc.free(dest);
     var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
     defer client.deinit();
-    try std.testing.expectError(error.DownloadFailed, downloadFileWithin(&client, stalled.url, dest, null, .{}, 150));
+    const args: DownloadCall = .{ .client = &client, .url = stalled.url, .dest = dest };
+    var task = try io_mod.getIo().concurrent(downloadCall, .{args});
+    // The answer is on the wire, so what follows is the stall, not the request.
+    try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
+    try std.testing.expectError(error.DownloadFailed, task.await(io_mod.getIo()));
 }
 
 test "a slow transfer that keeps arriving is not stopped by its idle watch" {
