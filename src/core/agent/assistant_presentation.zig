@@ -959,6 +959,10 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
         }
         return;
     }
+    // Escaping keeps spaces, tabs, and pipes, and every escape starts with a
+    // backslash, so a raw line that does not start with a pipe is no header
+    // either. Prose, most of a reply, stops here without a copy.
+    if (!startsWithPipe(preview.line_buf.items)) return;
     // The held line is raw model text. It goes into the table as committed
     // text does: terminal-safe first, so no escape sequence reaches a cell (R4.6).
     preview.safe_line.clearRetainingCapacity();
