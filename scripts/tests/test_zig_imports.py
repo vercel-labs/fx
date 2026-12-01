@@ -4,6 +4,7 @@ form Zig accepts, and fails when it cannot read a file."""
 
 from __future__ import annotations
 
+import os
 import pathlib
 import shutil
 import subprocess
@@ -120,6 +121,41 @@ class ZigImportsTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn('src/app.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
 
+
+    def add_compactor_check(self) -> None:
+        shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
+        self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
+        self.write("src/app.zig", 'const compactor = @import("core/compactor/compactor.zig");\n')
+        git(self.repo, "add", "-A")
+
+    def compactor_check(self, env: dict | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["bash", "scripts/check-compactor-boundary.sh"], cwd=self.repo, capture_output=True, text=True, env=env
+        )
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
+    def test_a_boundary_check_fails_when_git_grep_cannot_read_a_file(self) -> None:
+        self.write("src/locked.zig", 'const a = @import("a.zig");\n')
+        self.add_compactor_check()
+        (self.repo / "src" / "locked.zig").chmod(0)
+        try:
+            result = self.compactor_check()
+        finally:
+            (self.repo / "src" / "locked.zig").chmod(0o644)
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("git grep failed", result.stderr)
+
+    def test_a_boundary_check_fails_when_the_reader_fails(self) -> None:
+        # A perl that fails stands for a file that cannot be read once git
+        # grep has listed it.
+        shims = self.repo / "shims"
+        shims.mkdir()
+        (shims / "perl").write_text("#!/bin/sh\necho 'zig-imports: cannot read src/app.zig' >&2\nexit 2\n")
+        (shims / "perl").chmod(0o755)
+        self.add_compactor_check()
+        result = self.compactor_check({**os.environ, "PATH": f"{shims}{os.pathsep}{os.environ['PATH']}"})
+        self.assertNotEqual(0, result.returncode, result.stdout)
+        self.assertIn("cannot read", result.stderr)
 
 if __name__ == "__main__":
     unittest.main()
