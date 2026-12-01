@@ -4734,9 +4734,10 @@ test "finishing a detached session leaves cleanup to its supervisor" {
     // The descendant leaves the supervisor's process group before it records
     // its PID, so killing that group cannot stop it. Only the supervisor's
     // own cleanup can. It ignores SIGHUP: the kernel's hang-up of an orphaned group could end it.
+    // Its temp file is named for its own PID, as every test pid writer's is.
     const script = try alloc.print(
         "python3 -c 'import os,signal,sys,time; signal.signal(signal.SIGHUP,signal.SIG_IGN); os.setpgid(0,0); p=sys.argv[1]; " ++
-            "open(p+\".pending\",\"w\").write(str(os.getpid())); os.rename(p+\".pending\",p); " ++
+            "t=p+\".\"+str(os.getpid())+\".pending\"; open(t,\"w\").write(str(os.getpid())); os.rename(t,p); " ++
             "time.sleep(30)' {s} & wait",
         .{quoted_pid},
     );
