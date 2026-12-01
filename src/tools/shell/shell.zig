@@ -33,6 +33,7 @@ const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
 const result_store = @import("../../core/session/result_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
@@ -1793,7 +1794,7 @@ fn placeRunStart(
 
 const SetupIntentLoad = union(enum) {
     ok: sandbox_runner.SetupIntent,
-    refused: []const u8,
+    refused: model_context_encoding.ModelAndDisplay,
 };
 
 fn loadSetupIntent(
@@ -1833,10 +1834,7 @@ fn remoteSetupRefusal(
     if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
     const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
         .ok => |found| found,
-        .refused => |text| {
-            tool_admission.traceRefusal("remote_setup", text);
-            return text;
-        },
+        .refused => |texts| return try recordSetupRefusal(ctx, texts),
     };
     var no_cancel = std.atomic.Value(bool).init(false);
     const setup_call = sandbox_runner.remoteCall(
@@ -1850,13 +1848,25 @@ fn remoteSetupRefusal(
         ctx.cancel_flag orelse &no_cancel,
     );
     const refusal = switch (try policy.ensureRemote(setup_call)) {
-        .ready => null,
+        .ready => return null,
         .canceled => return error.Cancelled,
         .hung_up => return error.TerminalHungUp,
-        .refused => |text| text,
+        .refused => |texts| texts,
     };
-    if (refusal) |text| tool_admission.traceRefusal("remote_setup", text);
-    return refusal;
+    return try recordSetupRefusal(ctx, refusal);
+}
+
+/// Traces a remote setup refusal and records its display text for the person.
+/// Returns the model text, which the run's failure carries.
+fn recordSetupRefusal(
+    ctx: tool_dispatch.DispatchContext,
+    texts: model_context_encoding.ModelAndDisplay,
+) tool_dispatch.DispatchError![]const u8 {
+    tool_admission.traceRefusal("remote_setup", texts.model);
+    if (texts.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return texts.model;
 }
 
 /// Refuses a tty run that the sandbox rules place in a sandbox, and every run
