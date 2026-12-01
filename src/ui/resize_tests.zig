@@ -11374,7 +11374,7 @@ test "tall recovering resumed transcript holds pending restore until handoff, th
     const app_session_runtime = @import("../core/app/app_session_runtime.zig");
     const restore_test_controls = @import("../core/app/restore_test_controls.zig");
     const session_adapter = @import("../core/session/session_adapter.zig");
-    const session_persistence = @import("../core/app/session_persistence.zig");
+    const session_persistence = @import("../core/session/session_persistence.zig");
 
     const VtRestoreApp = struct {
         alloc: Allocator,

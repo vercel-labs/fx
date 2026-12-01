@@ -18,7 +18,7 @@ const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")
 else
@@ -1357,9 +1357,9 @@ fn waitBetweenPolls(
 /// the hang-up itself, and passes stdin once that reader has closed.
 pub fn failIfTerminalHungUp(stdin: ?std.posix.fd_t, stdout: std.posix.fd_t) error{TerminalHungUp}!void {
     if (stdin) |fd| {
-        if (ui_terminal.terminalHungUp(fd)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
     }
-    if (ui_terminal.terminalHungUp(stdout)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(stdout)) return error.TerminalHungUp;
 }
 
 fn realTerminalHungUp(_: ?*anyopaque) error{TerminalHungUp}!void {
@@ -1386,7 +1386,7 @@ const BrowserOpenPrompt = struct {
     /// A stdin that hung up ends the sign-in quietly before a browser can open
     /// (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
     fn initFromStdin(url: []const u8, stdin: std.Io.File) !BrowserOpenPrompt {
-        if (ui_terminal.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalHungUp(stdin.handle)) return error.TerminalHungUp;
         const stdin_is_tty = try stdin.isTty(io_mod.getIo());
         return .{
             .url = url,
@@ -1450,8 +1450,8 @@ fn realWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool 
         timeout_ms,
         std.posix.poll,
         std.posix.read,
-        ui_terminal.terminalGone,
-        ui_terminal.terminalInputGone,
+        terminal_hangup.terminalGone,
+        terminal_hangup.terminalInputGone,
         io_mod.sleep,
     );
 }
@@ -1766,11 +1766,11 @@ fn readTeamPickerKey() !TeamPickerKey {
 fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
     var buf: [8]u8 = undefined;
     const first_read = std.posix.read(fd, buf[0..1]) catch |err| {
-        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
         return err;
     };
     if (first_read == 0) {
-        if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
         return .ignored;
     }
 
@@ -1784,22 +1784,22 @@ fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
                 .revents = 0,
             }};
             const ready = std.posix.poll(&fds, 25) catch |err| {
-                if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
                 return err;
             };
             if (ready == 0) break;
             if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
-                ui_terminal.terminalInputGone(fd))
+                terminal_hangup.terminalInputGone(fd))
             {
                 return error.TerminalHungUp;
             }
             if ((fds[0].revents & std.posix.POLL.IN) == 0) break;
             const n = std.posix.read(fd, buf[len .. len + 1]) catch |err| {
-                if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
                 return err;
             };
             if (n == 0) {
-                if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+                if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
                 break;
             }
             len += n;
@@ -1843,11 +1843,11 @@ const TeamPickerRawMode = struct {
     active: bool = false,
 
     fn enable() !TeamPickerRawMode {
-        try ui_terminal.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+        try terminal_hangup.requireTerminals(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
 
         var self = TeamPickerRawMode{};
         self.original = io_mod.tcgetattr(std.posix.STDIN_FILENO) catch |err| {
-            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
             return err;
         };
         var raw = self.original;
@@ -1873,7 +1873,7 @@ const TeamPickerRawMode = struct {
             raw.cc[vtime_idx] = 0;
         }
 
-        try ui_terminal.tcsetattrOrHangUp(std.posix.STDIN_FILENO, .FLUSH, raw);
+        try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, .FLUSH, raw);
         self.active = true;
         return self;
     }
@@ -2136,21 +2136,21 @@ fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
 
 fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader) ![]u8 {
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.lineReadGone(file.handle, err, reader.err) or
-            ui_terminal.terminalInputGone(file.handle))
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err) or
+            terminal_hangup.terminalInputGone(file.handle))
         {
             return error.TerminalHungUp;
         }
         return try alloc.dupe(u8, "");
     };
-    if (line == null and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
     return try alloc.dupe(u8, line orelse "");
 }
 
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -3135,10 +3135,10 @@ test "FXC-2568: a login poll checks process stdio for a hang-up only when the CL
 }
 
 test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     var master_open = true;
     defer if (master_open) {
@@ -3530,10 +3530,10 @@ test "team picker on a pipe whose last choice has no newline reads that choice" 
 }
 
 test "the browser open prompt ends with TerminalHungUp when stdin hung up, and not before" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer _ = std.c.close(pty.slave);
     const stdin_file = std.Io.File{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
     _ = try BrowserOpenPrompt.initFromStdin("https://vercel.test/oauth/device", stdin_file);
@@ -3542,10 +3542,10 @@ test "the browser open prompt ends with TerminalHungUp when stdin hung up, and n
 }
 
 test "login team picker readLineFromFile and readTeamPickerKeyFromFd return TerminalHungUp on a closed TestPty" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
