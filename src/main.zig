@@ -13190,6 +13190,52 @@ test "a Ctrl+P catalog or a typed /model closed by its key traces its query once
     }
 }
 
+test "a card's model picker closed by a key traces its query with that key's reason" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const Case = struct { bytes: []const u8, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .bytes = "\x03", .reason = "ctrl_c" },
+        .{ .bytes = "\x18", .reason = "agent_list_opened" },
+    };
+    for (cases) |case| {
+        const trace_path = try alloc.print("{s}/card-{s}.log", .{ root, case.reason });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const refuser = try addTestChildAgent(&app, "refuser-id");
+        refuser.name = try alloc.dupe(u8, "refuser");
+        try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+        try app.openModelPickerFor(&refuser.agent);
+        try app.input_runtime.textReplacementState().replace(alloc, "gp");
+
+        try sendTerminalBytes(&app, case.bytes);
+        debug_trace.shutdown();
+
+        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+        defer trace_file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16384);
+        defer alloc.free(trace);
+        const line = try alloc.print("card model picker closed and its query cleared reason={s} query_bytes=2", .{case.reason});
+        defer alloc.free(line);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
+    }
+}
+
 test "a Ctrl+P stage's query is traced when a card's model picker takes the composer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
