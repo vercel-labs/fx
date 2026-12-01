@@ -41,7 +41,9 @@ const durabilityTag = Symbol.for("libfx.durability");
 // call's chunks in any order, so `ui.write` gives it one chunk at a time.
 const writeUiInOrder = Symbol.for("libfx.durability.writeUiInOrder");
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Whole buffers only. A streaming reader makes its own TextDecoder, so a
+// character cut between two chunks never meets another stream's bytes.
+const wholeDecoder = new TextDecoder();
 
 // The core's rule for turn and input ids, which messages become.
 const idPattern = /^[A-Za-z0-9._-]{1,128}$/;
@@ -104,7 +106,7 @@ const toBase64 = (bytes) => {
     letters[at + 2] = two ? base64Letters[(group >> 6) & 63] : 61;
     letters[at + 3] = 61;
   }
-  return decoder.decode(letters);
+  return wholeDecoder.decode(letters);
 };
 const fromBase64 = (text) => {
   if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text);
@@ -693,15 +695,22 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
           read(from) {
             let index = from;
             let wake = null;
+            let cancelled = false;
             const notify = () => wake?.();
             return new ReadableStream({
               start() { session.uiWaiters.add(notify); },
               async pull(controller) {
-                while (index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
+                while (!cancelled && index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
                 wake = null;
+                // A cancel wakes the wait: the pull ends, and reads nothing more.
+                if (cancelled) return;
                 controller.enqueue(encoder.encode(`${session.ui[index++]}\n`));
               },
-              cancel() { session.uiWaiters.delete(notify); notify(); },
+              cancel() {
+                cancelled = true;
+                session.uiWaiters.delete(notify);
+                notify();
+              },
             });
           },
         },
@@ -798,7 +807,7 @@ function logEntryOf(event) {
   if (event?.eventType !== "step_created" || event.eventData?.stepName !== logStep) return null;
   const input = event.eventData.input;
   if (!(input instanceof Uint8Array)) return null;
-  try { return JSON.parse(decoder.decode(input)); } catch { return null; }
+  try { return JSON.parse(wholeDecoder.decode(input)); } catch { return null; }
 }
 
 const missingRun = (error) => error?.status === 404 || /not found|does not exist|ENOENT/i.test(String(error?.message ?? ""));
@@ -1479,6 +1488,11 @@ function createWorldBackend(world, durability) {
                     // first prompt, so it is looked for often at first.
                     delay = missing && Date.now() - opened < missingStreamFastMs ? missingStreamPollMs : Math.min(delay * 2, 1000);
                   }
+                }
+                // A cancel that came while the read opened found no reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
                 }
                 const { value, done } = await reader.read();
                 if (done) controller.close();
@@ -2601,6 +2615,7 @@ async function uiRankerAt(log, count) {
   const shows = uiRanker();
   if (count === 0) return shows;
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   try {
@@ -2644,6 +2659,7 @@ async function turnEndIn(log, messageId, count) {
   if (count === 0) return null;
   const shows = uiRanker();
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   let found = null;
@@ -2732,6 +2748,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
           finish({ messageId, stopReason: "unknown", usage: {} });
         }, endWithinMs);
       }
+      const decoder = new TextDecoder();
       let buffered = "";
       let cursor = from;
       for (;;) {
@@ -3322,14 +3339,21 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stream(cursor = 0) {
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
+          // The read of the cursor's own line while open() has it, so a cancel
+          // can reach it, and whether the stream was cancelled.
+          let opening = null;
+          let cancelled = false;
+          let decoder = new TextDecoder();
           let buffered = "";
           let next = 0;
           let shows = uiRanker();
           // Opens the read: at the cursor's own line, which sets the rank,
           // or from the start when it carries none.
           const open = async (ui) => {
+            if (cancelled) return null;
             if (cursor === 0) return ui.read(0).getReader();
             const at = ui.read(cursor - 1).getReader();
+            opening = at;
             let first = "";
             for (;;) {
               const index = first.indexOf("\n");
@@ -3340,13 +3364,22 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 shows = uiRanker(epoch);
                 buffered = first.slice(index + 1);
                 next = cursor;
+                opening = null;
                 return at;
               }
               const { value, done } = await at.read();
-              if (done) return at;
+              if (cancelled) return null;
+              if (done) {
+                opening = null;
+                return at;
+              }
               first += decoder.decode(value, { stream: true });
             }
+            opening = null;
             void at.cancel().catch(() => {});
+            // The first read may have stopped inside a character after that
+            // line; its bytes must not run into the start of the new read.
+            decoder = new TextDecoder();
             return ui.read(0).getReader();
           };
           return new ReadableStream({
@@ -3354,6 +3387,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (!reader) {
                 const { created, id: sessionId } = await resolved;
                 reader = await open((await created.session(sessionId)).ui);
+                if (!reader) return;
+                // A cancel that came as open() returned found neither reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
               }
               for (;;) {
                 const index = buffered.indexOf("\n");
@@ -3375,7 +3414,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 buffered += decoder.decode(value, { stream: true });
               }
             },
-            cancel() { void reader?.cancel().catch(() => {}); },
+            cancel() {
+              cancelled = true;
+              void reader?.cancel().catch(() => {});
+              void opening?.cancel().catch(() => {});
+              opening = null;
+            },
           });
         },
         /**

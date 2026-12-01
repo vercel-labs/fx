@@ -186,7 +186,8 @@ pub const WorkEnd = struct {
     /// not start: its report says the message never ran. A static string.
     start_failure: ?[]const u8 = null,
     /// How many of the parent's messages that work carried, for the report of
-    /// one that failed because its slot could not start.
+    /// one that failed because its slot could not start. 0 for a continuation
+    /// of a turn the upgrade restart stopped, which carries none.
     start_messages: usize = 1,
     /// With `start_failure`: the registry still held an earlier work for the
     /// child when the work could not begin, so another message to it may be
@@ -637,7 +638,7 @@ pub const Owner = struct {
 
     /// A work no slot began, ended. `work_id` is owned by the caller, who
     /// frees it with `deinit`.
-    const UnstartedEnd = struct {
+    pub const UnstartedEnd = struct {
         work_id: []u8,
         report_owed: bool,
         end: child_state.EndFacts,

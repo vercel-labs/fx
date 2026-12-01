@@ -178,6 +178,7 @@ async function runScenario(name) {
   async function start(args = []) {
     const terminal = new Terminal({ cols: 90, rows: 32, allowProposedApi: true, scrollback: 4000 });
     const adapter = xtermAdapter(terminal);
+    const stderrText = new TextDecoder();
     const state = { terminal, writes: 0, stderr: "", events: [], runtime: undefined };
     active = state;
     state.runtime = await createFxTerminal({
@@ -194,7 +195,7 @@ async function runScenario(name) {
       },
       fetch, sessionStore,
       configStore: { get(id) { return id === "model" ? "fixture/test-model" : null; }, set() {} },
-      stderr(bytes) { state.stderr += new TextDecoder().decode(bytes); },
+      stderr(bytes) { state.stderr += stderrText.decode(bytes, { stream: true }); },
       onEvent(event) { state.events.push(event); },
     });
     await waitFor(() => grid(terminal).includes(args.length ? "session resumed" : "Run /help for commands") && emptyComposer(grid(terminal)), "terminal startup");
@@ -264,8 +265,15 @@ async function runScenario(name) {
     active.runtime.write(automatic ? `${cancelledPrompt}\r` : "/compact\r");
     await waitFor(() => summaries === 1 && hold, "summary held before headers");
     await ticking("held headers");
-    assert.equal(commits, beforeCommits, "checkpoint before headers released");
-    assert.deepEqual([...records.values()][0].bytes, beforeBytes);
+    // An automatic turn saves its prompt as it starts, before its summary;
+    // /compact starts no turn and saves nothing.
+    const promptCommits = automatic ? 1 : 0;
+    assert.equal(commits, beforeCommits + promptCommits, "checkpoint before headers released");
+    if (automatic) {
+      assert(new TextDecoder().decode([...records.values()][0].bytes).includes(cancelledPrompt), "the prompt is saved before the summary");
+    } else {
+      assert.deepEqual([...records.values()][0].bytes, beforeBytes);
+    }
     assert.equal(ordinary, seedTurns, "manual compaction created an ordinary prompt");
     assert(JSON.stringify(requests.at(-1)).includes(automatic ? "Seed ordinary historical turn 1." : head), `summary must receive real older history: ${JSON.stringify(requests.at(-1)).slice(-4000)}`);
     if (name !== "cancel-headers" && !automatic) {
@@ -284,9 +292,10 @@ async function runScenario(name) {
       await waitFor(() => hold.aborted, "Ctrl+C reaches summary AbortSignal");
       await waitFor(() => !activity.test(grid(active.terminal)) && grid(active.terminal).includes("Compaction cancelled.") && emptyComposer(grid(active.terminal)), "scoped cancellation feedback");
       if (automatic) {
-        // No model request was sent, so no save before one; the summary's save writes no
-        // checkpoint in this host; and the cancelled turn's end is its one commit.
-        await waitFor(() => commits === beforeCommits + 1, "automatic interruption persisted");
+        // The turn saved its prompt as it started. No model request was sent, so no save
+        // before one; the summary's save writes no checkpoint in this host; and the
+        // cancelled turn's end is its one more commit.
+        await waitFor(() => commits === beforeCommits + promptCommits + 1, "automatic interruption persisted");
         const saved = new TextDecoder().decode(records.get(sessionId).bytes);
         assert.equal(saved.match(/"cancellation_origin"\s*:\s*"compaction"/g)?.length, 1, "save one compaction-origin interruption");
         assert(saved.includes(cancelledPrompt), "save the interrupted prompt");

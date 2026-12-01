@@ -10,9 +10,9 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const local_address = @import("../core/shared/local_address.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const tls_roots = @import("../core/shared/tls_roots.zig");
+const net_proxy = @import("../core/shared/net_proxy.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
 const io_mod = @import("../core/shared/io.zig");
-const ipv6_loopback = @import("../core/shared/ipv6_loopback.zig");
 const select_watch = @import("../core/shared/select_watch.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const types = @import("../core/shared/types.zig");
@@ -42,7 +42,15 @@ pub fn networkFailureEvidence(
     err: anyerror,
     delivery: DeliveryCertainty.State,
 ) ?agent_stream_provider.NetworkFailureEvidence {
-    const cause: agent_stream_provider.NetworkFailureCause = if (err == error.StreamStalled)
+    const cause = networkFailureCause(err) orelse return null;
+    return .{ .cause = cause, .delivery = delivery };
+}
+
+/// How a send that ended on `err` failed on the network, or null when `err`
+/// is no network failure. The main chat and the safety review both class
+/// errors through it.
+pub fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureCause {
+    return if (err == error.StreamStalled)
         .stream_stalled
     else if (isConnectivityFailure(err))
         .connectivity_lost
@@ -55,8 +63,7 @@ pub fn networkFailureEvidence(
     else if (isRetryableAgentNetworkError(err))
         .transport_interrupted
     else
-        return null;
-    return .{ .cause = cause, .delivery = delivery };
+        null;
 }
 
 /// Errors that prove the network path itself is down: nothing reached a
@@ -79,7 +86,11 @@ pub fn isConnectivityFailure(err: anyerror) bool {
 }
 
 fn isRetryableAgentNetworkError(err: anyerror) bool {
+    // A proxy that refuses a tunnel, such as with 502 when it cannot reach
+    // the host, can pass on the next try; a 407 (ProxyAuthenticationRequired)
+    // cannot, so it is not here.
     return err == error.TlsInitializationFailed or
+        err == error.ProxyConnectFailed or
         err == error.ConnectionSetupTimedOut or
         err == error.UnknownHostName or
         err == error.NameServerFailure or
@@ -490,7 +501,7 @@ const UsageGetOperation = struct {
 };
 
 pub fn fetchGatewayGetResult(alloc: std.mem.Allocator, api_key: ?[]const u8, path: []const u8) !GetResult {
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
     return fetchGatewayGet(alloc, api_key, path, &client);
 }
@@ -928,7 +939,7 @@ pub fn postGatewayCompletion(
     var attempt: usize = 0;
     while (attempt < retry_count) : (attempt += 1) {
         debug_trace.logf("stream", "open attempt={d}/{d} url={s} payload_bytes={d}", .{ attempt + 1, retry_count, request_url, payload.len });
-        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        var client = net_proxy.newClient(alloc);
         defer client.deinit();
 
         const auth_header = try alloc.print("Bearer {s}", .{api_key});
@@ -1458,7 +1469,7 @@ const RequestOpenOperation = struct {
             return opened.request;
         }
         try tls_roots.prepareClient(self.client, self.uri);
-        return ipv6_loopback.request(self.client, self.method, self.uri, self.options);
+        return net_proxy.open(self.client, self.method, self.uri, self.options);
     }
 };
 
@@ -1728,7 +1739,7 @@ var own_client_open_jobs: std.atomic.Value(u32) = .init(0);
 
 fn createOwnClient() !*std.http.Client {
     const client = try own_client_gpa.create(std.http.Client);
-    client.* = .{ .allocator = own_client_gpa, .io = io_mod.getIo() };
+    client.* = net_proxy.newClient(own_client_gpa);
     return client;
 }
 
@@ -3114,7 +3125,7 @@ pub fn fetchWithClient(client: *std.http.Client, options: std.http.Client.FetchO
     std.debug.assert(options.redirect_behavior == .unhandled);
     const uri = try fetchUri(options);
     try tls_roots.prepareClient(client, uri);
-    var req = try ipv6_loopback.request(client, fetchMethod(options), uri, fetchRequestOptions(options));
+    var req = try net_proxy.open(client, fetchMethod(options), uri, fetchRequestOptions(options));
     defer req.deinit();
     return fetchOnRequest(&req, options, false);
 }
@@ -11644,69 +11655,7 @@ test "gateway JSON fetch requests compression and decodes gzip responses" {
 }
 
 test "fetchWholeBodyOnOpenJob returns the gzip decoder's error for a body it cannot decode" {
-    const zio = io_mod.getIo();
-    const alloc = std.testing.allocator;
-    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-    var server = try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true });
-    defer server.deinit(zio);
-
-    const ServeOnce = struct {
-        server: *std.Io.net.Server,
-        failure: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            const inner_zio = io_mod.getIo();
-            const stream = self.server.accept(inner_zio) catch |err| {
-                self.failure = err;
-                return;
-            };
-            defer stream.close(inner_zio);
-
-            var read_buf: [4096]u8 = undefined;
-            var reader = stream.reader(inner_zio, &read_buf);
-            var request: [16 * 1024]u8 = undefined;
-            var request_len: usize = 0;
-            while (request_len < request.len) {
-                request[request_len] = reader.interface.takeByte() catch |err| {
-                    self.failure = err;
-                    return;
-                };
-                request_len += 1;
-                if (std.mem.endsWith(u8, request[0..request_len], "\r\n\r\n")) break;
-            } else {
-                self.failure = error.TestRequestTooLarge;
-                return;
-            }
-
-            var write_buf: [4096]u8 = undefined;
-            var writer = stream.writer(inner_zio, &write_buf);
-            writer.interface.writeAll(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}",
-            ) catch |err| {
-                self.failure = err;
-                return;
-            };
-            writer.interface.flush() catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    var serve = ServeOnce{ .server = &server };
-    const thread = try std.Thread.spawn(.{}, ServeOnce.run, .{&serve});
-
-    const url = try alloc.print("http://127.0.0.1:{d}/v1/models", .{server.socket.address.getPort()});
-    defer alloc.free(url);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const result = fetchWholeBodyOnOpenJob(.{
-        .location = .{ .url = url },
-        .method = .GET,
-        .headers = .{ .accept_encoding = .omit },
-        .redirect_behavior = .unhandled,
-        .response_writer = &out.writer,
-    });
-    thread.join();
-    if (serve.failure) |err| return err;
+    const result = fetchOneLoopbackAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}");
     try std.testing.expectError(error.BadGzipHeader, result);
 }
 
@@ -11714,57 +11663,19 @@ const short_plain_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\
 
 /// Serves one loopback answer, then fetches it with `fetchWholeBodyOnOpenJob`.
 fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
-    const zio = io_mod.getIo();
+    return fetchLoopbackAnswerAt(answer, null);
+}
+
+/// `fetchOneLoopbackAnswer`, but fetches `url_override` when set, so a test can
+/// make the fetch fail before it reaches the server.
+fn fetchLoopbackAnswerAt(answer: []const u8, url_override: ?[]const u8) !std.http.Client.FetchResult {
     const alloc = std.testing.allocator;
-    const address: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
-    var server = try std.Io.net.IpAddress.listen(&address, zio, .{ .reuse_address = true });
-    defer server.deinit(zio);
-
-    const ServeOnce = struct {
-        server: *std.Io.net.Server,
-        answer: []const u8,
-        failure: ?anyerror = null,
-
-        fn run(self: *@This()) void {
-            const inner_zio = io_mod.getIo();
-            const stream = self.server.accept(inner_zio) catch |err| {
-                self.failure = err;
-                return;
-            };
-            defer stream.close(inner_zio);
-
-            var read_buf: [4096]u8 = undefined;
-            var reader = stream.reader(inner_zio, &read_buf);
-            var request: [16 * 1024]u8 = undefined;
-            var request_len: usize = 0;
-            while (request_len < request.len) {
-                request[request_len] = reader.interface.takeByte() catch |err| {
-                    self.failure = err;
-                    return;
-                };
-                request_len += 1;
-                if (std.mem.endsWith(u8, request[0..request_len], "\r\n\r\n")) break;
-            } else {
-                self.failure = error.TestRequestTooLarge;
-                return;
-            }
-
-            var write_buf: [4096]u8 = undefined;
-            var writer = stream.writer(inner_zio, &write_buf);
-            writer.interface.writeAll(self.answer) catch |err| {
-                self.failure = err;
-                return;
-            };
-            writer.interface.flush() catch |err| {
-                self.failure = err;
-            };
-        }
-    };
-    var serve = ServeOnce{ .server = &server, .answer = answer };
-    const thread = try std.Thread.spawn(.{}, ServeOnce.run, .{&serve});
-
-    const url = try alloc.print("http://127.0.0.1:{d}/v1/models", .{server.socket.address.getPort()});
-    defer alloc.free(url);
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    var finished = false;
+    errdefer if (!finished) server.abandon();
+    const server_url = try server.url(alloc, "/v1/models");
+    defer alloc.free(server_url);
+    const url = url_override orelse server_url;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     const options: std.http.Client.FetchOptions = .{
@@ -11774,10 +11685,22 @@ fn fetchOneLoopbackAnswer(answer: []const u8) !std.http.Client.FetchResult {
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
-    const result = fetchWholeBodyOnOpenJob(options);
-    thread.join();
-    if (serve.failure) |err| return err;
+    // fetchWholeBodyOnOpenJob closes its request before it returns, so `server.finish` never waits on an open client.
+    // A fetch that fails may never have connected, so it releases the server with `abandon` instead.
+    const result = fetchWholeBodyOnOpenJob(options) catch |err| {
+        finished = true;
+        server.abandon();
+        return err;
+    };
+    finished = true;
+    try server.finish();
     return result;
+}
+
+test "a loopback fetch that never reaches its server releases the server" {
+    // Port 1 on loopback is closed, so the fetch fails before the server's accept returns.
+    const result = fetchLoopbackAnswerAt(short_plain_answer, "http://127.0.0.1:1/v1/models");
+    try std.testing.expectError(error.ConnectionRefused, result);
 }
 
 test "fetchWholeBodyOnOpenJob reports a plain body shorter than its Content-Length as cut off" {
@@ -11844,11 +11767,15 @@ fn fetchZstdLoopbackAnswer(alloc: std.mem.Allocator, answer: []const u8, out: *s
         .redirect_behavior = .unhandled,
         .response_writer = &out.writer,
     };
-    var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
-    defer opened.deinit();
-    // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
-    opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
-    const result = fetchOnRequest(&opened.request, options, false);
+    // The connection closes before `server.finish`: a client that stopped reading early
+    // must not leave the server blocked in its write.
+    const result = blk: {
+        var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
+        defer opened.deinit();
+        // std refuses a zstd answer unless the request itself accepts zstd; the Accept-Encoding header alone does not.
+        opened.request.accept_encoding[@backingInt(std.http.ContentEncoding.zstd)] = true;
+        break :blk fetchOnRequest(&opened.request, options, false);
+    };
     finished = true;
     try server.finish();
     return result;
@@ -11903,6 +11830,18 @@ test "fetchOnRequest decodes a multi-block zstd answer with FSE tables" {
     try std.testing.expect(expected.written().len > std.compress.zstd.block_size_max);
     try std.testing.expectEqual(expected.written().len, out.written().len);
     try std.testing.expect(std.mem.eql(u8, expected.written(), out.written()));
+}
+
+test "fetchOnRequest reports a corrupt zstd answer larger than the loopback buffers without hanging" {
+    const alloc = std.testing.allocator;
+    const body = try alloc.alloc(u8, 8 * 1024 * 1024);
+    defer alloc.free(body);
+    @memset(body, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: zstd\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ body.len, body });
+    defer alloc.free(answer);
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.testing.expectError(error.BadMagic, fetchZstdLoopbackAnswer(alloc, answer, &out));
 }
 
 test "usage GET reports a 200 body cut inside its Content-Length as cut off" {

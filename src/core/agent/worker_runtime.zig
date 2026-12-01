@@ -15,6 +15,7 @@ const permissions = @import("../permissions/permissions.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
 const session_runtime = @import("../session/session.zig");
 const session_codec = @import("../session/session_codec.zig");
+const continuation = @import("../continuation/continuation.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const compactor = @import("../compactor/compactor.zig");
@@ -187,11 +188,11 @@ pub const QueuedPrompt = struct {
     /// The request a previous fx process left unfinished, which this turn's
     /// first model request resumes.
     recovery_resume: ?types.RecoveryResume = null,
-    /// Continues a turn that yielded for an upgrade's restart, from
-    /// `recovery_checkpoint`. `recovery_resume` still decides whether the
-    /// first request goes at once or asks first; this keeps the user's own
-    /// message and the turn's pieces, with no resume note.
-    continues_yielded_turn: bool = false,
+    /// Continues a turn a previous fx process stopped, from
+    /// `recovery_checkpoint`, as the same turn: the user's own message and the
+    /// turn's pieces, never a note in place of the user's message. `recovery_resume`
+    /// still decides whether the first request goes at once.
+    continuation: ?continuation.Stop = null,
     /// True when this output surface already contains the checkpoint's
     /// assistant source. Recovery still restores the source for overlap and
     /// persistence, but publishes only novel continuation text.
@@ -1424,6 +1425,14 @@ pub const WorkerRuntime = struct {
         return prompt.delivery.activeTurnId() == self.active_turn_id;
     }
 
+    /// How many messages from other agents wait in this queue, places held
+    /// for them included.
+    pub fn agentMessageCount(self: *WorkerRuntime) usize {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agentMessageCountLocked();
+    }
+
     /// Holds a place in this queue for another agent's message that is on
     /// its way, so the sender can be told at once.
     /// False when the queue already holds `agent_frame.queue_cap` of them,
@@ -1460,7 +1469,15 @@ pub const WorkerRuntime = struct {
         return turn_id != 0 and self.handed_off_turn_id == turn_id;
     }
 
-    pub const PostWake = enum { posted, nudged, stopped };
+    pub const PostWake = enum {
+        posted,
+        nudged,
+        /// The nudge came from `requestYield`: an upgrade's restart ended the
+        /// wait. Read under `worker_mutex` with the nudge, since a prompt
+        /// or a second Ctrl+G can cancel the restart right after.
+        nudged_for_restart,
+        stopped,
+    };
 
     /// Takes the oldest queued prompt, for a host that runs turns itself
     /// rather than on a worker thread, as `fx ask` does. Null when none
@@ -1566,16 +1583,20 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         while (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) {
-                self.mail_nudged = false;
-                self.yield_nudged = false;
-                return .nudged;
-            }
+            if (self.mail_nudged) return self.takeNudgeLocked();
             self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex) catch return .stopped;
         }
         self.mail_nudged = false;
         self.yield_nudged = false;
         return .posted;
+    }
+
+    /// Takes the nudge that ends a wait, and names where it came from.
+    fn takeNudgeLocked(self: *WorkerRuntime) PostWake {
+        const for_restart = self.yield_nudged;
+        self.mail_nudged = false;
+        self.yield_nudged = false;
+        return if (for_restart) .nudged_for_restart else .nudged;
     }
 
     /// As `waitForPostOrNudge`, but returns null once `timeout` passes with
@@ -1586,11 +1607,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         while (self.queued_prompts.items.len == 0) {
             if (self.worker_stop_requested or self.worker_cancel_requested.load(.seq_cst)) return .stopped;
-            if (self.mail_nudged) {
-                self.mail_nudged = false;
-                self.yield_nudged = false;
-                return .nudged;
-            }
+            if (self.mail_nudged) return self.takeNudgeLocked();
             self.worker_cond.waitTimeout(io_mod.getIo(), &self.worker_mutex, timeout) catch |err| return switch (err) {
                 error.Timeout => null,
                 else => .stopped,
@@ -1870,12 +1887,12 @@ pub const WorkerRuntime = struct {
     /// turn, or queued once it must wait for a turn of its own. Subagent
     /// reports/messages (`author == .child`), already-presented turns, recovery
     /// checkpoints, resumed requests (`recovery_resume != null`), and continued
-    /// yielded turns (`continues_yielded_turn`) are omitted so internal notes
+    /// continued turns (`continuation`) are omitted so internal notes
     /// and resumed turns are never shown as fresh user input or painted twice.
     fn previewsAsSteering(prompt: QueuedPrompt) bool {
         if (prompt.author == .child) return false;
         if (prompt.user_prompt_already_presented or prompt.recovery_checkpoint != null) return false;
-        if (prompt.recovery_resume != null or prompt.continues_yielded_turn) return false;
+        if (prompt.recovery_resume != null or prompt.continuation != null) return false;
         return true;
     }
 
@@ -2865,7 +2882,7 @@ pub const WorkerRuntime = struct {
         errdefer if (!transfer_history) {
             types.freeHistoryTurnSlice(alloc, job_history);
         };
-        if (queued.continues_yielded_turn) {
+        if (queued.continuation == .yielded) {
             try self.worker_events.append(alloc, .{
                 .begin_continued_prompt = queued.turn_id,
             });
@@ -3507,8 +3524,12 @@ pub const WorkerRuntime = struct {
         });
     }
 
+    /// Waits while the main thread saves a finished compaction. A cancel
+    /// does not end the wait: the save is quick and the main thread, which
+    /// took the cancel, goes on serving it. A stop does, since the main
+    /// thread then waits for this one to end.
     fn awaitHistoryPublicationLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, event: WorkerEvent) !void {
-        if (self.worker_stop_requested or self.isCancelRequested()) return error.Aborted;
+        if (self.worker_stop_requested) return error.Aborted;
         std.debug.assert(self.history_publication_response == .idle);
         const owned_event = try dupeWorkerEvent(alloc, event);
         var owns_event = true;
@@ -3520,9 +3541,7 @@ pub const WorkerRuntime = struct {
         owns_event = false;
         self.worker_cond.broadcast(io_mod.getIo());
 
-        while (self.history_publication_response == .waiting and
-            !self.worker_stop_requested and !self.isCancelRequested())
-        {
+        while (self.history_publication_response == .waiting and !self.worker_stop_requested) {
             try self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex);
         }
         switch (self.history_publication_response) {
@@ -3556,7 +3575,7 @@ pub const WorkerRuntime = struct {
             return;
         }
         defer self.worker_cond.broadcast(io_mod.getIo());
-        if (self.worker_stop_requested or self.isCancelRequested()) {
+        if (self.worker_stop_requested) {
             self.history_publication_response = .{ .failed = error.Aborted };
             return;
         }
@@ -5332,7 +5351,7 @@ test "context compaction acknowledgment commits or fails before worker continuat
     }
 }
 
-test "context compaction waiter exits on cancellation and rejects stale delivery" {
+test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
     const Probe = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         failure: ?anyerror = null,
@@ -5376,7 +5395,17 @@ test "context compaction waiter exits on cancellation and rejects stale delivery
         var events = runtime.takeEvents();
         defer events.deinit(alloc);
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
-        if (shutdown) runtime.requestShutdown() else runtime.requestInteractiveCancel();
+        if (!shutdown) {
+            // A cancel leaves the finished summary to be saved.
+            runtime.requestInteractiveCancel();
+            runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
+            thread.join();
+            joined = true;
+            try std.testing.expect(probe.failure == null);
+            try std.testing.expectEqual(@as(usize, 1), probe.commits);
+            continue;
+        }
+        runtime.requestShutdown();
         while (!probe.returned.load(.acquire)) {
             if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionCancellation;
             io_mod.sleep(std.time.ns_per_ms);
@@ -6027,6 +6056,9 @@ fn dupeToolResultMemory(
         null;
     errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
     const opened_record = try types.dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     return .{
         .output_handle = output_handle,
         .preview = preview,
@@ -6042,6 +6074,7 @@ fn dupeToolResultMemory(
         .subagent_started = memory.subagent_started,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
     };
 }
 
@@ -6058,6 +6091,7 @@ fn freeToolResultMemory(
     }
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
     types.freeOpenedRecord(alloc, value.opened_record);
+    if (value.display_output) |display| alloc.free(@constCast(display));
 }
 
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
@@ -6507,7 +6541,7 @@ test "a turn that continues a yielded one begins as continued, not resumed" {
     var prompt = try makePrompt(alloc, "ok", "model");
     prompt.turn_id = 42;
     prompt.recovery_resume = .{};
-    prompt.continues_yielded_turn = true;
+    prompt.continuation = .yielded;
     try runtime.enqueuePrompt(alloc, prompt);
     const next = (try runtime.tryTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, next);
@@ -7349,7 +7383,7 @@ test "snapshotSteeringPresentation hides queued recovery_resume note" {
     }
 }
 
-test "snapshotSteeringPresentation hides queued continues_yielded_turn prompt" {
+test "snapshotSteeringPresentation hides a queued continued turn's prompt" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
@@ -7359,7 +7393,7 @@ test "snapshotSteeringPresentation hides queued continues_yielded_turn prompt" {
     prompt.delivery = .ordinary;
     prompt.recovery_checkpoint = null;
     prompt.user_prompt_already_presented = false;
-    prompt.continues_yielded_turn = true;
+    prompt.continuation = .yielded;
     try runtime.enqueuePrompt(alloc, prompt);
 
     var snapshot = try runtime.snapshotSteeringPresentation(alloc);
@@ -7413,7 +7447,7 @@ test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-b
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(with_resume));
 
     var continued = base;
-    continued.continues_yielded_turn = true;
+    continued.continuation = .yielded;
     try std.testing.expect(!WorkerRuntime.previewsAsSteering(continued));
 
     try std.testing.expectEqualStrings(
@@ -10633,6 +10667,19 @@ test "a yield request ends a wait for subagent mail" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(std.testing.allocator);
     runtime.requestYield();
+    try std.testing.expectEqual(WorkerRuntime.PostWake.nudged_for_restart, runtime.waitForPostOrNudge());
+}
+
+test "a wait names the restart's nudge by what it took, not by the restart flag read later" {
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    runtime.requestYield();
+    try std.testing.expectEqual(@as(?WorkerRuntime.PostWake, .nudged_for_restart), runtime.waitForPostOrNudgeTimeout(joinedMailBound(1)));
+    // The restart is put off after the wait took its nudge.
+    runtime.cancelYield();
+    // A subagent's own nudge is a plain one, even while a restart waits.
+    runtime.requestYield();
+    runtime.nudgeWaiter();
     try std.testing.expectEqual(WorkerRuntime.PostWake.nudged, runtime.waitForPostOrNudge());
 }
 

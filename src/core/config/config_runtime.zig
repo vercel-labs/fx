@@ -5,6 +5,8 @@ const command_auth = if (build_options.libfx) struct {} else @import("../auth/co
 const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
+const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -104,6 +106,8 @@ pub const Settings = struct {
     cache_warming: ?bool = null,
     /// Name the Rex session after the chat's title. Profile-only.
     rex_session_rename: ?bool = null,
+    /// Fill the background behind sent messages. Profile-only.
+    message_background: ?bool = null,
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
@@ -111,6 +115,8 @@ pub const Settings = struct {
     experimental_workspace_capture: ?bool = null,
     /// `experimental.sandbox_execution`, profile-only.
     experimental_sandbox_execution: ?bool = null,
+    /// `experimental.monitor`, profile-only: offer the monitor tool.
+    experimental_monitor: ?bool = null,
     permission_rules: types.PermissionRuleSet = .{},
     has_permission_rules: bool = false,
     /// Owned absolute directories whose contents symlinked skills may resolve
@@ -198,6 +204,7 @@ pub const ConfigSources = struct {
     session_titles: ConfigSource = .compiled_default,
     cache_warming: ConfigSource = .compiled_default,
     rex_session_rename: ConfigSource = .compiled_default,
+    message_background: ConfigSource = .compiled_default,
     notification_turn_end: ConfigSource = .compiled_default,
     notification_attention_required: ConfigSource = .compiled_default,
     notification_max: ConfigSource = .compiled_default,
@@ -267,6 +274,7 @@ pub const ConfigDiagnosticCause = enum {
     invalid_ultrafast_mode_override,
     reserved_provider_id,
     mod_provider_problem,
+    unsupported_proxy,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -1121,6 +1129,12 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         debug_trace.logf("config", "invalid FX_ULTRAFAST value err={s}", .{@errorName(err)});
         break :blk null;
     };
+    if (comptime !build_options.libfx) {
+        if (try net_proxy.ignoredProxyNote(alloc, io_mod.getenv)) |text| {
+            errdefer alloc.free(text);
+            try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
+        }
+    }
 
     return .{
         .settings = settings,
@@ -1344,6 +1358,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.session_titles != null) sources.session_titles = source;
     if (settings.cache_warming != null) sources.cache_warming = source;
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
+    if (settings.message_background != null) sources.message_background = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
     if (settings.experimental_hooks != null) sources.experimental_hooks = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
@@ -2350,6 +2365,11 @@ fn parseProfileOnlyFields(
         settings.rex_session_rename = value.bool;
     }
 
+    if (root.object.get("message_background")) |value| {
+        if (value != .bool) return error.InvalidMessageBackgroundType;
+        settings.message_background = value.bool;
+    }
+
     if (root.object.get("auto_upgrade")) |auto_upgrade_value| {
         const value = auto_upgrade_value;
         if (value != .bool) return error.InvalidAutoUpgradeType;
@@ -2458,6 +2478,13 @@ fn parseProfileOnlyFields(
             if (experimental_value.object.get("sandbox_execution")) |value| {
                 if (value != .bool) return error.InvalidExperimentalSandboxExecutionType;
                 settings.experimental_sandbox_execution = value.bool;
+            }
+            // The browser build has no monitor tool, so it reads no such setting.
+            if (comptime !host_target.is_wasm) {
+                if (experimental_value.object.get("monitor")) |value| {
+                    if (value != .bool) return error.InvalidExperimentalMonitorType;
+                    settings.experimental_monitor = value.bool;
+                }
             }
         }
     }
@@ -2642,6 +2669,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.session_titles) |value| target.session_titles = value;
     if (incoming.cache_warming) |value| target.cache_warming = value;
     if (incoming.rex_session_rename) |value| target.rex_session_rename = value;
+    if (incoming.message_background) |value| target.message_background = value;
     if (incoming.auto_upgrade) |value| target.auto_upgrade = value;
     if (incoming.rex_resume_rule) |value| target.rex_resume_rule = value;
     if (incoming.update_channel) |value| target.update_channel = value;
@@ -2682,6 +2710,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.notification_max) |value| target.notification_max = value;
     if (incoming.experimental_workspace_capture) |value| target.experimental_workspace_capture = value;
     if (incoming.experimental_sandbox_execution) |value| target.experimental_sandbox_execution = value;
+    if (incoming.experimental_monitor) |value| target.experimental_monitor = value;
 
     if (incoming.has_permission_rules) {
         target.permission_rules.deinit(alloc);
@@ -3553,6 +3582,25 @@ test "collapse tool calls parses merges and rejects invalid types" {
         error.InvalidCollapseToolCallsType,
         parseSettingsJson(std.testing.allocator, "{\"collapse_tool_calls\":\"off\"}"),
     );
+}
+
+test "message background is off when unset, parses merges, and rejects a value that is not true or false" {
+    var absent = try parseSettingsJson(std.testing.allocator, "{}");
+    defer absent.deinit(std.testing.allocator);
+    try std.testing.expect(absent.message_background == null);
+
+    var first = try parseSettingsJson(std.testing.allocator, "{\"message_background\":true}");
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expect(first.message_background.?);
+
+    var second = try parseSettingsJson(std.testing.allocator, "{\"message_background\":false}");
+    defer second.deinit(std.testing.allocator);
+    try mergeSettings(&first, &second, std.testing.allocator);
+    try std.testing.expect(!first.message_background.?);
+
+    for ([_][]const u8{ "{\"message_background\":\"on\"}", "{\"message_background\":1}", "{\"message_background\":null}" }) |json| {
+        try std.testing.expectError(error.InvalidMessageBackgroundType, parseSettingsJson(std.testing.allocator, json));
+    }
 }
 
 test "slash menu categories parses merges and rejects invalid types" {
@@ -5837,6 +5885,22 @@ test "the settings list names every value the settings enums accept" {
     }
     for (std.meta.tags(tool_placement.Placement)) |placement| try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
     try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values.len);
+}
+
+test "experimental.monitor is read from the profile only and stays off by default" {
+    const alloc = std.testing.allocator;
+    var absent = try parseSettingsJson(alloc, "{}");
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), absent.experimental_monitor);
+    var on = try parseSettingsJson(alloc, "{\"experimental\":{\"monitor\":true}}");
+    defer on.deinit(alloc);
+    try std.testing.expect(on.experimental_monitor.?);
+    // A repository's committed .fx.json can never turn it on.
+    var project = try parseSettingsJsonForLayer(alloc, "{\"experimental\":{\"monitor\":true}}", .project);
+    defer project.deinit(alloc);
+    try std.testing.expectEqual(@as(?bool, null), project.experimental_monitor);
+    // A value of another type is refused, as for every other switch.
+    try std.testing.expectError(error.InvalidExperimentalMonitorType, parseSettingsJson(alloc, "{\"experimental\":{\"monitor\":\"yes\"}}"));
 }
 
 test "experimental.sandbox_execution is read from the profile only and stays off by default" {

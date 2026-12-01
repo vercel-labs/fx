@@ -7,12 +7,14 @@ const render_engine = @import("render_engine.zig");
 const render_request = @import("render_request.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const shell_runtime = @import("shell_runtime.zig");
+const test_pty = @import("../core/shared/test_pty.zig");
 const shimmer_runtime = @import("transcript/shimmer_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
@@ -32,6 +34,8 @@ pub const Runtime = struct {
     thinking: bool = true,
     terminal_prepared: bool = false,
     finished: bool = false,
+    /// True once `deinit` has run. The value stays in its owner's frame, so the owner's teardown can still read it.
+    freed: bool = false,
     /// True once an outside prompt has restarted this presentation. Tool events
     /// for calls that started before the prompt have no row here; see `pushToolLifecycle`.
     restarted_below_prompt: bool = false,
@@ -46,10 +50,7 @@ pub const Runtime = struct {
         header: ui_render.AskHeader,
         no_color: bool,
     ) !Runtime {
-        const raw_layout = ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0) catch |err| {
-            if (ui_terminal.terminalInputGone(std.posix.STDOUT_FILENO)) return error.TerminalHungUp;
-            return err;
-        };
+        const raw_layout = try ui_terminal.queryLayout(std.posix.STDOUT_FILENO, 0);
         const layout = zeroFooterLayout(raw_layout);
         var terminal = shell_runtime.TerminalState{};
         const cursor = probeTerminal(&terminal, layout, no_color, .startup);
@@ -62,6 +63,19 @@ pub const Runtime = struct {
             cursor,
             shell_runtime.detectSyncUpdatesEnabled(alloc),
         );
+    }
+
+    /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
+    pub fn initConfiguredForTest(
+        alloc: Allocator,
+        header: ui_render.AskHeader,
+        no_color: bool,
+        stdout_file: std.Io.File,
+        layout: types.Layout,
+        cursor: shell_runtime.CursorPosition,
+        sync_updates_enabled: bool,
+    ) !Runtime {
+        return initConfigured(alloc, header, no_color, stdout_file, layout, cursor, sync_updates_enabled);
     }
 
     fn initConfigured(
@@ -142,6 +156,7 @@ pub const Runtime = struct {
         }
         self.shell.deinit(self.alloc);
         self.finished = true;
+        self.freed = true;
     }
 
     pub fn semanticSink(self: *Runtime) @import("../core/agent/agent_runtime.zig").SemanticPresentationSink {
@@ -424,7 +439,7 @@ pub const Runtime = struct {
 
     fn writeTerminalBytes(self: *Runtime, bytes: []const u8) !void {
         self.shell.stdout_file.writeStreamingAll(io_mod.getIo(), bytes) catch |err| {
-            if (ui_terminal.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(self.shell.stdout_file.handle, err)) return error.TerminalHungUp;
             return err;
         };
         self.metrics.ansi_bytes += bytes.len;
@@ -1089,9 +1104,9 @@ fn pushFromWorker(runtime: *Runtime, pushed: *std.atomic.Value(bool)) void {
 }
 
 test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-file errors" {
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -1124,5 +1139,5 @@ test "ask presentation maps closed TestPty EIO to TerminalHungUp and keeps open-
     defer tmp.cleanup();
     var file = try tmp.dir.createFile(std.testing.io, "readonly.txt", .{ .read = true });
     defer file.close(io_mod.getIo());
-    try std.testing.expect(!ui_terminal.terminalGone(file.handle, error.InputOutput));
+    try std.testing.expect(!terminal_hangup.terminalGone(file.handle, error.InputOutput));
 }

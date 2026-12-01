@@ -20,11 +20,11 @@ import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
 import { closeStatusPanel, panelAuth, readStatusPanel, waitForStatusPanel } from "./info-panel";
-import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
-import { rootSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -36,6 +36,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  turnSettled,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -413,7 +414,7 @@ async function startFx(
   launchArgs: string[] = [],
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", `'${resumeId}'`] : [])].join(" "),
+    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", resumeId] : [])].map(shellQuote).join(" "),
     cwd,
     env: {
       HOME: testHome,
@@ -5006,7 +5007,7 @@ async function startFxWithoutAuth(
   cwd?: string,
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd,
     env: {
       HOME: testHome,
@@ -5966,7 +5967,9 @@ test(
 
     const login = await runCodexLoginWithBrowser(env);
     expect(login.code, `stdout: ${login.stdout}\nstderr: ${login.stderr}`).toBe(0);
-    expect(login.stdout).toContain("Signed in with Codex.");
+    expect(login.stdout).toContain(
+      "Signed in with Codex.\nNew chats now use Codex with gpt-5.6-sol. To go back, run fx provider gateway.\n",
+    );
     expect(login.stdout).not.toContain("Code:");
     expect(login.stderr).toBe("");
 
@@ -6278,7 +6281,9 @@ test(
 
       const login = await runGrokLoginWithBrowser(env);
       expect(login.code, `stdout: ${login.stdout}\nstderr: ${login.stderr}`).toBe(0);
-      expect(login.stdout).toContain("Signed in with Grok.");
+      expect(login.stdout).toContain(
+        "Signed in with Grok.\nNew chats now use Grok with grok-4.20. To go back, run fx provider gateway.\n",
+      );
       expect(login.stderr).toBe("");
 
       const authPath = join(home, ".fx", "grok-auth.json");
@@ -6629,7 +6634,7 @@ function codexLogoutEnv(testHome: string, revokeUrl: string): Record<string, str
  */
 const FX_EXITED = "fx exited with";
 function startOnTerminal(args: string, env: Record<string, string | undefined>): Promise<TmuxSession> {
-  return TmuxSession.create({ cmd: `${FX_BIN} ${args}; echo "${FX_EXITED} $?"; sleep 60`, env });
+  return TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}; echo "${FX_EXITED} $?"; sleep 60`, env });
 }
 
 /**
@@ -9406,7 +9411,7 @@ tmuxTest(
     expect(gateway.requests[3].headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
     expect(JSON.parse(gateway.requests[3].body).tools ?? []).toHaveLength(0);
     expect(readFileSync(historyPath, "utf8").startsWith(before)).toBe(true);
-    const records = readFileSync(historyPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const records = parseCompleteJsonlLines(readFileSync(historyPath, "utf8"));
     expect(records.filter((record) => record.kind === "compacted")).toHaveLength(1);
     await session.sendKeys("C-u");
     await session.sendText("Continue after the manual compaction.");
@@ -9585,7 +9590,7 @@ tmuxTest(
     await session.sendKeys("C-u");
     await session.sendKeys("C-k");
     await session.waitForPane(
-      (pane) => pane.includes("fx login sign-in expired.") && !pane.includes("Thinking"),
+      (pane) => pane.includes("fx login sign-in expired.") && turnSettled(pane),
       TIMEOUT,
     );
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
@@ -11422,11 +11427,11 @@ tmuxTest(
     await session.sendKeys("Enter");
     const methodList = await session.waitForPane(
       (pane) =>
-        pane.includes("plan    · Sign in with Google (AI Pro or Ultra)") &&
+        pane.includes("plan    · Sign in with Google (AI Ultra)") &&
         pane.includes("api-key · Gemini API key"),
       TIMEOUT,
     );
-    expect(methodList.indexOf("plan    · Sign in with Google (AI Pro or Ultra)")).toBeLessThan(
+    expect(methodList.indexOf("plan    · Sign in with Google (AI Ultra)")).toBeLessThan(
       methodList.indexOf("api-key · Gemini API key"),
     );
 

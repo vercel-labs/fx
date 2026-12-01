@@ -24,6 +24,9 @@ pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
 pub const max_served_by_len: usize = types.model_call_text_max_bytes;
 /// The reasoning effort the request sent, cut to the name limit.
 pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+/// Fits a custom connection's id (`configured_provider.max_id_bytes`, checked
+/// where the agent runtime records a call).
+pub const max_provider_len: usize = 64;
 pub const ring_capacity: usize = 32;
 /// Failed calls kept apart from the window, so later successful calls never
 /// push them out.
@@ -77,6 +80,10 @@ pub const NetworkCall = struct {
     served_by_len: u16 = 0,
     effort_buf: [max_effort_len]u8 = @splat(0),
     effort_len: u8 = 0,
+    /// The provider a model call went to, such as `google`. Web search and
+    /// fetch calls have none.
+    provider_buf: [max_provider_len]u8 = @splat(0),
+    provider_len: u8 = 0,
 
     pub fn model(self: *const NetworkCall) []const u8 {
         return self.model_buf[0..self.model_len];
@@ -152,6 +159,14 @@ pub const NetworkCall = struct {
 
     pub fn setEffort(self: *NetworkCall, name: []const u8) void {
         self.effort_len = @intCast(keepPrefix(&self.effort_buf, name));
+    }
+
+    pub fn providerName(self: *const NetworkCall) []const u8 {
+        return self.provider_buf[0..self.provider_len];
+    }
+
+    pub fn setProvider(self: *NetworkCall, name: []const u8) void {
+        self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
     }
 
     /// Keeps `message` as one line the trace can quote: control bytes and
@@ -548,6 +563,7 @@ const text_fields = [_]TextField{
     .{ .set = NetworkCall.setGenerationId, .get = NetworkCall.generationId, .limit = max_generation_id_len },
     .{ .set = NetworkCall.setServedBy, .get = NetworkCall.servedBy, .limit = max_served_by_len },
     .{ .set = NetworkCall.setEffort, .get = NetworkCall.effort, .limit = max_effort_len },
+    .{ .set = NetworkCall.setProvider, .get = NetworkCall.providerName, .limit = max_provider_len },
 };
 
 test "network call text cuts end on a UTF-8 boundary" {

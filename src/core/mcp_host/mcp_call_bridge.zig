@@ -19,6 +19,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
@@ -98,6 +99,8 @@ const Bridge = struct {
     accept_waits: u32 = 0,
     /// Passes of a request-line wait in this run. A test waits for one.
     request_polls: u32 = 0,
+    /// Where each request's memory comes from. A test counts it.
+    request_allocator: Allocator = gpa,
 };
 
 var bridge: Bridge = .{};
@@ -357,9 +360,10 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) 
             .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
             .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
         };
-        const ready = posix.poll(&fds, @intCast(@min(remaining, wake_safety_poll_ms))) catch return error.ReadFailed;
+        const outcome = poll_once.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
+        if (outcome == .interrupted) continue;
         if (fds[1].revents != 0) return error.Canceled;
-        if (ready == 0 or fds[0].revents == 0) continue;
+        if (outcome == .timed_out or fds[0].revents == 0) continue;
         const rc = std.c.recv(fd, &chunk, chunk.len, 0);
         if (rc < 0) {
             if (posix.errno(rc) == .INTR or posix.errno(rc) == .AGAIN) continue;
@@ -455,7 +459,7 @@ const Watch = struct {
 fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const io = io_mod.getIo();
     defer finishConnection(io, stream);
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state = std.heap.ArenaAllocator.init(bridge.request_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
@@ -553,11 +557,13 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const decided = step(.{ .authorized = .{ .id = work.id, .decision = if (authorization == .allow) .allow else .deny } });
     bridge.mutex.unlock(io);
 
+    var kept: ?KeptOutcome = null;
+    defer if (kept) |outcome| outcome.deinit();
     var reply: ?struct { status: wire.Status, bytes: []const u8 } = null;
     for (decided.effects()) |effect| switch (effect) {
         .call => {
-            const outcome = runOperation(arena, registration.capability, request_id, request.operation, authorization.allow, &live.cancel) catch |err|
-                capability_mod.CallOutcome{ .status = .failed, .bytes = arena.print("The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
+            kept = runKeepingOutcome(registration.capability, request_id, request.operation, authorization.allow, &live.cancel);
+            const outcome = kept.?;
             bridge.mutex.lockUncancelable(io);
             const finished = step(.{ .call_finished = .{ .id = work.id, .outcome = switch (outcome.status) {
                 .ok => .ok,
@@ -585,6 +591,42 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     bridge.mutex.unlock(io);
 }
 
+/// An admitted request's outcome, kept after the work that made it is freed.
+const KeptOutcome = struct {
+    status: capability_mod.CallStatus,
+    bytes: []const u8,
+    /// Whether `bytes` is `bridge.request_allocator`'s, rather than a fixed message.
+    owned: bool,
+
+    fn deinit(self: KeptOutcome) void {
+        if (self.owned) bridge.request_allocator.free(self.bytes);
+    }
+};
+
+/// Runs an admitted request's work in an arena of its own, and keeps one
+/// copy of its outcome's bytes. The arena goes before the reply is written,
+/// so a reply that waits for a slow client holds the result and nothing else
+/// of the call (test "a reply that waits for its client holds one copy of
+/// its result, and nothing else of the call").
+fn runKeepingOutcome(
+    capability: capability_mod.Capability,
+    request_id: []const u8,
+    operation: wire.Operation,
+    allowed: @FieldType(capability_mod.Authorization, "allow"),
+    cancel: *std.atomic.Value(bool),
+) KeptOutcome {
+    var work_state = std.heap.ArenaAllocator.init(bridge.request_allocator);
+    defer work_state.deinit();
+    const work = work_state.allocator();
+    const outcome = runOperation(work, capability, request_id, operation, allowed, cancel) catch |err|
+        capability_mod.CallOutcome{ .status = .failed, .bytes = work.print("The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
+    const bytes = bridge.request_allocator.dupe(u8, outcome.bytes) catch {
+        debug_trace.logf("mcp-call", "request={s} dropped=result bytes={d} reason=no memory to keep it for the reply", .{ request_id, outcome.bytes.len });
+        return .{ .status = .failed, .bytes = "fx could not keep the result: out of memory.", .owned = false };
+    };
+    return .{ .status = outcome.status, .bytes = bytes, .owned = true };
+}
+
 /// Runs an admitted request's work: its MCP call, or its lookup.
 fn runOperation(
     arena: Allocator,
@@ -607,6 +649,10 @@ const FakeTool = struct {
     gate: std.atomic.Value(bool) = .init(false),
     authorizing: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(u32) = .init(0),
+    /// When above zero, a call answers with this many bytes, after it asks
+    /// its arena for `work_bytes` more, as a real call's copies do.
+    result_bytes: usize = 0,
+    work_bytes: usize = 0,
 
     fn capability(self: *FakeTool) capability_mod.Capability {
         return .{ .context = @ptrCast(self), .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup };
@@ -632,6 +678,12 @@ const FakeTool = struct {
         _ = .{ request_id, allowed, cancel };
         const self: *FakeTool = @ptrCast(@alignCast(raw));
         _ = self.calls.fetchAdd(1, .acq_rel);
+        if (self.result_bytes > 0) {
+            @memset(try arena.alloc(u8, self.work_bytes), 'w');
+            const result = try arena.alloc(u8, self.result_bytes);
+            @memset(result, 'r');
+            return .{ .status = .ok, .bytes = result };
+        }
         return .{ .status = .ok, .bytes = try arena.print("{s} {s}\n", .{ tool, arguments_json }) };
     }
 };
@@ -667,6 +719,89 @@ test "a shell call's command reaches its MCP tool, and a forged token reaches no
     try std.testing.expectEqual(wire.Status.refused, forged.header.status);
     try std.testing.expectEqual(wire.Reason.unauthorized, forged.header.reason.?);
     try std.testing.expectEqual(@as(u32, 1), tool.calls.load(.acquire));
+}
+
+/// The bytes an allocator holds now, counted from every thread that uses it.
+const HeldBytes = struct {
+    child: Allocator,
+    held: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *HeldBytes) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn grew(self: *HeldBytes, from: usize, to: usize) void {
+        if (to >= from) _ = self.held.fetchAdd(to - from, .acq_rel) else _ = self.held.fetchSub(from - to, .acq_rel);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.grew(0, len);
+        return memory;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.grew(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.grew(memory.len, new_len);
+        return moved;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.grew(memory.len, 0);
+    }
+};
+
+test "a reply that waits for its client holds one copy of its result, and nothing else of the call" {
+    if (!supported) return error.SkipZigTest;
+    const result_bytes = 1024 * 1024;
+    var counted: HeldBytes = .{ .child = std.heap.c_allocator };
+    bridge.request_allocator = counted.allocator();
+    defer bridge.request_allocator = gpa;
+    var tool: FakeTool = .{ .result_bytes = result_bytes, .work_bytes = 8 * result_bytes };
+    const registration = try register(tool.capability());
+    defer unregister(registration);
+    const variables = registration.environment();
+    const token = wire.parseToken(variables[1].value).?;
+
+    const io = std.testing.io;
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const stream = try address.connect(io);
+    defer stream.close(io);
+    var write_buffer: [1024]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try wire.writeRequest(&writer.interface, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    try writer.interface.flush();
+    // The client reads the header and then stops: the reply now waits on it.
+    var read_buffer: [wire.max_header_bytes]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const header_line = (try reader.interface.takeDelimiter('\n')).?;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const header = try wire.parseHeader(arena_state.allocator(), header_line);
+    try std.testing.expectEqual(wire.Status.ok, header.status);
+    const held = counted.held.load(.acquire);
+    // The reply's one copy, and the request's own few bytes.
+    const request_bytes = 64 * 1024;
+    if (held > result_bytes + request_bytes) {
+        std.debug.print("a waiting reply holds {d} bytes, over {d}\n", .{ held, result_bytes + request_bytes });
+        return error.TestHeldTooMuch;
+    }
+    const bytes = try reader.interface.readAllocAll(arena_state.allocator(), @intCast(header.bytes));
+    try std.testing.expectEqual(@as(usize, result_bytes), bytes.len);
+    try std.testing.expect(std.mem.allEqual(u8, bytes, 'r'));
 }
 
 test "a denied call does not run" {

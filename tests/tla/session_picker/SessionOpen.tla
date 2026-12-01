@@ -1,7 +1,7 @@
 ----------------------------- MODULE SessionOpen -----------------------------
 (***************************************************************************)
 (* Opening a saved session from the session picker (`fx -r`, `/resume`):  *)
-(* `SessionPickerOpen` in src/core/app/session_persistence.zig and the     *)
+(* `SessionPickerOpen` in src/core/session/session_persistence.zig and the     *)
 (* `startSessionPickerOpen` / `pollSessionPickerOpen` steps in             *)
 (* src/core/app/app_session_runtime.zig.                                   *)
 (*                                                                         *)
@@ -23,9 +23,10 @@
 (* waits while a transcript is replayed or finalized, since the finalize   *)
 (* reads the theme. Teardown joins the worker before it frees the screen.  *)
 (* A failed open marks its own row only while that row is selected.      *)
-(* Ctrl+X may show another instance: it closes the picker and drops its   *)
-(* open first, and this hidden instance is never polled, so an open        *)
-(* abandoned there holds the theme only while its finalize runs.          *)
+(* Ctrl+X may show another instance, and so may a subagent's wait card    *)
+(* lent over the picker: either closes the picker and drops its open      *)
+(* first, and this hidden instance is never polled, so an open abandoned  *)
+(* there holds the theme only while its finalize runs.                    *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 
@@ -45,7 +46,8 @@ CONSTANTS
     BugShellFreedBeforeJoin,\* teardown frees the screen before the worker ends
     BugFailOnSelection,     \* a failure marks whatever row is selected
     BugHoldUntilPolled,     \* an abandoned open holds the theme until a poll frees it
-    BugSwitchKeepsPicker    \* Ctrl+X shows another instance and leaves the picker's open running
+    BugSwitchKeepsPicker,   \* Ctrl+X shows another instance and leaves the picker's open running
+    BugCardKeepsPicker      \* a wait card's Open shows the subagent and leaves the picker's open running
 
 None == "none"
 
@@ -70,14 +72,15 @@ VARIABLES
     workerRace,  \* the worker touched state the UI thread writes or frees
     oldTold,     \* a conversion's notice reached the open session's transcript
     shellFreed,  \* teardown freed the screen
-    hidden       \* another instance shows; this one is not polled
+    hidden,      \* another instance shows; this one is not polled
+    card         \* a subagent's wait card is lent over the picker and takes the keys
 
 vars == <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
           installed, oldOpen, pickerOpen, quitting, exited, sel, failMark,
-          workerRace, oldTold, shellFreed, hidden>>
+          workerRace, oldTold, shellFreed, hidden, card>>
 
 \* Variables only the new actions change, for the old actions' UNCHANGED.
-extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+extra == <<sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
 
 Reqs == 1..MaxRequests
 NoTask == [stage |-> "none", req |-> 0, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
@@ -98,6 +101,7 @@ TypeOK ==
     /\ oldTold \in BOOLEAN
     /\ shellFreed \in BOOLEAN
     /\ hidden \in BOOLEAN
+    /\ card \in BOOLEAN
 
 Init ==
     /\ ui = "free"
@@ -121,8 +125,9 @@ Init ==
     /\ oldTold = FALSE
     /\ shellFreed = FALSE
     /\ hidden = FALSE
+    /\ card = FALSE
 
-KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
+KeysTaken == ui = "free" /\ ~exited /\ ~quitting /\ ~hidden /\ ~card
 
 StartTask(r) == task' = [stage |-> "read", req |-> r, done |-> FALSE, abandoned |-> FALSE, told |-> FALSE]
 
@@ -154,7 +159,7 @@ Enter ==
                         THEN /\ StartTask(r) /\ pending' = pending
                         ELSE /\ pending' = r /\ UNCHANGED task
     /\ UNCHANGED <<owner, locks, cancelled, installed, oldOpen, pickerOpen, quitting, exited>>
-    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
 
 (* Arrow keys move the selection, which clears a failure the row showed. *)
 Move ==
@@ -163,7 +168,7 @@ Move ==
     /\ \E row \in Rows \ {sel} : sel' = row
     /\ failMark' = NoMark
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, workerRace, oldTold, shellFreed, hidden>>
+                   installed, oldOpen, pickerOpen, quitting, exited, workerRace, oldTold, shellFreed, hidden, card>>
 
 (* Today's synchronous open, step by step on the UI thread. *)
 CurrentOpen ==
@@ -231,7 +236,7 @@ WorkerNotice ==
               /\ oldTold' = (oldTold \/ installed = 0)
          ELSE UNCHANGED <<workerRace, oldTold>>
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, pending, owner, locks, cancelled, installed,
-                   oldOpen, pickerOpen, quitting, exited, sel, failMark, shellFreed, hidden>>
+                   oldOpen, pickerOpen, quitting, exited, sel, failMark, shellFreed, hidden, card>>
 
 (* design-a's replay on the worker. *)
 WorkerReplay ==
@@ -308,7 +313,7 @@ PollTask ==
                        /\ req' = 0
                        /\ UNCHANGED <<locks, pending, failMark>>
     /\ UNCHANGED <<ui, reqRow, nextReq, cancelled, quitting, exited>>
-    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden>>
+    /\ UNCHANGED <<sel, workerRace, oldTold, shellFreed, hidden, card>>
 
 (* design-b: the UI replays a slice, and after the last one hands the    *)
 (* projection to the worker to finalize.                                  *)
@@ -386,7 +391,7 @@ FreeShell ==
     /\ (task.stage = "none" \/ task.done \/ BugShellFreedBeforeJoin)
     /\ shellFreed' = TRUE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, hidden>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, hidden, card>>
 
 Exit ==
     /\ quitting
@@ -416,16 +421,15 @@ ThemeChange ==
     /\ (~ThemeHeld \/ BugThemeDuringFinalize)
     /\ workerRace' = (workerRace \/ (task.stage = "finalize" /\ ~task.done))
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, oldTold, shellFreed, hidden, card>>
 
-(* The person shows another instance, and later this one again.        *)
-(* Ctrl+X opens the agents list over whatever shows, the picker too, and *)
-(* the person shows another instance. The list closes the picker and    *)
-(* drops its open first, as two Esc presses do (`closeSessionMenu`).     *)
-SwitchAway ==
-    /\ KeysTaken
+(* The person shows another instance, and later this one again. Leaving  *)
+(* the screen closes the picker and drops its open first, as two Esc     *)
+(* presses do (`closeSessionMenu` in `AgentsRuntime.show`), unless `keeps` *)
+(* plants the bug.                                                         *)
+LeaveScreen(keeps) ==
     /\ hidden' = TRUE
-    /\ IF pickerOpen /\ ~BugSwitchKeepsPicker
+    /\ IF pickerOpen /\ ~keeps
          THEN /\ pickerOpen' = FALSE
               /\ IF phase # "idle"
                    THEN DropOpen
@@ -433,16 +437,48 @@ SwitchAway ==
          ELSE UNCHANGED <<pickerOpen, cancelled, phase, req, pending, task, owner, locks>>
     /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
 
+(* Ctrl+X opens the agents list over whatever shows, the picker too, and *)
+(* the person shows another instance.                                    *)
+SwitchAway ==
+    /\ KeysTaken
+    /\ LeaveScreen(BugSwitchKeepsPicker)
+    /\ UNCHANGED card
+
+(* A subagent of this instance waits for the person, so its wait card is *)
+(* lent to the screen, over the picker, and takes the keys.              *)
+LendCard ==
+    /\ ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
+    /\ ~card
+    /\ card' = TRUE
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+
+(* Retry, Cancel, or Stop on the card: the card goes, the picker stays.  *)
+AnswerCard ==
+    /\ ui = "free" /\ ~exited /\ ~quitting
+    /\ card
+    /\ card' = FALSE
+    /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden>>
+
+(* "Open <name>'s screen" on the card shows the subagent. *)
+OpenFromCard ==
+    /\ ui = "free" /\ ~exited /\ ~quitting
+    /\ card
+    /\ card' = FALSE
+    /\ LeaveScreen(BugCardKeepsPicker)
+
 SwitchBack ==
     /\ ~exited
     /\ hidden
     /\ hidden' = FALSE
     /\ UNCHANGED <<ui, phase, req, reqRow, nextReq, task, pending, owner, locks, cancelled,
-                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed>>
+                   installed, oldOpen, pickerOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, card>>
 
 Next ==
     \/ Enter \/ Move
     \/ SwitchAway \/ SwitchBack
+    \/ LendCard \/ AnswerCard \/ OpenFromCard
     \/ CurrentOpen \/ CurrentInstall
     \/ WorkerRead \/ WorkerNotice \/ WorkerReplay \/ WorkerFinalize
     \/ PollTask \/ ReplaySlice

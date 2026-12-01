@@ -241,6 +241,7 @@ async function runFailureChild(scenario) {
   let savedData;
   let failWrite = false;
   let output = "";
+  const outputText = new TextDecoder();
   let requestCount = 0;
   let requestSignal;
   let requestAborted = false;
@@ -268,7 +269,7 @@ async function runFailureChild(scenario) {
     cols: 80, rows: 24,
     write(bytes) {
       if (failWrite) throw outputError;
-      output += new TextDecoder().decode(bytes);
+      output += outputText.decode(bytes, { stream: true });
     },
     onData(callback) { return register("data", callback); },
     onKeyData(callback) { return register("keydata", callback); },

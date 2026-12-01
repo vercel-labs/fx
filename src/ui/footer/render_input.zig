@@ -533,7 +533,7 @@ pub const RenderContext = struct {
     /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
     gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right only when nothing else is.
+    /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
@@ -1368,7 +1368,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "• Gateway error · retrying · attempt 4 · 1m 20s",
+            .label = "• Gateway error · retrying (try 4) · 1m 20s",
             .tone = .live,
         } },
         .input = &input,
@@ -1378,7 +1378,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying · attempt 4 · 1m 20s", thinking.label);
+            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }

@@ -1023,7 +1023,12 @@ describe.skipIf(!tmuxAvailable())("tui: /usage", () => {
       };
 
       const seedProc = Bun.spawn([FX_BIN, "usage", "--period", "month"], {
-        env,
+        env: fxChildEnv({
+          ...usageEnv(gateway.baseUrl, clock),
+          HOME: realpathSync(home),
+          AI_GATEWAY_API_KEY: "e2e-usage-key",
+          FX_SOUND: "0",
+        }),
         stdout: "pipe",
         stderr: "pipe",
       });

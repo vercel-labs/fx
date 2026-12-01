@@ -13,6 +13,7 @@ const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
 const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_threads = @import("../../core/shared/testing_threads.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -1572,7 +1573,7 @@ const DetachedStopRun = struct {
             return .ended;
         }
         var code_buffer: [64]u8 = undefined;
-        const failure = stopFailure(self.ctx.allocator, result, &code_buffer);
+        const failure = try stopFailure(self.ctx.allocator, result, &code_buffer);
         if (failure.busy) return null;
         debug_trace.logf(
             "shell",
@@ -1594,13 +1595,16 @@ const DetachedStopRun = struct {
 const StopFailure = struct { busy: bool, code: []const u8 };
 
 /// `code_buffer` holds the returned code.
-fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: *[64]u8) StopFailure {
+fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: *[64]u8) Allocator.Error!StopFailure {
     const none: StopFailure = .{ .busy = false, .code = "none" };
     const body = switch (result) {
         .failure => |body| body,
         .success, .rich => return none,
     };
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return none;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return none,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return none;
     for ([_][]const u8{ "failure", "error" }) |key| {
@@ -1630,6 +1634,7 @@ fn callInteract(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
+    if (try refuseMonitor(ctx, session_id)) |refusal| return refusal;
     switch (ensureOwnedTtyIndexed(ctx, runtime, session_id) catch |err|
         return runtimeFailure(ctx, err)) {
         .indexed => {},
@@ -1662,12 +1667,24 @@ fn callInteract(
     return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
 }
 
+/// A monitor's command is the monitor tool's: a read or a stop here would take
+/// its output or its end from the events that carry them.
+fn refuseMonitor(ctx: tool_dispatch.DispatchContext, session_id: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
+    const registry = ctx.monitors orelse return null;
+    if (!registry.contains(session_id)) return null;
+    return .{ .failure = try ctx.allocator.print(
+        "{f} is a monitor. Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={f} to end it.",
+        .{ text_utils.terminalSafe(session_id), text_utils.terminalSafe(session_id) },
+    ) };
+}
+
 fn callStop(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
+    if (try refuseMonitor(ctx, session_id)) |refusal| return refusal;
     switch (ensureOwnedTtyIndexed(ctx, runtime, session_id) catch |err|
         return runtimeFailure(ctx, err)) {
         .indexed => {},
@@ -1725,9 +1742,12 @@ fn placementFailure(
     const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const text = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
-    tool_admission.traceRefusal("placement", text);
-    return .{ .failure = try ctx.allocator.dupe(u8, text) };
+    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
+    tool_admission.traceRefusal("placement", texts.model);
+    if (texts.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, texts.model) };
 }
 
 /// Where a shell run starts. `placed` is the only way to start one: a refusal
@@ -1832,6 +1852,7 @@ fn remoteSetupRefusal(
     const refusal = switch (try policy.ensureRemote(setup_call)) {
         .ready => null,
         .canceled => return error.Cancelled,
+        .hung_up => return error.TerminalHungUp,
         .refused => |text| text,
     };
     if (refusal) |text| tool_admission.traceRefusal("remote_setup", text);
@@ -1848,7 +1869,7 @@ fn sandboxRefusal(
     const sandbox = ctx.sandbox_policy orelse return null;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
-    const text = (try tool_admission.shellRunRefusal(
+    const refusal = (try tool_admission.shellRunRefusalTexts(
         arena_state.allocator(),
         sandbox,
         ctx.workspace_root,
@@ -1856,8 +1877,11 @@ fn sandboxRefusal(
         .{ .tty = true },
         true,
     )) orelse return null;
-    tool_admission.traceRefusal("sandbox", text);
-    return .{ .failure = try ctx.allocator.dupe(u8, text) };
+    tool_admission.traceRefusal("sandbox", refusal.display orelse refusal.model);
+    if (refusal.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, refusal.model) };
 }
 
 fn callTtyRun(
@@ -2642,6 +2666,14 @@ fn finishTerminalTtyStop(
     return finishPrepared(ctx, runtime, &prepared, .stop);
 }
 
+/// Whether the terminal behind the turn's MCP questions has hung up. The flag is set on the bridge's task
+/// by the question that found the terminal gone, so an acquire load is the only read the turn needs.
+fn mcpTerminalHungUp(ctx: tool_dispatch.DispatchContext) bool {
+    const responder = ctx.mcp_input_responder orelse return false;
+    const hung_up = responder.hung_up orelse return false;
+    return hung_up.load(.acquire);
+}
+
 fn finishPrepared(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
@@ -2650,6 +2682,12 @@ fn finishPrepared(
     /// a later observation of it, and `stop` the result of a stop.
     action: enum { run, command, stop },
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (mcpTerminalHungUp(ctx)) {
+        debug_trace.logf("shell", "command result dropped: the terminal hung up during an MCP question", .{});
+        // The turn ends with this error, so a failed release has no caller left to report it to.
+        runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
+        return error.TerminalHungUp;
+    }
     var body = formatSnapshotWithLimit(
         ctx.allocator,
         prepared.snapshot,
@@ -3574,6 +3612,45 @@ test "a built-in remote run with no config is admitted, and a refused setup star
         .placed => return error.TestUnexpectedPlacement,
         .refused => |result| try std.testing.expectEqualStrings(remote_e10_text, result.failure),
     }
+}
+
+test "FXC-2113: a shell placement refusal gives the plain provider reason as display text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    policy.provider.state = .unavailable;
+    policy.provider.reason = "fx-test \"reason";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .placement = .remote,
+    };
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
+    switch (start) {
+        .placed => return error.TestUnexpectedPlacement,
+        .refused => |result| try std.testing.expect(std.mem.find(u8, result.failure, "the sandbox provider cannot be used: fx-test &quot;reason") != null),
+    }
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
 }
 
 test "a run whose provider failed to prepare is refused, and starts nothing" {
@@ -6124,7 +6201,7 @@ fn expectIndexedOutcome(result: SecondCall) !void {
     try std.testing.expectEqual(terminal_managed_observer.SyncOutcome.indexed, try result.outcome);
 }
 
-fn caseBeforeResidentRegistered(mode: StartMode) !void {
+fn caseBeforeResidentRegistered(mode: StartMode, starter: *testing_threads.Starter) !void {
     if (comptime builtin.target.os.tag == .wasi) return;
     var t: TtySteeringCancelTest = undefined;
     try t.init();
@@ -6134,16 +6211,21 @@ fn caseBeforeResidentRegistered(mode: StartMode) !void {
     defer StartGate.disarm();
     var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
     defer start.deinit();
-    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    const start_thread = try starter.spawn(StartCall.run, .{&start});
     defer start_thread.join();
-    // A failed wait or second spawn must release the start before its join.
-    errdefer StartGate.releaseAll();
+    // A failed wait or second spawn must release the start before its join, and
+    // a steered case must put the yield flag back first, or the start waits out
+    // its steer yield.
+    errdefer {
+        if (mode.steered) t.yield_flag.store(true, .release);
+        StartGate.releaseAll();
+    }
     try StartGate.waitFor(&StartGate.held);
 
     // The record is on disk and the start waits before it registers its
     // resident. The second caller either finishes or holds a copy.
     var sync = SyncCall{ .t = &t, .named_id = unknown_terminal_id };
-    const sync_thread = try std.Thread.spawn(.{}, SyncCall.run, .{&sync});
+    const sync_thread = try starter.spawn(SyncCall.run, .{&sync});
     defer sync_thread.join();
     defer StartGate.releaseAll();
     try StartGate.waitFor(&StartGate.progress);
@@ -6305,11 +6387,25 @@ fn caseWideWindow(mode: StartMode) !void {
 }
 
 test "start in flight: a sync before the resident is registered opens no copy and the start survives" {
-    try caseBeforeResidentRegistered(plain_mode);
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(plain_mode, &starter);
 }
 
 test "start in flight, steered: a sync before the resident is registered opens no copy and the start survives" {
-    try caseBeforeResidentRegistered(steered_mode);
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(steered_mode, &starter);
+}
+
+test "a start in flight, plain or steered, joins inside the gate's wait when the sync cannot start" {
+    // The start waits out its steer yield unless the failed sync puts the yield
+    // flag back, so both modes must end inside the gate's own bounded wait.
+    for ([_]StartMode{ plain_mode, steered_mode }) |mode| {
+        var starter: testing_threads.Starter = .{ .fail_at = 1 };
+        const began = io_mod.milliTimestamp();
+        try std.testing.expectError(error.SystemResources, caseBeforeResidentRegistered(mode, &starter));
+        const elapsed_ms = io_mod.milliTimestamp() - began;
+        try std.testing.expect(elapsed_ms < StartGate.max_wait_ms);
+    }
 }
 
 test "start in flight: a sync before the slot is reserved finds nothing to inspect and succeeds" {
@@ -6502,7 +6598,7 @@ test "a stop failure counts as busy only for a retryable capacity refusal" {
         const result: tool_dispatch.ToolResult = .{ .failure = body };
         defer result.deinit(alloc);
         var code_buffer: [64]u8 = undefined;
-        const failure = stopFailure(alloc, result, &code_buffer);
+        const failure = try stopFailure(alloc, result, &code_buffer);
         std.testing.expectEqual(case.busy, failure.busy) catch |err| {
             std.debug.print("body: {s}\n", .{case.body});
             return err;
@@ -6512,7 +6608,18 @@ test "a stop failure counts as busy only for a retryable capacity refusal" {
     const success: tool_dispatch.ToolResult = .{ .success = try alloc.dupe(u8, "{\"retryable\":true}") };
     defer success.deinit(alloc);
     var code_buffer: [64]u8 = undefined;
-    try std.testing.expect(!stopFailure(alloc, success, &code_buffer).busy);
+    try std.testing.expect(!(try stopFailure(alloc, success, &code_buffer)).busy);
+}
+
+test "FXC-2254: stopFailure returns OutOfMemory instead of none on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const body = try alloc.dupe(u8, "{\"error\":{\"code\":\"TerminalCapacityExceeded\",\"retryable\":true}}");
+    const result: tool_dispatch.ToolResult = .{ .failure = body };
+    defer result.deinit(alloc);
+    var code_buffer: [64]u8 = undefined;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, stopFailure(failing.allocator(), result, &code_buffer));
+    try std.testing.expect(failing.has_induced_failure);
 }
 
 test "a turn cancel stops a steered tty command while the terminal client is full" {

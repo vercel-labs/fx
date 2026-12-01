@@ -11,7 +11,7 @@ const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
 const subscription_logout = @import("subscription_logout.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -364,6 +364,7 @@ pub fn runLogin(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the code shown by xAI and press enter if the browser doesn't return.\n");
+    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -376,7 +377,10 @@ pub fn runLogin(
             stdin_code.clear();
         }
         switch (runtime.pollTransition(alloc)) {
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try login_flow.failIfTerminalHungUp(if (stdin_code.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);
@@ -405,12 +409,12 @@ const StdinManualCodeReader = struct {
             .revents = 0,
         }};
         const ready = std.posix.poll(&fds, 0) catch |err| {
-            if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
         if (ready == 0) return null;
         if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
-            ui_terminal.terminalInputGone(fd))
+            terminal_hangup.terminalInputGone(fd))
         {
             return error.TerminalHungUp;
         }
@@ -420,11 +424,11 @@ const StdinManualCodeReader = struct {
         var chunk: [512]u8 = undefined;
         defer @memset(&chunk, 0);
         const read_len = std.posix.read(fd, &chunk) catch |err| {
-            if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
             return err;
         };
         if (read_len == 0) {
-            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
@@ -913,7 +917,7 @@ fn queryValueAlloc(alloc: Allocator, query: []const u8, key: []const u8) ![]u8 {
 fn writeStdout(text: []const u8) !void {
     std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
         return err;
     };
 }
@@ -1457,10 +1461,10 @@ test "a Grok refresh's account lookup is never cut off by a cancel" {
 }
 
 test "Grok StdinManualCodeReader returns TerminalHungUp on a closed TestPty" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };

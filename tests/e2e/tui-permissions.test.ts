@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -26,6 +28,7 @@ import {
   startFakeGateway as startGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { findActiveFileApprovalBlock } from "./tui-render-assertions";
 import { stdoutFrames } from "./render-lab/tape";
@@ -120,7 +123,7 @@ async function launch(
   const stderrPath = join(root.root, "stderr.log");
   writeFileSync(stderrPath, "");
   activeSession = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: root.workspace,
     env: gatewayEnv(root, gateway, envOverrides),
     stderrPath,
@@ -406,7 +409,7 @@ describe.skipIf(!tmuxAvailable())("shell approval epoch while the prompt is open
       });
       gateways.push(gateway);
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: {
           HOME: root.home,
@@ -1486,6 +1489,115 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
   );
 
   test(
+    "FXC-2288_E1: reveal once on an unchanged read-only file reports No changes without a failure row",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.external, "readonly.txt");
+      const content = "same\n";
+      writeFileSync(target, content);
+      chmodSync(target, 0o444);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: {
+            read: {
+              [`${root.external}/**`]: "ask",
+            },
+          },
+        }),
+      );
+
+      const gateway = startFakeGateway([
+        toolCall("fxc2288_e1_noop", "write_file", { path: target, content }),
+        finalText("fxc2288 e1 complete"),
+      ]);
+      const launched = await launch(root, gateway, { width: 180, height: 40 });
+
+      await launched.session.sendText("Check the read-only fixture.");
+      await waitForFileApproval(launched.session, {
+        intent: "reveal",
+        required: ["readonly.txt", "No content changes"],
+      });
+      await decide(launched.session, 1);
+      const settled = await launched.session.waitForReplyAndTurnEnd(
+        "fxc2288 e1 complete",
+        TIMEOUT,
+      );
+
+      expect(readFileSync(target, "utf8")).toBe(content);
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain(
+        "already contains the requested content",
+      );
+      expect(settled).toMatch(/No changes to .*readonly\.txt/);
+      expect(settled).not.toContain("preparation failed");
+      expect(settled).not.toContain("changed after preview");
+      expectCleanStderr(launched.stderrPath);
+      await launched.session.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FXC-2288_E2: reveal once after the read-only file becomes a FIFO fails without hanging",
+    async () => {
+      const root = createIsolatedRoot();
+      const target = join(root.external, "readonly.txt");
+      const content = "same\n";
+      writeFileSync(target, content);
+      chmodSync(target, 0o444);
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({
+          sandbox: "none",
+          permission: {
+            read: {
+              [`${root.external}/**`]: "ask",
+            },
+          },
+        }),
+      );
+
+      const gateway = startFakeGateway([
+        toolCall("fxc2288_e2_fifo", "write_file", { path: target, content }),
+        finalText("fxc2288 e2 complete"),
+      ]);
+      const launched = await launch(root, gateway, { width: 180, height: 40 });
+
+      await launched.session.sendText("Check the read-only fixture.");
+      await waitForFileApproval(launched.session, {
+        intent: "reveal",
+        required: ["readonly.txt", "No content changes"],
+      });
+      rmSync(target);
+      execFileSync("mkfifo", [target]);
+      await decide(launched.session, 1);
+      const settled = await launched.session.waitForReplyAndTurnEnd(
+        "fxc2288 e2 complete",
+        5_000,
+      );
+
+      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests[1]!.body).toContain(
+        "file mutation rejected because the file changed after preview",
+      );
+      expect(gateway.requests[1]!.body).not.toContain("No changes");
+      expect(settled).not.toContain("No changes");
+      await launched.session.sendKeys("z");
+      await launched.session.waitForPane(
+        (pane) => composerContains(pane, "z"),
+        5_000,
+      );
+      expectCleanStderr(launched.stderrPath);
+      await launched.session.kill();
+      activeSession = null;
+    },
+    TIMEOUT,
+  );
+
+  test(
     "file approval style roles render under light and dark themes",
     async () => {
       for (const theme of ["dark", "light"] as const) {
@@ -1735,7 +1847,7 @@ describe.skipIf(!tmuxAvailable())("tui: file permissions", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: { ...gatewayEnv(root, gateway), FX_DEBUG_RECORD: "1" },
         stderrPath,

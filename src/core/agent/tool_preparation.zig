@@ -16,6 +16,7 @@ const ToolCall = types.ToolCall;
 /// preparation result takes ownership of `model_output` on success.
 pub const CallbackTerminal = struct {
     model_output: []u8,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .success,
 };
 
@@ -67,10 +68,12 @@ pub const TerminalKind = enum {
 pub const Terminal = struct {
     kind: TerminalKind,
     model_output: ?[]u8 = null,
+    display_output: ?[]u8 = null,
     status: ToolStatus = .failure,
 
     pub fn deinit(self: *Terminal, alloc: Allocator) void {
         if (self.model_output) |output| alloc.free(output);
+        if (self.display_output) |output| alloc.free(output);
         self.* = undefined;
     }
 };
@@ -269,7 +272,10 @@ fn classifyWithCallback(
     call: ToolCall,
 ) anyerror!?CallbackTerminal {
     const terminal = try classifier(classifiers.ctx, alloc, call) orelse return null;
-    errdefer alloc.free(terminal.model_output);
+    errdefer {
+        alloc.free(terminal.model_output);
+        if (terminal.display_output) |display| alloc.free(display);
+    }
     try checkCancellation(cancel_flag);
     return terminal;
 }
@@ -278,6 +284,7 @@ fn terminalFromCallback(kind: TerminalKind, terminal: CallbackTerminal) Terminal
     return .{
         .kind = kind,
         .model_output = terminal.model_output,
+        .display_output = terminal.display_output,
         .status = terminal.status,
     };
 }

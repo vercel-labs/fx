@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const tls_roots = @import("../shared/tls_roots.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const update_target = @import("update_target.zig");
@@ -79,7 +80,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
             break :blk Target.initStable(alloc, latest) catch return error.FetchFailed;
         },
         .dev => blk: {
-            var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+            var client = net_proxy.newClient(alloc);
             defer client.deinit();
             const url = try alloc.print("{s}/dev.json", .{base_url});
             defer alloc.free(url);
@@ -97,7 +98,7 @@ pub fn fetchTarget(alloc: Allocator, channel: Channel, base_url: []const u8, con
 }
 
 fn fetchLatestVersion(alloc: Allocator, base_url: []const u8, control: TransferControl) ![]u8 {
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
     const url = try alloc.print("{s}/latest.txt", .{base_url});
     defer alloc.free(url);
@@ -295,6 +296,14 @@ fn bodyCutShort(content_length: ?u64, chunked: bool, received: u64) bool {
     return received < expected;
 }
 
+/// These readers use the bytes as sent, so std must refuse an answer whose
+/// Content-Encoding is anything but identity.
+const identity_only_accept_encoding = blk: {
+    var accept: @FieldType(std.http.Client.Request, "accept_encoding") = @splat(false);
+    accept[@backingInt(std.http.ContentEncoding.identity)] = true;
+    break :blk accept;
+};
+
 fn fetchTextBounded(
     client: *std.http.Client,
     alloc: Allocator,
@@ -302,23 +311,14 @@ fn fetchTextBounded(
     max_bytes: usize,
     control: TransferControl,
 ) ![]u8 {
-    if (controlCancelled(control)) return error.Cancelled;
-    const uri = std.Uri.parse(url) catch return error.FetchFailed;
-    tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
-        error.SslCertFileUnusable => err,
-        else => error.FetchFailed,
+    var location_buf: [redirect_location_bytes]u8 = undefined;
+    var req: std.http.Client.Request = undefined;
+    var response = getFollowingRedirects(client, url, &location_buf, control, &req) catch |err| return switch (err) {
+        error.Failed => error.FetchFailed,
+        else => |e| e,
     };
-
-    var req = client.request(.GET, uri, upgrade_request_options) catch return error.FetchFailed;
     defer req.deinit();
-
-    if (req.connection) |conn| setRecvTimeout(conn);
-    publishConnection(control, &req);
     defer clearConnection(control);
-    req.sendBodiless() catch return error.FetchFailed;
-
-    var redirect_buf: [8192]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch return error.FetchFailed;
     if (response.head.status != .ok) return error.FetchFailed;
     if (response.head.content_length) |content_length| {
         if (content_length > max_bytes) return error.FetchFailed;
@@ -336,6 +336,11 @@ fn fetchTextBounded(
         if (n == 0) break;
         if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
         out.writer.writeAll(chunk[0..n]) catch return error.FetchFailed;
+        if (n < chunk.len) {
+            // The loop top's cancel check would run before the read that shows the end; this check takes its place.
+            if (controlCancelled(control)) return error.Cancelled;
+            break;
+        }
     }
     const chunked = response.head.transfer_encoding != .none;
     if (bodyCutShort(response.head.content_length, chunked, out.writer.buffered().len)) return error.FetchFailed;
@@ -353,9 +358,82 @@ pub const DownloadProgress = struct {
 /// with it, `Request.deinit` would read the rest of the body first, up to the
 /// receive timeout when the server stalls.
 const upgrade_request_options: std.http.Client.RequestOptions = .{
-    .headers = .{ .accept_encoding = .omit },
+    .headers = .{ .accept_encoding = .{ .override = "identity" } },
     .keep_alive = false,
+    // `getFollowingRedirects` follows them. std's own redirect reconnects
+    // with `client.connect`, which skips the HTTPS tunnel and the NO_PROXY
+    // and loopback rules of `net_proxy`.
+    .redirect_behavior = .unhandled,
 };
+
+/// The most redirects one upgrade transfer follows, as many as std follows
+/// by default.
+const max_upgrade_redirects = 3;
+
+/// Room for the redirect locations of one transfer and the URLs resolved
+/// from them.
+const redirect_location_bytes = 8192;
+
+const GetError = error{ Failed, Cancelled, SslCertFileUnusable };
+
+/// How a request that never opened ends an upgrade transfer. A cancel the
+/// person made stays a cancel, so it stops the transfer at once instead of
+/// reading as a failed fetch (RULES.md R2.4).
+fn openFailure(err: anyerror) GetError {
+    return if (err == error.Canceled) error.Cancelled else error.Failed;
+}
+
+/// Sends a GET for `url` in `req` and reads the answer's head, following up
+/// to `max_upgrade_redirects` redirects. Each hop is a new request opened with
+/// `net_proxy.open`, so it takes the proxy route of its own host, with the
+/// receive timeout set and its socket published to `control`. On success the
+/// caller owns `req.*`: it clears the published connection, then deinits the
+/// request. On error nothing is left open. `location_buf` holds the locations
+/// and must outlive `req`, whose URI points into it.
+fn getFollowingRedirects(
+    client: *std.http.Client,
+    url: []const u8,
+    location_buf: []u8,
+    control: TransferControl,
+    req: *std.http.Client.Request,
+) GetError!std.http.Client.Response {
+    var uri = std.Uri.parse(url) catch return error.Failed;
+    var unused = location_buf;
+    var redirects: usize = 0;
+    while (true) {
+        if (controlCancelled(control)) return error.Cancelled;
+        tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
+            error.Canceled => error.Cancelled,
+            error.SslCertFileUnusable => error.SslCertFileUnusable,
+            else => error.Failed,
+        };
+        req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| return openFailure(err);
+        req.accept_encoding = identity_only_accept_encoding;
+        if (req.connection) |conn| setRecvTimeout(conn);
+        publishConnection(control, req);
+        const response = sendAndReceiveHead(req) catch {
+            clearConnection(control);
+            req.deinit();
+            return error.Failed;
+        };
+        const location = response.head.location orelse return response;
+        if (response.head.status.class() != .redirect or redirects == max_upgrade_redirects) return response;
+        // The head lives in the connection's buffer, so the location is
+        // copied out before the request ends.
+        const copied = location.len <= unused.len;
+        if (copied) @memcpy(unused[0..location.len], location);
+        clearConnection(control);
+        req.deinit();
+        if (!copied) return error.Failed;
+        uri = uri.resolveInPlace(location.len, &unused) catch return error.Failed;
+        redirects += 1;
+    }
+}
+
+fn sendAndReceiveHead(req: *std.http.Client.Request) !std.http.Client.Response {
+    try req.sendBodiless();
+    return req.receiveHead(&.{});
+}
 
 pub fn downloadFileStreaming(client: *std.http.Client, url: []const u8, dest_path: []const u8, control: TransferControl) !void {
     return downloadFileStreamingWithProgress(client, url, dest_path, null, control);
@@ -369,21 +447,14 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
     var write_buf: [64 * 1024]u8 = undefined;
     var file_writer: std.Io.File.Writer = .initStreaming(file, io_mod.getIo(), &write_buf);
 
-    const uri = std.Uri.parse(url) catch return error.DownloadFailed;
-    tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
-        error.SslCertFileUnusable => err,
-        else => error.DownloadFailed,
+    var location_buf: [redirect_location_bytes]u8 = undefined;
+    var req: std.http.Client.Request = undefined;
+    var response = getFollowingRedirects(client, url, &location_buf, control, &req) catch |err| return switch (err) {
+        error.Failed => error.DownloadFailed,
+        else => |e| e,
     };
-    var req = client.request(.GET, uri, upgrade_request_options) catch return error.DownloadFailed;
     defer req.deinit();
-
-    if (req.connection) |conn| setRecvTimeout(conn);
-    publishConnection(control, &req);
     defer clearConnection(control);
-    req.sendBodiless() catch return error.DownloadFailed;
-
-    var redirect_buf: [8192]u8 = undefined;
-    var response = req.receiveHead(&redirect_buf) catch return error.DownloadFailed;
     if (response.head.status != .ok) return error.DownloadFailed;
 
     const total = response.head.content_length;
@@ -401,6 +472,11 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
         file_writer.interface.writeAll(copy_buf[0..n]) catch return error.DownloadFailed;
         downloaded += n;
         if (progress) |p| p.update(p.ctx, downloaded, total);
+        if (n < copy_buf.len) {
+            // The loop top's cancel check would run before the read that shows the end; this check takes its place.
+            if (controlCancelled(control)) return error.Cancelled;
+            break;
+        }
     }
 
     if (bodyCutShort(total, chunked, downloaded)) return error.DownloadFailed;
@@ -432,8 +508,8 @@ pub fn verifyChecksum(client: *std.http.Client, file_path: []const u8, checksum_
     var buf: [64 * 1024]u8 = undefined;
     while (true) {
         const n = r.interface.readSliceShort(&buf) catch return error.ChecksumMismatch;
-        if (n == 0) break;
         hasher.update(buf[0..n]);
+        if (n < buf.len) break;
     }
     const digest = hasher.finalResult();
     const actual_hex = bytesToHex(&digest);
@@ -680,6 +756,8 @@ const OneAnswerServer = struct {
     server: std.Io.net.Server = undefined,
     serving: testing_listener.ServerThread = .{},
     answer: []const u8 = "",
+    head: [4096]u8 = undefined,
+    head_len: usize = 0,
     /// When set, the connection stays open after the answer for up to this long.
     hold_ms: ?u32 = null,
     /// Set when the client closed a held connection before `hold_ms` passed.
@@ -709,7 +787,7 @@ const OneAnswerServer = struct {
         const z = io_mod.getIo();
         const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
         defer self.serving.close(z, conn);
-        readRequestHead(z, conn) catch return;
+        self.readRequestHead(z, conn) catch return;
         var write_buffer: [4096]u8 = undefined;
         var writer = conn.writer(z, &write_buffer);
         writer.interface.writeAll(self.answer) catch return;
@@ -740,21 +818,39 @@ const OneAnswerServer = struct {
         }
     }
 
-    fn readRequestHead(zio: std.Io, conn: std.Io.net.Stream) !void {
+    fn readRequestHead(self: *OneAnswerServer, zio: std.Io, conn: std.Io.net.Stream) !void {
         var read_buffer: [1024]u8 = undefined;
         var reader = conn.reader(zio, &read_buffer);
-        var head: [4096]u8 = undefined;
-        var len: usize = 0;
-        while (len < head.len) {
-            head[len] = try reader.interface.takeByte();
-            len += 1;
-            if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) return;
+        while (self.head_len < self.head.len) {
+            self.head[self.head_len] = try reader.interface.takeByte();
+            self.head_len += 1;
+            if (std.mem.endsWith(u8, self.head[0..self.head_len], "\r\n\r\n")) return;
         }
         return error.TestRequestTooLarge;
     }
+
+    /// Waits for the server thread to finish, then returns the request head it read.
+    fn requestHead(self: *OneAnswerServer) ![]const u8 {
+        try self.serving.stop(&self.server, 5_000);
+        return self.head[0..self.head_len];
+    }
 };
 
+/// The `accept-encoding` line of a request head, or empty when there is none.
+fn acceptEncodingLine(head: []const u8) []const u8 {
+    const start = std.mem.find(u8, head, "\r\naccept-encoding: ") orelse return "";
+    const line = head[start + 2 ..];
+    const end = std.mem.find(u8, line, "\r\n") orelse return "";
+    return line[0..end];
+}
+
 const sha256_of_x_hex = "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881";
+
+test "an upgrade transfer whose request is canceled ends as a cancel" {
+    try std.testing.expectEqual(error.Cancelled, openFailure(error.Canceled));
+    try std.testing.expectEqual(error.Failed, openFailure(error.ProxyConnectFailed));
+    try std.testing.expectEqual(error.Failed, openFailure(error.ConnectionRefused));
+}
 
 test "upgrade check takes a whole latest.txt answer" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
@@ -798,6 +894,71 @@ test "upgrade check refuses a chunked latest.txt that ends before its last chunk
     defer alloc.free(base);
 
     try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, base, .{}));
+}
+
+test "upgrade check follows a redirect with the proxy rules of the redirect's own host" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // A plain-HTTP proxy that would answer for any host it is asked for.
+    var proxy_server: OneAnswerServer = .{};
+    try proxy_server.start("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nproxied\n");
+    defer proxy_server.deinit();
+    var target: OneAnswerServer = .{};
+    try target.start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer target.deinit();
+    const target_base = try target.url(alloc);
+    defer alloc.free(target_base);
+    const redirect = try alloc.print("HTTP/1.1 302 Found\r\nLocation: {s}/latest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{target_base});
+    defer alloc.free(redirect);
+    var releases: OneAnswerServer = .{};
+    try releases.start(redirect);
+    defer releases.deinit();
+    const base = try releases.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/latest.txt", .{base});
+    defer alloc.free(url);
+
+    // Both hosts are loopback, so both hops go direct past the client's proxy.
+    var proxy: std.http.Client.Proxy = .{
+        .protocol = .plain,
+        .host = .{ .bytes = "127.0.0.1" },
+        .port = proxy_server.server.socket.address.getPort(),
+        .authorization = null,
+        .supports_connect = false,
+    };
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo(), .http_proxy = &proxy };
+    defer client.deinit();
+    const text = try fetchTextBounded(&client, alloc, url, 64, .{});
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("0.4.10\n", text);
+    try std.testing.expectEqualStrings("", try proxy_server.requestHead());
+}
+
+test "upgrade check follows at most max_upgrade_redirects redirects" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var servers: [max_upgrade_redirects + 2]OneAnswerServer = @splat(.{});
+    var answers: [servers.len]?[]u8 = @splat(null);
+    defer for (answers) |answer| if (answer) |a| alloc.free(a);
+    // Started from the last, so each one can name the next one's port.
+    var index = servers.len;
+    while (index > 0) {
+        index -= 1;
+        if (index == servers.len - 1) {
+            try servers[index].start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+            continue;
+        }
+        answers[index] = try alloc.print("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{d}/latest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{servers[index + 1].server.socket.address.getPort()});
+        try servers[index].start(answers[index].?);
+    }
+    defer for (&servers) |*server| server.deinit();
+    const url = try alloc.print("http://127.0.0.1:{d}/latest.txt", .{servers[0].server.socket.address.getPort()});
+    defer alloc.free(url);
+
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    // One redirect too many: the transfer stops on it instead of reaching the version.
+    try std.testing.expectError(error.FetchFailed, fetchTextBounded(&client, alloc, url, 64, .{}));
 }
 
 /// Refused answers must close the connection at once: reading a body that is
@@ -845,6 +1006,84 @@ test "a trimmed latest.txt version keeps untrimmed text and copies trimmed text"
     const padded = try trimOwnedVersion(alloc, try alloc.dupe(u8, " \t0.4.10\r\n"));
     defer alloc.free(padded);
     try std.testing.expectEqualStrings("0.4.10", padded);
+}
+
+test "FXC-2597: upgrade text, download, and checksum reads stop at each chunk edge" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 65537);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const source_path = try std.Io.Dir.path.join(alloc, &.{ root, "source.bin" });
+    defer alloc.free(source_path);
+
+    const sizes = [_]usize{ 0, 1023, 1024, 1025, 65535, 65536, 65537 };
+    for (sizes) |size| {
+        const body = payload[0..size];
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(body);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const hex = bytesToHex(&digest);
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.bin", .data = body });
+
+        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        defer client.deinit();
+
+        {
+            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ size, body });
+            defer alloc.free(answer);
+            var server: OneAnswerServer = .{};
+            try server.start(answer);
+            defer server.deinit();
+            const base = try server.url(alloc);
+            defer alloc.free(base);
+            const url = try alloc.print("{s}/latest.txt", .{base});
+            defer alloc.free(url);
+            const text = try fetchTextBounded(&client, alloc, url, 70_000, .{});
+            defer alloc.free(text);
+            try std.testing.expectEqualSlices(u8, body, text);
+        }
+
+        {
+            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ size, body });
+            defer alloc.free(answer);
+            var server: OneAnswerServer = .{};
+            try server.start(answer);
+            defer server.deinit();
+            const base = try server.url(alloc);
+            defer alloc.free(base);
+            const url = try alloc.print("{s}/fx.tar.gz", .{base});
+            defer alloc.free(url);
+            const dest_name = try alloc.print("download-{d}.bin", .{size});
+            defer alloc.free(dest_name);
+            const dest = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
+            defer alloc.free(dest);
+            try downloadFileStreaming(&client, url, dest, .{});
+            var file = try tmp.dir.openFile(io_mod.getIo(), dest_name, .{});
+            defer file.close(io_mod.getIo());
+            const downloaded = try io_mod.readFileToEnd(alloc, &file, 70_000);
+            defer alloc.free(downloaded);
+            try std.testing.expectEqualSlices(u8, body, downloaded);
+        }
+
+        {
+            const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n{s}", .{hex[0..]});
+            defer alloc.free(answer);
+            var server: OneAnswerServer = .{};
+            try server.start(answer);
+            defer server.deinit();
+            const base = try server.url(alloc);
+            defer alloc.free(base);
+            const url = try alloc.print("{s}/source.sha256", .{base});
+            defer alloc.free(url);
+            try verifyChecksum(&client, source_path, url, .{});
+        }
+    }
 }
 
 test "upgrade download takes a whole archive answer" {
@@ -960,4 +1199,148 @@ test "upgrade checksum fetch refuses a digest cut short inside its Content-Lengt
     defer client.deinit();
 
     try std.testing.expectError(error.ChecksumFetchFailed, verifyChecksum(&client, archive_path, url, .{}));
+}
+
+test "upgrade check asks for identity encoding only" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var server: OneAnswerServer = .{};
+    try server.start("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+
+    var target = try fetchTarget(alloc, .stable, base, .{});
+    defer target.deinit(alloc);
+    try std.testing.expectEqualStrings("accept-encoding: identity", acceptEncodingLine(try server.requestHead()));
+}
+
+test "upgrade download asks for identity encoding only" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 500);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{s}", .{payload});
+    defer alloc.free(answer);
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/fx.tar.gz", .{base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try downloadFileStreaming(&client, url, dest, .{});
+    try std.testing.expectEqualStrings("accept-encoding: identity", acceptEncodingLine(try server.requestHead()));
+}
+
+test "upgrade check refuses a latest.txt sent with Content-Encoding gzip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var server: OneAnswerServer = .{};
+    try server.start("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+
+    var target = fetchTarget(alloc, .stable, base, .{}) catch |err| {
+        try std.testing.expectEqual(error.FetchFailed, err);
+        return;
+    };
+    defer target.deinit(alloc);
+    std.debug.print("expected error.FetchFailed, found version {s}\n", .{target.version()});
+    return error.TestExpectedFetchFailed;
+}
+
+test "upgrade download refuses an archive sent with Content-Encoding gzip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const payload = try alloc.alloc(u8, 500);
+    defer alloc.free(payload);
+    @memset(payload, 'x');
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{s}", .{payload});
+    defer alloc.free(answer);
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/fx.tar.gz", .{base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try std.testing.expectError(error.DownloadFailed, downloadFileStreaming(&client, url, dest, .{}));
+}
+
+test "upgrade checksum fetch refuses a digest sent with Content-Encoding gzip" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const whole = sha256_of_x_hex ++ "  fx.tar.gz\n";
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ whole.len, whole });
+    defer alloc.free(answer);
+    var server: OneAnswerServer = .{};
+    try server.start(answer);
+    defer server.deinit();
+    const base = try server.url(alloc);
+    defer alloc.free(base);
+    const url = try alloc.print("{s}/fx.tar.gz.sha256", .{base});
+    defer alloc.free(url);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(tmp.dir, "fx.tar.gz", "x");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const archive_path = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(archive_path);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+
+    try std.testing.expectError(error.ChecksumFetchFailed, verifyChecksum(&client, archive_path, url, .{}));
+}
+
+test "a cancel while an upgrade loads its trusted roots is an upgrade cancel" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    // No one writes to this FIFO, so reading SSL_CERT_FILE waits until the cancel ends it.
+    const cert_file = try std.Io.Dir.path.joinZ(alloc, &.{ root, "ca.pem" });
+    defer alloc.free(cert_file);
+    try std.testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(cert_file.ptr, 0o600));
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put(tls_roots.cert_file_env, cert_file);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io };
+    defer client.deinit();
+
+    // The roots load is the fetch's first wait, so the cancel always lands in it.
+    var fetching = try io.concurrent(fetchTextBounded, .{ &client, alloc, "https://127.0.0.1:1/latest.txt", 64, TransferControl{} });
+    try std.testing.expectError(error.Cancelled, fetching.cancel(io));
 }

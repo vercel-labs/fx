@@ -1,7 +1,7 @@
 //! The effects of one remote setup, for one call (spec U1 to U12, R5). The pure
 //! step in `setup.zig` decides; this file runs what it asks for: the login
 //! check, destination discovery, the copy question, the locked write, and the
-//! consent record. `ensureReady` returns ready, canceled, or a refusal text.
+//! consent record. `ensureReady` returns ready, canceled, hung_up, or a refusal text.
 //!
 //! The slot's mutex is never held across a REST call, a prompt, or a write.
 
@@ -20,6 +20,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const test_server = @import("vercel/test_server.zig");
 
 const TokenHash = remote_slot.TokenHash;
@@ -169,6 +170,8 @@ fn binaryOf(host: *const Host, arena: std.mem.Allocator) []const u8 {
 pub const Result = union(enum) {
     ready: remote_slot.Destination,
     canceled,
+    /// The terminal hung up at the setup's prompt. Nothing was written, and the caller ends its turn.
+    hung_up,
     refused: []const u8,
 };
 
@@ -198,6 +201,7 @@ const Reply = union(enum) {
     answered: []const u8,
     timed_out,
     failed,
+    hung_up,
 };
 
 const Parsed = union(enum) {
@@ -235,7 +239,7 @@ pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
 fn needsFlight(decision: setup.Decision) bool {
     return switch (decision) {
         .discover, .ask_copy, .create_project, .write => true,
-        .none, .wait, .ready, .need_user, .refuse, .canceled => false,
+        .none, .wait, .ready, .need_user, .refuse, .canceled, .hung_up => false,
     };
 }
 
@@ -381,7 +385,7 @@ fn runOwner(host: *Host, call: Call, token: vercel.Token, first: setup.Transitio
     while (true) {
         trace(host, "setup decision={s}", .{@tagName(transition.decision)});
         switch (transition.decision) {
-            .none, .wait, .ready, .need_user, .refuse, .canceled => return finish(host, call, transition),
+            .none, .wait, .ready, .need_user, .refuse, .canceled, .hung_up => return finish(host, call, transition),
             .discover => |owner| {
                 const event = if (cancelled(call)) setup.Event.owner_canceled else try discoverEvent(host, call, token, owner);
                 transition = setup.step(transition.state, event);
@@ -409,6 +413,7 @@ fn finish(host: *Host, call: Call, transition: setup.Transition) std.mem.Allocat
         .ready => .{ .ready = (try host.slot.currentDestination(call.arena)) orelse unreachable },
         .refuse => |refusal| .{ .refused = try refusalText(call.arena, binaryOf(host, call.arena), refusal) },
         .canceled => .canceled,
+        .hung_up => .hung_up,
         .none, .wait, .need_user, .discover, .ask_copy, .create_project, .write => unreachable,
     };
 }
@@ -586,6 +591,7 @@ fn askCopy(call: Call, state: setup.State, ask: setup.CopyAsk) std.mem.Allocator
         .answered => |bytes| .{ .answered = copyAnswer(try parseReply(call.arena, bytes)) },
         .timed_out => .{ .tick = asked_at_ms + setup.question_limit_ms },
         .failed => .prompt_failed,
+        .hung_up => .terminal_hung_up,
     };
 }
 
@@ -615,7 +621,9 @@ fn prompt(call: Call, key: []const u8, message: []const u8, schema: std.json.Val
         .lifecycle_cancel_flag = call.cancel,
     };
     const answer = responder.callback(responder.context, call.arena, origin, .{ .input_requests_json = input }) catch |err| return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
         error.McpInputTimedOut => .timed_out,
+        error.TerminalHungUp => .hung_up,
         else => .failed,
     };
     return .{ .answered = try entryFor(call.arena, key, answer) };
@@ -859,6 +867,7 @@ const Step = struct {
         json: []const u8,
         timed_out,
         broken,
+        hung_up,
     };
 };
 
@@ -927,6 +936,7 @@ const Scripted = struct {
             .json => |bytes| try keyedFor(alloc, json, bytes),
             .timed_out => error.McpInputTimedOut,
             .broken => error.QuestionFailed,
+            .hung_up => error.TerminalHungUp,
         };
     }
 
@@ -1364,6 +1374,43 @@ test "cancel during the copy question writes nothing and sets no mark" {
     try testing.expectEqual(setup.Mark.none, env.slot.markFor("session-a", 5));
     try testing.expectError(error.FileNotFound, readConfig(a, env.tmp.dir));
     try testing.expect(!try consentExists(a, env, "usr_1", env.repo_a, "team_def", "prj_sandbox"));
+}
+
+test "a hang-up at the copy question ends the setup as hung_up, with nothing written and no mark" {
+    const alloc = testing.allocator;
+    const steps = [_]Step{.{ .answer = .hung_up }};
+    const env = try TestEnv.create(alloc, &.{ user_default_team_reply, team_def_reply, project_sandbox_reply }, &steps);
+    defer env.destroy();
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const result = try env.run(a, env.repo_a, "session-a", 5);
+    try testing.expect(result == .hung_up);
+    try testing.expectEqual(@as(usize, 1), env.scripted.prompts);
+    try testing.expectEqual(setup.Mark.none, env.slot.markFor("session-a", 5));
+    try testing.expectError(error.FileNotFound, readConfig(a, env.tmp.dir));
+    try testing.expect(!try consentExists(a, env, "usr_1", env.repo_a, "team_def", "prj_sandbox"));
+}
+
+test "prompt returns OutOfMemory, not a refusal, when the question's allocation fails" {
+    const Ask = struct {
+        fn fail(_: *anyopaque, _: std.mem.Allocator, _: tool_mcp_runtime.InputOrigin, _: tool_mcp_runtime.InputRequired) anyerror![]const u8 {
+            return error.OutOfMemory;
+        }
+    };
+    var marker: u8 = 0;
+    const responder: tool_mcp_runtime.InputResponder = .{ .context = &marker, .callback = Ask.fail };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    const callback_call = callFor(arena.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(callback_call, "team", "Team?", .null, 0));
+
+    var failing = testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const arena_call = callFor(failing.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(arena_call, "team", "Team?", .null, 0));
 }
 
 test "E5, E6, E14, E15, and terminal-safe outside text hold" {

@@ -1184,6 +1184,7 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
     defer p.deinit();
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
+    if (child <= 0) return error.TestUnexpectedResult;
     defer std.posix.kill(child, .KILL) catch {};
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     try expectState(&p, .backoff);
@@ -1199,13 +1200,18 @@ test "a stop signals the server's whole process group, so its children stop too"
     defer p.deinit();
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
+    if (child <= 0) return error.TestUnexpectedResult;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     try p.stop();
     try expectState(&p, .stopped);
     try testing.expect(p.conn.term_sent);
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -1277,11 +1283,16 @@ test "deinit kills the server's whole process group, so its children stop too" {
     initTest(&p, &argv);
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
     p.deinit();
+    if (child <= 0) return error.TestUnexpectedResult;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -1318,12 +1329,15 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     defer listed.stderr.?.close(testing.io);
     var gone = try stubbornGroup();
     defer gone.stderr.?.close(testing.io);
-    defer if (!endsWithin(gone.id.?, 10)) {
+    // A group the test already reaped is not signalled again: its id may be reused.
+    var listed_reaped = false;
+    var gone_reaped = false;
+    defer if (!gone_reaped and !endsWithin(gone.id.?, 10)) {
         std.posix.kill(-gone.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(gone.id.?, &system);
     };
-    defer if (!endsWithin(listed.id.?, 10)) {
+    defer if (!listed_reaped and !endsWithin(listed.id.?, 10)) {
         std.posix.kill(-listed.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(listed.id.?, &system);
@@ -1337,8 +1351,10 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     try testing.expect(endsWithin(reaper.id.?, 6_000));
     const waited = std.Io.Clock.awake.now(testing.io).toMilliseconds() - closed;
     try testing.expect(waited >= 1_900);
-    try testing.expect(endsWithin(listed.id.?, 1_000));
-    try testing.expect(!endsWithin(gone.id.?, 100));
+    listed_reaped = endsWithin(listed.id.?, 1_000);
+    try testing.expect(listed_reaped);
+    gone_reaped = endsWithin(gone.id.?, 100);
+    try testing.expect(!gone_reaped);
 }
 
 /// How many descriptors are open in this process.

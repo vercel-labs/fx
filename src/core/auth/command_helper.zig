@@ -161,7 +161,12 @@ pub fn run(
     cancel_flag: ?*const std.atomic.Value(bool),
     timeout_ms: u32,
 ) std.mem.Allocator.Error!Result {
-    const outcome = bounded_process.run(alloc, io_mod.getIo(), .{
+    // The read buffers hold the helper's output as they grow, and on a time
+    // limit or an output cap they are freed unread, so every block they give
+    // back is wiped. They come straight from `alloc`, so `finishRun` frees
+    // the output through it.
+    var wiping: secret.Wiping = .init(alloc);
+    const outcome = bounded_process.run(wiping.allocator(), io_mod.getIo(), .{
         .argv = argv,
         .cwd = cwd,
         .stdout_limit = max_output_bytes,
@@ -183,7 +188,8 @@ fn finishRun(
     result: std.process.RunError!std.process.RunResult,
 ) std.mem.Allocator.Error!Result {
     const process = result catch |err| return runError(alloc, timeout_ms, err);
-    defer alloc.free(process.stderr);
+    // A helper can echo its token in a diagnostic, so stderr is wiped too.
+    defer secret.zeroAndFree(alloc, process.stderr);
     defer secret.zeroAndFree(alloc, process.stdout);
     return switch (process.term) {
         .exited => |status| if (status == 0)
@@ -421,6 +427,59 @@ test "run refuses a helper that prints no token" {
     _ = try expectFailure(&result, .unreadable_output);
 }
 
+test "running a helper gives back no block that still holds its output" {
+    // ReleaseScan moves every block that grows or shrinks, so the read
+    // buffers show in every build mode. A buffer freed unread, on a time
+    // limit or an allocation failure, shows only in ReleaseFast and
+    // ReleaseSmall, since safe modes overwrite every freed block.
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    // A token over 1 KiB, so the read buffer grows while the helper prints it.
+    const long_token = "printf '{\"token\":\"SECRET_MARK'; head -c 2048 /dev/zero | tr '\\0' a; printf '\"}'";
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var result = try run(alloc, &.{ "/bin/sh", "-c", long_token }, null, null, test_timeout_ms);
+            defer result.deinit(alloc);
+            switch (result) {
+                .ok => |output| try std.testing.expectEqual("SECRET_MARK".len + 2048, output.token.len),
+                .failed => return error.TestUnexpectedResult,
+            }
+        }
+        try scan.expectWiped();
+    }
+    const Refusal = struct { script: []const u8, timeout_ms: u32, failure: Failure };
+    for ([_]Refusal{
+        .{ .script = "printf SECRET_MARK; head -c 20000 /dev/zero", .timeout_ms = test_timeout_ms, .failure = .output_too_large },
+        .{ .script = "printf SECRET_MARK; exec sleep 5", .timeout_ms = 200, .failure = .timed_out },
+        // The failure message keeps only the first line of stderr.
+        .{ .script = "printf 'no session\\nSECRET_MARK\\n' >&2; exit 3", .timeout_ms = test_timeout_ms, .failure = .exited },
+    }) |refusal| {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var result = try run(alloc, &.{ "/bin/sh", "-c", refusal.script }, null, null, refusal.timeout_ms);
+            defer result.deinit(alloc);
+            _ = try expectFailure(&result, refusal.failure);
+        }
+        try scan.expectWiped();
+    }
+    // Each allocation that can fail, failed in turn.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing: std.testing.FailingAllocator = .init(scan.allocator(), .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        if (run(alloc, &.{ "/bin/sh", "-c", long_token }, null, null, test_timeout_ms)) |finished| {
+            var result = finished;
+            result.deinit(alloc);
+        } else |err| try std.testing.expectEqual(error.OutOfMemory, err);
+        try std.testing.expectEqual(@as(usize, 0), scan.holding);
+        if (!failing.has_induced_failure) break;
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
 test "cancel stops a running helper" {
     const Canceller = struct {
         flag: *std.atomic.Value(bool),
@@ -492,7 +551,7 @@ test "cancel stops what a running helper started" {
 fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid.part' && mv '{s}/bg.pid.part' '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
+    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid'.$$.part && mv '{s}/bg.pid'.$$.part '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A

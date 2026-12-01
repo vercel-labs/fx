@@ -6,6 +6,7 @@ const io_mod = @import("../../shared/io.zig");
 const diff = @import("../../output/diff.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const result_store = @import("../../session/result_store.zig");
 
 const runtime_config = @import("config.zig");
 const runtime_execution_memory = @import("execution_memory.zig");
@@ -207,6 +208,46 @@ pub fn reserveCommittedFileBookkeeping(
     return try arena.dupe(u8, tool_name);
 }
 
+/// Prepares one batch result: the model text, the plain display text, and the
+/// retained memory. The caller owns no extra state; every slice lives in `arena`.
+fn prepareParallelResult(
+    arena: Allocator,
+    config: runtime_config.Config,
+    call: ToolCall,
+    execution: ToolExecutionResult,
+) !result_store.PreparedResult {
+    var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, call, execution, null);
+    runtime_execution_memory.applyToolResultMemory(
+        &prepared.memory,
+        execution.tool_result_memory,
+    );
+    // The parallel run's attempts are deinitialized when this scope exits,
+    // but history keeps prepared.memory. ArenaAllocator.free genuinely
+    // reclaims most-recent and dedicated-chunk allocations, so the
+    // attempt-owned slices must be transferred into the history arena
+    // before that deinit runs.
+    prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
+    try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
+    return prepared;
+}
+
+/// Prepares each precomputed result once, before the batch sends any live
+/// update for it, so the update and the history show the same bounded text.
+/// Entries stay null where the result comes from a run attempt, which
+/// `assembleParallelToolResults` prepares later.
+pub fn prepareParallelPrecomputed(
+    arena: Allocator,
+    config: runtime_config.Config,
+    parallel_calls: []const ToolCall,
+    precomputed_results: []const ?ToolExecutionResult,
+) ![]?result_store.PreparedResult {
+    const prepared = try arena.alloc(?result_store.PreparedResult, parallel_calls.len);
+    for (parallel_calls, precomputed_results, prepared) |call, precomputed, *slot| {
+        slot.* = if (precomputed) |execution| try prepareParallelResult(arena, config, call, execution) else null;
+    }
+    return prepared;
+}
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
@@ -218,6 +259,7 @@ pub fn assembleParallelToolResults(
     provisional_alloc: Allocator,
     parallel_calls: []const ToolCall,
     precomputed_results: []const ?ToolExecutionResult,
+    precomputed_prepared: []const ?result_store.PreparedResult,
     parallel_attempts: []const runtime_parallel_execution.ParallelToolAttempt,
     parallel_status_started: []const bool,
     parallel_status_terminalized: []const bool,
@@ -250,18 +292,10 @@ pub fn assembleParallelToolResults(
                 },
             }
         };
-        var prepared = try runtime_execution_memory.prepareToolExecutionOutput(arena, config, original_call, execution, null);
-        runtime_execution_memory.applyToolResultMemory(
-            &prepared.memory,
-            execution.tool_result_memory,
-        );
-        // The parallel run's attempts are deinitialized when this scope exits,
-        // but history keeps prepared.memory. ArenaAllocator.free genuinely
-        // reclaims most-recent and dedicated-chunk allocations, so the
-        // attempt-owned slices must be transferred into the history arena
-        // before that deinit runs.
-        prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-        try runtime_execution_memory.retainToolImages(arena, config, original_call, &prepared);
+        const prepared = if (precomputed_prepared[original_index]) |ready|
+            ready
+        else
+            try prepareParallelResult(arena, config, original_call, execution);
         const safe_tool_output = prepared.model_output;
         if (precomputed == null) {
             runtime_parallel_execution.reportInnerToolUsage(hooks, original_call.name, execution);
@@ -327,6 +361,7 @@ pub fn assembleParallelToolResults(
                 arena,
                 original_call,
                 safe_tool_output,
+                null,
                 null,
             );
         } else if (!parallel_status_terminalized[original_index]) {
