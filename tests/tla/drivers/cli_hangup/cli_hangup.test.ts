@@ -1,0 +1,877 @@
+// Spec-to-code driver for tests/tla/cli_hangup/CliHangup.tla (design-a.cfg).
+//
+// Runs TLC to dump the reachable state graph of design-a.cfg, drives real
+// CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`, `fx teams`, `fx slack install`)
+// through non-controlling PTYs (`os.setsid()` without TIOCSCTTY so SIGHUP is
+// not delivered) and fake servers, and checks that every state key in TLC's
+// graph is either observed by a run or explicitly listed in UNREACHED_STATES.
+import { describe, expect, test } from "bun:test";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parseValue } from "../graph.mjs";
+import { binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
+import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
+
+const { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewaySse, startDynamicFakeGateway } = await targetHelpers();
+const { startFakeIssuer } = await targetModule("fx-login-fakes.ts");
+const PYTHON = Bun.which("python3");
+
+type ModelState = {
+  termState: string;
+  phase: string;
+  errKind: string;
+  errOnOpenTerm: boolean;
+  hasCatch: boolean;
+  outcome: string;
+  msgPrinted: string;
+};
+
+const stateKey = (s: ModelState): string =>
+  `${s.termState}|${s.phase}|${s.errKind}|openErr=${s.errOnOpenTerm}|catch=${s.hasCatch}|${s.outcome}|${s.msgPrinted}`;
+
+// States in design-a.cfg that an external black-box fx process cannot trigger
+// or pause inside, each paired with its concrete reason and pinning unit test.
+const UNREACHED_STATES: Record<string, string> = {
+  "open|subcmd_catch|eio_tty|openErr=true|catch=true|running|none": "open-tty EIO cannot be forced from outside; pinned by cli_surface.zig/cli_ask.zig unit tests",
+  "open|exit_handler|eio_tty|openErr=true|catch=false|running|none": "open-tty EIO cannot be forced from outside; pinned by cli_surface.zig/cli_replay.zig/cli_ask.zig unit tests",
+  "open|done|eio_tty|openErr=true|catch=false|error_1|disk": "open-tty EIO cannot be forced from outside; pinned by cli_replay.zig/ask_presentation.zig unit tests",
+  "open|done|eio_tty|openErr=true|catch=true|error_1|swallowed": "open-tty EIO cannot be forced from outside; pinned by cli_surface.zig unit tests",
+  "hung_up|subcmd_catch|eio_tty|openErr=true|catch=true|running|none": "open-tty EIO before hang-up is transient; pinned by unit tests",
+  "hung_up|exit_handler|eio_tty|openErr=true|catch=false|running|none": "open-tty EIO before hang-up is transient; pinned by unit tests",
+  "hung_up|done|eio_tty|openErr=true|catch=false|error_1|disk": "open-tty EIO before hang-up cannot be timed externally; pinned by unit tests",
+  "hung_up|done|eio_tty|openErr=true|catch=true|error_1|swallowed": "open-tty EIO before hang-up cannot be timed externally; pinned by unit tests",
+  "hung_up|exit_handler|eio_file|openErr=false|catch=false|running|none": "simultaneous file error and tty hang-up in one command; file errors stay independent of terminalGone",
+  "hung_up|exit_handler|eio_file|openErr=false|catch=true|running|none": "simultaneous file error and tty hang-up in one command; file errors stay independent of terminalGone",
+  "hung_up|exit_handler|eio_file|openErr=true|catch=false|running|none": "simultaneous file error and tty hang-up in one command; file errors stay independent of terminalGone",
+  "hung_up|exit_handler|eio_file|openErr=true|catch=true|running|none": "simultaneous file error and tty hang-up in one command; file errors stay independent of terminalGone",
+  "hung_up|done|eio_file|openErr=false|catch=false|error_1|file_err": "simultaneous file error and tty hang-up; pinned by terminalGone(file)==false unit tests",
+  "hung_up|done|eio_file|openErr=false|catch=true|error_1|file_err": "simultaneous file error and tty hang-up; pinned by terminalGone(file)==false unit tests",
+  "hung_up|done|eio_file|openErr=true|catch=false|error_1|file_err": "simultaneous file error and tty hang-up; pinned by terminalGone(file)==false unit tests",
+  "hung_up|done|eio_file|openErr=true|catch=true|error_1|file_err": "simultaneous file error and tty hang-up; pinned by terminalGone(file)==false unit tests",
+  "open|exit_handler|eio_file|openErr=true|catch=false|running|none": "transient internal frame inside command exit",
+  "open|exit_handler|eio_file|openErr=true|catch=true|running|none": "transient internal frame inside command exit",
+  "hung_up|exit_handler|TerminalHungUp|openErr=false|catch=false|running|none": "transient internal frame inside commandFailure",
+  "hung_up|exit_handler|TerminalHungUp|openErr=false|catch=true|running|none": "transient internal frame inside commandFailure",
+  "hung_up|write_io|none|openErr=false|catch=false|running|none": "transient internal window between pty close and next write",
+  "hung_up|write_io|none|openErr=false|catch=true|running|none": "transient internal window between pty close and next write",
+  "hung_up|stdin_prompt|none|openErr=false|catch=false|running|none": "transient internal window between pty close and next read",
+  "hung_up|stdin_prompt|none|openErr=false|catch=true|running|none": "transient internal window between pty close and next read",
+};
+
+const PTY_DRIVER = [
+  "import fcntl, json, os, pty, select, signal, struct, subprocess, sys, termios, time",
+  "mode, fx_bin, cwd, stderr_path, needle_s, input_s, *argv = sys.argv[1:]",
+  "needle = needle_s.encode('latin1')",
+  "master, slave = pty.openpty()",
+  "fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 24, 80, 0, 0))",
+  "err_master = err_slave = None",
+  "if mode == 'separate_err':",
+  "    err_master, err_slave = pty.openpty()",
+  "def preexec():",
+  "    os.setsid()",
+  "    if mode == 'immediate_null_in':",
+  "        null_in = os.open('/dev/null', os.O_RDONLY)",
+  "        os.dup2(null_in, 0)",
+  "        os.close(null_in)",
+  "    else:",
+  "        os.dup2(slave, 0)",
+  "    os.dup2(os.open(stderr_path + '.stdout', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600) if mode == 'immediate_hung_in' else slave, 1)",
+  "    if err_slave is not None:",
+  "        os.dup2(err_slave, 2)",
+  "    else:",
+  "        err_fd = os.open(stderr_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)",
+  "        os.dup2(slave if mode == 'immediate_hung_err' else err_fd, 2)",
+  "        if err_fd > 2: os.close(err_fd)",
+  "    if slave > 2: os.close(slave)",
+  "    if not mode.startswith('immediate'): os.close(master)",
+  "    if err_slave is not None and err_slave > 2: os.close(err_slave)",
+  "    if err_master is not None: os.close(err_master)",
+  "if mode.startswith('immediate'):",
+  "    os.close(master)",
+  "proc = subprocess.Popen([fx_bin] + argv, cwd=cwd, preexec_fn=preexec, close_fds=False)",
+  "os.close(slave)",
+  "if err_slave is not None: os.close(err_slave)",
+  "def drain(fd):",
+  "    chunks = []",
+  "    while True:",
+  "        r, _, _ = select.select([fd], [], [], 0.05)",
+  "        if not r: break",
+  "        try:",
+  "            d = os.read(fd, 4096)",
+  "            if not d: break",
+  "            chunks.append(d)",
+  "        except OSError: break",
+  "    return b''.join(chunks)",
+  "if mode.startswith('immediate'):",
+  "    pass",
+  "elif mode == 'open':",
+  "    buf = bytearray()",
+  "    sent_input = False",
+  "    deadline = time.monotonic() + 8.0",
+  "    while proc.poll() is None and time.monotonic() < deadline:",
+  "        r, _, _ = select.select([master], [], [], 0.05)",
+  "        if r:",
+  "            try: chunk = os.read(master, 4096)",
+  "            except OSError: break",
+  "            if not chunk: break",
+  "            buf.extend(chunk)",
+  "            if input_s and not sent_input and needle in buf:",
+  "                sent_input = True",
+  "                os.write(master, input_s.encode('latin1'))",
+  "    buf.extend(drain(master))",
+  "    os.close(master)",
+  "else:",
+  "    watch_fd = err_master if err_master is not None else master",
+  "    buf = bytearray()",
+  "    sent_11 = False",
+  "    sent_6n = False",
+  "    deadline = time.monotonic() + 8.0",
+  "    while time.monotonic() < deadline:",
+  "        r, _, _ = select.select([watch_fd], [], [], 0.1)",
+  "        if r:",
+  "            try: chunk = os.read(watch_fd, 4096)",
+  "            except OSError: break",
+  "            if not chunk: break",
+  "            buf.extend(chunk)",
+  "            if mode == 'ask_stream':",
+  "                if not sent_11 and b'\\x1b]11;?' in buf:",
+  "                    sent_11 = True",
+  "                    os.write(master, b'\\x1b]11;rgb:0000/0000/0000\\x1b\\\\\\x1b[?1;2c')",
+  "                if not sent_6n and b'\\x1b[6n' in buf:",
+  "                    sent_6n = True",
+  "                    os.write(master, b'\\x1b[1;1R')",
+  "            if needle:",
+  "                if needle in buf:",
+  "                    os.close(master)",
+  "                    if mode in ('ask_stream', 'wait_needle'):",
+  "                        sys.stdout.write('PTY_CLOSED\\n')",
+  "                        sys.stdout.flush()",
+  "                    break",
+  "            elif len(buf) > 0:",
+  "                os.close(master)",
+  "                break",
+  "    else:",
+  "        os.close(master)",
+  "try: rc = proc.wait(timeout=3.0)",
+  "except subprocess.TimeoutExpired:",
+  "    try: os.killpg(proc.pid, signal.SIGKILL)",
+  "    except (ProcessLookupError, PermissionError):",
+  "        try: proc.kill()",
+  "        except ProcessLookupError: pass",
+  "    rc = proc.wait(timeout=2.0)",
+  "if err_master is not None:",
+  "    stderr_txt = drain(err_master).decode('utf-8', 'replace')",
+  "    os.close(err_master)",
+  "else:",
+  "    stderr_txt = open(stderr_path, encoding='utf-8', errors='replace').read()",
+  "print(json.dumps({'status': rc, 'stderr': stderr_txt}))",
+].join("\n");
+
+async function loadGraphKeys(): Promise<Set<string>> {
+  const dir = outDir("cli-hangup-driver-graph");
+  const run = await runTlc(
+    dir,
+    "CliHangup",
+    "design-a.cfg",
+    ["CliHangup.tla", "design-a.cfg"],
+    join(TLA_ROOT, "cli_hangup"),
+    ["-dump", "dot,actionlabels", "graph"],
+  );
+  if (run.exitCode !== 0) {
+    throw new Error(`TLC failed on CliHangup design-a.cfg (exit ${run.exitCode}):\n${run.output}`);
+  }
+  const dot = readFileSync(join(dir, "graph.dot"), "utf8");
+  const unescape = (label: string) => label.replace(/\\(.)/g, (_, ch) => (ch === "n" ? "\n" : ch));
+  const keys = new Set<string>();
+  for (const line of dot.split("\n")) {
+    const m = /^(-?\d+) \[label="((?:[^"\\]|\\.)*)"(.*)$/.exec(line);
+    if (!m) continue;
+    const raw: Record<string, any> = {};
+    for (const entry of unescape(m[2]!).split(/\n(?=\/\\ )/)) {
+      const kv = /^\/\\ (\w+) = ([\s\S]*)$/.exec(entry.trim());
+      if (kv) raw[kv[1]!] = parseValue(kv[2]!.trim());
+    }
+    keys.add(stateKey(raw as ModelState));
+  }
+  expect(keys.size).toBeGreaterThan(0);
+  return keys;
+}
+
+async function runPty(opts: {
+  mode:
+    | "immediate"
+    | "immediate_null_in"
+    | "immediate_hung_err"
+    | "immediate_hung_in"
+    | "open"
+    | "ask_stream"
+    | "wait_needle"
+    | "separate_err";
+  argv: string[];
+  cwd: string;
+  env: Record<string, string>;
+  needle?: string;
+  input?: string;
+  onPtyClosed?: () => void;
+}): Promise<{ status: number; stderr: string }> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-")));
+  const stderrPath = join(root, "stderr.log");
+  const proc = Bun.spawn(
+    ["python3", "-c", PTY_DRIVER, opts.mode, binary, opts.cwd, stderrPath, opts.needle ?? "", opts.input ?? "", ...opts.argv],
+    { cwd: opts.cwd, env: testEnvironment(opts.env), stdout: "pipe", stderr: "pipe" },
+  );
+  const lines: string[] = [];
+  const reader = proc.stdout.getReader();
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl: number;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (line === "PTY_CLOSED") opts.onPtyClosed?.();
+        else if (line) lines.push(line);
+      }
+    }
+    if (buf.trim()) lines.push(buf.trim());
+    const exitCode = await proc.exited;
+    const helperErr = await new Response(proc.stderr).text();
+    if (exitCode !== 0) throw new Error(`pty driver failed (${exitCode}): ${helperErr}`);
+    return JSON.parse(lines[lines.length - 1]!);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+function writeSampleTape(path: string) {
+  const magic = Buffer.from("FXTP\x01", "latin1");
+  const ver = Buffer.from("0.0.1", "latin1");
+  const line = Buffer.from("CLI_HANGUP_DRIVER_" + "X".repeat(80) + "\r\n", "latin1");
+  const header = Buffer.alloc(13);
+  header.writeUInt16LE(80, 0);
+  header.writeUInt16LE(24, 2);
+  header.writeBigInt64LE(123456789n, 4);
+  header.writeUInt8(ver.length, 12);
+  const frameHeader = Buffer.alloc(9);
+  frameHeader.writeInt32LE(1, 0);
+  frameHeader.writeUInt8(1, 4);
+  frameHeader.writeUInt32LE(line.length, 5);
+  const frames = Buffer.concat(Array.from({ length: 1200 }, () => Buffer.concat([frameHeader, line])));
+  writeFileSync(path, Buffer.concat([magic, header, ver, frames]));
+}
+
+function writeAuthJson(home: string, teamId: string, issuer: string) {
+  const fxDir = join(home, ".fx");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  writeFileSync(
+    join(fxDir, "auth.json"),
+    JSON.stringify({
+      version: 1,
+      issuer,
+      client_id: "test-client",
+      access_token: "seeded-token",
+      refresh_token: "seeded-refresh",
+      expires_at_ms: Date.now() + 3600_000,
+      scope: "openid",
+      token_type: "Bearer",
+      team_id: teamId,
+      team_slug: "team-old",
+    }),
+    { mode: 0o600 },
+  );
+}
+
+describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
+  test("drives real CLI commands along CliHangup design-a.cfg", async () => {
+    const graphKeys = await loadGraphKeys();
+    const covered = new Set<string>();
+    const mark = (s: ModelState) => covered.add(stateKey(s));
+
+    // 1. Open-terminal write_io -> ok_0 (catch=false) + missing file errors (catch=false & catch=true).
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-open-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      try {
+        mark({ termState: "open", phase: "write_io", errKind: "none", errOnOpenTerm: false, hasCatch: false, outcome: "running", msgPrinted: "none" });
+        const statusOpen = await runPty({ mode: "open", argv: ["status"], cwd: root, env: { HOME: home } });
+        expect(statusOpen).toEqual({ status: 0, stderr: "" });
+        mark({ termState: "open", phase: "done", errKind: "none", errOnOpenTerm: false, hasCatch: false, outcome: "ok_0", msgPrinted: "none" });
+
+        const missingText = await runPty({
+          mode: "open",
+          argv: ["replay", join(root, "missing.fxtape")],
+          cwd: root,
+          env: { HOME: home },
+        });
+        expect(missingText.status).toBe(1);
+        expect(missingText.stderr).toContain("cannot open");
+        mark({ termState: "open", phase: "done", errKind: "eio_file", errOnOpenTerm: true, hasCatch: false, outcome: "error_1", msgPrinted: "file_err" });
+
+        mark({ termState: "open", phase: "write_io", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
+        const missingJson = await runPty({
+          mode: "open",
+          argv: ["replay", join(root, "missing.fxtape"), "--json"],
+          cwd: root,
+          env: { HOME: home },
+        });
+        expect(missingJson.status).toBe(1);
+        mark({ termState: "open", phase: "done", errKind: "eio_file", errOnOpenTerm: true, hasCatch: true, outcome: "error_1", msgPrinted: "file_err" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 2. Open-terminal stdin_prompt -> ok_0 (catch=true) & hung_up stdin_prompt -> quiet_129 (catch=true).
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-teams-")));
+      const home = join(root, "home");
+      const gateway = startDynamicFakeGateway(() => Response.json({ data: [] }));
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname === "/v2/teams") {
+            return Response.json({
+              teams: [
+                { id: "team_one", slug: "team-one", name: "Team One" },
+                { id: "team_two", slug: "team-two", name: "Team Two" },
+              ],
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        writeAuthJson(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
+        const openTeams = await runPty({
+          mode: "open",
+          argv: ["teams"],
+          cwd: root,
+          needle: "Select a Vercel team",
+          input: "2",
+          env: {
+            HOME: home,
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}`,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+        });
+        expect(openTeams).toEqual({ status: 0, stderr: "" });
+        expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_two");
+        mark({ termState: "open", phase: "done", errKind: "none", errOnOpenTerm: false, hasCatch: true, outcome: "ok_0", msgPrinted: "none" });
+
+        writeAuthJson(home, "team_old", `http://127.0.0.1:${issuer.port}`);
+        const closedTeams = await runPty({
+          mode: "wait_needle",
+          argv: ["teams"],
+          cwd: root,
+          needle: "Select a Vercel team",
+          env: {
+            HOME: home,
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${issuer.port}`,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          },
+        });
+        expect(closedTeams).toEqual({ status: 129, stderr: "" });
+        expect(JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8")).team_id).toBe("team_old");
+        mark({ termState: "hung_up", phase: "subcmd_catch", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "running", msgPrinted: "none" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        issuer.stop(true);
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3. Open -> hung_up stdin_prompt (catch=false) via fx login grok.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-grok-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const grokIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          return Response.json({
+            authorization_endpoint: `http://127.0.0.1:${grokIssuer.port}/authorize`,
+            token_endpoint: `http://127.0.0.1:${grokIssuer.port}/token`,
+          });
+        },
+      });
+      try {
+        mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: false, outcome: "running", msgPrinted: "none" });
+        const closedGrok = await runPty({
+          mode: "wait_needle",
+          argv: ["login", "grok"],
+          cwd: root,
+          needle: "Paste the code",
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_GROK_ISSUER_URL: `http://127.0.0.1:${grokIssuer.port}`,
+          },
+        });
+        expect(closedGrok).toEqual({ status: 129, stderr: "" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        grokIssuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
+    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr before
+    // the wait, so this case pins only the exit; slack-install.test.ts pins the lines.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const slackConfig = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname !== "/api/slack/install/config") return new Response("Not found", { status: 404 });
+          return Response.json({ client_id: "123.456", app_id: "AFX", team_id: "TVERCEL", scope: "app_mentions:read", redirect_uri: "https://fx.sh/api/slack/oauth/callback" });
+        },
+      });
+      try {
+        mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: false, outcome: "running", msgPrinted: "none" });
+        const closedSlack = await runPty({
+          mode: "wait_needle",
+          argv: ["slack", "install"],
+          cwd: root,
+          needle: "Open on this computer",
+          env: {
+            HOME: home,
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_SLACK_ORIGIN: `http://127.0.0.1:${slackConfig.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+        });
+        expect(closedSlack.status).toBe(129);
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        slackConfig.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3d. fx slack install with stdin, stdout and stderr on a terminal that hung up
+    // before it started, in text and --json modes: its first progress write finds the
+    // terminal gone, so it exits 129 quietly (FXC-2595). The config comes from a local
+    // server, as in 3c.
+    for (const argv of [["slack", "install"], ["slack", "install", "--json"]]) {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-closed-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const slackConfig = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname !== "/api/slack/install/config") return new Response("Not found", { status: 404 });
+          return Response.json({ client_id: "123.456", app_id: "AFX", team_id: "TVERCEL", scope: "app_mentions:read", redirect_uri: "https://fx.sh/api/slack/oauth/callback" });
+        },
+      });
+      try {
+        const closedSlackStart = await runPty({
+          mode: "immediate_hung_err",
+          argv,
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_SLACK_ORIGIN: `http://127.0.0.1:${slackConfig.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+        });
+        expect(closedSlackStart).toEqual({ status: 129, stderr: "" });
+      } finally {
+        slackConfig.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3b. A bare fx login on a terminal that hung up before it started ends
+    // quietly before its provider question, without starting the Vercel sign-in.
+    // Linux reports such a pty as not a terminal, which must not read as a pipe.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-login-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const issuerRequests: string[] = [];
+      const vercelIssuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          issuerRequests.push(`${request.method} ${new URL(request.url).pathname}`);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      try {
+        const closedLogin = await runPty({
+          mode: "immediate",
+          argv: ["login"],
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${vercelIssuer.port}`,
+          },
+        });
+        expect(closedLogin).toEqual({ status: 129, stderr: "" });
+        expect(issuerRequests).toEqual([]);
+
+        // Input from /dev/null with output on the hung-up pty: the hang-up wins
+        // over the input not being a terminal.
+        const closedOutLogin = await runPty({
+          mode: "immediate_null_in",
+          argv: ["login"],
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${vercelIssuer.port}`,
+          },
+        });
+        expect(closedOutLogin).toEqual({ status: 129, stderr: "" });
+        expect(issuerRequests).toEqual([]);
+
+        // Pasting a key needs the terminal too: one that hung up ends the
+        // command quietly instead of saying a terminal is required. The
+        // Gemini paste checks the terminal first; the AI Gateway paste stops
+        // earlier here, because the driver turns off stored keys.
+        const closedPaste = await runPty({
+          mode: "immediate",
+          argv: ["login", "google", "--api-key"],
+          cwd: root,
+          env: { HOME: home },
+        });
+        expect(closedPaste).toEqual({ status: 129, stderr: "" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        vercelIssuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3c. A bare fx ask with no prompt on a terminal that hung up ends quietly.
+    // macOS still calls such a pty a terminal, so the missing-prompt usage error
+    // (exit 2) must give way to the hang-up (exit 129).
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-ask-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      try {
+        const closedAsk = await runPty({ mode: "immediate", argv: ["ask"], cwd: root, env: { HOME: home } });
+        expect(closedAsk).toEqual({ status: 129, stderr: "" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3d. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mods-")));
+      const home = join(root, "home");
+      const installedSource = join(root, "glm");
+      const newSource = join(root, "plain");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(installedSource, { recursive: true });
+      mkdirSync(newSource, { recursive: true });
+      writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));
+      writeFileSync(join(newSource, "mod.json"), JSON.stringify({ name: "plain", version: "1.0.0", description: "Plain" }));
+      try {
+        // A listing needs an installed mod, so the output has text to write to the hung-up terminal.
+        const installed = Bun.spawnSync([binary, "mod", "add", "--yes", installedSource], { cwd: root, env: testEnvironment({ HOME: home }), stdout: "pipe", stderr: "pipe" });
+        expect(installed.exitCode).toBe(0);
+        expect(await runPty({ mode: "immediate", argv: ["mod", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
+        // A listing longer than the 1 KiB output buffer fails mid-write: the failed write must not add an error message on stderr.
+        const servers = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`server-${String(i).padStart(2, "0")}`, { command: "/bin/false" }]));
+        writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }));
+        expect(await runPty({ mode: "immediate", argv: ["mcp", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
+
+        const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
+        expect(closedAdd).toEqual({ status: 129, stderr: "" });
+        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
+        const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
+        expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 4. Write-side hang-ups (catch=false: fx status, fx replay, fx ask mid-stream; catch=true: fx login --api-key).
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-write-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      writeFileSync(join(workspace, "note.txt"), "hello\n");
+      const tapePath = join(root, "sample.fxtape");
+      writeSampleTape(tapePath);
+
+      let releaseTurn2!: () => void;
+      const turn2Gate = new Promise<void>((resolve) => {
+        releaseTurn2 = resolve;
+      });
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes("drv_call_1")) {
+          return fakeGatewaySse([
+            { type: "text-delta", id: "answer_1", delta: "First chunk paragraph." },
+            { type: "tool-call", toolCallId: "drv_call_1", toolName: "read_file", input: { path: "note.txt" } },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 10 } } },
+          ]);
+        }
+        await turn2Gate;
+        return fakeGatewayFinalText("Second chunk after hangup.");
+      });
+      try {
+        expect(await runPty({ mode: "immediate", argv: ["status"], cwd: workspace, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
+        expect(await runPty({ mode: "wait_needle", argv: ["replay", tapePath, "--frames"], cwd: workspace, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
+
+        const askMid = await runPty({
+          mode: "ask_stream",
+          argv: ["ask", "--auto", "Read note.txt and reply."],
+          cwd: workspace,
+          needle: "First chunk paragraph.",
+          onPtyClosed: () => releaseTurn2(),
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "drv-key",
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+        });
+        expect(askMid).toEqual({ status: 129, stderr: "" });
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        releaseTurn2();
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    const unmapped = [...graphKeys].filter((k) => !covered.has(k) && !(k in UNREACHED_STATES));
+    const stale = Object.keys(UNREACHED_STATES).filter((k) => !graphKeys.has(k) || covered.has(k));
+    expect(unmapped).toEqual([]);
+    expect(stale).toEqual([]);
+  }, 30_000);
+});
+
+// A tool call that needs permission, asked with --json --prompt-permissions.
+// A hung-up pty must end the run quietly (129) with no tool run, as it does
+// on macOS, where the pty still reads as a tty. A closed pipe on stdin has no
+// terminal to hang up, so it keeps the refusal and the exit 1 of the run.
+const PERMISSION_ASK_ARGV = [
+  "ask",
+  "--no-save",
+  "--json",
+  "--prompt-permissions",
+  "--permission-mode",
+  "ask",
+  "Create probe_perm_test.",
+];
+
+describe.skipIf(!PYTHON)("CliHangup permission prompt on a hung-up terminal", () => {
+  async function withPermissionGateway(run: (env: Record<string, string>, workspace: string) => Promise<void>) {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-perm-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    const gateway = startDynamicFakeGateway((body) => {
+      if (body.includes("drv_perm_call")) return fakeGatewayFinalText("Permission step done.");
+      return fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "drv_perm_call",
+          toolName: "shell",
+          input: { action: "run", command: "touch probe_perm_test" },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 10 } } },
+      ]);
+    });
+    try {
+      await run(
+        {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "drv-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+        workspace,
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  test("a permission prompt on a hung-up pty ends quietly with 129 and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      // stdin, stdout and stderr all sit on the pty that hung up, as in a real hang-up.
+      const observed = await runPty({ mode: "immediate_hung_err", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("a permission prompt with stdin on a hung-up pty and live output ends with 129, no refusal, and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      const observed = await runPty({ mode: "immediate_hung_in", argv: PERMISSION_ASK_ARGV, cwd: workspace, env });
+      expect(observed.status).toBe(129);
+      expect(observed.stderr).not.toContain("fx ask:");
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+
+  test("a permission prompt with stdin on a closed pipe keeps the refusal, exit 1, and runs no tool", async () => {
+    await withPermissionGateway(async (env, workspace) => {
+      const proc = Bun.spawn([binary, ...PERMISSION_ASK_ARGV], {
+        cwd: workspace,
+        env: testEnvironment(env),
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      proc.stdin.end();
+      const [, stderr, status] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      expect(status).toBe(1);
+      expect(stderr).toContain("fx ask: permission required for tool execution in noninteractive mode");
+      expect(existsSync(join(workspace, "probe_perm_test"))).toBe(false);
+    });
+  }, 30_000);
+});
+
+// A browser launcher on PATH records each call, so a test can tell whether a sign-in opened one.
+function fakeBrowserLauncher(root: string): { dir: string; opened: string } {
+  const dir = join(root, "bin");
+  const opened = join(root, "opened.log");
+  mkdirSync(dir, { recursive: true });
+  for (const name of ["open", "xdg-open"]) {
+    writeFileSync(join(dir, name), `#!/bin/sh\nprintf '%s\\n' "$*" >> '${opened}'\n`, { mode: 0o755 });
+  }
+  return { dir, opened };
+}
+
+const HUNG_UP_STDIN_SIGN_INS: Array<{ name: string; argv: string[]; env: (issuer: string) => Record<string, string> }> = [
+  {
+    name: "codex",
+    argv: ["login", "codex"],
+    env: (issuer) => ({ FX_TEST_CHATGPT_ISSUER_URL: issuer, FX_TEST_CHATGPT_TOKEN_URL: `${issuer}/oauth/token` }),
+  },
+  {
+    name: "grok",
+    argv: ["login", "grok"],
+    env: (issuer) => ({ FX_TEST_GROK_ISSUER_URL: issuer, FX_TEST_GROK_TOKEN_URL: `${issuer}/oauth/token` }),
+  },
+  {
+    name: "google",
+    argv: ["login", "google"],
+    env: (issuer) => ({
+      FX_TEST_GOOGLE_AUTH_URL: `${issuer}/authorize`,
+      FX_TEST_GOOGLE_TOKEN_URL: `${issuer}/oauth/token`,
+      FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+      FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+    }),
+  },
+];
+
+describe.skipIf(!PYTHON)("sign-in on a hung-up stdin", () => {
+  for (const signIn of HUNG_UP_STDIN_SIGN_INS) {
+    test(`fx login ${signIn.name} with stdin hung up and stdout live ends quietly and opens no browser`, async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-login-hung-in-${signIn.name}-`)));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const browser = fakeBrowserLauncher(root);
+      const issuer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          const base = `http://127.0.0.1:${issuer.port}`;
+          return Response.json({
+            issuer: base,
+            authorization_endpoint: `${base}/authorize`,
+            token_endpoint: `${base}/oauth/token`,
+            revocation_endpoint: `${base}/oauth/revoke`,
+          });
+        },
+      });
+      try {
+        const observed = await runPty({
+          mode: "immediate_hung_in",
+          argv: signIn.argv,
+          cwd: root,
+          env: {
+            HOME: home,
+            PATH: `${browser.dir}:${process.env.PATH ?? ""}`,
+            ...signIn.env(`http://127.0.0.1:${issuer.port}`),
+          },
+        });
+        expect(observed).toEqual({ status: 129, stderr: "" });
+        expect(existsSync(browser.opened)).toBe(false);
+      } finally {
+        issuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }, 30_000);
+  }
+});
+
+describe.skipIf(!PYTHON)("fx login vercel wait on a live pty", () => {
+  test("closing the terminal during Waiting for authentication exits 129 quietly within about 1 s", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-vercel-wait-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+    let ptyClosedAt = 0;
+    try {
+      const observed = await runPty({
+        mode: "wait_needle",
+        argv: ["login", "vercel"],
+        cwd: root,
+        needle: "Waiting for authentication",
+        env: { HOME: home, FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl },
+        onPtyClosed: () => {
+          ptyClosedAt = performance.now();
+        },
+      });
+      const exitedAfterMs = performance.now() - ptyClosedAt;
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(exitedAfterMs).toBeLessThan(1500);
+    } finally {
+      issuer.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});

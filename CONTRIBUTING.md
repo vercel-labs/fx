@@ -6,7 +6,7 @@ Code conventions live in [AGENTS.md](AGENTS.md): which module owns which behavio
 
 ## Report a problem
 
-Run `/feedback` inside fx to open the feedback form, or [open an issue](https://github.com/vercel-labs/fx/issues/new/choose) with the bug report template. Describe what you did, what you expected, and what happened instead. If something looks wrong in your terminal, `/trace` copies a private diagnostic trace that you can attach. Issues are public, so review the trace and remove secrets before you post it.
+Run `/feedback` inside fx to open the feedback form, or [open an issue](https://github.com/vercel-labs/fx/issues/new/choose) with the bug report template. Describe what you did, what you expected, and what happened instead. If something looks wrong in your terminal, run `/trace` to create a private diagnostic trace. Share it as a link from [fx.sh/share](https://fx.sh/share), which hides private data before upload. Or zip the trace file and attach the `.zip`; GitHub does not accept `.jsonl` files. On macOS, `/trace` copies the file itself to the clipboard, so paste it on fx.sh/share rather than in the issue. Issues are public, so review the trace and remove secrets before you post it.
 
 Report security vulnerabilities through the [contact page](https://fx.sh/contact), not in a public issue.
 
@@ -14,7 +14,7 @@ Report security vulnerabilities through the [contact page](https://fx.sh/contact
 
 You need:
 
-- [Zig 0.17.0](https://ziglang.org/download/), the version CI builds with. Check `zig version` before you build, because an older Zig fails inside `build.zig` with errors such as `no field or member function named 'poisonCache'` that don't mention the version.
+- [Zig 0.17.1](https://ziglang.org/download/), the version CI builds with. Check `zig version` before you build. Zig 0.17.0 still builds fx without a warning, but CI tests only 0.17.1, and the PGSO pipeline stops on any other version. A Zig older than 0.17 fails inside `build.zig` with errors such as `no field or member function named 'poisonCache'` that don't mention the version.
 - [Bun](https://bun.sh) and [tmux](https://github.com/tmux/tmux) for the end-to-end tests.
 - [hyperfine](https://github.com/sharkdp/hyperfine), if you want to run the startup benchmark locally.
 
@@ -36,6 +36,8 @@ fx keeps its settings and sessions in `~/.fx`, and on macOS it stores API keys a
 ```bash
 HOME="$(mktemp -d)" FX_DISABLE_KEYCHAIN=1 ./zig-out/bin/fx
 ```
+
+Google AI Ultra plan sign-in needs the secret of fx's Google OAuth client, which is not in the repository, so a build from a checkout can use Google only with a Gemini API key. Forks and redistributions of fx must not reuse fx's OAuth client. Register your own Desktop app client in your own Google Cloud project, put its client ID in `src/core/auth/google_oauth.zig`, and give its secret to the build with `-Dgoogle-oauth-client-secret=...`, the `FX_GOOGLE_OAUTH_CLIENT_SECRET` environment variable, or a `.google-oauth-client-secret` file in the checkout. Google gives a new client plan sign-in only after it approves that client.
 
 ## Make a change
 
@@ -82,14 +84,15 @@ Zig unit tests sit in `test` blocks inside the source file they cover, and `zig 
 
 ### Add an end-to-end test file
 
-Every root `tests/e2e/*.test.ts` file needs an entry in the first three files below, and in the fourth only when it branches on the platform. CI fails when a required entry is missing or stale:
+Every root `tests/e2e/*.test.ts` file needs an entry in the first three files below, and in the last two only when it branches on the platform. CI fails when a required entry is missing or stale:
 
 | File | Entry |
 | --- | --- |
 | `scripts/pgso/corpus.json` | Exactly one classification: training, verification-only, or intentional exclusion |
 | `scripts/pgso/tests/test_corpus.py` | The same file in the matching training, verification, or exclusion list, in `corpus.json` order |
-| `tests/e2e/ci-shard-weights.json` | A weight that balances the four CI shards |
+| `tests/e2e/ci-shard-weights.json` | A weight that balances the eight CI shards: the file's run time on CI in seconds |
 | `tests/e2e/macos-platform-tests.json` | Needed only when the file branches on `process.platform` or `platform()` being `darwin` or `linux` |
+| `tests/e2e/macos-shard-weights.json` | Needed only for a file listed in `macos-platform-tests.json`: the file's macOS run time on CI in seconds, which balances the two macOS shards |
 
 The corpus drives the macOS arm64 PGSO build, which profiles fx on the training files, optimizes the code they exercise for speed, and compiles the functions they show to be cold for size. Classify a file as training when it covers common or performance-sensitive behavior. Use verification-only for correctness, recovery, security, or rare behavior that the build must pass without treating it as hot. Use an intentional exclusion only for coverage that is nondeterministic, needs the network or credentials, involves sound, or tests the harness itself, and record the reason. A test added to an existing file inherits that file's classification, and removing a file means removing its entries.
 
@@ -123,7 +126,7 @@ When the search finds a failure, Zig 0.17 prints `error: test '...'` but still e
 
 The Fuzz workflow fuzzes each target on `main` every night for about 20 minutes, and for two minutes on a pull request that changes the fuzzing setup. When the nightly run finds a failure, it uploads the failing input as an artifact and opens an issue titled `Nightly fuzz failure: <target>`, or comments on that issue if it is already open. To fix the failure, copy the input into `tests/fuzz/corpus/<target>/` and run `zig build fuzz -Dfuzz-target=<target>` to reproduce it. That build uses Debug by default, which adds allocation stack traces to leak reports. Keep the input file in the fix's pull request, so `zig build test` replays it on every pull request after that.
 
-A saved input holds the values the test reads from its `std.testing.Smith`, in order. For example, a test that calls `smith.slice` reads a 4-byte little-endian length and then that many bytes. Inputs that the fuzzer saves are already in this form. Inline seeds go through `@import("fuzz_seed").slices`, which writes each one in this form for a test whose first read is `smith.slice`. A seed written as a plain string would lose its first four bytes to the length.
+A saved input holds the values the test reads from its `std.testing.Smith`, in order. For example, a test that calls `smith.slice` reads a 4-byte little-endian length and then that many bytes. Inputs that the fuzzer saves are already in this form. Inline seeds go through `@import("fuzz_seed").slices`, which writes each one in this form for a test whose first read is `smith.slice`. A seed written as a plain string would lose its first four bytes to the length. A target whose first read is `smith.slice` checks its saved files in a test next to its fuzz test, with `try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").<target>);`.
 
 To add a target, write the fuzz test in the file it covers and add an entry to `tests/fuzz/targets.json`. For a target outside the session manager, also import its file in `src/fuzz_targets.zig`. Pass the seeds and saved inputs to the test with `.corpus = &(@import("fuzz_seed").slices(.{ <seeds> }) ++ @import("fuzz_corpus").<target>.*)`. The session manager imports nothing from fx, so its targets keep their seeds as files in `tests/fuzz/corpus/<target>/` and pass `.corpus = &(.{""} ++ @import("build_options").fuzz_corpus_<target>.*)`. Set `iterations` so that one round of `--fuzz` takes about 30 seconds on a developer machine. `scripts/tests/test_fuzz_nightly.py` fails when an entry names a test that doesn't exist or that `zig build fuzz` can't reach. The MCP engine in `src/mcp/` imports only the standard library, so its targets live in `src/core/mcp_host/wire_tests.zig`. A file that holds only tests, like that one, is also imported from the test block in `src/main.zig`.
 
@@ -213,8 +216,8 @@ These five checks must pass before a pull request merges:
 
 | Check | What it runs |
 | --- | --- |
-| `Build & Test` | Formatting, the PGSO corpus, the public-surface, compactor-boundary, and indexer-boundary checks, the ReleaseSafe unit tests, and the SDK package jobs, including the libfx durable-session model check when the change needs it |
-| `E2E (deterministic)` | Every end-to-end file, split across four weighted shards, plus the MCP conformance baseline |
+| `Build & Test` | Formatting, the PGSO corpus, the public-surface, compactor-boundary, and indexer-boundary checks, the ReleaseSafe unit tests, the TLA+ model checks and drivers that run on every pull request, and the SDK package jobs, including the libfx durable-session model check when the change needs it |
+| `E2E (deterministic)` | Every end-to-end file, split across eight weighted shards, plus the MCP conformance baseline |
 | `Shellcheck` | `bash -n` and `shellcheck` on the scripts listed in the job, such as `benchmarks/startup.sh` and `scripts/detect-macos-need.sh` |
 | `Startup Latency` | The benchmarked CLI commands on a ReleaseSafe build, each held to 2 ms, plus the interactive performance test in `tests/e2e/tui-performance.test.ts` |
 | `macOS arm64` | The macOS checks when the change needs them, and otherwise a pass without starting a macOS runner |
@@ -232,44 +235,62 @@ CI retries a failed end-to-end file once. A file that passes only on the retry g
 
 When the detector can't read the change, the `macOS arm64` check fails instead of passing.
 
-`scripts/detect-ci-need.sh` decides whether a pull request runs CI's four model checks. The libfx durable-session model check takes about 40 minutes and runs when the change touches:
+`scripts/detect-ci-need.sh` decides whether a pull request runs CI's six model checks. The libfx durable-session model check takes about 45 minutes in all, split over four `SDK durable model check` parts that run side by side (`scripts/sdk-model-check.sh`), and runs when the change touches:
 
 - `sdk/`
-- The SDK models in `tests/tla/sdk/` or their drivers in `tests/tla/drivers/*.mjs`
+- The SDK models in `tests/tla/sdk/` or their drivers in `tests/tla/drivers/*.mjs` and `tests/tla/drivers/sdk/`
+- `scripts/sdk-model-check.sh`, which lists the parts
+- The shared driver code in `tests/tla/drivers/lib/`
+- The shared TLC code in `tests/tla/lib/`
 - The Node-API or WebAssembly core entry point
 - `src/acp/`, `src/core/hosts/`, or `src/core/session_manager/`
 
-The `TLA+ MCP models and drivers` job takes about 20 minutes and runs its checks when the change touches:
+The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP host other models` and `TLA+ MCP host drivers` jobs run in parallel, take 7 to 28 minutes, and run their checks when the change touches:
 
 - `src/mcp/`, `src/core/mcp_host/`, or `src/core/mcp/`
 - The models in `tests/tla/mcp/` or `tests/tla/mcp_host/`, or their drivers in `tests/tla/drivers/mcp/`, `tests/tla/drivers/mcp_host/`, or `tests/tla/drivers/lib/`
-- The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/render-lab/tape.ts`
+- The shared TLC code in `tests/tla/lib/`, which the MCP driver's bridge runs
+- The `tests/e2e/fixtures/mcp-*` servers, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/evals/eval-helpers.ts`, `tests/e2e/render-lab/tape.ts`, `tests/e2e/mcp-rules-paths.ts`, and `tests/e2e/conditional-guidance-oracle.ts`
+- `src/core/app/app_mcp_runtime.zig`, `src/builtins/mcp.zig`, `src/core/hosts/native_keychain.zig`, or `src/core/shared/net_connect.zig`, which the host models check
 
 The `TLA+ transcript window model` job takes about 4 minutes and runs its checks when the change touches:
 
 - `src/ui/transcript/transcript_window*`
 - The model in `tests/tla/transcript_window/` or its drivers in `tests/tla/drivers/transcript_window/`
 - The driver code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/drivers/graph.mjs`
+- The helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/e2e/saved-sessions.ts`, and `tests/evals/eval-helpers.ts`
 
 The `TLA+ subagent and session-write models` job takes a few minutes and runs its checks when the change touches:
 
 - `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, or `src/core/agent/runtime/parallel_execution.zig`
 - The models in `tests/tla/subagent/`, the session-write and live sessions models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`
-- The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and `tests/evals/eval-helpers.ts`
+- The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/fixtures/mcp-modern-http.ts`
 
-All four run when the change touches `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
+The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:
 
-Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
+- `src/core/execution/quiet_notice.zig`, `src/core/execution/managed_execution.zig`, or `src/tools/shell/`
+- The model in `tests/tla/managed_execution/` or its drivers in `tests/tla/drivers/managed_execution/`
+- The shared code in `tests/tla/lib/`, `tests/tla/drivers/lib/`, and `tests/tla/drivers/graph.mjs`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts` and `tests/evals/eval-helpers.ts`
 
-- The binary size workflow builds each release target for the pull request and its base commit on native runners, reports the size change, and smoke-tests every target's binary. Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
-- The macOS arm64 PGSO workflow runs on a pull request only when the PGSO pipeline itself changes: `scripts/pgso/` other than `corpus.json`, the `setup-pgso` action, or `.github/workflows/pgso-macos-arm64.yml`. Stable releases always run it. [scripts/pgso/README.md](scripts/pgso/README.md) explains the pipeline and its acceptance gates.
-- The Linux arm64 PGSO workflow runs on the same pull request paths, with `.github/workflows/pgso-linux-arm64.yml` in place of the macOS workflow file. It qualifies a Linux candidate in one job, which takes several hours. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` qualifies a Linux x86_64 candidate the same way, and the stable release ships it as the Linux x86_64 binary.
+The `TLA+ ACP models and drivers` job takes about 5 minutes and runs its checks when the change touches:
+
+- `src/acp/`
+- The models in `tests/tla/acp/` or their drivers in `tests/tla/drivers/acp/`
+- The code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/lib/`, or the helpers they load: the fake Gateway in `tests/e2e/tmux-helpers.ts` and `tests/evals/eval-helpers.ts`
+
+All six run when the change touches `build.zig`, `build.zig.zon`, or `.github/workflows/ci.yml`, and on every push to `main`. When the detector can't read the change, `Build & Test` fails instead of passing.
+
+Other workflows and benchmark jobs also report on pull requests, such as the `Examples` workflow when `examples/` changes and the `Shell command overhead` benchmark when the shell tool or the command runner changes. Only the five checks above are required to merge, but look into any check that fails. Two of the others need more explanation:
+
+- The binary size workflow builds the Linux release targets for the pull request and its base commit on native runners, reports the size change, and smoke-tests each binary. The macOS targets are measured after the merge, on each push to `main`. Growth of 52,429 bytes (0.05 MiB) or more on a platform adds a warning. Investigate growth you can't explain.
+- The macOS arm64 PGSO workflow does not run on pull requests. It runs every night on `main`, and stable releases always run it. A change to the PGSO pipeline runs it with the command in the table below. [scripts/pgso/README.md](scripts/pgso/README.md) explains the pipeline and its acceptance gates.
+- The Linux arm64 PGSO workflow, `.github/workflows/pgso-linux-arm64.yml`, runs on the same schedule. It qualifies a Linux candidate with the same sharded jobs as the macOS workflow. The stable release always runs it and ships its candidate as the Linux arm64 binary. `.github/workflows/pgso-linux-x86_64.yml` qualifies a Linux x86_64 candidate the same way, and the stable release ships it as the Linux x86_64 binary.
 
 Other runs start only on request:
 
 | Run | Command |
 | --- | --- |
-| macOS checks | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
+| macOS checks (branches in `vercel-labs/fx`) | `gh workflow run macos.yml --ref your-branch`, or add the `ci:macos` label |
 | libfx durable-session and MCP model checks | `gh workflow run ci.yml --ref your-branch` |
 | PGSO qualification | `gh workflow run pgso-macos-arm64.yml --ref your-branch` |
 | Linux PGSO qualification | `gh workflow run pgso-linux-arm64.yml --ref your-branch` or `pgso-linux-x86_64.yml` |
@@ -279,7 +300,7 @@ Other runs start only on request:
 | Fuzzing of one target | `gh workflow run fuzz.yml --ref your-branch -f target=<target>` |
 | Unit tests with ThreadSanitizer | `gh workflow run tsan.yml --ref your-branch` |
 
-Only maintainers can start these runs or add the `ci:macos` label. If you're an outside contributor and your change needs one of them, ask in the pull request and a maintainer will start it. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
+Only maintainers can start these runs or add the `ci:macos` label, and `gh workflow run --ref` takes only branches in `vercel-labs/fx`. For a fork pull request, ask a maintainer to add `ci:macos`, and then a push or a close and reopen starts the macOS run. If CI doesn't start at all on your first pull request, a maintainer may need to approve the workflow run.
 
 ## Mark it ready for review
 
@@ -322,11 +343,19 @@ For example:
 
 ## Releases
 
-Maintainers prepare each release in a pull request that bumps `pub const version` in `src/main.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
+Maintainers prepare each release in a pull request that bumps `pub const version` in `src/main.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
 
 To check release artifacts without publishing anything, run **Actions > Release** on `main` with `validate_only` enabled. The run builds every target, runs the PGSO qualification, and notarizes the macOS binaries. It creates no tag or GitHub Release, uploads nothing to the CDN, and changes no update channel.
 
-After CI passes on `main`, the dev release workflow publishes binaries for that commit. Run `fx upgrade --channel dev` to follow those builds, and `fx upgrade --channel stable` to go back to tagged releases.
+Before you open a release pull request, run that validate-only release on current `main`, the code the release pull request will build on:
+
+```bash
+gh workflow run release.yml --ref main -f validate_only=true
+```
+
+It takes about as long as a release build. A failure means a PGSO training, behavior, size, or performance gate failed on code that would ship. Fix what failed, run it again, and open the release pull request only after it passes.
+
+Every 30 minutes, the dev release workflow takes the newest commit on `main`, runs the build, the unit tests, the deterministic E2E shards, the MCP conformance baseline, and the SDK WASM, N-API, Node, and Browser jobs on it, and publishes binaries for that commit when they pass. It does not wait for the rest of CI, such as the durable-session model check and the TLA+ models. Run `fx upgrade --channel dev` to follow those builds, and `fx upgrade --channel stable` to go back to tagged releases.
 
 ## License
 

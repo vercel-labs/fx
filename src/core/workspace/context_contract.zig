@@ -50,6 +50,21 @@ pub fn applicableTargetsForImages(
     return targets;
 }
 
+/// What a host's attachments bring to a turn's project context: the files the
+/// user named by absolute path, and the sources the host could not use as
+/// files, such as a remote URI. The runtime delivers them as a note on the
+/// turn's own message, not in the instructions, so the instructions stay as
+/// the provider cached them. The turn borrows the storage; the host owns it.
+pub const AttachedFiles = struct {
+    targets: []const ApplicableTarget = &.{},
+    omissions: []const ContextOmissionInput = &.{},
+    omission_summary: ?ContextOmissionSummary = null,
+
+    pub fn isEmpty(self: AttachedFiles) bool {
+        return self.targets.len == 0 and self.omissions.len == 0 and self.omission_summary == null;
+    }
+};
+
 pub const OmissionReason = enum {
     home_unavailable,
     home_outside_workspace,
@@ -60,6 +75,9 @@ pub const OmissionReason = enum {
     symlink,
     selection_cap,
     host_unreadable,
+    /// The caller's instruction filter left the file out. Last, so the backing
+    /// integers of the earlier reasons stay as they are.
+    hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -72,6 +90,7 @@ pub const OmissionReason = enum {
             .symlink => "symlinked rule file",
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
+            .hook_denied => "a hook left it out",
         };
     }
 };
@@ -206,15 +225,33 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
+/// Why fx is about to load an instruction file, as hooks name it.
+pub const InstructionLoadReason = enum {
+    /// The profile, project, or launch-ancestor file, loaded when the context gathers.
+    session_start,
+    /// A folder file that a tool call's target or an attachment reaches.
+    nested_traversal,
+};
+
+/// Asks whether an instruction file may load. fx leaves the file out, and records a
+/// `hook_denied` omission, when `allow` returns false. `stamp` is the file's `sourceStamp`.
+pub const InstructionFilter = struct {
+    context: *anyopaque,
+    allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
+};
+
+/// The context of a session's instructions. It names no file a turn attaches,
+/// since those would change the instructions the provider cached: a turn's
+/// attachments reach the model as a note, through `LaterContextInput`
+/// (`AttachedFiles`).
 pub const InitialContextInput = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
-    targets: []const ApplicableTarget = &.{},
-    omissions: []const ContextOmissionInput = &.{},
-    omission_summary: ?ContextOmissionSummary = null,
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
 };
 
 pub const LaterContextInput = struct {
@@ -226,9 +263,15 @@ pub const LaterContextInput = struct {
     /// Delivered sources that may get a reminder when a target reaches them:
     /// rules an earlier turn's note delivered and this turn has not reminded.
     remind_sources: []const []const u8 = &.{},
+    /// Attachments the host could not use as files, which the selection
+    /// reports with the rules it delivers.
+    omissions: []const ContextOmissionInput = &.{},
+    omission_summary: ?ContextOmissionSummary = null,
     context_limits: context_limits.Values = .{},
     /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    /// Asked before each instruction file loads. Null loads every file.
+    instruction_filter: ?InstructionFilter = null,
 };
 
 /// Owns provider-produced context bytes and delivery-state additions. The
@@ -346,6 +389,7 @@ pub const TransientContextInput = struct {
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
+    model: []const u8 = "",
     /// The agent's subagents as one runtime note, written by its subagent
     /// host (`Runtime.teamNote` in src/core/subagent/tool_host.zig); null
     /// when it has none.
@@ -737,6 +781,16 @@ test "image attachments project to borrowed file context targets" {
         @as(usize, 0),
         (try applicableTargetsForImages(std.testing.allocator, &.{})).len,
     );
+}
+
+test "the instructions' context cannot name a file a turn attaches" {
+    // A file named there would change the instructions the provider cached;
+    // attachments reach the model as a note through LaterContextInput.
+    try std.testing.expect(!@hasField(InitialContextInput, "targets"));
+    try std.testing.expect(!@hasField(InitialContextInput, "omissions"));
+    try std.testing.expect(!@hasField(InitialContextInput, "omission_summary"));
+    try std.testing.expect(@hasField(LaterContextInput, "targets"));
+    try std.testing.expect(@hasField(LaterContextInput, "omissions"));
 }
 
 test "minimum shared model context contract snapshot" {

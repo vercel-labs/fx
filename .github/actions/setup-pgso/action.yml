@@ -37,14 +37,14 @@ runs:
       if: runner.os == 'macOS' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
-        version: "0.17.0"
+        version: "0.17.1"
         cache-key: pgso-macos-arm64
 
     - name: Setup Zig
       if: runner.os == 'Linux' && (inputs.zig == 'true' || inputs.llvm == 'true')
       uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
       with:
-        version: "0.17.0"
+        version: "0.17.1"
         cache-key: ${{ runner.arch == 'ARM64' && 'pgso-linux-arm64' || 'pgso-linux-x86_64' }}
 
     - name: Install pinned LLVM
@@ -145,12 +145,10 @@ runs:
       shell: bash
       run: |
         archive="$RUNNER_TEMP/hyperfine-v1.20.0-aarch64-apple-darwin.tar.gz"
-        curl -fsSL \
+        "$GITHUB_WORKSPACE/scripts/download-verified.sh" \
           https://github.com/sharkdp/hyperfine/releases/download/v1.20.0/hyperfine-v1.20.0-aarch64-apple-darwin.tar.gz \
-          -o "$archive"
-        printf '%s  %s\n' \
           8ee7067016620447c9d2d6234ec9a4680f958b7ad983549b56334668f63075b5 \
-          "$archive" | shasum -a 256 -c -
+          "$archive"
         tar -xzf "$archive" -C "$RUNNER_TEMP"
         binary="$RUNNER_TEMP/hyperfine-v1.20.0-aarch64-apple-darwin/hyperfine"
         test "$("$binary" --version)" = "hyperfine 1.20.0"
@@ -176,10 +174,10 @@ runs:
             ;;
         esac
         archive="$RUNNER_TEMP/$name.tar.gz"
-        curl -fsSL \
+        "$GITHUB_WORKSPACE/scripts/download-verified.sh" \
           "https://github.com/sharkdp/hyperfine/releases/download/v1.20.0/$name.tar.gz" \
-          -o "$archive"
-        printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+          "$digest" \
+          "$archive"
         tar -xzf "$archive" -C "$RUNNER_TEMP"
         binary="$RUNNER_TEMP/$name/hyperfine"
         test "$("$binary" --version)" = "hyperfine 1.20.0"

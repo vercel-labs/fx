@@ -132,7 +132,7 @@ scenario("a session grant an approval adds while the panel is open shows when th
   release();
   await shell.session.waitForText("Apply + allow workspace file access for this session", STEP);
   await shell.session.sendKeys("2");
-  await shell.session.waitForText("WROTE_NOTE", STEP);
+  await shell.session.waitForReplyAndTurnEnd("WROTE_NOTE", STEP);
   await waitForPanel(shell.session, "Permissions", STEP, (panel) => panel.fields["Session grants"] !== "none");
   await closePanel(shell.session, "Permissions", STEP);
   await shell.session.sendKeys("C-u");

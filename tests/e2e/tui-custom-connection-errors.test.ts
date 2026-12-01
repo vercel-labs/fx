@@ -1,11 +1,25 @@
 import { describe, expect, test } from "bun:test";
-import { createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
+import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 // The TUI reports a custom connection's wrong settings the way `fx ask` does:
 // the file, the setting's path, and what to do
 // (`tests/e2e/configured-providers.test.ts` covers the other surfaces).
+// tmux's exit line can push fx's message above the visible screen, so this
+// reads the whole scrollback. The exit status comes from the pane's wrapper,
+// which records it as fx exits: tmux can leave a pane whose process exits this
+// early unreaped, and so not dead, for many seconds.
+async function waitForExit(tui: TmuxSession, message: string): Promise<string> {
+  const deadline = Date.now() + 15000;
+  let screen = "";
+  while (Date.now() < deadline && !(screen.includes(message) && tui.recordedExitStatus() !== null)) {
+    await Bun.sleep(100);
+    screen = await tui.captureFullScrollback();
+  }
+  return screen;
+}
+
 describe("TUI custom connection errors", () => {
   test.skipIf(!tmuxAvailable())("startup with a refused setting names the setting and what to do", async () => {
     const f = fixture();
@@ -15,17 +29,9 @@ describe("TUI custom connection errors", () => {
       models["local-model"].request = { messages: [] };
       f.save();
       tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 160, height: 20, remainOnExit: true });
-      // fx exits before it draws; tmux's own exit line then scrolls the
-      // message above the visible screen, so read the whole scrollback.
       const message = "fx: ~/.fx/settings.json: providers.local.model_metadata.local-model.request.messages: fx writes this field itself; remove it";
-      const deadline = Date.now() + 15000;
-      let screen = "";
-      while (Date.now() < deadline && !(screen.includes(message) && screen.includes("Pane is dead"))) {
-        await Bun.sleep(100);
-        screen = await tui.captureFullScrollback();
-      }
-      expect(screen).toContain(message);
-      expect(screen).toContain("Pane is dead (status 1");
+      expect(await waitForExit(tui, message)).toContain(message);
+      expect(tui.recordedExitStatus()).toBe(1);
       expect(f.requests).toHaveLength(0);
     } finally {
       await tui?.kill();
@@ -59,7 +65,7 @@ describe("TUI custom connection errors", () => {
     ["was removed", (f: ReturnType<typeof fixture>) => {
       delete (f.settings.providers as Record<string, unknown>).local;
       (f.settings as Record<string, unknown>).provider = "remote";
-    }, "fx: This session's custom connection is no longer in ~/.fx/settings.json. Add it back, or start a new session."],
+    }, "fx: This session's custom connection is no longer in ~/.fx/settings.json or an installed mod. Add it back, or start a new session."],
   ] as const)("resume: a session whose connection %s says so before the first frame", async (_name, edit, message) => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -69,15 +75,9 @@ describe("TUI custom connection errors", () => {
       const session = JSON.parse(first.stdout).session_id;
       edit(f);
       f.save();
-      tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 20, remainOnExit: true });
-      const deadline = Date.now() + 15000;
-      let screen = "";
-      while (Date.now() < deadline && !(screen.includes(message) && screen.includes("Pane is dead"))) {
-        await Bun.sleep(100);
-        screen = await tui.captureFullScrollback();
-      }
-      expect(screen).toContain(message);
-      expect(screen).toContain("Pane is dead (status 1");
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 20, remainOnExit: true });
+      expect(await waitForExit(tui, message)).toContain(message);
+      expect(tui.recordedExitStatus()).toBe(1);
       expect(f.requests).toHaveLength(1);
     } finally {
       await tui?.kill();
@@ -106,6 +106,29 @@ describe("TUI custom connection errors", () => {
     }
   }, 50000);
 
+  // The TUI keeps retrying a connection that stays silent, so its retry
+  // status, not a final failure, says which setting to raise.
+  test.skipIf(!tmuxAvailable())("a first response that never comes names the connection and its setting in the retry status", async () => {
+    const f = fixture(() => neverAnswers());
+    let tui: TmuxSession | null = null;
+    try {
+      f.settings.providers.local.timeouts = { first_response_ms: 500 };
+      f.save();
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 30 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      // A narrow row wraps the status and keeps all of it.
+      await tui.resizeWindow(60, 30);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · next try in \d+s · attempt \d+/, 20000);
+      expect(f.requests.length).toBeGreaterThan(0);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
+
   test.skipIf(!tmuxAvailable())("a connection changed during a session says so on the next turn, without offering a retry", async () => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -127,4 +150,60 @@ describe("TUI custom connection errors", () => {
       f.close();
     }
   }, 50000);
+});
+
+// A custom connection's reply can name another model. The TUI shows the
+// notice once per session, under its own topic. The notice is a reply's
+// finding, not a settings error, so it is covered here with the other
+// custom-connection TUI checks.
+describe("TUI custom connection served model", () => {
+  const notice = `requested model "local-model", but the server answered with "served-model-AAA"`;
+
+  test.skipIf(!tmuxAvailable())("a reply naming another model shows the notice once, under the served model topic", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      tui = await TmuxSession.create({ cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("hello");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 1", 20000);
+      const first = await tui.captureFullScrollback();
+      expect(first.split("\n").find(line => line.includes(notice))).toContain("served model");
+
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      const second = await tui.captureFullScrollback();
+      expect(second.split(notice).length - 1).toBe(1);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
+
+  // The session's saved model calls already showed the notice.
+  test.skipIf(!tmuxAvailable())("a resumed session does not show the notice again", async () => {
+    let calls = 0;
+    const f = fixture(() => completion("served-model-AAA", `reply ${++calls}`));
+    let tui: TmuxSession | null = null;
+    try {
+      const first = await runFx(["ask", "--json", "first turn"], { cwd: f.workspace, env: f.env, timeoutMs: 15000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(first.stderr.split(notice).length - 1).toBe(1);
+      const session = JSON.parse(first.stdout).session_id;
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      await tui.waitForComposer(15000);
+      await tui.sendText("again");
+      await tui.sendKeys("Enter");
+      await tui.waitForReplyAndTurnEnd("reply 2", 20000);
+      expect(await tui.captureFullScrollback()).not.toContain(notice);
+      expect(f.requests).toHaveLength(2);
+    } finally {
+      await tui?.kill();
+      f.close();
+    }
+  }, 60000);
 });

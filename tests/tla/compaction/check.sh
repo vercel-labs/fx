@@ -1,0 +1,91 @@
+#!/bin/sh
+# Model-check compaction for providers that bind reasoning to its prefix,
+# and require each config's expected verdict.
+#
+# provider-compaction.cfg and provider-compaction-deep.cfg are the design:
+# the provider writes the summary block, the newest turns stay unchanged
+# after it or, when the running turn alone does not fit, its first message
+# follows a block over everything; a failed provider compaction falls back
+# to fx's summary with nothing but that message after it. They must pass.
+#
+#   today                          fx's summary with turns kept after it         NoDroppedReasoning
+#   mutation-fallback-keeps        the fallback keeps turns or steps after it    NoDroppedReasoning
+#   mutation-switch-sends-block    a switched-to model gets the old block        Readable
+#   mutation-whole-forgets-task    the whole-turn compaction drops its message   TaskKept
+#   mutation-keeps-foreign-reasoning  another model's steps keep their reasoning
+#                                  after a block                                 NoDroppedReasoning
+#   mutation-kept-redecide         a commit decides the kept turns' updates
+#                                  again                                         FinishedUpdatesStay
+#   mutation-ignores-block         a turn decides as if a block kept the effort
+#                                  its turns set                                 RunsAsAsked
+#   mutation-summary-keeps-bound   fx's summary on a model with no bound reasoning
+#                                  keeps another model's bound turns raw          NoDroppedReasoning
+#   mutation-resend-drops-more     a compaction request sent again without its
+#                                  updates also drops an earlier message           NoDroppedReasoning
+#
+# provider-compaction-effort.cfg is the design with effort changes between
+# turns (D106): each turn saves the update it decided, and a turn whose first
+# request compacts with none of its steps kept decides again. Update messages
+# bind no reasoning (measured live, round 12), so a compaction request that a
+# fallback refuses for its updates goes once more without them.
+# provider-compaction-effort-switch.cfg checks it across model switches.
+#
+# provider-compaction-unbound.cfg adds such a model, u1, to the design: its
+# summaries keep the newest turns only when none holds m1's reasoning. It
+# must pass.
+#
+# provider-compaction-refold.cfg resumes sessions an older fx saved with m1's
+# turns kept raw after its own summary, the steps of the turn running then
+# among them: the next turn summarizes them again before its first request.
+# It must pass; mutation-refold-keeps-bound, a repair that leaves them raw,
+# mutation-refold-misses-open-turn, a resume that does not count the running
+# turn's kept steps, and mutation-blocked-refold-sends, a turn that sends its
+# step after a PreCompact hook blocked the repair, must violate SentAfterRead.
+#
+# provider-compaction-refold-effort.cfg runs the same with two efforts: the
+# repair drops the summarized turns' updates and the turn decides again, so
+# it must pass RunsAsAsked and FinishedUpdatesStay too.
+#
+# compaction-cancel.cfg is a turn whose first request compacts while the
+# person cancels it or fx crashes (CompactionCancel.tla): the turn is saved
+# as it starts, a finished summary is kept, and every cancel ends the turn
+# as interrupted. It must pass.
+#
+#   compaction-cancel-today                     fx before it                  FinishedKept
+#   compaction-cancel-mutation-saves-at-request the turn is first saved at
+#                                               its request                   PromptKept
+#   compaction-cancel-mutation-drops-finished   a cancel drops finished notes FinishedKept
+#   compaction-cancel-mutation-cancel-fails     a cancel seen at the request
+#                                               build fails the turn          CancelEndsInterrupted
+#
+# Usage: ./check.sh [config ...]
+set -eu
+cd "$(dirname "$0")"
+# shellcheck source=../lib/tlc.sh
+. ../lib/tlc.sh
+tlc_verdicts "$@" <<'VERDICTS'
+ProviderCompaction provider-compaction - -deadlock
+ProviderCompaction provider-compaction-deep - -deadlock
+ProviderCompaction provider-compaction-today NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-fallback-keeps NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-switch-sends-block Readable -deadlock
+ProviderCompaction provider-compaction-mutation-whole-forgets-task TaskKept -deadlock
+ProviderCompaction provider-compaction-mutation-keeps-foreign-reasoning NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-effort - -deadlock
+ProviderCompaction provider-compaction-effort-switch - -deadlock
+ProviderCompaction provider-compaction-mutation-kept-redecide FinishedUpdatesStay -deadlock
+ProviderCompaction provider-compaction-mutation-ignores-block RunsAsAsked -deadlock
+ProviderCompaction provider-compaction-unbound - -deadlock
+ProviderCompaction provider-compaction-mutation-summary-keeps-bound NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-mutation-resend-drops-more NoDroppedReasoning -deadlock
+ProviderCompaction provider-compaction-refold - -deadlock
+ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
+ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
+ProviderCompaction provider-compaction-refold-effort - -deadlock
+CompactionCancel compaction-cancel - -deadlock
+CompactionCancel compaction-cancel-today FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock
+CompactionCancel compaction-cancel-mutation-drops-finished FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-cancel-fails CancelEndsInterrupted -deadlock
+VERDICTS

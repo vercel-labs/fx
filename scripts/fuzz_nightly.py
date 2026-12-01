@@ -2,16 +2,21 @@
 
 `matrix` prints the job matrix from `tests/fuzz/targets.json`.
 
-`run` fuzzes one target in rounds of `zig build fuzz --fuzz=<iterations>`
-until its time budget is spent. Zig keeps the fuzzer's corpus in
-`.zig-cache/f/` between rounds, so each round continues where the last one
-stopped, and a round that outlives its timeout is a hang rather than an
-exhausted budget. When a round fails, `run` recovers the failing input,
+`run` builds one target's instrumented test binary with a single iteration,
+then fuzzes it in rounds of `zig build fuzz --fuzz=<iterations>` until its
+time budget is spent. Zig keeps the fuzzer's corpus in `.zig-cache/f/`
+between rounds, so each round continues where the last one stopped. The
+build has its own timeout, so a round that outlives its timeout is a hang
+rather than a slow build or an exhausted budget. When a round fails, `run` recovers the failing input,
 confirms it by replaying it as a saved input of the target, and writes it to
 the output folder with the log and `result.json`.
 
 `report` opens the target's GitHub issue, or comments on it when one is
 already open.
+
+`check` runs one Debug fuzz search (`zig build fuzz --fuzz=<iterations>`,
+without `-Doptimize=`) and verifies the registered `Fuzz test:` and a
+non-zero `Coverage:` line, used by `.github/workflows/fuzz-debug-search.yml`.
 
 Two Zig 0.17 behaviors shape this script. `zig build --fuzz` exits 0 even
 when it finds a failure, so a round is judged by its `error: test` line. The
@@ -45,7 +50,10 @@ INPUT_HEADER = struct.Struct("<QIII")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
-# The first round also compiles the instrumented test binary.
+DEFAULT_CHECK_ITERATIONS = 1000
+# Compiling the instrumented test binary has taken up to about seven minutes
+# on a hosted runner, so it gets its own limit instead of a round's.
+DEFAULT_BUILD_TIMEOUT_SECONDS = 15 * 60
 DEFAULT_ROUND_TIMEOUT_SECONDS = 10 * 60
 DEFAULT_REPLAY_TIMEOUT_SECONDS = 10 * 60
 
@@ -54,6 +62,9 @@ STATUS_FAILURE = "failure"
 STATUS_HANG = "hang"
 STATUS_BUILD_ERROR = "build-error"
 STATUS_MISSING_TEST = "missing-test"
+STATUS_ZERO_COVERAGE = "zero-coverage"
+
+COVERAGE_LINE = re.compile(r"^Coverage:\s+(?:\d+/\d+\s+->\s+)?(?P<covered>\d+)/(?P<total>\d+)\b")
 
 
 class FuzzNightlyError(Exception):
@@ -113,10 +124,18 @@ def matrix_names(targets: Sequence[Target], only: str = "") -> list[str]:
     return [target.name for target in targets]
 
 
-def fuzz_command(name: str, iterations: int | None) -> list[str]:
+def fuzz_command(
+    name: str,
+    iterations: int | None,
+    *,
+    optimize: str | None = "ReleaseSafe",
+) -> list[str]:
     """`zig build fuzz` for one target. Without iterations it only replays the
     target's saved inputs."""
-    command = ["zig", "build", "fuzz", "-Doptimize=ReleaseSafe", f"-Dfuzz-target={name}"]
+    command = ["zig", "build", "fuzz"]
+    if optimize is not None:
+        command.append(f"-Doptimize={optimize}")
+    command.append(f"-Dfuzz-target={name}")
     if iterations is not None:
         command.append(f"--fuzz={iterations}")
     return command
@@ -154,6 +173,32 @@ def classify(outcome: Outcome, test: str) -> str:
     if not any(line.startswith('Fuzz test: "') and test in line for line in lines):
         return STATUS_MISSING_TEST
     return STATUS_OK
+
+
+def has_nonzero_coverage(output: str) -> bool:
+    for line in output.splitlines():
+        match = COVERAGE_LINE.match(line)
+        if match and int(match.group("covered")) > 0 and int(match.group("total")) > 0:
+            return True
+    return False
+
+
+def check_debug_fuzz(
+    target: Target,
+    root: pathlib.Path,
+    *,
+    iterations: int = DEFAULT_CHECK_ITERATIONS,
+    timeout: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
+    runner: Runner = run_process,
+) -> tuple[str, Outcome]:
+    if iterations <= 0:
+        raise FuzzNightlyError("iterations must be positive")
+    command = fuzz_command(target.name, iterations, optimize=None)
+    outcome = runner(command, root, timeout)
+    status = classify(outcome, target.test)
+    if status == STATUS_OK and not has_nonzero_coverage(outcome.output):
+        status = STATUS_ZERO_COVERAGE
+    return status, outcome
 
 
 def clear_fuzzer_inputs(cache: pathlib.Path) -> None:
@@ -237,28 +282,36 @@ def fuzz_target(
     out_dir: pathlib.Path,
     *,
     budget: float = DEFAULT_BUDGET_SECONDS,
+    build_timeout: float = DEFAULT_BUILD_TIMEOUT_SECONDS,
     round_timeout: float = DEFAULT_ROUND_TIMEOUT_SECONDS,
     replay_timeout: float = DEFAULT_REPLAY_TIMEOUT_SECONDS,
     runner: Runner = run_process,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict:
-    """Fuzzes `target` until the budget is spent or a round does not end
-    cleanly, then writes `fuzz.log`, `result.json`, and any confirmed
-    reproducer to `out_dir`. Returns the result."""
+    """Builds `target`, then fuzzes it until the budget is spent or a round
+    does not end cleanly, then writes `fuzz.log`, `result.json`, and any
+    confirmed reproducer to `out_dir`. Returns the result."""
     out_dir.mkdir(parents=True, exist_ok=True)
     cache = root / ".zig-cache"
     clear_fuzzer_inputs(cache)
     deadline = clock() + budget
     log: list[str] = []
     rounds = 0
-    status = STATUS_OK
-    while True:
+    # One iteration compiles the binary that every round reuses. A build that
+    # runs out of time has not started fuzzing, so it is not a hang.
+    outcome = runner(fuzz_command(target.name, 1), root, build_timeout)
+    status = classify(outcome, target.test)
+    if status == STATUS_HANG:
+        status = STATUS_BUILD_ERROR
+    log.append(f"=== build: {status} ===\n{outcome.output}")
+    print(f"{target.name}: build: {status}", flush=True)
+    while status == STATUS_OK:
         outcome = runner(fuzz_command(target.name, target.iterations), root, round_timeout)
         rounds += 1
         status = classify(outcome, target.test)
         log.append(f"=== round {rounds}: {status} ===\n{outcome.output}")
         print(f"{target.name}: round {rounds}: {status}", flush=True)
-        if status != STATUS_OK or clock() >= deadline:
+        if clock() >= deadline:
             break
     (out_dir / "fuzz.log").write_text("\n".join(log))
 
@@ -372,6 +425,24 @@ def report(
     return "opened an issue"
 
 
+def _run_debug_check(
+    target_name: str,
+    iterations: int,
+) -> int:
+    target = find_target(load_targets(), target_name)
+    status, outcome = check_debug_fuzz(
+        target, REPO_ROOT, iterations=iterations, runner=run_process
+    )
+    if outcome.output:
+        sys.stdout.write(outcome.output)
+        if not outcome.output.endswith("\n"):
+            sys.stdout.write("\n")
+    if status != STATUS_OK:
+        print(f"error: Debug fuzz check failed ({status}) for {target.name}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m scripts.fuzz_nightly")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -392,12 +463,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     report_parser.add_argument("--run-url", required=True)
     report_parser.add_argument("--commit", required=True)
 
+    check = commands.add_parser("check", help="run one Debug fuzz search and verify output and coverage")
+    check.add_argument("--target", required=True)
+    check.add_argument("--iterations", type=int, default=DEFAULT_CHECK_ITERATIONS)
+
     args = parser.parse_args(argv)
     try:
         if args.command == "matrix":
             names = matrix_names(load_targets(), args.only)
             print(f"targets={json.dumps(names)}")
             return 0
+        if args.command == "check":
+            return _run_debug_check(args.target, args.iterations)
         if args.command == "run":
             target = find_target(load_targets(), args.target)
             result = fuzz_target(

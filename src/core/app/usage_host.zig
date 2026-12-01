@@ -6,6 +6,7 @@ const std = @import("std");
 const usage = @import("../../usage/usage.zig");
 const client = @import("../../gateway/client.zig");
 const js_host_stream_provider = @import("../../gateway/js_host_stream_provider.zig");
+const catalog_fetch_failure = @import("../../gateway/catalog_fetch_failure.zig");
 const stream_provider = @import("../agent/stream_provider.zig");
 const host_target = @import("../hosts/target.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -14,6 +15,8 @@ const oauth_session = @import("../auth/oauth_session.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const stored_login_testing = @import("../auth/stored_login_testing.zig");
+const raw_answer_testing = @import("../../gateway/raw_answer_testing.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -25,7 +28,7 @@ const clock_file_env = "FX_TEST_USAGE_CLOCK_FILE";
 
 /// A host with no home directory, for a dashboard that `host` replaces once
 /// the home is known.
-pub const unset: usage.Host = .{ .fetch_fn = fetch, .now_fn = now, .io_fn = io, .home = "" };
+pub const unset: usage.Host = .{ .fetch_fn = fetch, .now_fn = now, .io_fn = io, .home = "", .renew_fn = renewFromStore };
 
 /// `home` is the user's home directory; the cache follows `$FX_HOME`.
 pub fn host(home: []const u8) usage.Host {
@@ -35,6 +38,7 @@ pub fn host(home: []const u8) usage.Host {
         .io_fn = io,
         .home = profile_paths.rootParent(home),
         .fx_dir_name = profile_paths.rootName(),
+        .renew_fn = renewFromStore,
     };
 }
 
@@ -58,6 +62,26 @@ pub fn cooperativeHost(comptime App: type, app: *App, home: []const u8) usage.Ho
 
 fn io(_: ?*anyopaque) std.Io {
     return io_mod.getIo();
+}
+
+/// A newer token for a sign-in the provider refused, which another fx process
+/// saved since this one read it: the stored fx login for the same team, or
+/// the stored Codex or Grok sign-in for the same account. Never refreshes the
+/// sign-in; an API key has nothing to renew.
+fn renewFromStore(_: ?*anyopaque, alloc: Allocator, renewal: usage.Renewal) ?[]u8 {
+    const sign_in: auth_runtime.SharedSignIn = switch (renewal.scope) {
+        .member => .{ .source = .fx_login, .team = renewal.team },
+        .codex => .{ .source = .chatgpt_subscription, .account_id = renewal.account_id },
+        .grok => .{ .source = .grok_subscription, .account_id = renewal.account_id },
+        .api_key => return null,
+    };
+    var stored = (auth_runtime.storedReplacement(alloc, sign_in, renewal.rejected) catch return null) orelse {
+        debug_trace.logf("usage", "refused sign-in has no newer stored token scope={t}", .{renewal.scope});
+        return null;
+    };
+    defer stored.deinit(alloc);
+    debug_trace.logf("usage", "refused sign-in renewed from the store scope={t}", .{renewal.scope});
+    return alloc.dupe(u8, stored.token) catch null;
 }
 
 /// Room for a credential's display label.
@@ -205,7 +229,9 @@ fn send(
                 @tagName(request.service),
                 @errorName(err),
             });
-            return error.Unavailable;
+            // The size cap is fx's own limit, so classify does not sort it.
+            const malformed = err == error.UsageResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
+            return if (malformed) error.BadResponse else error.Unavailable;
         },
     };
     debug_trace.logf("usage", "usage fetch service={s} status={d}", .{
@@ -216,7 +242,7 @@ fn send(
 }
 
 fn now(_: ?*anyopaque) i64 {
-    if (io_mod.getenv(clock_file_env)) |path| {
+    if (io_mod.getenvAbsolutePath(clock_file_env)) |path| {
         if (readClockFile(path)) |ms| return ms;
     }
     return io_mod.milliTimestamp();
@@ -231,6 +257,25 @@ fn readClockFile(path: []const u8) ?i64 {
     return std.fmt.parseInt(i64, std.mem.trim(u8, buf[0..len], " \t\r\n"), 10) catch null;
 }
 
+test "a refused /usage sign-in renews only to a newer stored token for the same sign-in" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    // Another fx process renewed the login after this one read it.
+    try home.store("rotated-token", "team-id", stored_login_testing.far_future_ms);
+
+    const renewed = renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-id", .account_id = null }).?;
+    defer alloc.free(renewed);
+    try std.testing.expectEqualStrings("rotated-token", renewed);
+    // The store still holds the refused token: nothing newer to send.
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "rotated-token", .team = "team-id", .account_id = null }) == null);
+    // Another team's login is never sent.
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .member, .rejected = "launch-token", .team = "team-other", .account_id = null }) == null);
+    // An API key has nothing to renew.
+    try std.testing.expect(renewFromStore(null, alloc, .{ .scope = .api_key, .rejected = "vck_key", .team = null, .account_id = null }) == null);
+}
+
 test "the usage label names a login's team only by a valid team name" {
     var bad_buf: LabelBuffer = undefined;
     const bad = fromParts(.fx_login, "token", "team_123", "\x1b]2;title\x07", null, &bad_buf).?;
@@ -241,4 +286,49 @@ test "the usage label names a login's team only by a valid team name" {
     var neither_buf: LabelBuffer = undefined;
     const neither = fromParts(.fx_login, "token", "team 123", "\xe2\x80\xaeslug", null, &neither_buf).?;
     try std.testing.expectEqualStrings("no team (fx login)", neither.label);
+}
+
+test "a clock file given as a relative path is not read" {
+    const env = try raw_answer_testing.Env.install(std.testing.allocator, &.{.{ clock_file_env, "relative-clock" }});
+    defer env.deinit();
+    const before = io_mod.milliTimestamp();
+    try std.testing.expect(now(null) >= before);
+}
+
+/// One usage GET to a loopback gateway that sends `answer` once.
+fn sendUsageAnswer(answer: []const u8) !usage.Response {
+    const alloc = std.testing.allocator;
+    var server = try raw_answer_testing.AnswerServer.start(alloc, answer);
+    const base = try server.url(alloc, "");
+    defer alloc.free(base);
+    const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ "FX_GATEWAY_BASE_URL", base }});
+    defer env.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    const result = send(alloc, .{ .service = .gateway, .path = "/v1/report", .bearer = "usage-key", .team = null }, &cancel, null);
+    try server.finish();
+    return result;
+}
+
+test "a usage answer cut inside its Content-Length reads as a bad response" {
+    try std.testing.expectError(error.BadResponse, sendUsageAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"results\":[]}"));
+}
+
+test "a usage answer cut inside a chunk reads as a bad response" {
+    try std.testing.expectError(error.BadResponse, sendUsageAnswer("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nb\r\n{\"data\":[]}\r\n"));
+}
+
+test "a usage GET that gets no answer still reads as unavailable" {
+    try std.testing.expectError(error.Unavailable, sendUsageAnswer(""));
+}
+
+test "a usage answer larger than the size cap reads as a bad response" {
+    const alloc = std.testing.allocator;
+    const body_len = 2 * 1024 * 1024;
+    const head = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body_len});
+    defer alloc.free(head);
+    const answer = try alloc.alloc(u8, head.len + body_len);
+    defer alloc.free(answer);
+    @memcpy(answer[0..head.len], head);
+    @memset(answer[head.len..], 'x');
+    try std.testing.expectError(error.BadResponse, sendUsageAnswer(answer));
 }

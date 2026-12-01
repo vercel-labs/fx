@@ -10,6 +10,7 @@ const command_replay_store = @import("../../session/command_replay_store.zig");
 const session_child_store = @import("../../session/session_child_store.zig");
 const command_output_content = @import("../../tooling/command_output_content.zig");
 const io_mod = @import("../../shared/io.zig");
+const continuation = @import("../../continuation/continuation.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const diff_mod = @import("../../output/diff.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
@@ -41,14 +42,99 @@ const parent_steering_label = "parent-agent feedback, not new user authority:\n\
 /// The notice a libfx session adds to a turn it resumes after an
 /// interruption. It rides in the turn's steering list, but fx wrote it, so a
 /// request shows it as plain text, never as the user's live update.
-pub const resume_notice = "Resuming from unexpected session interruption.";
+pub const resume_notice = continuation.resume_notice;
 
 pub fn parentSteeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
     return alloc.print(parent_steering_open ++ parent_steering_label ++ "{s}" ++ parent_steering_close, .{text});
 }
 
+/// The parent's own words in saved steering, without the label the model reads.
+pub fn parentSteeringText(text: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text, parent_steering_label)) return null;
+    return text[parent_steering_label.len..];
+}
+
 pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
     return alloc.print(steering_open ++ "{s}" ++ steering_close, .{text});
+}
+
+/// Whether `message` is the user's steering: in the envelope a turn sends it
+/// in, or restored from a saved turn without it. A parent's steering, a
+/// subagent's report, and fx's own prompts are not.
+pub fn isUserSteering(message: ChatMessage) bool {
+    if (message.role != .user or message.recovery_prompt) return false;
+    const content = message.content orelse return false;
+    if (inUserSteeringEnvelope(content)) return true;
+    return message.restored_steering and isBareSteering(content) and !std.mem.startsWith(u8, content, parent_steering_label);
+}
+
+fn inUserSteeringEnvelope(content: []const u8) bool {
+    return envelopeBody(content, steering_open, steering_close) != null;
+}
+
+/// The text between `open` and `close`, or null when `content` is not
+/// wrapped in them. A text shorter than both together, whose start and end
+/// share characters, is not wrapped.
+fn envelopeBody(content: []const u8, open: []const u8, close: []const u8) ?[]const u8 {
+    if (content.len < open.len + close.len) return null;
+    if (!std.mem.startsWith(u8, content, open) or !std.mem.endsWith(u8, content, close)) return null;
+    return content[open.len .. content.len - close.len];
+}
+
+test "text whose envelope markers overlap is not in the envelope" {
+    // Each open marker ends with the newline its close marker starts with.
+    const user_overlap = steering_open ++ steering_close[1..];
+    const parent_overlap = parent_steering_open ++ parent_steering_close[1..];
+    try std.testing.expect(steeringText(user_overlap) == null);
+    try std.testing.expect(steeringText(parent_overlap) == null);
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user_overlap }));
+    // Restored without an envelope, such words are the user's own text.
+    try std.testing.expect(isUserSteering(.{ .role = .user, .content = parent_overlap, .restored_steering = true }));
+    try std.testing.expectEqualStrings("", steeringText(steering_open ++ steering_close).?);
+}
+
+test "no cut of an envelope's markers is in the envelope" {
+    const envelopes = [_][]const u8{ steering_open ++ steering_close, parent_steering_open ++ parent_steering_close };
+    for (envelopes) |whole| {
+        for (0..whole.len) |cut| {
+            try std.testing.expect(steeringText(whole[0..cut]) == null);
+            try std.testing.expect(steeringText(whole[whole.len - cut ..]) == null);
+        }
+        try std.testing.expectEqualStrings("", steeringText(whole).?);
+    }
+}
+
+/// Whether saved steering `text` was kept without its envelope: it is not
+/// empty, which only marks a checkpoint boundary, not a subagent's frame or
+/// still in an envelope, and not fx's own `resume_notice`.
+fn isBareSteering(text: []const u8) bool {
+    return text.len > 0 and steeringText(text) == null and !std.mem.eql(u8, text, resume_notice);
+}
+
+test "only the user's steering counts as the user's steering" {
+    const alloc = std.testing.allocator;
+    const user = try steeringMessage(alloc, "whats going on ?");
+    defer alloc.free(user);
+    const parent = try parentSteeringMessage(alloc, "review this");
+    defer alloc.free(parent);
+    // A subagent's report that quotes the user's envelope is still the subagent's.
+    const quoting = try std.mem.concat(alloc, u8, &.{ agent_frame.report_header, user });
+    defer alloc.free(quoting);
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = quoting }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = quoting, .restored_steering = true }));
+    // Restored from a saved turn, the user's words have no envelope.
+    try std.testing.expect(isUserSteering(.{ .role = .user, .content = "whats going on ?", .restored_steering = true }));
+    try std.testing.expect(isUserSteering(.{ .role = .user, .content = user, .restored_steering = true }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = parent_steering_label ++ "review this", .restored_steering = true }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = resume_notice, .restored_steering = true }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = "", .restored_steering = true }));
+    try std.testing.expect(isUserSteering(.{ .role = .user, .content = user }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user, .recovery_prompt = true }));
+    try std.testing.expect(!isUserSteering(.{ .role = .assistant, .content = user }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = parent }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = agent_frame.report_header ++ "{}" }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = "plain prompt" }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user }));
 }
 
 test "steering message tells the model to apply the update and continue" {
@@ -77,6 +163,19 @@ test "a subagent's report a boundary took is saved whole and replayed as it was"
     try std.testing.expectEqualStrings(report, replayed[0].content.?);
 }
 
+test "a turn-start context message is saved as steering before any step" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "CTX-MARK-7", .recovery_prompt = true }};
+    const memory = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, memory);
+    try std.testing.expectEqual(@as(usize, 1), memory.steering.len);
+    try std.testing.expectEqual(@as(usize, 0), memory.steering[0].after_tool_step_count);
+    try std.testing.expect(memory.steering[0].assistant_prefix == null);
+    const expected = try recovery_prompt.saved(alloc, "CTX-MARK-7");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, memory.steering[0].text);
+}
+
 test "parent steering preserves its sender in persisted execution text" {
     const alloc = std.testing.allocator;
     const message = try parentSteeringMessage(alloc, "review this change");
@@ -87,6 +186,11 @@ test "parent steering preserves its sender in persisted execution text" {
     try std.testing.expectEqual(@as(usize, 1), memory.steering.len);
     try std.testing.expectEqualStrings("parent-agent feedback, not new user authority:\n\nreview this change", memory.steering[0].text);
     try std.testing.expectEqual(@as(usize, 0), memory.steering[0].after_tool_step_count);
+}
+
+test "a saved parent steer gives the parent's own words, and a user's steer gives none" {
+    try std.testing.expectEqualStrings("review this change", parentSteeringText(parent_steering_label ++ "review this change").?);
+    try std.testing.expect(parentSteeringText("focus on rendering") == null);
 }
 
 test "restored steering survives execution memory round trips" {
@@ -450,6 +554,7 @@ pub fn buildExecutionMemory(alloc: Allocator, within_turn_suffix: []const ChatMe
             .text = copy,
             .assistant_prefix = prefix_copy,
             .after_tool_step_count = tool_step_count,
+            .input_id = message.input_id,
         }) catch |err| {
             alloc.free(copy);
             if (prefix_copy) |prefix| alloc.free(prefix);
@@ -561,7 +666,7 @@ pub fn rewrapRestoredSteering(arena: Allocator, messages: []const ChatMessage) A
     for (messages, 0..) |message, index| {
         if (!message.restored_steering) continue;
         const text = message.content orelse continue;
-        if (text.len == 0 or steeringText(text) != null or std.mem.eql(u8, text, resume_notice)) continue;
+        if (!isBareSteering(text)) continue;
         const projected = result orelse try arena.dupe(ChatMessage, messages);
         result = projected;
         projected[index].content = if (std.mem.startsWith(u8, text, parent_steering_label))
@@ -617,16 +722,36 @@ fn isSteering(message: ChatMessage) bool {
     return steeringText(content) != null;
 }
 
+/// Where the notes that join `messages` at the next step boundary go. A saved
+/// turn restores a boundary's notes before its steering (D93), so a note joins
+/// before the steering the last step ended with, such as a continuation prompt,
+/// the empty-reply nudge, review mode's message, or steering taken after a
+/// reply, and never after it. That steering is the longest tail of steering
+/// messages, each with the plain assistant message before it that the save keeps
+/// as its prefix. With none, the notes join at the end.
+///
+/// fx marks every message it sends on its own (`recovery_prompt`), a Stop
+/// hook's message and a tool's notice, such as Vision's outage notice, among
+/// them, so each is steering and a note joins before it. A user message with
+/// no marker would be none of that, and the save would drop it.
+pub fn boundaryNotesStart(messages: []const ChatMessage) usize {
+    var start = messages.len;
+    while (start > 0) {
+        const message = messages[start - 1];
+        if (message.role != .user or message.content == null or !isSteering(message)) break;
+        start -= 1;
+        if (start > 0 and messages[start - 1].role == .assistant and !startsPersistedToolStep(messages, start - 1)) start -= 1;
+    }
+    return start;
+}
+
 fn steeringText(content: []const u8) ?[]const u8 {
     // A subagent's report or message a boundary took keeps its frame, which
     // names it as untrusted agent output wherever it is replayed.
     if (agent_frame.isFrame(content)) return content;
-    if (std.mem.startsWith(u8, content, parent_steering_open) and std.mem.endsWith(u8, content, parent_steering_close)) {
-        // Keep the sender label in persisted text and ordinary history replay.
-        return content[parent_steering_open.len .. content.len - parent_steering_close.len];
-    }
-    if (!std.mem.startsWith(u8, content, steering_open) or !std.mem.endsWith(u8, content, steering_close)) return null;
-    return content[steering_open.len .. content.len - steering_close.len];
+    // Keep the sender label in persisted text and ordinary history replay.
+    if (envelopeBody(content, parent_steering_open, parent_steering_close)) |body| return body;
+    return envelopeBody(content, steering_open, steering_close);
 }
 
 /// Which steering and feedback a cancelled turn keeps is modeled in
@@ -903,17 +1028,29 @@ pub fn prepareToolExecutionOutput(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
-    if (execution.model_content_kind != .complete_skill or execution.status != .success) {
-        return prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture);
+    var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
+        try prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture)
+    else blk: {
+        if (capture != null) return error.InvalidSkillContentResult;
+        const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
+        errdefer arena.free(full);
+        if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
+        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
+        arena.free(skill_prepared.model_output);
+        skill_prepared.model_output = full;
+        skill_prepared.memory.truncated = false;
+        break :blk skill_prepared;
+    };
+    if (execution.status == .failure and !prepared.memory.truncated) {
+        if (execution.display_output) |display| {
+            const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
+            if (clean.len > 0 and !std.mem.eql(u8, clean, prepared.model_output)) {
+                prepared.memory.display_output = clean;
+            } else {
+                arena.free(clean);
+            }
+        }
     }
-    if (capture != null) return error.InvalidSkillContentResult;
-    const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-    errdefer arena.free(full);
-    if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
-    var prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
-    arena.free(prepared.model_output);
-    prepared.model_output = full;
-    prepared.memory.truncated = false;
     return prepared;
 }
 
@@ -972,33 +1109,29 @@ pub fn prepareCapturedToolModelOutput(
         candidate.policy() == .required
     else
         false;
-    if (!required_command_replay and
-        (config.session_child_capability != null or config.tool_result_dir != null))
-    {
-        const sanitized_output = try tool_result_limits.prepareSanitizedOutput(
-            arena,
-            raw_output,
-        );
-        if (config.session_child_capability != null) {
+    if (!required_command_replay) {
+        if (config.session_child_capability) |capability| {
             return result_store.prepareManaged(
                 arena,
-                config.session_child_capability,
+                capability,
                 tool_call.id,
                 tool_call.name,
                 raw_output.len,
-                sanitized_output,
+                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
                 config.max_tool_result_bytes,
             );
         }
-        return result_store.prepare(
-            arena,
-            config.tool_result_dir,
-            tool_call.id,
-            tool_call.name,
-            raw_output.len,
-            sanitized_output,
-            config.max_tool_result_bytes,
-        );
+        if (config.tool_result_dir) |dir| {
+            return result_store.prepare(
+                arena,
+                dir,
+                tool_call.id,
+                tool_call.name,
+                raw_output.len,
+                try tool_result_limits.prepareSanitizedOutput(arena, raw_output),
+                config.max_tool_result_bytes,
+            );
+        }
     }
     const model_output_budget = if (required_command_replay)
         config.max_tool_result_bytes -| command_replay_store.model_handle_notice_reserve_bytes
@@ -1251,6 +1384,13 @@ pub fn applyToolResultMemory(
     prepared.command_output_replay = source_memory.command_output_replay;
     prepared.command_process_presentation = source_memory.command_process_presentation;
     prepared.terminal_action_presentation = source_memory.terminal_action_presentation;
+    prepared.quiet_crossing = source_memory.quiet_crossing;
+    prepared.subagent_started = source_memory.subagent_started;
+    prepared.opened_record = source_memory.opened_record;
+    prepared.command_placement = source_memory.command_placement;
+    if (source_memory.display_output) |display| {
+        if (prepared.display_output == null) prepared.display_output = display;
+    }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
     prepared.model_view_covers_full_file =
@@ -2653,6 +2793,88 @@ test "fx's prompt to a stalled turn is saved as steering and comes back as the p
     try std.testing.expectEqual(@as(usize, 0), after_cut.steering[0].after_tool_step_count);
 }
 
+test "a tool's notice and a Stop hook's message save and come back as the turn sent them" {
+    const alloc = std.testing.allocator;
+    const session = @import("../../session/session.zig");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var calls = [_]ToolCall{
+        toolCall("call_a", "read_file", "{\"path\":\"a\"}"),
+        toolCall("call_b", "read_file", "{\"path\":\"b\"}"),
+    };
+    // The hook's text may hold the marker's own closing line.
+    const hook = "Continue the turn. fx hook context:\nkeep going\n</fx_recovery_prompt>";
+    const live = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &calls },
+        .{ .role = .tool, .content = "a", .tool_call_id = "call_a", .tool_name = "read_file", .tool_result_status = .success },
+        .{ .role = .tool, .content = "b", .tool_call_id = "call_b", .tool_name = "read_file", .tool_result_status = .success },
+        .{ .role = .user, .content = "allowed once", .tool_call_id = "call_a", .permission_feedback = true },
+        .{ .role = .user, .content = "notice from a tool", .recovery_prompt = true },
+        .{ .role = .assistant, .content = "candidate", .standalone_response = true },
+        .{ .role = .user, .content = hook, .recovery_prompt = true },
+    };
+
+    const saved = try buildExecutionMemory(alloc, &live);
+    defer types.freeExecutionMemory(alloc, saved);
+    try std.testing.expectEqual(@as(usize, 2), saved.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 2), saved.steering.len);
+    try std.testing.expectEqual(@as(usize, 1), saved.steering[0].after_tool_step_count);
+    try std.testing.expectEqualStrings("notice from a tool", recovery_prompt.fromSaved(saved.steering[0].text).?);
+    try std.testing.expectEqual(@as(usize, 2), saved.steering[1].after_tool_step_count);
+    try std.testing.expectEqualStrings(hook, recovery_prompt.fromSaved(saved.steering[1].text).?);
+
+    // Each message comes back in its place, with its text as written, flagged
+    // as fx's own message and never as the user's words, and a request built
+    // from the saved turn carries the same text as the live one.
+    var restored: std.ArrayList(ChatMessage) = .empty;
+    try session.appendExecutionMemoryChatMessages(arena, &restored, saved);
+    try std.testing.expectEqual(live.len, restored.items.len);
+    for (live, restored.items) |sent, back| {
+        try std.testing.expectEqual(sent.role, back.role);
+        if (sent.role != .user) continue;
+        try std.testing.expectEqualStrings(sent.content.?, back.content.?);
+        try std.testing.expectEqual(sent.recovery_prompt, back.recovery_prompt);
+        try std.testing.expect(!back.restored_steering);
+        try std.testing.expect(back.context_origin == .ordinary);
+    }
+    const request = try rewrapRestoredSteering(arena, restored.items);
+    for (live, request) |sent, back| {
+        if (sent.role == .user) try std.testing.expectEqualStrings(sent.content.?, back.content.?);
+    }
+
+    // A cancelled turn keeps both as well, since its last request carried them.
+    const interrupted = try buildInterruptedExecutionMemory(alloc, &live, null);
+    defer types.freeExecutionMemory(alloc, interrupted);
+    try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
+    try std.testing.expectEqualStrings(saved.steering[0].text, interrupted.steering[0].text);
+    try std.testing.expectEqualStrings(saved.steering[1].text, interrupted.steering[1].text);
+}
+
+test "a compaction cut counts a tool's notice as steering after its step" {
+    const alloc = std.testing.allocator;
+    var calls = [_]ToolCall{toolCall("call_a", "read_file", "{\"path\":\"a\"}")};
+    const live = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &calls },
+        .{ .role = .tool, .content = "a", .tool_call_id = "call_a", .tool_name = "read_file", .tool_result_status = .success },
+        .{ .role = .user, .content = "notice from a tool", .recovery_prompt = true },
+        .{ .role = .assistant, .content = "candidate", .standalone_response = true },
+    };
+    const saved = try buildExecutionMemory(alloc, &live);
+    defer types.freeExecutionMemory(alloc, saved);
+    try std.testing.expectEqual(@as(usize, 2), saved.tool_steps.len);
+    try std.testing.expectEqual(@as(usize, 1), saved.steering.len);
+
+    // A cut after the step ends before the notice, which the next cut covers.
+    try std.testing.expectEqual(@as(usize, 2), try retainedMessageOffset(&live, .{ .tool_steps = 1 }));
+    try std.testing.expectEqual(@as(usize, 3), try retainedMessageOffset(&live, .{ .tool_steps = 1, .steering = 1 }));
+    const kept = try buildExecutionMemory(alloc, live[2..]);
+    defer types.freeExecutionMemory(alloc, kept);
+    try std.testing.expectEqual(@as(usize, 1), kept.steering.len);
+    try std.testing.expectEqual(@as(usize, 0), kept.steering[0].after_tool_step_count);
+    try std.testing.expectEqualStrings("notice from a tool", recovery_prompt.fromSaved(kept.steering[0].text).?);
+}
+
 test "a context note between steps keeps every tool result and its feedback (D93)" {
     const alloc = std.testing.allocator;
     var first_calls = [_]ToolCall{
@@ -2687,6 +2909,207 @@ test "a context note between steps keeps every tool result and its feedback (D93
     }
 }
 
+test "boundary notes join before the steering the last step ended with, and after everything else" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var calls = [_]ToolCall{toolCall("call_a", "read_file", "{\"path\":\"a\"}")};
+    const step = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &calls },
+        .{ .role = .tool, .content = "a", .tool_call_id = "call_a", .tool_name = "read_file", .tool_result_status = .success },
+    };
+    const nudge: ChatMessage = .{ .role = .user, .content = "Your last reply had no text and no tool call.", .recovery_prompt = true };
+    const typed: ChatMessage = .{ .role = .user, .content = try steeringMessage(arena, "use the staging key") };
+    const prefix: ChatMessage = .{ .role = .assistant, .content = "Reading the file." };
+    const standalone: ChatMessage = .{ .role = .assistant, .content = "A reply that stays.", .standalone_response = true };
+    const frame: ChatMessage = .{ .role = .user, .content = agent_frame.report_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n" };
+    const feedback: ChatMessage = .{ .role = .user, .content = "allowed once", .tool_call_id = "call_a", .permission_feedback = true };
+
+    try std.testing.expectEqual(@as(usize, 0), boundaryNotesStart(&.{}));
+    // No steering: the notes join at the end.
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&step));
+    // Feedback belongs to its step, and a plain assistant message with no
+    // steering after it ends nothing.
+    try std.testing.expectEqual(@as(usize, 3), boundaryNotesStart(&(step ++ [_]ChatMessage{feedback})));
+    try std.testing.expectEqual(@as(usize, 3), boundaryNotesStart(&(step ++ [_]ChatMessage{prefix})));
+    // Steering at the end: the notes join before it, before every message of a
+    // run of it, and before the plain assistant message that precedes it.
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{nudge})));
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{ nudge, nudge })));
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{ prefix, typed })));
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{ prefix, typed, nudge, frame })));
+    // A reply that stays in the turn is a step of its own, so it stays before
+    // the notes, and so does a note that already joined.
+    try std.testing.expectEqual(@as(usize, 3), boundaryNotesStart(&(step ++ [_]ChatMessage{ standalone, nudge })));
+    try std.testing.expectEqual(@as(usize, 3), boundaryNotesStart(&(step ++ [_]ChatMessage{ contextNote("rules"), nudge })));
+    // The plain assistant message belongs to the steering after it, wherever in
+    // the run that is.
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{ prefix, nudge, nudge })));
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{ nudge, prefix, typed })));
+    // A tool's notice that closes its step, and a Stop hook's message after a
+    // reply that stays, are steering too: the notes join before them.
+    const notice: ChatMessage = .{ .role = .user, .content = "None of the requested images were read by Vision.", .recovery_prompt = true };
+    const hook: ChatMessage = .{ .role = .user, .content = "Continue the turn. fx hook context:\nkeep going", .recovery_prompt = true };
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{notice})));
+    try std.testing.expectEqual(@as(usize, 3), boundaryNotesStart(&(step ++ [_]ChatMessage{ feedback, notice })));
+    try std.testing.expectEqual(@as(usize, 3), boundaryNotesStart(&(step ++ [_]ChatMessage{ standalone, hook })));
+    try std.testing.expectEqual(@as(usize, 2), boundaryNotesStart(&(step ++ [_]ChatMessage{ notice, nudge, hook })));
+}
+
+// A turn's messages built the way the step loop builds them, with the boundary's
+// notes where `boundaryNotesStart` puts them, come back from a save as the turn
+// sent them: the next turn's request starts with the last request. Each seed
+// plays a turn of up to six requests, with steps of one or two results and
+// feedback, empty replies with and without a reply that stays, steering after a
+// reply, a failed request's recovery prompt, and notes from the gate and from a
+// changed runtime context. A Stop hook's message and Vision's outage notice are
+// built as the step loop builds them, marked as fx's own steering: the notice
+// joins after the step's results and feedback, where its step held it, and the
+// next boundary's notes join before it.
+test "a turn's messages come back from a save in the order the step loop sent them (seeded)" {
+    const alloc = std.testing.allocator;
+    const session = @import("../../session/session.zig");
+    const Check = struct {
+        /// A user message fx sends with no steering marker, no feedback flag,
+        /// and no note flag: the save has no place for it, and the step loop
+        /// sends none.
+        fn unmarked(message: ChatMessage) bool {
+            return message.role == .user and message.content != null and !isSteering(message) and
+                !message.permission_feedback and !isContextNote(message);
+        }
+
+        fn roundTrip(a: Allocator, seed: u64, sent_all: []const ChatMessage) !void {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            for (sent_all) |message| {
+                if (unmarked(message)) {
+                    std.debug.print("seed {d}: a user message with no marker: {s}\n", .{ seed, message.content orelse "" });
+                    return error.TestUnexpectedResult;
+                }
+            }
+            const live = sent_all;
+            const saved = try buildExecutionMemory(a, sent_all);
+            defer types.freeExecutionMemory(a, saved);
+            var restored: std.ArrayList(ChatMessage) = .empty;
+            try session.appendExecutionMemoryChatMessages(arena, &restored, saved);
+            const back = try rewrapRestoredSteering(arena, restored.items);
+            std.testing.expectEqual(live.len, back.len) catch |err| {
+                std.debug.print("seed {d}: {d} messages kept, {d} restored\n", .{ seed, live.len, back.len });
+                for (sent_all) |message| std.debug.print("  sent {s} {s} {s}\n", .{ @tagName(message.role), if (message.tool_calls.len > 0) "(calls)" else "", message.content orelse "" });
+                for (back) |message| std.debug.print("  back {s} {s} {s}\n", .{ @tagName(message.role), if (message.tool_calls.len > 0) "(calls)" else "", message.content orelse "" });
+                return err;
+            };
+            for (live, back, 0..) |sent, got, index| {
+                const same = sent.role == got.role and
+                    std.mem.eql(u8, sent.content orelse "", got.content orelse "") and
+                    sent.recovery_prompt == got.recovery_prompt and
+                    sent.context_note == got.context_note and
+                    sent.permission_feedback == got.permission_feedback and
+                    sent.tool_calls.len == got.tool_calls.len;
+                if (!same) {
+                    std.debug.print("seed {d}: message {d} sent as {s} {s}, restored as {s} {s}\n", .{
+                        seed, index, @tagName(sent.role), sent.content orelse "", @tagName(got.role), got.content orelse "",
+                    });
+                    return error.TestExpectedEqual;
+                }
+            }
+        }
+    };
+    var seed: u64 = 0;
+    while (seed < 300) : (seed += 1) {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        var live: std.ArrayList(ChatMessage) = .empty;
+        var gate_notes: usize = 0;
+        var calls_made: usize = 0;
+        var requests: usize = 0;
+        while (requests < 6) {
+            // The top of a step: the gate's notes and a changed runtime context
+            // join before the steering the last step ended with, then steering
+            // the user typed.
+            var notes: std.ArrayList(ChatMessage) = .empty;
+            while (gate_notes > 0) : (gate_notes -= 1) {
+                try notes.append(arena, contextNote(try arena.print("gate note {d}", .{live.items.len})));
+            }
+            if (random.uintLessThan(u8, 4) == 0) try notes.append(arena, contextNote(try arena.print("runtime update {d}", .{live.items.len})));
+            try live.insertSlice(arena, boundaryNotesStart(live.items), notes.items);
+            if (random.uintLessThan(u8, 5) == 0) try live.append(arena, .{ .role = .user, .content = try steeringMessage(arena, try arena.print("typed {d}", .{live.items.len})) });
+            requests += 1;
+            try Check.roundTrip(alloc, seed, live.items);
+            // The reply.
+            switch (random.uintLessThan(u8, 7)) {
+                0, 1, 2 => {
+                    const results = 1 + random.uintLessThan(usize, 2);
+                    const calls = try arena.alloc(ToolCall, results);
+                    for (calls) |*call| {
+                        calls_made += 1;
+                        call.* = toolCall(try arena.print("call_{d}", .{calls_made}), "read_file", "{\"path\":\"a\"}");
+                    }
+                    try live.append(arena, .{ .role = .assistant, .tool_calls = calls });
+                    for (calls) |call| {
+                        try live.append(arena, .{ .role = .tool, .content = "ok", .tool_call_id = call.id, .tool_name = call.name, .tool_result_status = .success });
+                    }
+                    if (random.boolean()) try live.append(arena, .{ .role = .user, .content = "allowed once", .tool_call_id = calls[0].id, .permission_feedback = true });
+                    // Vision's outage notice, raised by any call of the step,
+                    // joins once every result and the feedback are in. Between
+                    // two results it would end the step there, and the save
+                    // would drop the later results.
+                    if (random.uintLessThan(u8, 5) == 0) try live.append(arena, .{ .role = .user, .content = "None of the requested images were read by Vision.", .recovery_prompt = true });
+                    if (random.boolean()) gate_notes += 1;
+                    if (random.uintLessThan(u8, 4) == 0) try live.append(arena, .{ .role = .user, .content = "Review the changes you just made.", .recovery_prompt = true });
+                },
+                3 => {
+                    if (random.boolean()) try live.append(arena, .{ .role = .assistant, .content = "A reply that stays.", .standalone_response = true });
+                    try live.append(arena, .{ .role = .user, .content = "Your last reply had no text and no tool call.", .recovery_prompt = true });
+                },
+                4 => {
+                    try live.append(arena, .{ .role = .assistant, .content = "A reply the hook continues.", .standalone_response = true });
+                    try live.append(arena, .{ .role = .user, .content = "Continue the turn. fx hook context:\nkeep going", .recovery_prompt = true });
+                },
+                5 => {
+                    if (random.boolean())
+                        try live.append(arena, .{ .role = .assistant, .content = "A reply that stays.", .standalone_response = true })
+                    else
+                        try live.append(arena, .{ .role = .assistant, .content = "Reading the file." });
+                    try live.append(arena, .{ .role = .user, .content = try steeringMessage(arena, "typed after the reply") });
+                },
+                else => try live.append(arena, .{ .role = .user, .content = "Continue from the preceding tool result.", .recovery_prompt = true }),
+            }
+            // A turn may end here: nothing more is sent, and what the reply added
+            // is saved too.
+            try Check.roundTrip(alloc, seed, live.items);
+            if (random.uintLessThan(u8, 6) == 0) break;
+        }
+    }
+}
+
+test "a turn cancelled after review mode's message keeps it as fx's own steering" {
+    const alloc = std.testing.allocator;
+    var calls = [_]ToolCall{toolCall("call_a", "write_file", "{\"path\":\"a\"}")};
+    const review = "Review the changes you just made.";
+    const live = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &calls },
+        .{ .role = .tool, .content = "wrote a", .tool_call_id = "call_a", .tool_name = "write_file", .tool_result_status = .success },
+        .{ .role = .user, .content = review, .recovery_prompt = true },
+    };
+    for ([_]bool{ false, true }) |interrupted| {
+        const execution = if (interrupted)
+            try buildInterruptedExecutionMemory(alloc, &live, null)
+        else
+            try buildExecutionMemory(alloc, &live);
+        defer types.freeExecutionMemory(alloc, execution);
+        try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+        try std.testing.expectEqual(@as(usize, 1), execution.steering.len);
+        try std.testing.expectEqual(@as(usize, 1), execution.steering[0].after_tool_step_count);
+        try std.testing.expectEqualStrings(review, recovery_prompt.fromSaved(execution.steering[0].text).?);
+    }
+}
+
 test "transcript does not mark native web_search as provider resource placeholder" {
     const alloc = std.testing.allocator;
     const record = try execution_memory_helpers.makePersistedToolResult(
@@ -2703,4 +3126,25 @@ test "transcript does not mark native web_search as provider resource placeholde
 
     try std.testing.expect(!records[0].provider_native);
     try std.testing.expectEqualStrings("bounded search output", records[0].output);
+}
+
+test "eb03: buildExecutionMemory carries ChatMessage.input_id to PersistedSteering.input_id" {
+    const alloc = std.testing.allocator;
+    const framed = try steeringMessage(alloc, "user steer");
+    defer alloc.free(framed);
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = framed, .input_id = 55 },
+        .{ .role = .user, .content = "Continue.", .recovery_prompt = true },
+    };
+    const execution = try buildExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, execution);
+    try std.testing.expectEqual(@as(usize, 2), execution.steering.len);
+    try std.testing.expectEqual(@as(?u64, 55), execution.steering[0].input_id);
+    try std.testing.expectEqual(@as(?u64, null), execution.steering[1].input_id);
+
+    const interrupted = try buildInterruptedExecutionMemory(alloc, &messages, null);
+    defer types.freeExecutionMemory(alloc, interrupted);
+    try std.testing.expectEqual(@as(usize, 2), interrupted.steering.len);
+    try std.testing.expectEqual(@as(?u64, 55), interrupted.steering[0].input_id);
+    try std.testing.expectEqual(@as(?u64, null), interrupted.steering[1].input_id);
 }

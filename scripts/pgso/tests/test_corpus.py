@@ -51,6 +51,7 @@ TRAINING_E2E_TESTS = (
     "tui-terminal-tool.test.ts",
     "tui-native-clear-recovery.test.ts",
     "tui-gateway-stream-lifecycle.test.ts",
+    "tui-tool-story.test.ts",
 )
 
 VERIFICATION_E2E_TESTS = (
@@ -59,13 +60,19 @@ VERIFICATION_E2E_TESTS = (
     "sessions.test.ts",
     "review-model-override.test.ts",
     "configured-providers.test.ts",
+    "mods.test.ts",
     "oauth-keychain-migration.test.ts",
     "mcp-verbs.test.ts",
+    "mcp-subagent-bridge.test.ts",
+    "hooks-cli.test.ts",
+    "hooks-ask.test.ts",
+    "tui-hooks.test.ts",
     "tui-auth-source-selection.test.ts",
     "tui-compaction-activity.test.ts",
     "tui-transcript-window.test.ts",
     "tui-full-detail.test.ts",
     "compaction-policy.test.ts",
+    "provider-compaction.test.ts",
     "tui-composer-edit-contracts.test.ts",
     "tui-permissions-panel.test.ts",
     "tui-effort-menu.test.ts",
@@ -77,9 +84,15 @@ VERIFICATION_E2E_TESTS = (
     "tui-input-line-delete.test.ts",
     "tui-input-navigation.test.ts",
     "tui-host-switch.test.ts",
+    "tui-mcp-deny-rules.test.ts",
     "tui-mcp-http-many-servers.test.ts",
+    "tui-monitor.test.ts",
     "tui-render-replay.test.ts",
     "tui-resume.test.ts",
+    "tui-resume-open.test.ts",
+    "tui-program-resume.test.ts",
+    "tui-rex-resume-rule.test.ts",
+    "tui-rex-session-rename.test.ts",
     "tui-slash-commands.test.ts",
     "tui-slash-extra.test.ts",
     "tui-slash-menu.test.ts",
@@ -90,12 +103,18 @@ VERIFICATION_E2E_TESTS = (
     "yolo-permission-mode.test.ts",
     "doctor.test.ts",
     "tui-custom-connection-errors.test.ts",
+    "sandbox-provider.test.ts",
+    "runner.test.ts",
+    "mcp-shared.test.ts",
+    "google-provider.test.ts",
+    "google-sign-in.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
     "ci-shards.test.ts",
     "context-limits-live.test.ts",
     "notifications.test.ts",
+    "preloaded-libraries.test.ts",
     "tmux-helpers.test.ts",
     "tui-agent.test.ts",
     "tui-command-permissions.test.ts",
@@ -422,8 +441,8 @@ class PgsoCorpusTests(unittest.TestCase):
             EXCLUDED_E2E_TESTS,
             tuple(test_file for test_file, _ in corpus.intentional_exclusions),
         )
-        self.assertEqual(36, len(corpus.scenarios))
-        self.assertEqual(72, len(corpus.candidate_scenarios))
+        self.assertEqual(37, len(corpus.scenarios))
+        self.assertEqual(90, len(corpus.candidate_scenarios))
         self.assertEqual(
             {
                 "direct-help": 100,
@@ -1124,6 +1143,30 @@ def dataclasses_replace_test_file(
         argv=("bun", "test", "--max-concurrency", "1", f"./{test_file}"),
         test_file=test_file,
     )
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
+DEFAULT_SCENARIO_TIMEOUT_SECONDS = 1800
+
+
+class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
+    def test_tui_resume_has_more_than_the_default_timeout(self) -> None:
+        # macOS arm64 ran 139 of its 186 tests in the default 1800 s (validate-only release run 46585558237),
+        # so the whole file needs about 2400 s there.
+        corpus = load_corpus(REPO_ROOT / "scripts" / "pgso" / "corpus.json", repo_root=REPO_ROOT)
+        scenario = next(s for s in corpus.verification_scenarios if s.name == "verify-tui-resume")
+        self.assertGreater(scenario.timeout_seconds, DEFAULT_SCENARIO_TIMEOUT_SECONDS)
+
+    def test_each_verify_job_outlasts_the_longest_scenario_and_one_more(self) -> None:
+        corpus = load_corpus(REPO_ROOT / "scripts" / "pgso" / "corpus.json", repo_root=REPO_ROOT)
+        longest = max(s.timeout_seconds for s in corpus.verification_scenarios)
+        needed_minutes = (longest + DEFAULT_SCENARIO_TIMEOUT_SECONDS) / 60
+        for workflow in ("pgso-macos-arm64.yml", "pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
+            with self.subTest(workflow=workflow):
+                text = (REPO_ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
+                job = text.split("\n  behavior:\n", 1)[1].split("\n  startup:\n", 1)[0]
+                minutes = int(job.split("timeout-minutes: ", 1)[1].split("\n", 1)[0])
+                self.assertGreaterEqual(minutes, needed_minutes)
 
 
 if __name__ == "__main__":

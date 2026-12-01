@@ -3,18 +3,21 @@
 //! `fx_dark` and `fx_light` retain their historical palette bytes. The ui
 //! keeps diff marker accents off until a theme is explicitly selected. Both
 //! core presentation and ui rendering resolve their themed values from here.
-//! User themes load from `~/.fx/themes/<name>.json` (selected with
-//! FX_THEME=<name>) in either the
-//! native fx slot schema or the VS Code theme schema (`colors` +
-//! `tokenColors`), so editor themes like GitHub Dark apply
-//! directly. Hex colors resolve to truecolor escapes when the terminal
-//! supports them, otherwise they quantize to the xterm-256 palette.
+//! User themes load from `~/.fx/themes/<name>.json` first, then enabled mods'
+//! `themes/<name>.json` in mod name order (selected with FX_THEME=<name>) in
+//! either the native fx slot schema or the VS Code theme schema (`colors` +
+//! `tokenColors`), so editor themes like GitHub Dark apply directly. Hex colors
+//! resolve to truecolor escapes when the terminal supports them, otherwise they
+//! quantize to the xterm-256 palette.
 
 const std = @import("std");
+const build_options = @import("build_options");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
+const sort_utils = @import("sort_utils.zig");
 const text_utils = @import("text_utils.zig");
+const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
 
@@ -161,6 +164,201 @@ pub const fx_light: Theme = .{
 
 pub fn builtin(light: bool) Theme {
     return if (light) fx_light else fx_dark;
+}
+
+// --- Escape slots ---
+
+/// Number of escape slots in a Theme: every string field but `name`, then the
+/// syntax palette's.
+pub const style_slot_count: usize = blk: {
+    var count: usize = 0;
+    const theme_info = @typeInfo(Theme).@"struct";
+    for (theme_info.field_names, theme_info.field_types) |field_name, field_type| {
+        if (field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) count += 1;
+    }
+    for (@typeInfo(SyntaxPalette).@"struct".field_types) |field_type| {
+        if (field_type == []const u8) count += 1;
+    }
+    break :blk count;
+};
+
+/// The escape slot at `index`, in `style_slot_count` order.
+pub fn styleSlot(theme: Theme, index: usize) []const u8 {
+    var copy = theme;
+    return styleSlotPtr(&copy, index).*;
+}
+
+/// Keep field dispatch out of callers' loops so each slot does not expand
+/// another copy of their bodies.
+noinline fn styleSlotPtr(theme: *Theme, index: usize) *[]const u8 {
+    comptime var field_index: usize = 0;
+    const theme_info = @typeInfo(Theme).@"struct";
+    inline for (theme_info.field_names, theme_info.field_types) |field_name, field_type| {
+        if (comptime field_type == []const u8 and !std.mem.eql(u8, field_name, "name")) {
+            if (index == field_index) return &@field(theme.*, field_name);
+            field_index += 1;
+        }
+    }
+    const syntax_palette_info = @typeInfo(SyntaxPalette).@"struct";
+    inline for (syntax_palette_info.field_names, syntax_palette_info.field_types) |field_name, field_type| {
+        if (comptime field_type == []const u8) {
+            if (index == field_index) return &@field(theme.syntax, field_name);
+            field_index += 1;
+        }
+    }
+    unreachable;
+}
+
+/// The longest foreground open the transcript can restore after a wrap or a
+/// paced block boundary (`SgrState` in `src/ui/assistant/pacer.zig`).
+pub const max_restorable_open_bytes: usize = 24;
+
+/// Most leading zeros one padded escape adds: nine distinct forms for a
+/// three-value color, two for a palette color.
+const max_added_zeros: usize = 2;
+
+/// Gives every escape slot a loaded theme sets its own bytes. Theme files
+/// often use one color for several slots, and the transcript keeps text as
+/// drawn bytes, so a light/dark flip could not tell which slot drew a color
+/// that two slots share, and both would get the first one's new color. A
+/// repeated escape gets leading zeros on its last color's values (`;23;68m`
+/// becomes `;23;068m`), which terminals read as the same numbers, so it draws
+/// the same color. Slots the file leaves to the builtin variant keep its
+/// bytes, and an escape whose last parameter is not a color value stays as
+/// it is. A repeat past the padding limits keeps the shared escape, so its
+/// slot takes the first sharing slot's new color, as before.
+fn giveSlotsDistinctEscapes(alloc: std.mem.Allocator, theme: *Theme) ParseError!void {
+    const base = builtin(theme.light);
+    var originals: [style_slot_count][]const u8 = undefined;
+    var inherited: [style_slot_count]bool = undefined;
+    for (&originals, &inherited, 0..) |*original, *from_base, index| {
+        original.* = styleSlotPtr(theme, index).*;
+        from_base.* = std.mem.eql(u8, original.*, styleSlot(base, index));
+    }
+    for (originals, inherited, 0..) |original, from_base, index| {
+        if (original.len == 0 or from_base) continue;
+        // Inherited slots all keep the one original form, wherever they are,
+        // so sharing it with any of them takes one form; each earlier set slot
+        // that shares it takes another.
+        var shares_inherited = false;
+        var earlier_set: usize = 0;
+        for (originals, inherited, 0..) |other, other_from_base, other_index| {
+            if (other_index == index or !std.mem.eql(u8, other, original)) continue;
+            if (other_from_base) {
+                shares_inherited = true;
+            } else if (other_index < index) {
+                earlier_set += 1;
+            }
+        }
+        const repeats = @intFromBool(shares_inherited) + earlier_set;
+        if (repeats == 0) continue;
+        if (try zeroPaddedEscape(alloc, original, repeats)) |padded| {
+            styleSlotPtr(theme, index).* = padded;
+        } else {
+            var starts: [3]usize = undefined;
+            if (lastColorValueStarts(original, &starts) != null) {
+                debug_trace.logf("theme", "theme_slot_escape_shared slot={d} repeat={d} reason=padding_limit", .{ index, repeats });
+            }
+        }
+    }
+}
+
+/// `escape` with leading zeros on the values of its last color, as the
+/// `repeat`th distinct form. Null when the escape is not one SGR sequence
+/// that ends with a color, when the form needs more than `max_added_zeros`
+/// zeros, or when it would grow a restorable open past
+/// `max_restorable_open_bytes`. Forms are ordered by how many zeros they add.
+/// Caller owns the returned slice.
+fn zeroPaddedEscape(alloc: std.mem.Allocator, escape: []const u8, repeat: usize) ParseError!?[]u8 {
+    var starts: [3]usize = undefined;
+    const values = lastColorValueStarts(escape, &starts) orelse return null;
+    var zeros: [3]usize = .{ 0, 0, 0 };
+    distinctZeroCounts(repeat, zeros[0..values]);
+    var added: usize = 0;
+    for (zeros[0..values]) |count| added += count;
+    if (added > max_added_zeros) return null;
+    if (escape.len <= max_restorable_open_bytes and escape.len + added > max_restorable_open_bytes) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var copied: usize = 0;
+    for (starts[0..values], zeros[0..values]) |start, count| {
+        try out.appendSlice(alloc, escape[copied..start]);
+        try out.appendNTimes(alloc, '0', count);
+        copied = start;
+    }
+    try out.appendSlice(alloc, escape[copied..]);
+    return try out.toOwnedSlice(alloc);
+}
+
+/// Writes into `zeros`, one count per color value (one or three), the
+/// `repeat`th (from 1) way to spread leading zeros over them, counting ways
+/// with fewer zeros first.
+fn distinctZeroCounts(repeat: usize, zeros: []usize) void {
+    std.debug.assert(zeros.len == 1 or zeros.len == 3);
+    if (zeros.len == 1) {
+        zeros[0] = repeat;
+        return;
+    }
+    var seen: usize = 0;
+    var total: usize = 1;
+    while (true) : (total += 1) {
+        // Walk the splits of `total` over the three values in a fixed order.
+        var first: usize = 0;
+        while (first <= total) : (first += 1) {
+            var second: usize = 0;
+            while (second <= total - first) : (second += 1) {
+                seen += 1;
+                if (seen == repeat) {
+                    zeros[0] = first;
+                    zeros[1] = second;
+                    zeros[2] = total - first - second;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Finds where each value of the last color in a single SGR escape starts,
+/// as byte offsets into `escape`. Returns how many values the color has (1
+/// for `5;n`, 3 for `2;r;g;b`), or null when the escape is not one SGR
+/// sequence of digits that ends with a color's values.
+fn lastColorValueStarts(escape: []const u8, starts: *[3]usize) ?usize {
+    if (escape.len < 4 or !std.mem.startsWith(u8, escape, "\x1b[") or escape[escape.len - 1] != 'm') return null;
+    const body_start: usize = 2;
+    const body = escape[body_start .. escape.len - 1];
+    var owed: usize = 0;
+    var expect_mode = false;
+    var color_values: usize = 0;
+    var ends_with_color = false;
+    var part_start: usize = 0;
+    var index: usize = 0;
+    while (index <= body.len) : (index += 1) {
+        if (index < body.len and body[index] != ';') {
+            if (!std.ascii.isDigit(body[index])) return null;
+            continue;
+        }
+        const part = body[part_start..index];
+        if (part.len == 0) return null;
+        if (expect_mode) {
+            expect_mode = false;
+            owed = if (std.mem.eql(u8, part, "2")) 3 else if (std.mem.eql(u8, part, "5")) 1 else return null;
+            color_values = 0;
+            ends_with_color = false;
+        } else if (owed > 0) {
+            starts[color_values] = body_start + part_start;
+            color_values += 1;
+            owed -= 1;
+            ends_with_color = owed == 0;
+        } else {
+            expect_mode = std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48");
+            ends_with_color = false;
+        }
+        part_start = index + 1;
+    }
+    if (!ends_with_color) return null;
+    return color_values;
 }
 
 /// The theme currently applied to the process. Core producers that cannot
@@ -325,7 +523,9 @@ fn writeColorParam(writer: *std.Io.Writer, prefix: []const u8, rgb: Rgb, truecol
 
 /// True when an SGR open sets the given parameter ("1" bold, "3" italic, "48"
 /// background), parsed from the parameter list rather than substring matched.
-/// Handles slots built from multiple concatenated SGR escapes.
+/// An empty parameter, as in `ESC[m`, is "". The arguments of a foreground,
+/// background, or underline color are not parameters of their own. Handles
+/// slots built from multiple concatenated SGR escapes.
 pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
     var rest = open;
     while (std.mem.find(u8, rest, "\x1b[")) |start| {
@@ -338,7 +538,7 @@ pub fn sgrHasParam(open: []const u8, param: []const u8) bool {
                 skip -= 1;
                 continue;
             }
-            if (std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48")) {
+            if (std.mem.eql(u8, part, "38") or std.mem.eql(u8, part, "48") or std.mem.eql(u8, part, "58")) {
                 if (std.mem.eql(u8, part, param)) return true;
                 // Color introducer: 5;n consumes one parameter, 2;r;g;b three.
                 // Skipping keeps RGB triples from reading as bold/italic.
@@ -421,8 +621,9 @@ pub fn parse(alloc: std.mem.Allocator, bytes: []const u8, options: ParseOptions)
         .object => |object| object,
         else => return error.InvalidTheme,
     };
-    if (looksLikeVsCode(root)) return parseVsCode(alloc, root, options);
-    return parseNative(alloc, root, options);
+    var theme = if (looksLikeVsCode(root)) try parseVsCode(alloc, root, options) else try parseNative(alloc, root, options);
+    try giveSlotsDistinctEscapes(alloc, &theme);
+    return theme;
 }
 
 fn looksLikeVsCode(root: std.json.ObjectMap) bool {
@@ -785,18 +986,195 @@ pub fn siblingName(alloc: std.mem.Allocator, name: []const u8, want_light: bool)
     return null;
 }
 
-/// Resolves the named theme for the terminal's detected mode: loads it, swaps
-/// to a sibling variant file (github-dark <-> github-light) when the variant
-/// mismatches, and returns null to signal the builtin variant when neither
-/// file fits. Used both at startup and on live terminal theme notifications.
-pub fn resolveNamed(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
-    const theme = loadNamed(alloc, name, options) catch |err| {
+pub const ModClash = struct {
+    name: []u8,
+    mods: [][]u8,
+
+    pub fn deinit(self: *ModClash, alloc: std.mem.Allocator) void {
+        alloc.free(self.name);
+        for (self.mods) |m| alloc.free(m);
+        alloc.free(self.mods);
+        self.* = .{ .name = &.{}, .mods = &.{} };
+    }
+};
+
+/// Holds the resolved source (and mod pin, when loaded from a mod) for a
+/// custom theme across a whole session so terminal dark/light flips read the
+/// same source and mod version even after an in-place mod update.
+pub const PinnedSource = if (build_options.libfx) struct {
+    pub fn deinit(_: *@This(), _: std.mem.Allocator) void {}
+
+    pub fn resolveNamed(
+        _: *@This(),
+        alloc: std.mem.Allocator,
+        name: []const u8,
+        terminal_light: bool,
+        options: ParseOptions,
+    ) LoadError!?Theme {
+        return resolveNamedStateless(alloc, name, terminal_light, options);
+    }
+} else struct {
+    kind: enum { uninitialized, none, user, mod } = .uninitialized,
+    pin: ?mods_mod.Pin = null,
+    themes_dir: ?[]u8 = null,
+    io: std.Io = undefined,
+
+    pub fn deinit(self: *@This(), alloc: std.mem.Allocator) void {
+        if (self.pin) |*p| p.release(alloc, self.io);
+        if (self.themes_dir) |dir| alloc.free(dir);
+        self.* = .{};
+    }
+
+    pub fn resolveNamed(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        name: []const u8,
+        terminal_light: bool,
+        options: ParseOptions,
+    ) LoadError!?Theme {
+        const home = io_mod.homeDir();
+        const user_dir = if (home) |h| try profile_paths.rootPath(alloc, h, &.{"themes"}) else null;
+        defer if (user_dir) |d| alloc.free(d);
+        const mods_dir = if (home) |h| try profile_paths.modsDir(alloc, h) else null;
+        defer if (mods_dir) |d| alloc.free(d);
+        return self.resolveNamedIn(alloc, user_dir, mods_dir, name, terminal_light, options);
+    }
+
+    pub fn resolveNamedIn(
+        self: *@This(),
+        alloc: std.mem.Allocator,
+        user_themes_dir: ?[]const u8,
+        mods_dir: ?[]const u8,
+        name: []const u8,
+        terminal_light: bool,
+        options: ParseOptions,
+    ) LoadError!?Theme {
+        if (!validThemeName(name)) {
+            debug_trace.logf("theme", "custom_theme_load_failed name={s} err=InvalidName", .{name});
+            return null;
+        }
+        switch (self.kind) {
+            .none => return null,
+            .user, .mod => {
+                const dir = self.themes_dir orelse return null;
+                return resolveNamedFromDir(alloc, dir, name, terminal_light, options);
+            },
+            .uninitialized => {},
+        }
+
+        if (user_themes_dir) |dir| {
+            if (try hasThemeFileInDir(alloc, dir, name)) {
+                self.kind = .user;
+                self.themes_dir = try alloc.dupe(u8, dir);
+                return resolveNamedFromDir(alloc, dir, name, terminal_light, options);
+            }
+        }
+
+        if (mods_dir) |m_dir| {
+            if (try self.bindModSource(alloc, m_dir, name)) {
+                const dir = self.themes_dir orelse return null;
+                return resolveNamedFromDir(alloc, dir, name, terminal_light, options);
+            }
+        }
+
+        self.kind = .none;
+        debug_trace.logf("theme", "custom_theme_load_failed name={s} err=ThemeNotFound", .{name});
+        return null;
+    }
+
+    fn bindModSource(self: *@This(), alloc: std.mem.Allocator, mods_dir: []const u8, name: []const u8) !bool {
+        const set = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                debug_trace.logf("theme", "mod_pins_load_failed name={s} err={s}", .{ name, @errorName(err) });
+                return false;
+            },
+        };
+        var transferred_idx: ?usize = null;
+        defer {
+            for (set.pins, 0..) |*p, idx| {
+                if (transferred_idx == idx) {
+                    // Ownership of p moved to `self.pin`.
+                    continue;
+                }
+                p.release(alloc, set.io);
+            }
+            if (set.pins.len > 0) alloc.free(set.pins);
+            for (set.problems) |problem| alloc.free(problem);
+            if (set.problems.len > 0) alloc.free(set.problems);
+            if (set.resolved_root) |r| alloc.free(r);
+        }
+
+        for (set.problems) |problem| {
+            debug_trace.logf("theme", "mod_pin_skipped problem={s}", .{problem});
+        }
+
+        var matches: std.ArrayList(usize) = .empty;
+        defer matches.deinit(alloc);
+        for (set.pins, 0..) |p, idx| {
+            const themes_dir = try std.Io.Dir.path.join(alloc, &.{ p.path, "themes" });
+            defer alloc.free(themes_dir);
+            if (try hasThemeFileInDir(alloc, themes_dir, name)) {
+                try matches.append(alloc, idx);
+            }
+        }
+
+        if (matches.items.len == 0) return false;
+        if (matches.items.len >= 2) {
+            var mod_list: std.ArrayList(u8) = .empty;
+            defer mod_list.deinit(alloc);
+            for (matches.items, 0..) |idx, pos| {
+                if (pos > 0) try mod_list.appendSlice(alloc, ",");
+                try mod_list.appendSlice(alloc, set.pins[idx].name);
+            }
+            debug_trace.logf("theme", "custom_theme_mod_clash name={s} mods={s}", .{ name, mod_list.items });
+            return false;
+        }
+
+        const match_idx = matches.items[0];
+        const chosen_themes_dir = try std.Io.Dir.path.join(alloc, &.{ set.pins[match_idx].path, "themes" });
+        errdefer alloc.free(chosen_themes_dir);
+
+        self.pin = set.pins[match_idx];
+        self.io = set.io;
+        self.themes_dir = chosen_themes_dir;
+        self.kind = .mod;
+        transferred_idx = match_idx;
+        return true;
+    }
+};
+
+fn hasThemeFileInDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8) !bool {
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return false,
+    };
+    defer dir.close(io_mod.getIo());
+    const file_name = try alloc.print("{s}.json", .{name});
+    defer alloc.free(file_name);
+    var file = dir.openFile(io_mod.getIo(), file_name, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return false,
+        else => return true,
+    };
+    file.close(io_mod.getIo());
+    return true;
+}
+
+fn resolveNamedFromDir(
+    alloc: std.mem.Allocator,
+    dir_path: []const u8,
+    name: []const u8,
+    terminal_light: bool,
+    options: ParseOptions,
+) LoadError!?Theme {
+    const theme = loadNamedFromDir(alloc, dir_path, name, options) catch |err| {
         debug_trace.logf("theme", "custom_theme_load_failed name={s} err={s}", .{ name, @errorName(err) });
         return null;
     };
     if (theme.light == terminal_light) return theme;
     if (siblingName(alloc, name, terminal_light) catch null) |sibling| {
-        if (loadNamed(alloc, sibling, options)) |swapped| {
+        defer alloc.free(sibling);
+        if (loadNamedFromDir(alloc, dir_path, sibling, options)) |swapped| {
             if (swapped.light == terminal_light) {
                 debug_trace.logf("theme", "theme_variant_swapped from={s} to={s}", .{ name, sibling });
                 return swapped;
@@ -812,9 +1190,28 @@ pub fn resolveNamed(alloc: std.mem.Allocator, name: []const u8, terminal_light: 
     return null;
 }
 
-/// Loads `~/.fx/themes/<name>.json` and resolves it for the terminal's color
-/// capability. The returned Theme is process-lifetime state allocated from
-/// `alloc`; the caller keeps the allocation alive.
+/// Resolves the named theme for the terminal's detected mode: checks
+/// `~/.fx/themes/<name>.json` first, then enabled mods' `themes/<name>.json`
+/// in name order, swaps to a sibling variant file in the same source when the
+/// variant mismatches, and returns null to signal the builtin variant when
+/// neither file fits. Stateless convenience wrapper; long-lived sessions should
+/// keep a `PinnedSource` so live updates stay pinned to startup's mod version.
+pub fn resolveNamed(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
+    var source: PinnedSource = .{};
+    defer source.deinit(alloc);
+    return source.resolveNamed(alloc, name, terminal_light, options);
+}
+
+fn resolveNamedStateless(alloc: std.mem.Allocator, name: []const u8, terminal_light: bool, options: ParseOptions) LoadError!?Theme {
+    const home = io_mod.homeDir() orelse {
+        debug_trace.logf("theme", "custom_theme_load_failed name={s} err=ThemeNotFound", .{name});
+        return null;
+    };
+    const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
+    defer alloc.free(dir_path);
+    return resolveNamedFromDir(alloc, dir_path, name, terminal_light, options);
+}
+
 /// Whether `name` can name a theme file under ~/.fx/themes: 1 to 64 letters,
 /// digits, `-`, `_`, or `.`, and not `.` or `..`.
 pub fn validThemeName(name: []const u8) bool {
@@ -828,10 +1225,15 @@ pub fn validThemeName(name: []const u8) bool {
 
 pub fn loadNamed(alloc: std.mem.Allocator, name: []const u8, options: ParseOptions) LoadError!Theme {
     if (!validThemeName(name)) return error.InvalidName;
-
     const home = io_mod.homeDir() orelse return error.ThemeNotFound;
     const dir_path = try profile_paths.rootPath(alloc, home, &.{"themes"});
     defer alloc.free(dir_path);
+    return loadNamedFromDir(alloc, dir_path, name, options);
+}
+
+fn loadNamedFromDir(alloc: std.mem.Allocator, dir_path: []const u8, name: []const u8, options: ParseOptions) LoadError!Theme {
+    if (!validThemeName(name)) return error.InvalidName;
+
     var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), dir_path, .{}) catch return error.ThemeNotFound;
     defer dir.close(io_mod.getIo());
 
@@ -845,6 +1247,115 @@ pub fn loadNamed(alloc: std.mem.Allocator, name: []const u8, options: ParseOptio
     defer alloc.free(bytes);
 
     return parse(alloc, bytes, options);
+}
+
+/// Returns every theme name defined by two or more enabled mods (when not
+/// shadowed by `~/.fx/themes/<name>.json`), for `fx doctor`. Caller frees each
+/// element via `ModClash.deinit` and the outer slice.
+pub fn findModClashes(alloc: std.mem.Allocator, home: ?[]const u8) ![]ModClash {
+    if (comptime build_options.libfx) return &.{};
+    const mods_dir = if (home) |h| try profile_paths.modsDir(alloc, h) else return &.{};
+    defer alloc.free(mods_dir);
+    const user_dir = if (home) |h| try profile_paths.rootPath(alloc, h, &.{"themes"}) else null;
+    defer if (user_dir) |d| alloc.free(d);
+    return findModClashesIn(alloc, user_dir, mods_dir);
+}
+
+pub fn findModClashesIn(alloc: std.mem.Allocator, user_dir: ?[]const u8, mods_dir: []const u8) ![]ModClash {
+    if (comptime build_options.libfx) return &.{};
+
+    const Ctx = struct {
+        alloc: std.mem.Allocator,
+        user_dir: ?[]const u8,
+    };
+    const Body = struct {
+        fn run(ctx: Ctx, pinned: *const mods_mod.ModPins) anyerror![]ModClash {
+            for (pinned.problems) |problem| {
+                debug_trace.logf("theme", "mod_pin_skipped op=findModClashes problem={s}", .{problem});
+            }
+            var scratch_state = std.heap.ArenaAllocator.init(ctx.alloc);
+            defer scratch_state.deinit();
+            const scratch = scratch_state.allocator();
+
+            var mod_roots = try pinned.roots(scratch, .themes);
+            defer mod_roots.deinit(scratch);
+
+            const Seen = struct {
+                name: []const u8,
+                mods: std.ArrayList([]const u8),
+            };
+            var seen: std.ArrayList(Seen) = .empty;
+            for (mod_roots.items) |mod_root| {
+                var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), mod_root.path, .{ .iterate = true }) catch continue;
+                defer dir.close(io_mod.getIo());
+                var it = dir.iterate();
+                while (it.next(io_mod.getIo()) catch null) |item| {
+                    if (item.kind != .file) continue;
+                    if (!std.mem.endsWith(u8, item.name, ".json")) continue;
+                    const stem = item.name[0 .. item.name.len - ".json".len];
+                    if (!validThemeName(stem)) continue;
+                    if (ctx.user_dir) |u_dir| {
+                        if (try hasThemeFileInDir(scratch, u_dir, stem)) continue;
+                    }
+                    var slot: ?*Seen = null;
+                    for (seen.items) |*s| {
+                        if (std.mem.eql(u8, s.name, stem)) {
+                            slot = s;
+                            break;
+                        }
+                    }
+                    if (slot) |s| {
+                        try s.mods.append(scratch, mod_root.mod_name);
+                    } else {
+                        var list_mods: std.ArrayList([]const u8) = .empty;
+                        try list_mods.append(scratch, mod_root.mod_name);
+                        try seen.append(scratch, .{
+                            .name = try scratch.dupe(u8, stem),
+                            .mods = list_mods,
+                        });
+                    }
+                }
+            }
+
+            var out: std.ArrayList(ModClash) = .empty;
+            errdefer {
+                for (out.items) |*c| c.deinit(ctx.alloc);
+                out.deinit(ctx.alloc);
+            }
+            for (seen.items) |s| {
+                if (s.mods.items.len < 2) continue;
+                const name_copy = try ctx.alloc.dupe(u8, s.name);
+                errdefer ctx.alloc.free(name_copy);
+                const mods_copy = try ctx.alloc.alloc([]u8, s.mods.items.len);
+                var filled: usize = 0;
+                errdefer {
+                    for (mods_copy[0..filled]) |m| ctx.alloc.free(m);
+                    ctx.alloc.free(mods_copy);
+                }
+                for (s.mods.items, mods_copy) |m, *dst| {
+                    dst.* = try ctx.alloc.dupe(u8, m);
+                    filled += 1;
+                }
+                try out.append(ctx.alloc, .{ .name = name_copy, .mods = mods_copy });
+            }
+            sort_utils.sort(ModClash, out.items, {}, struct {
+                fn lessThan(_: void, a: ModClash, b: ModClash) bool {
+                    return std.mem.lessThan(u8, a.name, b.name);
+                }
+            }.lessThan);
+            return try out.toOwnedSlice(ctx.alloc);
+        }
+    };
+    return mods_mod.withPinnedMods(alloc, mods_dir, Ctx{
+        .alloc = alloc,
+        .user_dir = user_dir,
+    }, []ModClash, Body.run) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("theme", "mod_pins_load_failed op=findModClashes err={s}", .{@errorName(err)});
+            return &.{};
+        },
+    };
 }
 
 test "builtin selects the variant matching the light flag" {
@@ -1127,6 +1638,14 @@ test "sgrHasParam parses the parameter list exactly" {
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245m", "8"));
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245m", "48"));
     try std.testing.expect(!sgrHasParam("\x1b[39m", "38"));
+    try std.testing.expect(sgrHasParam("\x1b[4;58;5;1m", "58"));
+    try std.testing.expect(!sgrHasParam("\x1b[58;5;1m", "1"));
+    try std.testing.expect(!sgrHasParam("\x1b[58;2;3;22;0m", "22"));
+    try std.testing.expect(sgrHasParam("\x1b[m", ""));
+    try std.testing.expect(sgrHasParam("\x1b[;1m", ""));
+    try std.testing.expect(!sgrHasParam("\x1b[0m", ""));
+    try std.testing.expect(!sgrHasParam("\x1b]8;;\x1b\\", ""));
+    try std.testing.expect(!sgrHasParam("\x1b[2K", "2"));
     try std.testing.expect(!sgrHasParam("plain", "38"));
     try std.testing.expect(!sgrHasParam("\x1b[38;5;245", "38"));
 }
@@ -1206,6 +1725,119 @@ test "parse maps the link color and split syntax scopes" {
     try std.testing.expectEqualStrings(fx_dark.link_style, no_link.link_style);
 }
 
+test "repeated escapes get zero padded forms of the same color" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { escape: []const u8, repeat: usize, want: ?[]const u8 }{
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 1, .want = "\x1b[38;2;20;20;020m" },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 2, .want = "\x1b[38;2;20;020;20m" },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 3, .want = "\x1b[38;2;020;20;20m" },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 4, .want = "\x1b[38;2;20;20;0020m" },
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 2, .want = "\x1b[1;38;5;0023m" },
+        // The last color is the background.
+        .{ .escape = "\x1b[38;5;1;48;5;4m", .repeat = 1, .want = "\x1b[38;5;1;48;5;04m" },
+        // Already at the restore limit: one more byte would lose its restore.
+        .{ .escape = "\x1b[38;2;1;2;3;48;2;4;5;6m", .repeat = 1, .want = null },
+        // Ends with an attribute, or holds several escapes: left alone.
+        .{ .escape = "\x1b[38;5;235;1m", .repeat = 1, .want = null },
+        .{ .escape = "\x1b[48;5;255m\x1b[38;5;235m\x1b[1m", .repeat = 1, .want = null },
+        // Past two added zeros: the slot keeps the shared escape.
+        .{ .escape = "\x1b[1;38;5;23m", .repeat = 3, .want = null },
+        .{ .escape = "\x1b[38;2;20;20;20m", .repeat = 10, .want = null },
+        // A 23-byte open has room for one zero before the restore limit.
+        .{ .escape = "\x1b[1;3;38;2;255;255;255m", .repeat = 1, .want = "\x1b[1;3;38;2;255;255;0255m" },
+        .{ .escape = "\x1b[1;3;38;2;255;255;255m", .repeat = 4, .want = null },
+    };
+    for (cases) |case| {
+        const got = try zeroPaddedEscape(alloc, case.escape, case.repeat);
+        defer if (got) |value| alloc.free(value);
+        if (case.want) |want| {
+            try std.testing.expectEqualStrings(want, got.?);
+            // Parsed by parameter, the padded form opens what the original does.
+            try std.testing.expectEqualStrings(closingFor(case.escape), closingFor(got.?));
+            try std.testing.expectEqual(sgrHasParam(case.escape, "1"), sgrHasParam(got.?, "1"));
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+}
+
+test "a truecolor escape has nine distinct padded forms within two extra bytes" {
+    const alloc = std.testing.allocator;
+    var seen: [10][]u8 = undefined;
+    var count: usize = 0;
+    defer for (seen[0..count]) |value| alloc.free(value);
+    for (1..10) |repeat| {
+        const padded = (try zeroPaddedEscape(alloc, "\x1b[38;2;240;240;240m", repeat)).?;
+        seen[count] = padded;
+        count += 1;
+        try std.testing.expect(padded.len <= "\x1b[38;2;240;240;240m".len + 2);
+        for (seen[0 .. count - 1]) |earlier| try std.testing.expect(!std.mem.eql(u8, earlier, padded));
+    }
+    try std.testing.expect(try zeroPaddedEscape(alloc, "\x1b[38;2;240;240;240m", 10) == null);
+}
+
+test "every foreground slot of a loaded theme stays restorable" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // One color for every slot an editor theme maps, and one for every slot a
+    // native file names, in a terminal without truecolor.
+    const docs = [_][]const u8{
+        "{ \"type\": \"dark\", \"colors\": { \"editor.foreground\": \"#D0D0D0\" } }",
+        "{ \"name\": \"probe-mono\", \"colors\": { \"hint\": \"#D0D0D0\", \"statusline\": \"#D0D0D0\", \"system_notice_text\": \"#D0D0D0\", " ++
+            "\"dim\": \"#D0D0D0\", \"warning\": \"#D0D0D0\", \"green\": \"#D0D0D0\", \"red\": \"#D0D0D0\", \"permission_auto\": \"#D0D0D0\", " ++
+            "\"user_card_marker\": \"#D0D0D0\", \"user_card_accent\": \"#D0D0D0\", \"inline_code\": \"#D0D0D0\", \"task_completed\": \"#D0D0D0\", " ++
+            "\"tool_stdout\": \"#D0D0D0\", \"tool_stderr\": \"#D0D0D0\", \"link\": \"#D0D0D0\" } }",
+    };
+    for (docs) |doc| {
+        for ([_]bool{ false, true }) |truecolor| {
+            const theme = try parse(alloc, doc, .{ .truecolor = truecolor });
+            for (0..style_slot_count) |index| {
+                const slot = styleSlot(theme, index);
+                if (sgrHasParam(slot, "48")) continue;
+                try std.testing.expect(slot.len <= max_restorable_open_bytes);
+            }
+        }
+    }
+}
+
+test "a loaded theme gives every slot it sets its own escape" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // As in many editor themes: red text and removed diff lines share one color, as
+    // do body text and shell variables.
+    const theme = try parse(alloc,
+        \\{ "type": "light", "name": "probe-light",
+        \\  "colors": { "hint": "#141414", "system_notice_text": "#141414", "red": "#BE1744", "diff_removed": "#BE1744" },
+        \\  "syntax": { "variable": "#141414", "operator": "#141414" } }
+    , .{ .truecolor = true });
+    try std.testing.expectEqualStrings("\x1b[38;2;20;20;20m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;190;23;68m", theme.red_style);
+    try std.testing.expectEqualStrings("\x1b[38;2;190;23;068m", theme.diff_removed_style);
+    for (0..style_slot_count) |index| {
+        const slot = styleSlot(theme, index);
+        if (std.mem.eql(u8, slot, styleSlot(fx_light, index))) continue;
+        for (0..index) |earlier| try std.testing.expect(!std.mem.eql(u8, styleSlot(theme, earlier), slot));
+    }
+    // Slots the file leaves alone keep the builtin bytes.
+    try std.testing.expectEqualStrings(fx_light.warning_style, theme.warning_style);
+    try std.testing.expectEqualStrings(fx_light.green_style, theme.green_style);
+}
+
+test "a set slot that quantizes onto inherited slots takes one padded form" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    // #D0D0D0 rounds to palette 252, which fx_dark gives warning, green, red,
+    // and others after hint in slot order.
+    const theme = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#D0D0D0\", \"dim\": \"#D0D0D0\" } }", .{ .truecolor = false });
+    try std.testing.expectEqualStrings("\x1b[38;5;0252m", theme.hint_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;00252m", theme.dim_style);
+    try std.testing.expectEqualStrings(fx_dark.warning_style, theme.warning_style);
+    try std.testing.expectEqualStrings("\x1b[38;5;252m", theme.warning_style);
+}
+
 test "builtin themes pin the new slot bytes" {
     try std.testing.expectEqualStrings("\x1b[38;5;75m", fx_dark.link_style);
     try std.testing.expectEqualStrings("\x1b[38;5;25m", fx_light.link_style);
@@ -1217,4 +1849,109 @@ test "builtin themes pin the new slot bytes" {
     for ([_][]const u8{ fx_light.syntax.function_style, fx_light.syntax.variable_style, fx_light.syntax.operator_style }) |style| {
         try std.testing.expectEqualStrings(fx_light.syntax.keyword_style, style);
     }
+}
+
+test "themes resolve user over mods, drop mod clashes, keep sibling in same source, and hold pin across mod updates" {
+    if (comptime build_options.libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const io = io_mod.getIo();
+    try tmp.dir.createDirPath(io, "user-themes");
+    try tmp.dir.createDirPath(io, "mods");
+
+    const writeDoc = struct {
+        fn run(dir: std.Io.Dir, rel: []const u8, content: []const u8) !void {
+            if (std.Io.Dir.path.dirname(rel)) |parent| try dir.createDirPath(io_mod.getIo(), parent);
+            try dir.writeFile(io_mod.getIo(), .{ .sub_path = rel, .data = content });
+        }
+    }.run;
+
+    // User theme `shared` (dark only) wins over mod alpha's `shared`, and its
+    // light sibling does NOT fall back to mod alpha's `shared-light`.
+    try writeDoc(tmp.dir, "user-themes/shared-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#101010\"}}");
+    try writeDoc(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"1.0.0\"}");
+    try writeDoc(tmp.dir, "src-alpha/themes/shared-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#202020\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/shared-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#303030\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#112233\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#445566\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/clash.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#AAAAAA\"}}");
+
+    try writeDoc(tmp.dir, "src-beta/mod.json", "{\"name\":\"beta\",\"version\":\"1.0.0\"}");
+    try writeDoc(tmp.dir, "src-beta/themes/clash.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#BBBBBB\"}}");
+    // Beta has `solo-dark` without `solo-light`, while alpha has `solo-light` — must not mix.
+    try writeDoc(tmp.dir, "src-alpha/themes/solo-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#778899\"}}");
+    try writeDoc(tmp.dir, "src-beta/themes/solo-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#667788\"}}");
+
+    const root_abs = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const user_themes_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "user-themes" });
+    const mods_dir = try std.Io.Dir.path.join(arena, &.{ root_abs, "mods" });
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+    try std.testing.expect((try mods_mod.add(arena, mods_dir, "beta", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-beta"))) == .ok);
+
+    // 1. User theme beats mod, and sibling stays in user source only.
+    {
+        var src: PinnedSource = .{};
+        defer src.deinit(arena);
+        const dark = (try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "shared-dark", false, .{ .truecolor = true })).?;
+        try std.testing.expectEqualStrings("\x1b[38;2;16;16;16m", dark.hint_style);
+        try std.testing.expect((try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "shared-dark", true, .{ .truecolor = true })) == null);
+    }
+
+    // 2. Clash between alpha and beta loads neither and reports in `findModClashesIn`.
+    {
+        var src: PinnedSource = .{};
+        defer src.deinit(alloc);
+        try std.testing.expect((try src.resolveNamedIn(alloc, user_themes_dir, mods_dir, "clash", false, .{ .truecolor = true })) == null);
+        const clashes = try findModClashesIn(alloc, user_themes_dir, mods_dir);
+        defer {
+            for (clashes) |*c| c.deinit(alloc);
+            alloc.free(clashes);
+        }
+        try std.testing.expectEqual(@as(usize, 1), clashes.len);
+        try std.testing.expectEqualStrings("clash", clashes[0].name);
+        try std.testing.expectEqualStrings("alpha", clashes[0].mods[0]);
+        try std.testing.expectEqualStrings("beta", clashes[0].mods[1]);
+    }
+
+    // 3. Sibling from a different mod is never mixed.
+    {
+        var src: PinnedSource = .{};
+        defer src.deinit(arena);
+        try std.testing.expect((try src.resolveNamedIn(arena, user_themes_dir, mods_dir, "solo-dark", true, .{ .truecolor = true })) == null);
+    }
+
+    // 4. Mod theme holds its pin for the whole session across an update, so a
+    // live light/dark flip reads the startup version even after `update`.
+    var old_link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var mods_d = try std.Io.Dir.openDirAbsolute(io, mods_dir, .{});
+    defer mods_d.close(io);
+    const old_rel_len = try mods_d.readLink(io, "alpha", &old_link_buf);
+    const old_rel = try arena.dupe(u8, old_link_buf[0..old_rel_len]);
+
+    var pinned_src: PinnedSource = .{};
+    const v1_dark = (try pinned_src.resolveNamedIn(arena, user_themes_dir, mods_dir, "pair-dark", false, .{ .truecolor = true })).?;
+    try std.testing.expectEqualStrings("\x1b[38;2;17;34;51m", v1_dark.hint_style);
+
+    try writeDoc(tmp.dir, "src-alpha/mod.json", "{\"name\":\"alpha\",\"version\":\"2.0.0\"}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-dark.json", "{\"type\":\"dark\",\"colors\":{\"hint\":\"#AABBCC\"}}");
+    try writeDoc(tmp.dir, "src-alpha/themes/pair-light.json", "{\"type\":\"light\",\"colors\":{\"hint\":\"#DDEEFF\"}}");
+    try std.testing.expect((try mods_mod.update(arena, mods_dir, "alpha", try io_mod.dirRealpathAlloc(arena, tmp.dir, "src-alpha"))) == .ok);
+
+    // v1's `.store` folder must still exist while `pinned_src` holds the pin.
+    var old_dir = try mods_d.openDir(io, old_rel, .{});
+    old_dir.close(io);
+
+    // Flipping to light still reads v1's pair-light (`#445566`), not v2's (`#DDEEFF`).
+    const v1_light = (try pinned_src.resolveNamedIn(arena, user_themes_dir, mods_dir, "pair-dark", true, .{ .truecolor = true })).?;
+    try std.testing.expectEqualStrings("\x1b[38;2;68;85;102m", v1_light.hint_style);
+
+    // Releasing the pin lets `collect` remove the old v1 store folder.
+    pinned_src.deinit(arena);
+    try std.testing.expect((try mods_mod.collect(mods_dir, "alpha")) == .ok);
+    try std.testing.expectError(error.FileNotFound, mods_d.openDir(io, old_rel, .{}));
 }

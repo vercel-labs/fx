@@ -116,9 +116,67 @@ pub const Scalar = struct {
     }
 };
 
+/// A failure or notice formatted in two forms from the same arguments: the
+/// scalar-encoded text for the model and, when it differs, the plain text for
+/// human display.
+pub const ModelAndDisplay = struct {
+    model: []u8,
+    display: ?[]u8 = null,
+
+    pub fn deinit(self: ModelAndDisplay, alloc: std.mem.Allocator) void {
+        alloc.free(self.model);
+        if (self.display) |value| alloc.free(value);
+    }
+};
+
+const PlainScalar = struct {
+    value: []const u8,
+
+    pub fn format(self: PlainScalar, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        try writer.writeAll(self.value);
+    }
+};
+
+fn PlainArgsType(comptime Args: type) type {
+    const info = @typeInfo(Args).@"struct";
+    var field_types: [info.field_types.len]type = undefined;
+    for (info.field_types, 0..) |field_type, i| {
+        field_types[i] = if (field_type == Scalar) PlainScalar else field_type;
+    }
+    return @Tuple(&field_types);
+}
+
+fn plainArgs(args: anytype) PlainArgsType(@TypeOf(args)) {
+    const info = @typeInfo(@TypeOf(args)).@"struct";
+    var out: PlainArgsType(@TypeOf(args)) = undefined;
+    inline for (info.field_names, info.field_types, 0..) |name, field_type, i| {
+        const value = @field(args, name);
+        out[i] = if (field_type == Scalar) .{ .value = value.value } else value;
+    }
+    return out;
+}
+
+/// Formats `fmt` once with `Scalar` encoding for the model and once with the
+/// unencoded `Scalar` values for human display. `display` is null when both
+/// produce identical bytes. Caller owns the allocated slices.
+pub fn formatModelAndDisplay(
+    alloc: std.mem.Allocator,
+    comptime fmt: []const u8,
+    args: anytype,
+) std.mem.Allocator.Error!ModelAndDisplay {
+    const model = try alloc.print(fmt, args);
+    errdefer alloc.free(model);
+    const display = try alloc.print(fmt, plainArgs(args));
+    if (std.mem.eql(u8, display, model)) {
+        alloc.free(display);
+        return .{ .model = model, .display = null };
+    }
+    return .{ .model = model, .display = display };
+}
+
 test "a scalar format argument writes the name as writeScalar does" {
     var buffer: [64]u8 = undefined;
-    const text = try std.fmt.bufPrint(&buffer, "No tool named {f}.", .{scalar("a\x00b\nc")});
+    const text = try std.mem.print(&buffer, "No tool named {f}.", .{scalar("a\x00b\nc")});
     try std.testing.expectEqualStrings("No tool named a&#x00;b&#x0a;c.", text);
 }
 
@@ -344,4 +402,18 @@ test "unescapeCarried gives back what escaping changed and nothing else" {
     defer alloc.free(back);
     try std.testing.expectEqualStrings(original, back);
     try std.testing.expect(try unescapeCarried(alloc, "&lt;b> &lt;scoped-rule &lt;/ &lt;") == null);
+}
+
+test "formatModelAndDisplay returns null display when scalar matches plain and preserves literal entities outside Scalar" {
+    const alloc = std.testing.allocator;
+
+    const clean = try formatModelAndDisplay(alloc, "Path not found: {f}", .{scalar("plain/dir")});
+    defer clean.deinit(alloc);
+    try std.testing.expectEqualStrings("Path not found: plain/dir", clean.model);
+    try std.testing.expect(clean.display == null);
+
+    const quoted = try formatModelAndDisplay(alloc, "Path not found: {f} (literal &quot;)", .{scalar("nowhere\"dir")});
+    defer quoted.deinit(alloc);
+    try std.testing.expectEqualStrings("Path not found: nowhere&quot;dir (literal &quot;)", quoted.model);
+    try std.testing.expectEqualStrings("Path not found: nowhere\"dir (literal &quot;)", quoted.display.?);
 }

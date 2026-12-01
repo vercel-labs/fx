@@ -2,6 +2,7 @@ const std = @import("std");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_invocation = @import("../skills/skill_invocation.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -28,6 +29,7 @@ const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const io_mod = @import("../shared/io.zig");
 const diff_mod = @import("../output/diff.zig");
 const domain = @import("domain.zig");
 const execution = @import("execution.zig");
@@ -36,6 +38,7 @@ const authority_mod = @import("authority.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_host = @import("tool_host.zig");
 const child_state = @import("child_state.zig");
+const turn_capture = @import("../workspace/turn_capture.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -65,7 +68,7 @@ pub const Config = struct {
     model_prompt_overlay: ?[]const u8 = null,
     skill_catalog: skill_invocation.Catalog = .{ .skills = &.{} },
     /// The built-in tools the parent offers through toolbox; the child offers
-    /// the same.
+    /// those of them its profile allows.
     toolbox_behind: []const []const u8 = &toolbox.default_behind,
     advertised_tool_names: []const []const u8 = &.{},
     advertised_functions: []const model_tool_schema.FunctionSchema = &.{},
@@ -74,6 +77,13 @@ pub const Config = struct {
     context_enabled: bool,
     project_context: []const u8 = "",
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
+    /// The parent's capture target while `experimental.workspace_capture` is
+    /// on; the child's own session receives its captures (D98).
+    workspace_capture: ?turn_capture.Target = null,
+    /// The parent's hooks runtime, or null when hooks run nowhere on this surface.
+    user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
+    /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
+    hooks_trust_required: bool = true,
 };
 
 const Context = struct {
@@ -99,17 +109,15 @@ const Context = struct {
         result.permission_state_override = &self.admission.permission_state;
         result.advertised_dynamic_tool_names = self.admission.integration_names;
         result.mcp_access = if (self.admission.mcp_view) |*view|
-            .{ .scoped = .{
-                .captured = view,
-                .admission_authority_generation = self.admission.authority_generation,
-                .live = .{ .context = self, .resolve_fn = resolveLiveMcpView },
-            } }
+            .{ .scoped = .{ .captured = view } }
         else
             .disabled;
         result.subagent_host = self.config.host;
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
         result.interactive = false;
+        result.questions_go_to_parent = true;
+        result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
         // A child's tool calls are no rows of the parent's, so neither are
@@ -130,15 +138,6 @@ const Context = struct {
             .subagent_id = self.subagent_id,
         };
         return result;
-    }
-
-    fn resolveLiveMcpView(
-        raw: *anyopaque,
-        alloc: Allocator,
-    ) !tool_mcp_runtime.ResolvedLiveView {
-        const self: *Context = @ptrCast(@alignCast(raw));
-        var authority = try self.turn.resolveLiveAuthority(alloc);
-        return execution.liveMcpViewFrom(alloc, &authority);
     }
 };
 
@@ -218,36 +217,41 @@ pub fn run(
         .subagent_id = trace_context.subagent_id,
     };
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
+    turn.workspace_capture = config.workspace_capture;
+    turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         turn.setFailureDiagnostic("turn_open_failed", @errorName(err));
         return error.ProviderFailed;
     };
-    const history = turn.sessionRuntime().snapshotHistory(arena) catch return error.OutOfMemory;
+    // The child has done work in this run, whatever its replies report: the
+    // run's `subagents` result lists it (`usage_ledger.zig`).
+    if (turn.child_id) |child_id| try config.host.noteChildTurnStarted(child_id, turn.child_name);
+    const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
-        .prompt = arena.dupe(u8, message.content) catch return error.OutOfMemory,
+        .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
-        .model = arena.dupe(u8, admission.model) catch return error.OutOfMemory,
+        .model = try arena.dupe(u8, admission.model),
         .provider = admission.provider,
-        .api_key = arena.dupe(u8, routed_config.tool_context.api_key) catch return error.OutOfMemory,
+        .api_key = try arena.dupe(u8, routed_config.tool_context.api_key),
         .gateway_team = if (routed_config.tool_context.gateway_team) |team|
-            arena.dupe(u8, team) catch return error.OutOfMemory
+            try arena.dupe(u8, team)
         else
             null,
         .credential_source = routed_config.tool_context.credential_source,
         .account_id = if (routed_config.tool_context.account_id) |account_id|
-            arena.dupe(u8, account_id) catch return error.OutOfMemory
+            try arena.dupe(u8, account_id)
         else
             null,
         .permission_mode = admission.permission_mode,
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
         .root_user_intent_context = if (message.root_user_intent_context.len > 0)
-            arena.dupe(u8, message.root_user_intent_context) catch return error.OutOfMemory
+            try arena.dupe(u8, message.root_user_intent_context)
         else
             &.{},
-        .grants = types.dupePermissionGrantSlice(arena, admission.grants) catch return error.OutOfMemory,
+        .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = .{
             .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
             .auto_compact_percent = config.tool_context.auto_compact_percent,
@@ -275,15 +279,23 @@ pub fn run(
         config.tool_context.tool_registry,
         .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
     );
+    // Its toolbox lists, finds, and opens only the tools behind it that the
+    // profile allows, as it is sent only those it allows directly.
+    const child_behind = try childToolNames(
+        arena,
+        config.toolbox_behind,
+        config.tool_context.tool_registry,
+        .{ .profile = .{ .value = profile, .behind = config.toolbox_behind } },
+    );
     // This engine never gives a child subagents of its own, so main
     // started every child it runs.
-    const child_system_prompt = childSystemPrompt(
+    const child_system_prompt = try childSystemPrompt(
         arena,
         profile,
         config.system_prompt,
         .{ .name = turn.child_name orelse turn.child_id orelse "subagent", .parent = profiles.main_name },
         message.system_prompt_overlay,
-    ) catch return error.OutOfMemory;
+    );
     debug_trace.eventf(
         "subagent",
         "trace_identity",
@@ -313,12 +325,14 @@ pub fn run(
                 .subagent_id = trace_context.subagent_id,
             },
             .outcome_allocator = turn.alloc,
+            .user_hooks = config.user_hooks,
+            .trust_required = config.hooks_trust_required,
         },
         .{
             .system_prompt = child_system_prompt,
             .model_prompt_overlay = config.model_prompt_overlay,
             .skill_catalog = config.skill_catalog,
-            .toolbox_behind = config.toolbox_behind,
+            .toolbox_behind = child_behind,
             .toolbox_mcp_servers = try viewServerNames(
                 arena_for_toolbox,
                 if (admission.mcp_view) |*view| view else null,
@@ -413,8 +427,9 @@ pub fn childSystemPrompt(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
             "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
-            "\"parent\", if you have that tool.\n</subagent_role>",
-        .{ base_prompt, role.name, role.parent, role.parent },
+            "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
+            "them to it, and its answer comes back as a message.\n</subagent_role>",
+        .{ base_prompt, role.name, role.parent, role.parent, role.parent },
     );
     if (overlay.len == 0) return with_role;
     return alloc.print(
@@ -495,12 +510,14 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .request_tool_permission = requestToolPermission,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
         .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+        .resolve_command_placement = resolveCommandPlacement,
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolAction,
         .describe_tool_action_denied = describeToolActionDenied,
@@ -508,6 +525,8 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
+        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
+        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .propagate_grant = discardGrant,
         .push_event = pushLiveEvent,
@@ -516,6 +535,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .push_diff_block = pushLiveDiff,
         .push_system_notice = pushLiveNotice,
         .push_route_recovery_status = pushLiveRouteRecoveryStatus,
+        .save_route_recovery_status = saveRouteRecoveryStatus,
         .push_command_output_complete = pushLiveCommandOutputComplete,
         .push_http_error = captureHttpError,
         .refresh_gateway_credential = refreshGatewayCredential,
@@ -523,6 +543,16 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .report_usage = reportUsage,
         .record_usage = recordUsage,
     };
+}
+
+fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.startWorkspaceCapture(fresh, step);
+}
+
+fn reachWorkspace(raw: *anyopaque, dir: []const u8, tool_name: []const u8) void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    context.turn.reachWorkspace(dir, tool_name);
 }
 
 fn availableModelCapabilities(raw: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -620,7 +650,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
                 .on_output_chunk = Fixture.output,
                 .cancel_flag = &parent_cancel,
             },
-            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{} },
+            .provider_set = .{ .gateway = .{ .model_catalog = .{ .context = &fixture, .fetch_fn = Fixture.fetch } }, .codex = .{}, .grok = .{}, .google = .{} },
             .system_prompt = "",
             .context_registry = registry,
             .context_enabled = false,
@@ -631,6 +661,8 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .subagent_id = 1,
     };
     const deps = runtimeDeps(&context);
+    // A child's tool context never starts remote setup (spec U2).
+    try std.testing.expect(!context.toolContext().remote_setup_allowed);
     const fallback = model_capabilities.capabilitiesForModel("legacy-fast");
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, deps.available_model_capabilities(deps.ctx, "legacy-fast"));
     try model_capabilities.expectCapabilitiesEqualForTest(fallback, try deps.resolve_model_capabilities(deps.ctx, alloc, "legacy-fast"));
@@ -675,6 +707,7 @@ fn refreshGatewayCredential(
     source: types.CredentialSource,
     mode: auth_runtime.CredentialRefreshMode,
     expected_account_id: ?[]const u8,
+    rejected_token: ?[]const u8,
 ) !?agent_runtime.RefreshedGatewayCredential {
     const context: *Context = @ptrCast(@alignCast(raw));
     if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
@@ -687,6 +720,7 @@ fn refreshGatewayCredential(
         source,
         mode,
         expected_account_id,
+        rejected_token,
     )) orelse return null;
     defer refreshed.deinit(context.turn.alloc);
     if (context.config.tool_context.credential_source != refreshed.source or
@@ -726,15 +760,22 @@ fn optionalCredentialFieldEqual(left: ?[]const u8, right: ?[]const u8) bool {
 
 fn finalizeTurn(
     raw: *anyopaque,
-    _: u64,
+    turn_id: u64,
     outcome: types.TurnPresentationOutcome,
-    _: ?types.ProviderCompletionDisposition,
+    disposition: ?types.ProviderCompletionDisposition,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     context.turn_outcome = outcome;
+    // The parent hears why, such as a reply cut off at the output limit, in
+    // place of `agent_turn_failed`; a failure set earlier stays first.
+    if (context.turn.failureDiagnostic() == null) {
+        if (types.turnFailureFor(.{ .turn_id = turn_id, .outcome = outcome, .disposition = disposition })) |failure| {
+            context.turn.failure_diagnostic = failure;
+        }
+    }
 }
 
-fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayList(types.ChatMessage)) !void {
+fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(types.ChatMessage)) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     const tool_ctx = context.toolContext();
     try context.config.context_registry.appendDefaultTransient(.{
@@ -742,6 +783,7 @@ fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, messages: *std.ArrayL
         .access_scope = tool_ctx.access_scope,
         .interactive = false,
         .permission_mode = context.admission.permission_mode,
+        .model = model,
     }, arena, messages);
 }
 
@@ -776,18 +818,8 @@ test "a subagent's toolbox lists every server in its captured view" {
     defer arena_state.deinit();
     var servers = [_]mcp_access.ServerIdentity{ .{
         .name = @constCast("chrome-devtools"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 1,
-        .catalog_generation = 2,
-        .auth_generation = 3,
     }, .{
         .name = @constCast("later"),
-        .source = .profile,
-        .scope = .profile,
-        .connection_generation = 0,
-        .catalog_generation = 0,
-        .auth_generation = 0,
     } };
     const view = mcp_access.View{
         .runtime_generation = 1,
@@ -833,6 +865,11 @@ fn snapshotMcpDefinition(raw: *anyopaque, arena: Allocator, name: []const u8, kn
 fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationResult {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.validateToolCall(context.toolContext(), arena, call);
+}
+
+fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
 }
 
 /// An MCP tool the child's request didn't send, for a toolbox run that carries
@@ -923,6 +960,7 @@ fn describeToolAction(raw: *anyopaque, arena: Allocator, call: types.ToolCall, f
         .call = call,
         .workspace_root = context.config.tool_context.workspace_root,
         .display_target = file_path,
+        .command_placement = call.command_placement,
     });
 }
 
@@ -936,6 +974,11 @@ fn resolveToolActionDisplayTarget(raw: *anyopaque, arena: Allocator, call: types
         context.config.tool_context.managed_executions,
         call,
     );
+}
+
+fn resolveCommandPlacement(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !?types.CommandPlacement {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_admission.runCommandPlacement(context.toolContext().admissionInput(), arena, call);
 }
 
 fn describeToolActionDenied(raw: *anyopaque, arena: Allocator, call: types.ToolCall, file_path: ?[]const u8, label: []const u8, dynamic_names: []const []const u8) ![]const u8 {
@@ -990,9 +1033,21 @@ fn reportUsage(raw: *anyopaque, usage: types.Usage) void {
 /// own (D92). The parent's total leaves the child's out.
 fn recordUsage(raw: *anyopaque, usage: types.Usage) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    // The reply was billed whether or not it is saved, so the run's result
+    // counts it first (`usage_ledger.zig`).
+    if (context.turn.child_id) |child_id| context.config.host.noteChildUsage(child_id, usage);
     // A hosted run has no session here; its own agent saves its usage.
     const child = context.turn.child orelse return;
     try child.recordUsage(usage);
+}
+
+/// Saves a recovery status in the child's own log, as the root saves its
+/// own (`model_recovery`).
+fn saveRouteRecoveryStatus(raw: *anyopaque, status: types.RouteRecoveryStatus) !void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    // A hosted run has no session here; its own agent saves its statuses.
+    const child = context.turn.child orelse return;
+    try child.saveModelRecovery(status);
 }
 
 fn publishCommittedFileHandoff(_: *anyopaque, _: file_mutation.CommittedFileHandoff) agent_runtime.SecondaryPublicationReport {
@@ -1003,7 +1058,7 @@ fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const 
     return tool_result_errors.formatToolExecutionErrorJson(arena, tool_name, err);
 }
 
-fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8) !void {}
+fn discardGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     switch (emission) {
@@ -1011,7 +1066,7 @@ fn pushLiveText(raw: *anyopaque, emission: agent_runtime.TextEmission) !void {
         .assistant_source => {},
         .assistant_rendered => |text| context.turn.appendLiveText(text),
         .assistant_restarted => |text| context.turn.appendLiveText(text),
-        .operational => |text| context.turn.appendLiveText(text),
+        .operational, .turn_failure, .saved_reply => |text| context.turn.appendLiveText(text),
     }
 }
 fn pushLiveNotice(raw: *anyopaque, text: []const u8) !void {
@@ -1024,7 +1079,37 @@ fn pushLiveToolLifecycle(
     event: types.ToolLifecycleEvent,
 ) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
+    noteCallActivity(context, event);
     context.turn.appendLiveEvent(.{ .tool_lifecycle = event });
+}
+
+/// Keeps the turn's current call, with the label its own rows use, for the
+/// parent's status, and relays a shell command that crossed the quiet limit
+/// to the parent (`Runtime.noteChildQuiet`).
+fn noteCallActivity(context: *Context, event: types.ToolLifecycleEvent) void {
+    switch (event) {
+        .authoritative_started => |started| {
+            const metrics = context.turn.live_metrics orelse return;
+            var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer arena.deinit();
+            const call: types.ToolCall = .{
+                .id = started.id.call_id,
+                .name = started.tool_name,
+                .arguments_json = started.arguments_json orelse "{}",
+            };
+            const target = resolveToolActionDisplayTarget(context, arena.allocator(), call) catch null;
+            const label = describeToolAction(context, arena.allocator(), call, target, &.{}) catch started.tool_name;
+            metrics.callStarted(started.id.call_id, label, io_mod.milliTimestamp());
+        },
+        .terminal => |terminal| {
+            if (context.turn.live_metrics) |metrics| metrics.callEnded(terminal.id.call_id);
+            const memory = terminal.result_memory orelse return;
+            const crossing = memory.quiet_crossing orelse return;
+            const child_id = context.turn.child_id orelse return;
+            context.config.host.noteChildQuiet(child_id, context.turn.child_name orelse child_id, crossing);
+        },
+        .provisional, .progress, .turn_finished => {},
+    }
 }
 
 fn pushLiveDiff(
@@ -1099,7 +1184,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
         "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
-        "\"parent\", if you have that tool.\n</subagent_role>";
+        "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
+        "them to it, and its answer comes back as a message.\n</subagent_role>";
     try std.testing.expectEqualStrings(
         "base prompt\n\n" ++ expected_role,
         try childSystemPrompt(arena.allocator(), null, "base prompt", role, ""),

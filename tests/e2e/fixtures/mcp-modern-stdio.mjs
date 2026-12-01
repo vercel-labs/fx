@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const protocolVersion = "2026-07-28";
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
@@ -8,6 +8,11 @@ const pidPath = process.env.FX_MCP_PID_PATH;
 const resultText = "p".repeat(Number(process.env.FX_MCP_RESULT_PAD_BYTES ?? "0")) +
   (process.env.FX_MCP_RESULT_TEXT ?? "MODERN_MCP_TOOL_RESULT");
 const mode = process.env.FX_MCP_MODE ?? "normal";
+// FX_MCP_FAILURE_TEXT is a JSON string: the text a `tool_failure` error carries,
+// or the message of a `tool_protocol_error` JSON-RPC error.
+const failureText = process.env.FX_MCP_FAILURE_TEXT === undefined
+  ? "Invalid input: labels require at least one item\nretry rejected"
+  : JSON.parse(process.env.FX_MCP_FAILURE_TEXT);
 const imagePath = process.env.FX_MCP_IMAGE_PATH;
 const crashMarkerPath = process.env.FX_MCP_CRASH_MARKER;
 const recoveryFailureMarkerPath = crashMarkerPath
@@ -27,6 +32,19 @@ const catalogDelayMs = Math.max(
   0,
   Number(process.env.FX_MCP_CATALOG_DELAY_MS ?? "0") || 0,
 );
+const rawFormSchema = process.env.FX_MCP_RAW_FORM_SCHEMA;
+// FX_MCP_LIST_REPLY is raw JSON text that goes out as written after the id of every tools/list reply: `"result":{...}`
+// or `"error":{...}`. A test gives fx a list it refuses, with a repeated or escaped key that JSON.stringify cannot write.
+const rawListReply = process.env.FX_MCP_LIST_REPLY;
+// FX_MCP_LIST_LINE is a whole tools/list reply line as written, with `{id}` standing for the request's id: a test puts the
+// id after a part fx cannot read, so that the line names no request.
+const rawListLine = process.env.FX_MCP_LIST_LINE;
+const rawFormSchemaMark = "raw-form-schema-mark";
+// FX_MCP_MRTR_RAW is JSON: the rounds of mode mrtr_raw, `[{ "requests": "<raw JSON text>", "state": "<raw JSON text>" }]`.
+// FX_MCP_RAW_LINES is a file that gets every tools/call line exactly as it arrived, before anything reads it.
+const mrtrRawRounds = process.env.FX_MCP_MRTR_RAW ? JSON.parse(process.env.FX_MCP_MRTR_RAW) : [];
+const rawLinesPath = process.env.FX_MCP_RAW_LINES;
+let mrtrRawCalls = 0;
 const compactField = process.env.FX_MCP_COMPACT_FIELD ? JSON.parse(process.env.FX_MCP_COMPACT_FIELD) : null;
 // FX_MCP_CALL_DELAY_MS holds each tools/call that long before answering it,
 // so a test with a short operation_timeout_ms can land just before or just
@@ -35,6 +53,26 @@ const callDelayMs = Math.max(
   0,
   Number(process.env.FX_MCP_CALL_DELAY_MS ?? "0") || 0,
 );
+// In mode subscription_cache the tool is renamed 50 ms after fx listens, unless
+// FX_MCP_LIST_CHANGE_RELEASE_PATH is set: then the rename waits until that file
+// exists, so a test can change the list at a moment it picks.
+const listChangeReleasePath = process.env.FX_MCP_LIST_CHANGE_RELEASE_PATH;
+// FX_MCP_CALL_RELEASE_PATH holds each tools/call until that file exists, and
+// FX_MCP_CALL_STARTED_PATH gets this process's pid when a call arrives, so a
+// test can act while a call is out and then let it end.
+const callReleasePath = process.env.FX_MCP_CALL_RELEASE_PATH;
+const callStartedPath = process.env.FX_MCP_CALL_STARTED_PATH;
+// FX_MCP_FOREVER_STARTED_PATH gets a line when a progress_forever call starts.
+const foreverStartedPath = process.env.FX_MCP_FOREVER_STARTED_PATH;
+// FX_MCP_FOREVER_GATE_PATH: a progress_forever call sends no progress until this file exists.
+const foreverGatePath = process.env.FX_MCP_FOREVER_GATE_PATH;
+const foreverCalls = new Map();
+// A held call ends with its input: fx closing a stopped server's input must
+// still let the process exit.
+const heldCalls = new Set();
+process.stdin.on("end", () => {
+  for (const timer of heldCalls) clearInterval(timer);
+});
 const elicitationUrl = process.env.FX_MCP_ELICITATION_URL ?? "https://example.test/connect";
 const collidingChoices = [
   { const: "Skip", title: "Skip" },
@@ -66,7 +104,14 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+// Written whole: the test polls for the file and reads it at once, and the temp
+// name is this process's own: two copies can share one pid path
+// (mcp-shared.test.ts "stdio MCP fixtures that share one pid path").
+if (pidPath) {
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
+}
 // Some servers keep running after their input closes, or ignore SIGTERM.
 if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);
 if (process.env.FX_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
@@ -88,8 +133,39 @@ if (process.env.FX_MCP_ENV_NAMES_CAPTURE) {
 }
 if (stallRecovery) setInterval(() => {}, 1000);
 
+// FX_MCP_ESCAPE_KEYS=mode,url: write each of these keys with one \uXXXX escape (mode becomes m\u006fde) in every
+// message this server sends. The bytes still mean the same key to any JSON reader that decodes keys.
+const escapedKeys = (process.env.FX_MCP_ESCAPE_KEYS ?? "").split(",").filter(Boolean);
+function writeEscapedKeys(line) {
+  for (const key of escapedKeys) {
+    const escaped = `${key[0]}\\u${key.charCodeAt(1).toString(16).padStart(4, "0")}${key.slice(2)}`;
+    line = line.replaceAll(`"${key}":`, `"${escaped}":`);
+  }
+  return line;
+}
+
+// structured_copy_line: a result whose text repeats its structuredContent as JSON with other spacing, as the MCP spec
+// asks, on one stdout line FX_MCP_LINE_BYTES long or one byte shorter, so a test can put a result right under fx's
+// line limit.
+function structuredCopyLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: `{ "blob": "${blob}" }` }],
+      structuredContent: { blob },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("q".repeat(Math.floor((Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes) / 2)));
+}
+
 function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  let line = writeEscapedKeys(JSON.stringify(message));
+  // A form schema given as raw JSON text goes out as written, with its escapes.
+  if (rawFormSchema !== undefined) line = line.replace(`"${rawFormSchemaMark}"`, () => rawFormSchema);
+  process.stdout.write(`${line}\n`);
 }
 
 function sendCatalogResponse(message) {
@@ -145,13 +221,23 @@ function elicitationCapabilities() {
 
 function hasModernMetadata(message) {
   const meta = message.params?._meta;
-  const capabilities = JSON.stringify(meta?.["io.modelcontextprotocol/clientCapabilities"]);
-  const advertiseElicitation = ["tools/call", "resources/read", "prompts/get"]
-    .includes(message.method);
-  const declared = JSON.stringify(elicitationCapabilities());
-  const capabilitiesMatch = advertiseElicitation
-    ? capabilities === declared
-    : capabilities === "{}" || capabilities === declared;
+  const capabilities = meta?.["io.modelcontextprotocol/clientCapabilities"];
+  const capabilityNames = capabilities && typeof capabilities === "object"
+    ? Object.keys(capabilities)
+    : [];
+  const elicitation = capabilityNames.includes("elicitation") ? capabilities.elicitation : null;
+  const declaredModes = elicitation && typeof elicitation === "object"
+    ? Object.keys(elicitation)
+    : [];
+  const neededModes = Object.keys(elicitationCapabilities().elicitation ?? {});
+  // A session that shares its server runs it in one owner for every session
+  // that wants it, so the server hears the union of their question UIs: a
+  // session can ask for less than what reached the wire, never more. The
+  // fixture still refuses a client that leaves out a mode it needs, and one
+  // that declares anything besides form and url.
+  const capabilitiesMatch = capabilityNames.every((name) => name === "elicitation") &&
+    neededModes.every((mode) => declaredModes.includes(mode)) &&
+    declaredModes.every((mode) => mode === "form" || mode === "url");
   return meta?.["io.modelcontextprotocol/protocolVersion"] === protocolVersion &&
     meta?.["io.modelcontextprotocol/clientInfo"]?.name === "fx" &&
     typeof meta?.["io.modelcontextprotocol/clientInfo"]?.version === "string" &&
@@ -203,6 +289,13 @@ function sendDiscoverResponse(response) {
 function handle(message) {
   log(message);
   if (message.method === "notifications/cancelled") {
+    const foreverTimer = foreverCalls.get(message.params?.requestId);
+    if (foreverTimer) {
+      clearInterval(foreverTimer);
+      heldCalls.delete(foreverTimer);
+      foreverCalls.delete(message.params.requestId);
+      return;
+    }
     if (stalledRequestIds.delete(message.params?.requestId)) return;
     if (message.params?.requestId === subscriptionRequestId) {
       send({
@@ -218,6 +311,8 @@ function handle(message) {
     }
     return;
   }
+  // stall_list: discovery and initialize are answered, tools/list never is.
+  if (mode === "stall_list" && message.method === "tools/list") return;
   if (
     (mode === "stall_startup" || stallRecovery) &&
     ["server/discover", "initialize", "tools/list"].includes(message.method)
@@ -307,7 +402,7 @@ function handle(message) {
       },
     });
     if (mode === "subscription_cache") {
-      setTimeout(() => {
+      const changeList = () => {
         currentToolName = recoveredToolName;
         for (let index = 0; index < 10; index += 1) {
           send({
@@ -320,8 +415,25 @@ function handle(message) {
             },
           });
         }
-      }, 50);
+      };
+      if (listChangeReleasePath) {
+        const releasePoll = setInterval(() => {
+          if (!existsSync(listChangeReleasePath)) return;
+          clearInterval(releasePoll);
+          changeList();
+        }, 10);
+      } else {
+        setTimeout(changeList, 50);
+      }
     }
+    return;
+  }
+  if (message.method === "tools/list" && rawListLine !== undefined) {
+    process.stdout.write(`${rawListLine.replaceAll("{id}", JSON.stringify(message.id))}\n`);
+    return;
+  }
+  if (message.method === "tools/list" && rawListReply !== undefined) {
+    process.stdout.write(`{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},${rawListReply}}\n`);
     return;
   }
   if (message.method === "tools/list") {
@@ -629,6 +741,11 @@ function handle(message) {
   }
   if (message.method === "tools/call") {
     if (mode === "stall_operation") return;
+    // unreadable_operation: a line that is no JSON-RPC at all, and no answer.
+    if (mode === "unreadable_operation") {
+      process.stdout.write("this line is not JSON-RPC at all\n");
+      return;
+    }
     if (mode === "typed_arguments") {
       const args = message.params?.arguments ?? {};
       const mismatch = typedArgumentMismatch(args);
@@ -670,10 +787,15 @@ function handle(message) {
           isError: true,
           content: [{
             type: "text",
-            text: "Invalid input: labels require at least one item\nretry rejected",
+            text: failureText,
           }],
         },
       });
+      return;
+    }
+    if (mode === "tool_protocol_error") {
+      // An error answering the call itself, not a tool result with isError.
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: failureText } });
       return;
     }
     if (mode === "crash_always") process.exit(42);
@@ -692,6 +814,10 @@ function handle(message) {
           structuredContent: { items, nextCursor },
         },
       });
+      return;
+    }
+    if (mode === "structured_copy_line") {
+      send(structuredCopyLine(message.id));
       return;
     }
     if (mode === "wrapped_text") {
@@ -730,6 +856,25 @@ function handle(message) {
       writeFileSync(crashMarkerPath, String(process.pid));
       process.exit(42);
     }
+    // progress_forever: a progress notification every 2 ms, and no answer. The call ends only when the client
+    // cancels it or the process ends, so progress keeps arriving until the ask's teardown cancels the call.
+    if (mode === "progress_forever") {
+      const progressToken = message.params?._meta?.progressToken;
+      if (foreverStartedPath) appendFileSync(foreverStartedPath, `${process.pid}\n`);
+      let progress = 0;
+      const timer = setInterval(() => {
+        if (foreverGatePath && !existsSync(foreverGatePath)) return;
+        progress += 1;
+        send({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { progressToken, progress, message: "MCP fixture still working" },
+        });
+      }, 2);
+      foreverCalls.set(message.id, timer);
+      heldCalls.add(timer);
+      return;
+    }
     if (mode === "progress") {
       send({
         jsonrpc: "2.0",
@@ -756,6 +901,33 @@ function handle(message) {
       }, 1500);
       return;
     }
+    if (mode === "mrtr_raw") {
+      // The k-th tools/call this process gets is answered with rounds[k]: an input_required whose inputRequests and
+      // requestState go out as the raw JSON text a test wrote, or, past the list, a complete result. A new process
+      // (a restarted server) starts again at rounds[0]. FX_MCP_MRTR_CRASH_FIRST_CALL=1 makes the first process exit on its
+      // first tools/call, before any round.
+      if (process.env.FX_MCP_MRTR_CRASH_FIRST_CALL === "1" && crashMarkerPath && !existsSync(crashMarkerPath)) {
+        writeFileSync(crashMarkerPath, String(process.pid));
+        process.exit(42);
+      }
+      const round = mrtrRawRounds[mrtrRawCalls];
+      mrtrRawCalls += 1;
+      if (round === undefined) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { resultType: "complete", content: [{ type: "text", text: "continued after raw rounds" }] },
+        });
+        return;
+      }
+      const result = { resultType: "input_required", inputRequests: "@@requests@@" };
+      if (round.state !== undefined) result.requestState = "@@state@@";
+      let line = JSON.stringify({ jsonrpc: "2.0", id: message.id, result });
+      line = line.replace('"@@requests@@"', () => round.requests);
+      if (round.state !== undefined) line = line.replace('"@@state@@"', () => round.state);
+      process.stdout.write(`${line}\n`);
+      return;
+    }
     if (
       mode === "mrtr_input_required" ||
       mode === "mrtr_url_required" ||
@@ -765,7 +937,10 @@ function handle(message) {
       mode === "mrtr_unsafe_form"
     ) {
       if (message.params?.inputResponses === undefined) {
-        const params = compactField ? {
+        const params = rawFormSchema !== undefined ? {
+          message: "Fill in the form",
+          requestedSchema: rawFormSchemaMark,
+        } : compactField ? {
           message: "Choose the next step",
           requestedSchema: { type: "object", properties: { answer: compactField }, required: ["answer"] },
         } : mode === "mrtr_url_required"
@@ -939,7 +1114,17 @@ process.stdin.on("data", (chunk) => {
     buffer = buffer.subarray(lineEnd + 1);
     if (line.length === 0) continue;
     const message = JSON.parse(line);
-    if (callDelayMs > 0 && message.method === "tools/call") {
+    if (rawLinesPath && message.method === "tools/call") appendFileSync(rawLinesPath, `${line}\n`);
+    if (callReleasePath && message.method === "tools/call") {
+      if (callStartedPath) appendFileSync(callStartedPath, `${process.pid}\n`);
+      const timer = setInterval(() => {
+        if (!existsSync(callReleasePath)) return;
+        clearInterval(timer);
+        heldCalls.delete(timer);
+        handle(message);
+      }, 20);
+      heldCalls.add(timer);
+    } else if (callDelayMs > 0 && message.method === "tools/call") {
       setTimeout(() => handle(message), callDelayMs);
     } else {
       handle(message);

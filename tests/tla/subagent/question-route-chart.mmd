@@ -1,0 +1,33 @@
+%% One subagent's question in tests/tla/subagent/QuestionRoute.tla, as the
+%% person would see it. question-route.cfg checks every path; the dashed
+%% state is fx before this change (question-route-today.cfg), which breaks
+%% NoChildAsksUser on its first step.
+%%
+%% Left out: turns that start or end by themselves, the other children's own
+%% questions, and a full mailbox that refuses the parent's answer (the parent
+%% still knows the question and answers again).
+stateDiagram-v2
+    [*] --> Working: the parent gives the child its task
+    Working --> WaitsForParent: the child asks a question
+    Working --> ToldWhy: fx cannot post it, so the child reads why
+    Working --> ChildBox: fx before this change, the child asks
+    WaitsForParent --> WaitsForParent: the parent runs a long tool call
+    WaitsForParent --> ParentRead: the parent's turn takes the message
+    ParentRead --> AskedUpward: a middle child asks its own parent
+    AskedUpward --> ParentHolds: its parent's answer arrives
+    ParentRead --> UserBox: main asks the user in its own box
+    UserBox --> ParentHolds: the user answers
+    UserBox --> ParentRead: the user presses Esc, and main's turn stops
+    ParentRead --> AnswerWaits: the parent answers it itself
+    ParentHolds --> AnswerWaits: the parent sends the answer on
+    AnswerWaits --> Answered: the child's next turn takes it
+    ParentRead --> Closed: the parent closes the child
+    AnswerWaits --> Closed: the parent closes the child
+    Answered --> [*]
+    ToldWhy --> [*]
+    Closed --> [*]
+
+    state "Box on the user's screen, named for the child" as ChildBox
+    classDef broken stroke-dasharray: 5 5
+    class ChildBox broken
+    note right of ChildBox: breaks NoChildAsksUser. Shortest path: the child asks.

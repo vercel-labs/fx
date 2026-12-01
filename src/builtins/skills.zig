@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const skill_commands = @import("../core/skills/skill_commands.zig");
 const skill_contract = @import("../core/skills/skill_contract.zig");
 const skill_runtime = @import("../core/skills/skill_runtime.zig");
@@ -46,7 +47,7 @@ pub fn loadVisibleSkillsForTool(
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
     const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
-    return skill_runtime.loadVisibleSkills(
+    return skill_runtime.loadDiscoveryWithMods(
         alloc,
         workspace_root,
         home,
@@ -265,7 +266,7 @@ pub fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []con
 }
 
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8) !InstallResult {
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
     defer alloc.free(tmp_dir);
@@ -322,7 +323,7 @@ fn installFromDirectoryWithMetadataReader(
     filter: ?[]const u8,
     metadata_reader: InstallMetadataReader,
 ) !InstallResult {
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     var result = InstallResult{ .installed = .empty };
     errdefer result.deinit(alloc);
@@ -330,7 +331,8 @@ fn installFromDirectoryWithMetadataReader(
     var root_dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), source_dir, .{ .iterate = true });
     defer root_dir.close(io_mod.getIo());
 
-    var maybe_root_file = root_dir.openFile(io_mod.getIo(), "SKILL.md", .{ .follow_symlinks = false }) catch |err| blk: {
+    var maybe_root_file: ?std.Io.File = io_mod.openExistingReadOnlyRegularFile(root_dir, "SKILL.md", .no_follow) catch |err| blk: {
+        if (err == error.DurablePathUnsafe) break :blk null;
         try propagateInstallOpenError(err);
         break :blk null;
     };
@@ -415,7 +417,7 @@ fn readInstallMetadataPrefix(alloc: Allocator, file: *std.Io.File) InstallMetada
     return try skill_contract.readMetadataPrefix(alloc, file, file_size);
 }
 
-fn propagateInstallOpenError(err: std.Io.File.OpenError) std.Io.File.OpenError!void {
+fn propagateInstallOpenError(err: anytype) @TypeOf(err)!void {
     return switch (err) {
         error.Canceled,
         error.Unexpected,
@@ -715,7 +717,7 @@ fn copySkillDirWithOptions(
     options: CopySkillDirOptions,
 ) !void {
     try skill_contract.validateManagedSkillName(skill_name);
-    try ensureDir(skills_dir);
+    try io_mod.makeDirRecursive(skills_dir);
 
     const dest_dir = try std.Io.Dir.path.join(alloc, &.{ skills_dir, skill_name });
     defer alloc.free(dest_dir);
@@ -756,7 +758,7 @@ fn copySkillDirWithOptions(
 }
 
 fn copyDirRecursive(alloc: Allocator, src_dir: []const u8, dest_dir: []const u8) !void {
-    try ensureDir(dest_dir);
+    try io_mod.makeDirRecursive(dest_dir);
 
     var dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), src_dir, .{ .iterate = true });
     defer dir.close(io_mod.getIo());
@@ -779,22 +781,8 @@ fn copyDirRecursive(alloc: Allocator, src_dir: []const u8, dest_dir: []const u8)
 }
 
 fn copyFile(alloc: Allocator, src_path: []const u8, dst_path: []const u8) !void {
-    if (std.Io.Dir.path.dirname(dst_path)) |parent| try ensureDir(parent);
+    if (std.Io.Dir.path.dirname(dst_path)) |parent| try io_mod.makeDirRecursive(parent);
     try io_mod.copyFileAtomic(alloc, src_path, dst_path);
-}
-
-fn ensureDir(path: []const u8) !void {
-    std.Io.Dir.createDirAbsolute(io_mod.getIo(), path, .default_dir) catch |err| switch (err) {
-        error.PathAlreadyExists => {},
-        else => {
-            if (std.Io.Dir.path.dirname(path)) |parent| {
-                try ensureDir(parent);
-                try std.Io.Dir.createDirAbsolute(io_mod.getIo(), path, .default_dir);
-            } else {
-                return err;
-            }
-        },
-    };
 }
 
 fn resetInstalledSkillFixture(tmp: *std.testing.TmpDir) !void {
@@ -1790,6 +1778,33 @@ test "looksLikeInstallCommand trims and rejects non npx bunx commands" {
     try std.testing.expect(!looksLikeInstallCommand("npx skills list"));
 }
 
+test "FXC-2591: installFromDirectory refuses a FIFO SKILL.md at once instead of waiting for a writer" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "pack");
+    try tmp.dir.createDirPath(io_mod.getIo(), "dest");
+    const pack_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "pack");
+    defer alloc.free(pack_dir);
+    const dest_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "dest");
+    defer alloc.free(dest_dir);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ pack_dir, "SKILL.md" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    var result = try installFromDirectory(alloc, dest_dir, pack_dir, "pack", null);
+    defer result.deinit(alloc);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(@as(usize, 0), result.installed.items.len);
+}
+
 test "installFromDirectory installs root skill using fallback when no frontmatter name exists" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2210,5 +2225,81 @@ test "built-in skills command refuses to remove compatibility roots" {
             try std.testing.expect(!notice.reload);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a mod skill root is not a workspace root" {
+    for (workspace_roots) |root| try std.testing.expect(root.source != .mod);
+}
+
+const copy_race_threads = 8;
+const copy_race_rounds = 100;
+
+const CopyRacer = struct {
+    alloc: Allocator,
+    src_path: []const u8,
+    dst_path: []const u8,
+    go: *const std.atomic.Value(bool),
+    err: ?anyerror = null,
+
+    fn run(self: *CopyRacer) void {
+        while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+        copyFile(self.alloc, self.src_path, self.dst_path) catch |err| {
+            self.err = err;
+        };
+    }
+};
+
+/// Copies `src_path` into `dst_dir` from several threads at once, one file
+/// each. Every thread is joined before this returns, and the first error any
+/// thread got is returned.
+fn copyFileRace(alloc: Allocator, src_path: []const u8, dst_dir: []const u8) !void {
+    var dst_paths: [copy_race_threads][]u8 = undefined;
+    var made: usize = 0;
+    defer for (dst_paths[0..made]) |dst_path| alloc.free(dst_path);
+    for (&dst_paths, 0..) |*dst_path, i| {
+        dst_path.* = try alloc.print("{s}/skill-{d}.md", .{ dst_dir, i });
+        made += 1;
+    }
+
+    var go = std.atomic.Value(bool).init(false);
+    var racers: [copy_race_threads]CopyRacer = undefined;
+    var threads: [copy_race_threads]std.Thread = undefined;
+    var started: usize = 0;
+    defer {
+        go.store(true, .release);
+        for (threads[0..started]) |thread| thread.join();
+    }
+    for (&racers, &threads, dst_paths) |*racer, *thread, dst_path| {
+        racer.* = .{ .alloc = alloc, .src_path = src_path, .dst_path = dst_path, .go = &go };
+        thread.* = try std.Thread.spawn(.{}, CopyRacer.run, .{racer});
+        started += 1;
+    }
+    go.store(true, .release);
+    for (threads[0..started]) |thread| thread.join();
+    started = 0;
+    for (racers) |racer| {
+        if (racer.err) |err| return err;
+    }
+}
+
+test "copyFile: threads that copy into one new deep folder at once all succeed" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(&tmp, "src/SKILL.md", "skill\n");
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const src_path = try std.Io.Dir.path.join(alloc, &.{ root, "src", "SKILL.md" });
+    defer alloc.free(src_path);
+
+    for (0..copy_race_rounds) |round| {
+        const dst_dir = try alloc.print("{s}/round-{d}/a/b/c", .{ root, round });
+        defer alloc.free(dst_dir);
+        try copyFileRace(alloc, src_path, dst_dir);
+        const last = try alloc.print("{s}/skill-{d}.md", .{ dst_dir, copy_race_threads - 1 });
+        defer alloc.free(last);
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), last, .{});
+        file.close(io_mod.getIo());
     }
 }

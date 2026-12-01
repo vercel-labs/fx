@@ -1,5 +1,6 @@
 const std = @import("std");
 const command_lex = @import("command_lex.zig");
+const env_settings = @import("../config/env_settings.zig");
 const safe_git = @import("safe_git.zig");
 
 const max_command_bytes = 8 * 1024;
@@ -681,6 +682,9 @@ fn planPrintf(
         return .{ .approval_required = .unsupported_argument };
     };
     if (words.len - 2 != conversions) return .{ .approval_required = .unsupported_argument };
+    for (words[2..]) |data| {
+        if (printfDataReadsAsOption(data)) return .{ .approval_required = .unsupported_argument };
+    }
 
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.append(alloc, policy.executable);
@@ -696,6 +700,17 @@ fn printfPolicy(target_os: std.Target.Os.Tag) PrintfPolicy {
         .macos, .linux => .{ .executable = "/usr/bin/printf" },
         else => unreachable,
     };
+}
+
+/// uutils printf, which is `/usr/bin/printf` on Ubuntu 26.04, reads a data
+/// argument of `--help`, `--version`, `--help=x`, or `--` as its own option,
+/// while the shell's printf prints it. GNU and BSD printf read no option
+/// after the format, and no printf reads a single-dash data argument as one.
+/// Every value read so far is a long option or the end of options, so any
+/// data that starts with `--` runs in the shell instead. Pinned by "planner
+/// refuses printf data that the binary reads as an option".
+fn printfDataReadsAsOption(data: []const u8) bool {
+    return std.mem.startsWith(u8, data, "--");
 }
 
 fn printfStringConversionCount(format: []const u8) ?usize {
@@ -1232,14 +1247,22 @@ fn expectArgv(expected: []const []const u8, actual: []const []const u8) !void {
     }
 }
 
+/// Appends `value` as one single-quoted shell word. Single quotes cannot be
+/// escaped inside single quotes, so each one closes the word, adds an escaped
+/// quote, and reopens it.
 fn appendShellSingleQuoted(
     list: *std.ArrayList(u8),
     alloc: std.mem.Allocator,
     value: []const u8,
 ) !void {
-    std.debug.assert(std.mem.findScalar(u8, value, '\'') == null);
     try list.append(alloc, '\'');
-    try list.appendSlice(alloc, value);
+    for (value) |byte| {
+        if (byte == '\'') {
+            try list.appendSlice(alloc, "'\\''");
+        } else {
+            try list.append(alloc, byte);
+        }
+    }
     try list.append(alloc, '\'');
 }
 
@@ -1257,6 +1280,21 @@ fn buildPrintfCommand(
         try appendShellSingleQuoted(&command, alloc, value);
     }
     return command.toOwnedSlice(alloc);
+}
+
+test "shell quoting writes a single quote as close, escaped quote, reopen" {
+    const cases = [_]struct { value: []const u8, expected: []const u8 }{
+        .{ .value = "it's", .expected = "printf '%s' 'it'\\''s'" },
+        .{ .value = "", .expected = "printf '%s' ''" },
+        .{ .value = "'''", .expected = "printf '%s' ''\\'''\\'''\\'''" },
+        .{ .value = "'x", .expected = "printf '%s' ''\\''x'" },
+        .{ .value = "x'", .expected = "printf '%s' 'x'\\'''" },
+    };
+    for (cases) |case| {
+        const command = try buildPrintfCommand(std.testing.allocator, "%s", &.{case.value});
+        defer std.testing.allocator.free(command);
+        try std.testing.expectEqualStrings(case.expected, command);
+    }
 }
 
 fn expectNativePrintfEquivalent(command: []const u8, target_os: std.Target.Os.Tag) !void {
@@ -1303,7 +1341,8 @@ test "planner admits the reviewed direct command matrix" {
         "printf 'hello\\n'",
         "printf x",
         "printf '%%'",
-        "printf '%s' '--help'",
+        "printf '%s' '-h'",
+        "printf '%s' '-V'",
         "printf '%s%s' one two",
         "printf '$(touch x)'",
         "pwd",
@@ -1411,6 +1450,10 @@ test "planner returns stable reasons for approval-bearing forms" {
         .{ .command = "printf '' x", .reason = .unsupported_argument },
         .{ .command = "printf --help", .reason = .unsupported_argument },
         .{ .command = "printf --", .reason = .unsupported_argument },
+        .{ .command = "printf -- x", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--help'", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--version'", .reason = .unsupported_argument },
+        .{ .command = "printf '%s' '--'", .reason = .unsupported_argument },
         .{ .command = "printf %q x", .reason = .unsupported_argument },
         .{ .command = "printf %b '\\x41'", .reason = .unsupported_argument },
         .{ .command = "printf %d 1.5", .reason = .unsupported_argument },
@@ -1691,6 +1734,9 @@ test "planner generated printf grammar accepts only exact productions and data c
     const data_classes = [_][]const u8{
         "",
         "-leading",
+        "-h",
+        "-V",
+        "-",
         "100%",
         "\\x41",
         "printable ASCII",
@@ -1783,6 +1829,37 @@ test "planner preserves accepted printf argv exactly" {
     try std.testing.expectEqualStrings("caf\u{00e9}", argv[3]);
 }
 
+test "planner refuses printf data that the binary reads as an option" {
+    const alloc = std.testing.allocator;
+    // uutils printf 0.10.0 reads the first five as options after the format.
+    // The rest share the `--` prefix of every long option.
+    const option_like = [_][]const u8{
+        "--help",
+        "--version",
+        "--help=x",
+        "--version=1",
+        "--",
+        "--he",
+        "--x",
+        "---",
+    };
+    for ([_]std.Target.Os.Tag{ .macos, .linux }) |target_os| {
+        for (option_like) |data| {
+            for ([_][]const u8{ "%s", "prefix:%s" }) |format| {
+                const command = try buildPrintfCommand(alloc, format, &.{data});
+                defer alloc.free(command);
+                try expectApproval(command, false, target_os, .unsupported_argument);
+            }
+            const first = try buildPrintfCommand(alloc, "%s:%s", &.{ data, "x" });
+            defer alloc.free(first);
+            try expectApproval(first, false, target_os, .unsupported_argument);
+            const later = try buildPrintfCommand(alloc, "%s:%s", &.{ "x", data });
+            defer alloc.free(later);
+            try expectApproval(later, false, target_os, .unsupported_argument);
+        }
+    }
+}
+
 test "planner native printf forms match shell-visible execution" {
     const builtin = @import("builtin");
     if (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
@@ -1791,7 +1868,10 @@ test "planner native printf forms match shell-visible execution" {
         "printf x",
         "printf 'hello\\n'",
         "printf '%%'",
-        "printf '%s' '--help'",
+        "printf '%s' '-h'",
+        "printf '%s' '-V'",
+        "printf '%s' '-'",
+        "printf '%s%s' '-x' '-h'",
         "printf '%s%s' one two",
         "printf '%s' 'caf\u{00e9}'",
     };
@@ -1808,6 +1888,9 @@ test "planner generated native printf matrix matches shell bytes status and stde
     const data_classes = [_][]const u8{
         "",
         "-leading",
+        "-h",
+        "-V",
+        "-",
         "100%",
         "\\x41",
         "printable ASCII",
@@ -2144,12 +2227,29 @@ fn parityShellPath(shell: ParityShell) !?[]const u8 {
         std.Io.Dir.accessAbsolute(std.testing.io, path, .{}) catch continue;
         return path;
     }
-    if (try std.testing.environ.contains(std.testing.allocator, "FX_TEST_SHELL_PARITY_ALL_SHELLS")) {
+    var environ = try std.process.Environ.createMap(std.testing.environ, std.testing.allocator);
+    defer environ.deinit();
+    if (missingShellFails(environ.get("FX_TEST_SHELL_PARITY_ALL_SHELLS"))) {
         // The failure output names the path where the shell was expected.
         std.testing.expectEqualStrings(shell.paths[0], "") catch {};
         return error.TestShellParityShellMissing;
     }
     return null;
+}
+
+/// Whether `raw`, the value of `FX_TEST_SHELL_PARITY_ALL_SHELLS`, makes a
+/// missing shell fail the check instead of skipping it. Only an on value such
+/// as `1` turns it on.
+fn missingShellFails(raw: ?[]const u8) bool {
+    return env_settings.testSwitchOn(raw);
+}
+
+test "only an on value fails a missing parity shell" {
+    try std.testing.expect(!missingShellFails(null));
+    try std.testing.expect(!missingShellFails("0"));
+    try std.testing.expect(!missingShellFails(""));
+    try std.testing.expect(!missingShellFails("false"));
+    try std.testing.expect(missingShellFails("1"));
 }
 
 fn runParityShell(

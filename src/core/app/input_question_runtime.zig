@@ -9,6 +9,7 @@ const input_limit_rejection = @import("../input/input_limit_rejection.zig");
 const question_ui = @import("../../ui/footer/question_ui.zig");
 const question_freeform_layout = @import("../../ui/footer/question_freeform_layout.zig");
 const input_interrupt_runtime = @import("input_interrupt_runtime.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 
 pub fn QuestionRuntime(comptime App: type) type {
     return struct {
@@ -75,7 +76,7 @@ pub fn QuestionRuntime(comptime App: type) type {
                     agent.worker.requestCancel();
                 }
             }
-            app.pacer.clear(app.alloc);
+            app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_question");
             if (!route_recovery and !mcp_elicitation) try finalizeQuestionTranscript(app, agent, true);
             try agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, null, null);
             agent.question_prompt.discard(app.alloc, "cancelled");
@@ -135,21 +136,22 @@ pub fn QuestionRuntime(comptime App: type) type {
         }
 
         fn finalizeQuestionTranscript(app: *App, agent: *AppAgent, cancelled: bool) !void {
-            const text = try question_ui.composeQuestionResolutions(
-                app.alloc,
-                &agent.question_prompt,
-                cancelled,
-                app.shell.layout.cols,
-            );
-            defer app.alloc.free(text);
-            try appendQuestionResolution(app, text, cancelled);
-        }
-
-        fn appendQuestionResolution(app: *App, body: []const u8, cancelled: bool) !void {
-            _ = if (cancelled)
-                try app.appendReplaceableTranscriptLineClassified(body, .question_resolution)
-            else
-                try app.appendReplaceableTranscriptLine(body);
+            if (cancelled) {
+                const text = try question_ui.composeQuestionResolutions(
+                    app.alloc,
+                    &agent.question_prompt,
+                    true,
+                    app.shell.layout.cols,
+                );
+                defer app.alloc.free(text);
+                _ = try app.appendReplaceableTranscriptLineClassified(text, .question_resolution);
+            } else {
+                // The transcript keeps the answers, not rows, so the block
+                // re-wraps when the terminal is resized.
+                const answers = try question_ui.resolvedAnswers(app.alloc, &agent.question_prompt);
+                defer app.alloc.free(answers);
+                _ = try app.appendQuestionAnswers(answers);
+            }
             app.shell.render_requests.request(.modal);
         }
 
@@ -182,26 +184,16 @@ pub fn QuestionRuntime(comptime App: type) type {
                         try rerenderQuestionBlock(app);
                         return;
                     },
-                    .history_up => {
-                        agent.question_prompt.moveChoice(-1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
-                    .history_down => {
-                        agent.question_prompt.moveChoice(1);
-                        try rerenderQuestionBlock(app);
-                        return;
-                    },
                     else => {},
                 }
             }
 
             switch (action) {
-                .history_up, .cursor_up => {
+                .cursor_up => {
                     agent.question_prompt.moveChoice(-1);
                     try rerenderQuestionBlock(app);
                 },
-                .history_down, .cursor_down => {
+                .cursor_down => {
                     agent.question_prompt.moveChoice(1);
                     try rerenderQuestionBlock(app);
                 },

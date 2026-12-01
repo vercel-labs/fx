@@ -1,14 +1,20 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const builtin = @import("builtin");
+const host_target = @import("../../core/hosts/target.zig");
 const command_admission = @import("../../core/permissions/command_admission.zig");
 const command_contract = @import("../../core/execution/command_contract.zig");
 const command_environment = @import("../../core/execution/command_environment.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const managed_contract = @import("../../core/execution/managed_execution_contract.zig");
+const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
+const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_threads = @import("../../core/shared/testing_threads.zig");
+const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
 const terminal_identity = @import("../../core/terminal/identity.zig");
@@ -20,15 +26,19 @@ const shell_resolver = @import("../../core/terminal/shell_resolver.zig");
 const shell_snapshot = @import("../../core/terminal/shell_snapshot.zig");
 const sort_utils = @import("../../core/shared/sort_utils.zig");
 const terminal_contracts = @import("../../core/terminal/contracts.zig");
+const tool_admission = @import("../../core/tooling/tool_admission.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const result_commit = @import("../../core/tooling/result_commit.zig");
 const result_store = @import("../../core/session/result_store.zig");
+const session_child_store = @import("../../core/session/session_child_store.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
+const sandbox_runner = @import("../../core/runner/runner.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -74,10 +84,23 @@ pub const ActionFieldContract = struct {
     conflicts: []const tool_result_errors.TerminalActionFieldConflict = &.{},
 };
 
+const run_fields = [_][]const u8{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" };
+const run_fields_with_runner = run_fields ++ [_][]const u8{runner_key};
+
+fn runFields(runner_field: bool) []const []const u8 {
+    return if (runner_field) &run_fields_with_runner else &run_fields;
+}
+
 pub fn actionFieldContract(action: Action) ActionFieldContract {
+    return actionFieldContractFor(action, false);
+}
+
+/// The contract of `action`. `runner_field` is true exactly when the surface
+/// holds a sandbox policy. Then `run` also takes `runner`, and no other action does.
+pub fn actionFieldContractFor(action: Action, runner_field: bool) ActionFieldContract {
     return switch (action) {
         .run => .{
-            .allowed = &.{ "action", "command", "cwd", "profile", "shell", "tty", "yield_time_ms", "timeout_ms", "reload" },
+            .allowed = runFields(runner_field),
             .required = &.{ "action", "command" },
             .conflicts = &.{.{ "profile", "shell" }},
         },
@@ -130,9 +153,13 @@ fn fittingAction(object: std.json.ObjectMap, empty_fields: EmptyFields) Fit {
     return if (found) |action| .{ .one = action } else .none;
 }
 
+/// Whether a call's fields fit `contract`. The runner key is skipped, as if it
+/// were absent, so the action a call fits is the same with the runner field on
+/// or off. Decode still checks the key through the contract.
 fn fieldsFitAction(object: std.json.ObjectMap, contract: ActionFieldContract, empty_fields: EmptyFields) bool {
     var fields = object.iterator();
     while (fields.next()) |entry| {
+        if (std.mem.eql(u8, entry.key_ptr.*, runner_key)) continue;
         if (isAbsentValue(entry.value_ptr.*)) continue;
         if (containsFieldName(contract.allowed, entry.key_ptr.*)) continue;
         if (empty_fields == .ignored_outside_action and isDroppableOutsideAction(entry.key_ptr.*, entry.value_ptr.*)) continue;
@@ -257,6 +284,8 @@ test "inferAction names the one action a call's fields fit" {
 const OwnedInput = struct {
     arena_state: std.heap.ArenaAllocator.State,
     value: Input,
+    /// The `runner` of a run, when the runner field is on.
+    runner: ?sandbox_runner.Request = null,
 
     fn deinit(self: *OwnedInput, alloc: Allocator) void {
         self.arena_state.promote(alloc).deinit();
@@ -271,8 +300,54 @@ pub fn decode(
     ctx: tool_dispatch.DispatchContext,
     args_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
+    if (try runnerValueProblem(ctx, args_json)) |reason| return .{ .failure = reason };
     if (try decode_input(ctx, args_json)) |input| return .{ .input = input };
-    return .{ .failure = try request_correction(ctx.allocator, args_json, ctx.session_child_capability != null) };
+    return .{ .failure = try requestCorrectionFor(
+        ctx.allocator,
+        ctx.scratch_allocator,
+        args_json,
+        ctx.session_child_capability != null,
+        runnerFieldOn(ctx),
+    ) };
+}
+
+/// The field that asks for a sandbox placement. Decode reads it through the run
+/// contract, and inference skips it, so the key is named here once.
+const runner_key = "runner";
+
+const runner_value_message = "runner must be \"local\" or \"remote\"";
+
+/// Whether the runner field is on for this surface. WASM never loads a sandbox policy (A4), so the field
+/// is never offered there.
+fn runnerFieldOn(ctx: tool_dispatch.DispatchContext) bool {
+    if (comptime host_target.is_wasm) return false;
+    return ctx.sandbox_policy != null;
+}
+
+fn isRunnerWord(value: std.json.Value) bool {
+    return value == .string and (std.mem.eql(u8, value.string, "local") or std.mem.eql(u8, value.string, "remote"));
+}
+
+/// E1: with the runner field on, a `run` whose `runner` is neither `local` nor
+/// `remote` is refused before anything else is read. Other actions are left to
+/// the field check, which refuses `runner` on them.
+fn runnerValueProblem(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!?[]u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (ctx.sandbox_policy == null) return null;
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer mem_utils.deinit_arena(arena_state);
+    const arena = arena_state.allocator();
+    const raw = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    if (raw != .object) return null;
+    const action = raw.object.get("action") orelse return null;
+    if (action != .string or !std.mem.eql(u8, action.string, "run")) return null;
+    const value = raw.object.get(runner_key) orelse return null;
+    if (value == .null) return null;
+    if (isRunnerWord(value)) return null;
+    return try ctx.allocator.dupe(u8, runner_value_message);
 }
 
 fn decode_input(
@@ -303,12 +378,15 @@ fn decode_input(
 
     var correction_scratch: ActionFieldCorrectionScratch = .{};
     defer correction_scratch.deinit(ctx.allocator);
+    const runner_field = runnerFieldOn(ctx);
     if (try actionFieldCorrection(
         ctx.allocator,
         action,
         raw.object,
         &correction_scratch,
+        runner_field,
     ) != null) return null;
+    const runner = takeRunner(&raw.object, action, runner_field);
     normalizeCompositeArgument(arena, &raw, "shell") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -326,12 +404,27 @@ fn decode_input(
     owned.* = .{
         .arena_state = arena_state.state,
         .value = input,
+        .runner = runner,
     };
     arena_state.state = .init;
     return .{
         .ptr = owned,
         .deinit_fn = inputDeinit,
     };
+}
+
+/// Removes `runner` from a run's arguments, which `Input` does not read, and
+/// returns its request. Without the runner field, the field check has already
+/// refused `runner`, so nothing is removed.
+fn takeRunner(object: *std.json.ObjectMap, action: Action, runner_field: bool) ?sandbox_runner.Request {
+    if (comptime host_target.is_wasm) return null;
+    if (!runner_field or action != .run) return null;
+    const value = object.get(runner_key) orelse return null;
+    _ = object.orderedRemove(runner_key);
+    if (value != .string) return null;
+    if (std.mem.eql(u8, value.string, "local")) return .local;
+    if (std.mem.eql(u8, value.string, "remote")) return .remote;
+    return null;
 }
 
 fn defaultYieldTime(action: Action) u32 {
@@ -347,7 +440,7 @@ fn defaultYieldTime(action: Action) u32 {
 /// returns its session_id for the next interact.
 fn boundedYieldTime(action: Action, requested_ms: u32) u32 {
     return switch (action) {
-        .run => @min(requested_ms, managed_contract.max_yield_time_ms),
+        .run => @min(requested_ms, managed_contract.max_wait_ceiling_ms),
         .interact => @min(requested_ms, managed_contract.max_wait_ceiling_ms),
         .stop => requested_ms,
     };
@@ -365,7 +458,19 @@ fn effective_interact_yield_time(has_input: bool, requested_ms: u32) u32 {
 
 // Advisory only: none of these values enters the executable decode path.
 fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: bool) Allocator.Error![]u8 {
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    return requestCorrectionFor(alloc, alloc, args_json, supports_tty, false);
+}
+
+/// The caller owns the returned correction, allocated in `alloc`. The parse
+/// and the suggested retry are built in `scratch_alloc` and freed on return.
+fn requestCorrectionFor(
+    alloc: Allocator,
+    scratch_alloc: Allocator,
+    args_json: []const u8,
+    supports_tty: bool,
+    runner_field: bool,
+) Allocator.Error![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(scratch_alloc);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
     if (args_json.len > 16 * 1024) {
@@ -388,12 +493,12 @@ fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: boo
     if (raw.object.get("request")) |wrapper| {
         try problems.append(arena, "Put the action fields at the top level; shell takes no request wrapper.");
         var request = wrapper;
-        if (request == .string) {
-            request = std.json.parseFromSliceLeaky(std.json.Value, arena, request.string, .{}) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return correction_json(alloc, problems.items, null),
-            };
-        }
+        // A wrapper written as JSON text is read like intake reads it, with
+        // the same depth limit.
+        tool_args.normalizeCompositeObjectValue(arena, &request) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return correction_json(alloc, problems.items, null),
+        };
         if (request != .object or request.object.count() > 32) {
             return correction_json(alloc, problems.items, null);
         }
@@ -431,7 +536,7 @@ fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: boo
     elideLoginShellOnPlainRun(&object, action, shell_resolver.configuredLoginShellInto(&login_shell_buffer));
 
     var scratch: ActionFieldCorrectionScratch = .{};
-    if (try actionFieldCorrection(arena, action, object, &scratch)) |correction| {
+    if (try actionFieldCorrection(arena, action, object, &scratch, runner_field)) |correction| {
         for (correction.invalid_fields) |name| {
             try problems.append(arena, try arena.print(
                 "{s} is not accepted for {s}.",
@@ -512,6 +617,18 @@ fn request_correction(alloc: Allocator, args_json: []const u8, supports_tty: boo
     }
     if (problems.items.len == 0) {
         try problems.append(arena, "Submit one Shell action.");
+    }
+    // A suggested retry keeps a valid runner, so the retry is placed the same
+    // way. An invalid one is refused with the E1 text instead.
+    if (!host_target.is_wasm and runner_field and action == .run) {
+        if (object.get(runner_key)) |value| {
+            if (isRunnerWord(value)) {
+                try canonical.put(arena, runner_key, value);
+            } else {
+                try problems.append(arena, runner_value_message);
+                repairable = false;
+            }
+        }
     }
     return correction_json(alloc, problems.items, if (repairable) canonical else null);
 }
@@ -594,8 +711,9 @@ fn actionFieldCorrection(
     action: Action,
     object: std.json.ObjectMap,
     scratch: *ActionFieldCorrectionScratch,
+    runner_field: bool,
 ) Allocator.Error!?tool_result_errors.TerminalActionFieldCorrection {
-    const field_contract = actionFieldContract(action);
+    const field_contract = actionFieldContractFor(action, runner_field);
     try scratch.invalid_fields.ensureTotalCapacity(alloc, object.count());
     var fields = object.iterator();
     while (fields.next()) |entry| {
@@ -650,14 +768,16 @@ pub fn validate(
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(OwnedInput).value;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(arena_state);
     const arena = arena_state.allocator();
-    return switch (input.action) {
-        .run => validateRun(ctx, arena, input),
-        .interact => validateInteract(ctx, input),
+    const refusal = switch (input.action) {
+        .run => try validateRun(ctx, arena, input),
+        .interact => try validateInteract(ctx, input),
         .stop => null,
     };
+    if (refusal) |text| tool_admission.traceRefusal("validate", text);
+    return refusal;
 }
 
 fn validateInteract(
@@ -695,9 +815,10 @@ pub fn call(
     ctx: tool_dispatch.DispatchContext,
     erased: tool_dispatch.ToolInput,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const input = erased.as(OwnedInput).value;
+    const owned = erased.as(OwnedInput);
+    const input = owned.value;
     return switch (input.action) {
-        .run => callRun(ctx, input),
+        .run => callRun(ctx, runInputFor(ctx, input), owned.runner),
         .interact => callInteract(ctx, input),
         .stop => callStop(ctx, input),
     };
@@ -706,9 +827,10 @@ pub fn call(
 fn callRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.tty) {
-        return callTtyRun(ctx, input);
+        return callTtyRun(ctx, input, runner);
     }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const execution_authority = ctx.execution_authority orelse return unavailable(ctx);
@@ -720,7 +842,7 @@ fn callRun(
     // Admission never lets a remembered grant authorize a reload, so the
     // command runs under the startup files its approval was given for.
     if (input.reload) shell_snapshot.processOwner().markDirty(.agent_reload);
-    var request_arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var request_arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer mem_utils.deinit_arena(request_arena_state);
     const request_arena = request_arena_state.allocator();
     const cwd = resolveCwd(request_arena, ctx, input.cwd) catch |err| {
@@ -740,6 +862,27 @@ fn callRun(
             .{@errorName(err)},
         ) };
     };
+    // The run keeps the placement that admission approved. A placement the
+    // policy now gives differently refuses the run before anything starts. A
+    // built-in remote run sets up remote first (R4 to R5).
+    const approved_run = switch (try placeRunStart(
+        ctx,
+        request_arena,
+        managed_execution.admittedFingerprint(authority),
+        .{
+            .command = command,
+            .resolved_cwd = cwd,
+            .target_os = builtin.target.os.tag,
+            .environment = environment,
+        },
+        runner,
+    )) {
+        .placed => |placed| placed,
+        .refused => |result| return result,
+    };
+    const placed_ctx = approved_run.ctx;
+    // A run never places away from this machine on WASM (A4), so it has no reason line there.
+    const reason_line = if (comptime host_target.is_wasm) null else try sandbox_runner.reasonLine(request_arena, approved_run.reason, @tagName(placed_ctx.placement));
     var execution_id_buffer: [64]u8 = undefined;
     const execution_id = runtime.generatedId(&execution_id_buffer) catch |err|
         return runtimeFailure(ctx, err);
@@ -759,6 +902,7 @@ fn callRun(
         .cwd = cwd,
         .environment = environment,
         .authority = authority,
+        .sandbox = placed_ctx.sandbox,
         .extra_environment = if (bridge_registration) |registration| registration.environment() else &.{},
         .yield_hold = if (bridge_registration) |registration| &registration.hold else null,
         .max_output_bytes = ctx.max_command_output_bytes,
@@ -773,6 +917,7 @@ fn callRun(
         .on_output_chunk = ctx.on_output_chunk,
         .yield_time_ms = input.yield_time_ms,
         .cancel_flag = ctx.cancel_flag,
+        .tool_yield_flag = ctx.tool_yield_flag,
     }) catch |err| {
         if (err == error.Cancelled and
             ctx.cancel_flag != null and
@@ -783,11 +928,48 @@ fn callRun(
         return runtimeFailure(ctx, err);
     };
     defer prepared.deinit(ctx.allocator);
-    const result = try finishPrepared(ctx, runtime, &prepared, .command);
-    return attachSnapshotNotice(ctx.allocator, result) catch |err| {
+    // The host's note for a placed run (N7, N6) goes in the notice of the call that reports its
+    // end, with the reason line. `finishPrepared` leaves a run's note to this call.
+    const host_line: ?[]const u8 = if (comptime host_target.is_wasm) null else if (runtime.takeHostNoteAtEnd(execution_id, prepared.snapshot.state)) |note|
+        try hostNoteLine(request_arena, note)
+    else
+        null;
+    const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
+    const noticed = attachSnapshotNotice(ctx.allocator, result, reason_line, host_line) catch |err| {
         result.deinit(ctx.allocator);
         return err;
     };
+    if (!mcpCallNoticeDue(prepared.snapshot.state, commandCalledBridge(bridge_registration))) return noticed;
+    return attachResultField(ctx.allocator, noticed, "mcp_call_notice", mcp_call_notice) catch |err| {
+        noticed.deinit(ctx.allocator);
+        return err;
+    };
+}
+
+/// Whether fx's own timeout ended the command (the snapshot's error is `TimeoutExpired`).
+fn timedOutByHost(snapshot: managed_execution.Snapshot) bool {
+    const name = snapshot.error_name orelse return false;
+    return std.mem.eql(u8, name, "TimeoutExpired");
+}
+
+/// The host's line for a placed command's own end: N7 for its timeout, N6 for a force stop.
+fn hostNoteLine(alloc: Allocator, note: managed_execution.HostNote) Allocator.Error![]u8 {
+    return switch (note) {
+        .timed_out => |ms| sandbox_runner.timeoutLine(alloc, ms),
+        .force_stopped => sandbox_runner.forceStopLine(alloc),
+    };
+}
+
+/// Adds the host's N6 or N7 line to a result body, when the placed command has one to report
+/// (`Runtime.takeHostNoteAtEnd`). Frees `body` only when it returns the new one.
+fn withHostNote(alloc: Allocator, runtime: *managed_execution.Runtime, execution_id: []const u8, state: managed_execution.SnapshotState, body: []u8) Allocator.Error![]u8 {
+    if (comptime host_target.is_wasm) return body;
+    const note = runtime.takeHostNoteAtEnd(execution_id, state) orelse return body;
+    const line = try hostNoteLine(alloc, note);
+    defer alloc.free(line);
+    const updated = (try withJsonStringField(alloc, body, "notice", line)) orelse return body;
+    alloc.free(body);
+    return updated;
 }
 
 /// Adds the pending shell snapshot fallback notice to a JSON run result, so
@@ -795,21 +977,38 @@ fn callRun(
 fn attachSnapshotNotice(
     alloc: Allocator,
     result: tool_dispatch.ToolResult,
+    reason_line: ?[]const u8,
+    host_line: ?[]const u8,
+) Allocator.Error!tool_dispatch.ToolResult {
+    if (!resultTakesField(result)) return result;
+    const process_notice = try shell_snapshot.processOwner().takeResultNotice(alloc);
+    defer if (process_notice) |text| alloc.free(text);
+    const notice = (try joinedNotice(alloc, &.{ process_notice, reason_line, host_line })) orelse return result;
+    defer alloc.free(notice);
+    return attachResultField(alloc, result, "notice", notice);
+}
+
+/// Whether a result is a JSON object body that `attachResultField` can extend.
+fn resultTakesField(result: tool_dispatch.ToolResult) bool {
+    const body = switch (result) {
+        .success, .failure => |bytes| bytes,
+        .rich => return false,
+    };
+    return body.len > 0 and body[body.len - 1] == '}';
+}
+
+/// Adds the string field `name` to a JSON result and frees the old body only when it adds the field.
+fn attachResultField(
+    alloc: Allocator,
+    result: tool_dispatch.ToolResult,
+    comptime name: []const u8,
+    value: []const u8,
 ) Allocator.Error!tool_dispatch.ToolResult {
     const body = switch (result) {
-        .success, .failure => |value| value,
+        .success, .failure => |bytes| bytes,
         .rich => return result,
     };
-    if (body.len == 0 or body[body.len - 1] != '}') return result;
-    const notice = (try shell_snapshot.processOwner().takeResultNotice(alloc)) orelse return result;
-    defer alloc.free(notice);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    out.writer.writeAll(body[0 .. body.len - 1]) catch return error.OutOfMemory;
-    out.writer.writeAll(",\"notice\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(notice, .{}, &out.writer) catch return error.OutOfMemory;
-    out.writer.writeByte('}') catch return error.OutOfMemory;
-    const updated = try out.toOwnedSlice();
+    const updated = (try withJsonStringField(alloc, body, name, value)) orelse return result;
     alloc.free(body);
     return switch (result) {
         .success => .{ .success = updated },
@@ -818,12 +1017,624 @@ fn attachSnapshotNotice(
     };
 }
 
+/// The one notice a shell result carries: each present line, in order, joined by
+/// a newline. Null when no line exists.
+fn joinedNotice(alloc: Allocator, lines: []const ?[]const u8) Allocator.Error!?[]u8 {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    var any = false;
+    for (lines) |maybe_line| {
+        const line = maybe_line orelse continue;
+        if (any) out.writer.writeByte('\n') catch return error.OutOfMemory;
+        out.writer.writeAll(line) catch return error.OutOfMemory;
+        any = true;
+    }
+    if (!any) {
+        out.deinit();
+        return null;
+    }
+    return try out.toOwnedSlice();
+}
+
+fn commandCalledBridge(registration: ?*mcp_call_bridge.Registration) bool {
+    if (comptime !mcp_call_bridge.supported) return false;
+    const live = registration orelse return false;
+    return mcp_call_bridge.commandCalled(live);
+}
+
+fn mcpCallNoticeDue(state: managed_execution.SnapshotState, command_called: bool) bool {
+    return state == .running and command_called;
+}
+
+/// Returns a copy of the JSON object `body` with the string field `name`,
+/// a plain key, set to `value` at its end, or null when `body` does not end
+/// in `}`. The caller owns the copy; `body` is left as it is.
+fn withJsonStringField(
+    alloc: Allocator,
+    body: []const u8,
+    comptime name: []const u8,
+    value: []const u8,
+) Allocator.Error!?[]u8 {
+    if (body.len == 0 or body[body.len - 1] != '}') return null;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    out.writer.writeAll(body[0 .. body.len - 1]) catch return error.OutOfMemory;
+    out.writer.writeAll(",\"" ++ name ++ "\":") catch return error.OutOfMemory;
+    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    out.writer.writeByte('}') catch return error.OutOfMemory;
+    return try out.toOwnedSlice();
+}
+
+const steering_notice = "New steering arrived, so this call returned while the command keeps running. " ++
+    "Read the steering first. The session stays yours: use interact with this session_id to follow it, or stop to end it.";
+
+const mcp_call_notice = "This command used fx mcp call, and this call returned while it still runs, so its later fx mcp call commands exit 3. If it still needs them, stop it. " ++
+    mcp_call_capability.short_checks_advice;
+
+fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
+    const flag = ctx.tool_yield_flag orelse return false;
+    return flag.load(.seq_cst);
+}
+
+/// Adds `steering_notice` to a JSON result of a command that returned
+/// running for steering. Frees `body` only when it returns the new one.
+fn attachSteeringNotice(alloc: Allocator, body: []u8) Allocator.Error![]u8 {
+    const updated = (try withJsonStringField(alloc, body, "steering_notice", steering_notice)) orelse return body;
+    alloc.free(body);
+    return updated;
+}
+
+/// `attachSteeringNotice` for a result of `prepared` when its command still
+/// runs and steering asked it to yield. When `started_here` is set, the
+/// call started the command, so steering moved a command of this turn to
+/// the background: it is marked as detached by steering in this call's
+/// turn, and an explicit cancel of that turn stops it
+/// (`stopSteeringDetached`). An `interact` poll passes false, so a command
+/// the model left in the background itself, or one from an earlier turn,
+/// keeps running. On failure it gives up the result's delivery, and the
+/// caller still owns `body`.
+fn noteSteeringYield(
+    ctx: tool_dispatch.DispatchContext,
+    runtime: *managed_execution.Runtime,
+    prepared: *managed_execution.PreparedSnapshot,
+    body: []u8,
+    started_here: bool,
+) Allocator.Error![]u8 {
+    if (prepared.snapshot.state != .running or !steerYieldRequested(ctx)) return body;
+    const updated = attachSteeringNotice(ctx.allocator, body) catch |err| {
+        runtime.cancelDelivery(
+            prepared.snapshot.execution_id,
+            prepared.reservation_id,
+        ) catch {};
+        return err;
+    };
+    if (!started_here) return updated;
+    if (ctx.output_chunk_lifecycle_id) |lifecycle_id| {
+        runtime.markSteeringDetached(prepared.snapshot.execution_id, lifecycle_id.turn_id);
+    }
+    return updated;
+}
+
+/// A call that asked to return at once (`yield_time_ms` 0) never waited, so
+/// steering did not move its command to the background: its result gets no
+/// steering notice, and a cancel of the turn leaves the command running.
+fn withoutSteeringYield(ctx: tool_dispatch.DispatchContext, yield_time_ms: u32) tool_dispatch.DispatchContext {
+    var result = ctx;
+    if (yield_time_ms == 0) result.tool_yield_flag = null;
+    return result;
+}
+
+/// The wait a `run` gets on this host. ACP steering does not end a running
+/// command's wait (it never raises `tool_yield_flag`), so on `fx acp` a
+/// run keeps the 30 s cap that bounds how long a steer waits behind it.
+/// The terminal ends the wait when the user steers, and `fx ask` has no
+/// steering, so both keep the longer wait.
+fn runYieldTimeFor(role: terminal_contracts.TransportRole, requested_ms: u32) u32 {
+    return switch (role) {
+        .acp => @min(requested_ms, managed_contract.max_yield_time_ms),
+        .interactive, .headless => requested_ms,
+    };
+}
+
+fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
+    var result = input;
+    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, input.yield_time_ms);
+    return result;
+}
+
+/// Stops every command that steering moved to the background during turn
+/// `turn_id`, after an explicit cancel of that turn, the way the `stop`
+/// action does: gracefully first, then by force if the command still runs.
+/// Commands the model left in the background itself and those of other
+/// turns keep running. `ctx` must not carry the cancelled turn's cancel
+/// flag, or the stop itself would be cancelled.
+///
+/// The stops run in the background, as tasks of the command runtime's
+/// background group (`managed_execution.Runtime.startBackground`), so the
+/// call returns at once and the agent takes its next prompt while they run.
+/// The last task to finish writes the "stops done" trace line. Shutdown of
+/// the runtime awaits the tasks, so an agent or instance close still stops
+/// every command. Process exit also cancels them, since it closes every
+/// terminal next, and each stop it cuts short is logged as dropped. When a
+/// close already began, or no thread can take a task, the stops run on the
+/// caller, up to `max_parallel_detached_stops` at once, before it returns.
+///
+/// Up to `max_parallel_detached_stops` stops run at once, so the 2 s waits
+/// of stubborn tty commands overlap. Their graceful closes do not: the
+/// terminal client runs every write, resize, signal and close in one
+/// admission order, so each tty command that ignores SIGTERM still adds its
+/// 800 ms close, and each further group of `max_parallel_detached_stops`
+/// adds another 2 s wait. A stop the busy terminal client refuses runs
+/// again (`max_busy_terminal_attempts`), which can add up to about 3.1 s
+/// for each command; process exit ends those waits at once.
+pub fn stopSteeringDetached(
+    ctx: tool_dispatch.DispatchContext,
+    turn_id: u64,
+) Allocator.Error!void {
+    const runtime = ctx.managed_executions orelse return;
+    const job = try DetachedStopJob.create(ctx, runtime, turn_id);
+    if (job.ids.len == 0) {
+        job.finish();
+        return;
+    }
+    const tasks = @min(job.ids.len, max_parallel_detached_stops);
+    job.tasks.store(tasks, .release);
+    var started: usize = 0;
+    const refused = while (started < tasks) : (started += 1) {
+        runtime.startBackground(DetachedStopJob.run, .{job}) catch |err| break err;
+    } else return;
+    // The tasks that started take every command left in the queue; the
+    // ones that did not start never run, so they give up their share.
+    debug_trace.logf(
+        "shell",
+        "steering-detached command stops started turn_id={d} tasks={d} of={d} err={s}",
+        .{ turn_id, started, tasks, @errorName(refused) },
+    );
+    if (started > 0) {
+        if (job.tasks.fetchSub(tasks - started, .acq_rel) == tasks - started) job.finish();
+        return;
+    }
+    // No task started. Only process exit, which closes the terminals
+    // itself, drops the commands.
+    if (runtime.backgroundCancelled()) {
+        job.tasks.store(1, .release);
+        job.dropAll();
+        return;
+    }
+    // After an agent or instance close began, or when no thread can take a
+    // task, the stops still run, on the caller: the close does not end the
+    // commands. Up to `max_parallel_detached_stops` run at once, as tasks of
+    // a group this call awaits, so the close takes no longer than the stops
+    // of one group. The last task frees the job.
+    const io = io_mod.getIo();
+    var group: std.Io.Group = .init;
+    for (0..tasks) |_| group.async(io, DetachedStopJob.run, .{job});
+    group.await(io) catch |err| debug_trace.logf(
+        "shell",
+        "steering-detached command stops awaited on the caller turn_id={d} err={s}",
+        .{ turn_id, @errorName(err) },
+    );
+}
+
+/// Each running stop holds one terminal client request at a time. The
+/// client runs at most 32 requests at once for all agents and refuses the
+/// rest, so one cancel uses at most this many and leaves room for the others.
+const max_parallel_detached_stops = 8;
+
+/// The commands of one `stopSteeringDetached` and what their stops need
+/// after the call that took them returns. The call's context borrows the
+/// turn's state, so the job keeps its own copies: of the strings, and of
+/// the session's side-file capability. The command runtime and the terminal
+/// client outlive it, since the runtime's shutdown awaits its tasks before
+/// either is torn down. Its tasks take the commands one by one, in list
+/// order, and the last task to finish frees it.
+const DetachedStopJob = struct {
+    alloc: Allocator,
+    runtime: *managed_execution.Runtime,
+    /// The context of each stop, with `allocator` replaced per stop.
+    ctx: tool_dispatch.DispatchContext,
+    capability: ?session_child_store.SessionChildCapability,
+    ids: [][]u8,
+    turn_id: u64,
+    next: std.atomic.Value(usize) = .init(0),
+    /// Tasks that still run.
+    tasks: std.atomic.Value(usize) = .init(0),
+
+    fn create(
+        source: tool_dispatch.DispatchContext,
+        runtime: *managed_execution.Runtime,
+        turn_id: u64,
+    ) Allocator.Error!*DetachedStopJob {
+        // Thread-safe, unlike the caller's allocator, which may be an arena
+        // that only its own thread may use.
+        const alloc = source.lifecycle_allocator;
+        const job = try alloc.create(DetachedStopJob);
+        errdefer alloc.destroy(job);
+        job.* = .{
+            .alloc = alloc,
+            .runtime = runtime,
+            .ctx = .{
+                .allocator = alloc,
+                .lifecycle_allocator = alloc,
+                .scratch_allocator = source.scratch_allocator,
+                .managed_executions = runtime,
+                .ephemeral_command_replay = runtime.replayStore(),
+                .terminal_client = source.terminal_client,
+                .terminal_transport_role = source.terminal_transport_role,
+                .max_command_output_bytes = source.max_command_output_bytes,
+                .max_tool_result_bytes = source.max_tool_result_bytes,
+                // Process exit sets it, which ends the stops' terminal
+                // requests.
+                .cancel_flag = runtime.backgroundCancelFlag(),
+            },
+            .capability = null,
+            .ids = &.{},
+            .turn_id = turn_id,
+        };
+        errdefer job.freeCopies();
+        job.ctx.workspace_root = try alloc.dupe(u8, source.workspace_root);
+        if (source.terminal_owner_session_id) |id| job.ctx.terminal_owner_session_id = try alloc.dupe(u8, id);
+        if (source.session_child_capability) |capability| {
+            job.capability = capability.duplicate(alloc) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Without it, a tty stop is refused and logged.
+                else => blk: {
+                    debug_trace.logf(
+                        "shell",
+                        "steering-detached command stops lost the session capability turn_id={d} err={s}",
+                        .{ turn_id, @errorName(err) },
+                    );
+                    break :blk null;
+                },
+            };
+            if (job.capability) |*owned| job.ctx.session_child_capability = owned;
+        }
+        job.ids = try runtime.takeSteeringDetached(alloc, turn_id);
+        return job;
+    }
+
+    fn freeCopies(self: *DetachedStopJob) void {
+        for (self.ids) |id| self.alloc.free(id);
+        self.alloc.free(self.ids);
+        if (self.capability) |*capability| capability.deinit();
+        if (self.ctx.terminal_owner_session_id) |id| self.alloc.free(@constCast(id));
+        self.alloc.free(@constCast(self.ctx.workspace_root));
+    }
+
+    /// Writes the done trace line and frees the job.
+    fn finish(self: *DetachedStopJob) void {
+        debug_trace.logf(
+            "shell",
+            "steering-detached command stops done turn_id={d} count={d}",
+            .{ self.turn_id, self.ids.len },
+        );
+        self.freeCopies();
+        self.alloc.destroy(self);
+    }
+
+    /// Stops the next commands until none is left, then leaves the job,
+    /// which the last task frees. Each stop gets its own arena. After
+    /// process exit begins, each command left is logged as dropped: exit
+    /// closes its terminal itself.
+    fn run(self: *DetachedStopJob) void {
+        while (true) {
+            const index = self.next.fetchAdd(1, .monotonic);
+            if (index >= self.ids.len) break;
+            const session_id = self.ids[index];
+            if (self.runtime.backgroundCancelled()) {
+                logDroppedStop(session_id, self.turn_id, "runtime_stopping");
+                continue;
+            }
+            var arena = std.heap.ArenaAllocator.init(self.alloc);
+            defer arena.deinit();
+            var ctx = self.ctx;
+            ctx.allocator = arena.allocator();
+            stopOneSteeringDetached(ctx, session_id, self.turn_id) catch |err| {
+                logDroppedStop(session_id, self.turn_id, @errorName(err));
+            };
+        }
+        if (self.tasks.fetchSub(1, .acq_rel) == 1) self.finish();
+    }
+
+    /// Logs every command as dropped and frees the job, for a process exit
+    /// that began before any task started.
+    fn dropAll(self: *DetachedStopJob) void {
+        for (self.ids) |session_id| logDroppedStop(session_id, self.turn_id, "runtime_stopping");
+        self.finish();
+    }
+};
+
+/// The trace line for a steered command that fx leaves running: its forced
+/// stop gave up, or process exit cut its stop short or came before it ran.
+/// The cancel's own failure in `finalization.zig` is the only other writer
+/// of `dropped=background_command_stop`.
+fn logDroppedStop(session_id: []const u8, turn_id: u64, reason: []const u8) void {
+    debug_trace.logf(
+        "shell",
+        "steering-detached command stop failed session_id={s} turn_id={d} err={s} dropped=background_command_stop",
+        .{ session_id, turn_id, reason },
+    );
+}
+
+/// Stops `session_id`, a command steering moved to the background in turn
+/// `turn_id`: gracefully, then by force if it still runs.
+fn stopOneSteeringDetached(
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    turn_id: u64,
+) Allocator.Error!void {
+    debug_trace.logf(
+        "shell",
+        "stopping steering-detached command session_id={s} turn_id={d} reason=turn_cancelled",
+        .{ session_id, turn_id },
+    );
+    var cause: DetachedStopCause = .{};
+    switch (try stopDetachedOnce(ctx, session_id, false, &cause)) {
+        .ended => return,
+        .not_ended => debug_trace.logf(
+            "shell",
+            "graceful stop did not end steering-detached command session_id={s} turn_id={d} failure={s} next=force",
+            .{ session_id, turn_id, cause.text() },
+        ),
+        .refused => debug_trace.logf(
+            "shell",
+            "graceful stop of steering-detached command never ran session_id={s} turn_id={d} reason={s} next=force",
+            .{ session_id, turn_id, cause.text() },
+        ),
+    }
+    cause = .{};
+    // Process exit cancels the stop's terminal requests and its retry
+    // waits, and then closes the terminal itself.
+    switch (try stopDetachedOnce(ctx, session_id, true, &cause)) {
+        .ended => {},
+        .not_ended => if (exitBegan(ctx)) logDroppedStop(session_id, turn_id, "runtime_stopping") else debug_trace.logf(
+            "shell",
+            "steering-detached command stop failed session_id={s} turn_id={d} failure={s}",
+            .{ session_id, turn_id, cause.text() },
+        ),
+        // The busy client kept refusing the forced stop, or exit cut it short.
+        .refused => logDroppedStop(session_id, turn_id, cause.text()),
+    }
+}
+
+/// What one `stopDetachedOnce` did: the command ended, the stop ran and
+/// left it running or failed, or the busy terminal client refused every run.
+const DetachedStopOutcome = enum { ended, not_ended, refused };
+
+/// Why a stop did not end its command: the failure code or error name, or
+/// `none` when the stop gave no reason.
+const DetachedStopCause = struct {
+    buffer: [64]u8 = undefined,
+    len: usize = 0,
+
+    fn set(self: *DetachedStopCause, reason: []const u8) void {
+        self.len = @min(reason.len, self.buffer.len);
+        @memcpy(self.buffer[0..self.len], reason[0..self.len]);
+    }
+
+    fn text(self: *const DetachedStopCause) []const u8 {
+        return if (self.len == 0) "none" else self.buffer[0..self.len];
+    }
+};
+
+/// How many times a terminal request at a turn's end, such as a
+/// steering-detached stop or a lease release, runs while the terminal
+/// client refuses it as busy, and the first wait between two runs, which
+/// doubles each time: 50, 100, 200, 400 and 800 ms, about 1.5 s for one
+/// request. A command whose graceful and forced stops are both refused
+/// every time takes about 3.1 s.
+const max_busy_terminal_attempts = 6;
+const busy_terminal_first_backoff_ms = 50;
+
+/// Whether process exit began for the command runtime of `ctx`. Exit
+/// closes every terminal itself, so work for one is dropped then.
+fn exitBegan(ctx: tool_dispatch.DispatchContext) bool {
+    const runtime = ctx.managed_executions orelse return false;
+    return runtime.backgroundCancelled();
+}
+
+/// How often a retry wait checks whether process exit began.
+const busy_wait_exit_check_ms = 10;
+
+/// The wait before run `attempt` + 1 of a request the busy client refused
+/// on run `attempt`, or null when that was the last run.
+fn busyRetryDelayMs(attempt: usize) ?u64 {
+    if (attempt >= max_busy_terminal_attempts) return null;
+    return @as(u64, busy_terminal_first_backoff_ms) << @intCast(attempt - 1);
+}
+
+/// Waits `delay_ms` before a refused request runs again. Returns false, at
+/// once, when process exit begins before or during the wait, so exit never
+/// waits out a retry.
+fn waitBusyBackoff(ctx: tool_dispatch.DispatchContext, delay_ms: u64) bool {
+    const deadline_ms = io_mod.milliTimestamp() + @as(i64, @intCast(delay_ms));
+    while (true) {
+        if (exitBegan(ctx)) return false;
+        const left_ms = deadline_ms - io_mod.milliTimestamp();
+        if (left_ms <= 0) return true;
+        io_mod.sleep(@as(u64, @intCast(@min(left_ms, busy_wait_exit_check_ms))) * std.time.ns_per_ms);
+    }
+}
+
+/// Why `retryWhileBusy` stopped running a request.
+const BusyGiveUp = enum { terminal_busy, runtime_stopping };
+
+/// How a request that `retryWhileBusy` runs shows in its trace lines.
+const BusyRequest = struct {
+    /// What the request does, such as "terminal lease release".
+    what: []const u8,
+    session_id: []const u8,
+    /// Shown as `force=` for a stop.
+    force: ?bool = null,
+    /// The `dropped=` tag of the give-up line, when giving up drops the work.
+    dropped: ?[]const u8 = null,
+
+    fn forceText(self: BusyRequest) []const u8 {
+        const force = self.force orelse return "";
+        return if (force) " force=true" else " force=false";
+    }
+
+    fn droppedText(self: BusyRequest, buffer: *[64]u8) []const u8 {
+        const tag = self.dropped orelse return "";
+        return std.mem.print(buffer, " dropped={s}", .{tag}) catch "";
+    }
+};
+
+/// Runs `runner.attempt()` until it returns a result, and again after each
+/// busy refusal (null) with the waits of `busyRetryDelayMs`. Returns the
+/// result, or why it gave up: the client stayed busy for every run, or
+/// process exit began during a wait. Writes the refused and give-up trace
+/// lines; `runner` writes its own.
+fn retryWhileBusy(
+    comptime Result: type,
+    ctx: tool_dispatch.DispatchContext,
+    request: BusyRequest,
+    runner: anytype,
+) !union(enum) { done: Result, gave_up: BusyGiveUp } {
+    var attempt: usize = 1;
+    while (true) : (attempt += 1) {
+        if (try runner.attempt()) |result| return .{ .done = result };
+        const give_up: BusyGiveUp = give_up: {
+            const delay_ms = busyRetryDelayMs(attempt) orelse break :give_up .terminal_busy;
+            debug_trace.logf(
+                "shell",
+                "{s} refused session_id={s}{s} attempt={d} reason=terminal_busy retry_in_ms={d}",
+                .{ request.what, request.session_id, request.forceText(), attempt, delay_ms },
+            );
+            if (waitBusyBackoff(ctx, delay_ms)) continue;
+            break :give_up .runtime_stopping;
+        };
+        var dropped_buffer: [64]u8 = undefined;
+        debug_trace.logf(
+            "shell",
+            "{s} gave up session_id={s}{s} attempts={d} reason={s}{s}",
+            .{ request.what, request.session_id, request.forceText(), attempt, @tagName(give_up), request.droppedText(&dropped_buffer) },
+        );
+        return .{ .gave_up = give_up };
+    }
+}
+
+/// Runs the `stop` action on `session_id` and reports what it did. The
+/// terminal client runs at most 32 requests for all agents and refuses the
+/// rest with a retryable failure; such a stop runs again after a short
+/// wait, up to `max_busy_terminal_attempts` times, so a busy client does
+/// not leave the command running after the cancel. When the command does
+/// not end, `cause` says why.
+fn stopDetachedOnce(
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    force: bool,
+    cause: *DetachedStopCause,
+) Allocator.Error!DetachedStopOutcome {
+    var runner: DetachedStopRun = .{ .ctx = ctx, .session_id = session_id, .force = force, .cause = cause };
+    const request: BusyRequest = .{ .what = "steering-detached command stop", .session_id = session_id, .force = force };
+    return switch (try retryWhileBusy(DetachedStopOutcome, ctx, request, &runner)) {
+        .done => |outcome| outcome,
+        .gave_up => |give_up| refused: {
+            cause.set(@tagName(give_up));
+            break :refused .refused;
+        },
+    };
+}
+
+/// One run of a steered command's `stop` for `stopDetachedOnce`.
+const DetachedStopRun = struct {
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    force: bool,
+    cause: *DetachedStopCause,
+
+    /// What the stop did, or null when the busy client refused it.
+    fn attempt(self: *DetachedStopRun) Allocator.Error!?DetachedStopOutcome {
+        const force_name = if (self.force) "true" else "false";
+        const result = callStop(self.ctx, .{
+            .action = .stop,
+            .session_id = self.session_id,
+            .force = self.force,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => {
+                debug_trace.logf(
+                    "shell",
+                    "steering-detached command stop errored session_id={s} force={s} err={s}",
+                    .{ self.session_id, force_name, @errorName(err) },
+                );
+                self.cause.set(@errorName(err));
+                return .not_ended;
+            },
+        };
+        defer result.deinit(self.ctx.allocator);
+        if (result == .success) {
+            debug_trace.logf(
+                "shell",
+                "stopped steering-detached command session_id={s} force={s} ended=true",
+                .{ self.session_id, force_name },
+            );
+            return .ended;
+        }
+        var code_buffer: [64]u8 = undefined;
+        const failure = try stopFailure(self.ctx.allocator, result, &code_buffer);
+        if (failure.busy) return null;
+        debug_trace.logf(
+            "shell",
+            "stopped steering-detached command session_id={s} force={s} ended=false failure={s}",
+            .{ self.session_id, force_name, failure.code },
+        );
+        self.cause.set(failure.code);
+        return .not_ended;
+    }
+};
+
+/// What a failed stop says about itself: its error code, or "none", and
+/// whether the terminal client refused it because it was busy, which is the
+/// only failure a stop runs again for. A cloned terminal failure
+/// (`{"failure":{...}}`) is busy when `StructuredError.isBusyRefusal` says
+/// so. A shell failure (`{"error":{...}}`) is busy when it is the
+/// retryable `TerminalCapacityExceeded`, which the tty observer gives only
+/// for such a refusal.
+const StopFailure = struct { busy: bool, code: []const u8 };
+
+/// `code_buffer` holds the returned code.
+fn stopFailure(alloc: Allocator, result: tool_dispatch.ToolResult, code_buffer: *[64]u8) Allocator.Error!StopFailure {
+    const none: StopFailure = .{ .busy = false, .code = "none" };
+    const body = switch (result) {
+        .failure => |body| body,
+        .success, .rich => return none,
+    };
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return none,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return none;
+    for ([_][]const u8{ "failure", "error" }) |key| {
+        const inner = parsed.value.object.get(key) orelse continue;
+        if (inner != .object) continue;
+        const code_value = inner.object.get("code") orelse continue;
+        if (code_value != .string or code_value.string.len > code_buffer.len) continue;
+        const code = code_buffer[0..code_value.string.len];
+        @memcpy(code, code_value.string);
+        const retryable = if (inner.object.get("retryable")) |value| value == .bool and value.bool else false;
+        const busy = if (std.mem.eql(u8, key, "failure")) busy: {
+            const terminal_code = std.meta.stringToEnum(terminal_contracts.StructuredErrorCode, code) orelse break :busy false;
+            const action_value = inner.object.get("action") orelse break :busy false;
+            if (action_value != .string) break :busy false;
+            const action = std.meta.stringToEnum(terminal_contracts.Action, action_value.string) orelse break :busy false;
+            const failure: terminal_contracts.StructuredError = .{ .action = action, .code = terminal_code, .retryable = retryable };
+            break :busy failure.isBusyRefusal();
+        } else retryable and std.mem.eql(u8, code, @errorName(error.TerminalCapacityExceeded));
+        return .{ .busy = busy, .code = code };
+    }
+    return none;
+}
+
 fn callInteract(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
+    if (try refuseMonitor(ctx, session_id)) |refusal| return refusal;
     switch (ensureOwnedTtyIndexed(ctx, runtime, session_id) catch |err|
         return runtimeFailure(ctx, err)) {
         .indexed => {},
@@ -845,14 +1656,26 @@ fn callInteract(
         return callTtyInteract(ctx, input, yield_time_ms);
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
-    var prepared = runtime.wait(
+    var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
         yield_time_ms,
         ctx.cancel_flag,
+        ctx.tool_yield_flag,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
-    return finishPrepared(ctx, runtime, &prepared, .command);
+    return finishPrepared(withoutSteeringYield(ctx, yield_time_ms), runtime, &prepared, .command);
+}
+
+/// A monitor's command is the monitor tool's: a read or a stop here would take
+/// its output or its end from the events that carry them.
+fn refuseMonitor(ctx: tool_dispatch.DispatchContext, session_id: []const u8) Allocator.Error!?tool_dispatch.ToolResult {
+    const registry = ctx.monitors orelse return null;
+    if (!registry.contains(session_id)) return null;
+    return .{ .failure = try ctx.allocator.print(
+        "{f} is a monitor. Its output arrives as messages, and everything it printed is in the file each message names. Use the monitor tool with action=stop and id={f} to end it.",
+        .{ text_utils.terminalSafe(session_id), text_utils.terminalSafe(session_id) },
+    ) };
 }
 
 fn callStop(
@@ -861,6 +1684,7 @@ fn callStop(
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const session_id = input.session_id orelse return unavailable(ctx);
+    if (try refuseMonitor(ctx, session_id)) |refusal| return refusal;
     switch (ensureOwnedTtyIndexed(ctx, runtime, session_id) catch |err|
         return runtimeFailure(ctx, err)) {
         .indexed => {},
@@ -908,10 +1732,166 @@ const ParsedTerminalExecution = struct {
     }
 };
 
+/// The refusal for a placement the policy gave a run that failed to place.
+fn placementFailure(
+    ctx: tool_dispatch.DispatchContext,
+    err: tool_admission.PlaceError,
+    refusal: sandbox_runner.Refusal,
+) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (comptime host_target.is_wasm) return unavailable(ctx);
+    const sandbox = ctx.sandbox_policy orelse return unavailable(ctx);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer mem_utils.deinit_arena(arena_state);
+    const texts = try tool_admission.placeErrorText(arena_state.allocator(), sandbox, err, refusal, false);
+    tool_admission.traceRefusal("placement", texts.model);
+    if (texts.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, texts.model) };
+}
+
+/// Where a shell run starts. `placed` is the only way to start one: a refusal
+/// starts nothing.
+const RunStart = union(enum) {
+    placed: tool_admission.ApprovedPlacement,
+    refused: tool_dispatch.ToolResult,
+};
+
+/// Decides where a shell run starts. A built-in remote run first sets up remote
+/// (R4 to R5, U1 to U11). Then the placement that admission approved is checked
+/// against the policy now. A remote run with no launch never starts (spec R1).
+fn placeRunStart(
+    ctx: tool_dispatch.DispatchContext,
+    arena: std.mem.Allocator,
+    fingerprint: command_admission.AdmissionFingerprint,
+    command_ctx: command_admission.CommandContext,
+    runner: ?sandbox_runner.Request,
+) tool_dispatch.DispatchError!RunStart {
+    if (try remoteSetupRefusal(ctx, arena, command_ctx.command, runner)) |text| {
+        return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, text) } };
+    }
+    var refusal: sandbox_runner.Refusal = .{};
+    const approved = tool_admission.placementAsApprovedWithReason(
+        ctx.sandbox_policy,
+        arena,
+        ctx.workspace_root,
+        fingerprint,
+        command_ctx,
+        true,
+        runner,
+        &refusal,
+    ) catch |err| return .{ .refused = try placementFailure(ctx, err, refusal) };
+    const placed = approved orelse {
+        tool_admission.traceRefusal("placement_changed", tool_admission.placement_changed_refusal);
+        return .{ .refused = .{ .failure = try ctx.allocator.dupe(u8, tool_admission.placement_changed_refusal) } };
+    };
+    if (tool_admission.launchlessRemote(placed.ctx)) {
+        return .{ .refused = try placementFailure(ctx, error.SandboxRunnerNotPrepared, refusal) };
+    }
+    return .{ .placed = placed };
+}
+
+const SetupIntentLoad = union(enum) {
+    ok: sandbox_runner.SetupIntent,
+    refused: []const u8,
+};
+
+fn loadSetupIntent(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    fx_home: []const u8,
+    workspace_root: []const u8,
+) std.mem.Allocator.Error!SetupIntentLoad {
+    const canonical_root = io_mod.realpathAlloc(arena, workspace_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => workspace_root,
+    };
+    const settings_path = try std.Io.Dir.path.join(arena, &.{ fx_home, "settings.json" });
+    var settings = config_runtime.loadProfileSettingsFromFxHome(gpa, fx_home, canonical_root) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .refused = try sandbox_runner.settingsErrorText(arena, settings_path, err) },
+    };
+    defer settings.deinit(gpa);
+    return .{ .ok = .{
+        .team = if (settings.sandbox_team) |team| try arena.dupe(u8, team) else null,
+        .project = if (settings.sandbox_project) |project| try arena.dupe(u8, project) else null,
+    } };
+}
+
+/// Runs remote setup for a built-in remote run (R4 to R5, U1 to U11). Returns
+/// the refusal text, or null when the run may go on. A canceled setup gives
+/// error.Cancelled. The session, turn and responder come from the tool context,
+/// and a sub-agent call has no session key and no setup (U2).
+fn remoteSetupRefusal(
+    ctx: tool_dispatch.DispatchContext,
+    arena: std.mem.Allocator,
+    command: []const u8,
+    runner: ?sandbox_runner.Request,
+) tool_dispatch.DispatchError!?[]const u8 {
+    if (comptime host_target.is_wasm) return null;
+    const policy = ctx.sandbox_policy orelse return null;
+    if (!policy.needsVercelDestination(ctx.workspace_root, command, runner)) return null;
+    const intent = switch (try loadSetupIntent(ctx.allocator, arena, policy.fx_home, ctx.workspace_root)) {
+        .ok => |found| found,
+        .refused => |text| {
+            tool_admission.traceRefusal("remote_setup", text);
+            return text;
+        },
+    };
+    var no_cancel = std.atomic.Value(bool).init(false);
+    const setup_call = sandbox_runner.remoteCall(
+        arena,
+        ctx.workspace_root,
+        intent,
+        ctx.remote_setup.allowed,
+        ctx.remote_setup.session_key,
+        ctx.remote_setup.turn_id,
+        ctx.mcp_input_responder,
+        ctx.cancel_flag orelse &no_cancel,
+    );
+    const refusal = switch (try policy.ensureRemote(setup_call)) {
+        .ready => null,
+        .canceled => return error.Cancelled,
+        .hung_up => return error.TerminalHungUp,
+        .refused => |text| text,
+    };
+    if (refusal) |text| tool_admission.traceRefusal("remote_setup", text);
+    return refusal;
+}
+
+/// Refuses a tty run that the sandbox rules place in a sandbox, and every run
+/// while the sandbox config is invalid, before anything starts.
+fn sandboxRefusal(
+    ctx: tool_dispatch.DispatchContext,
+    command: []const u8,
+) tool_dispatch.DispatchError!?tool_dispatch.ToolResult {
+    if (comptime host_target.is_wasm) return null;
+    const sandbox = ctx.sandbox_policy orelse return null;
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer mem_utils.deinit_arena(arena_state);
+    const refusal = (try tool_admission.shellRunRefusalTexts(
+        arena_state.allocator(),
+        sandbox,
+        ctx.workspace_root,
+        command,
+        .{ .tty = true },
+        true,
+    )) orelse return null;
+    tool_admission.traceRefusal("sandbox", refusal.display orelse refusal.model);
+    if (refusal.display) |plain| {
+        tool_dispatch.recordFailureDisplayOutput(ctx, try ctx.allocator.dupe(u8, plain));
+    }
+    return .{ .failure = try ctx.allocator.dupe(u8, refusal.model) };
+}
+
 fn callTtyRun(
     ctx: tool_dispatch.DispatchContext,
     input: Input,
+    runner: ?sandbox_runner.Request,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (input.command) |command| {
+        if (try sandboxRefusal(ctx, command)) |refusal| return refusal;
+    }
     const runtime = ctx.managed_executions orelse return unavailable(ctx);
     const owner = ctx.session_child_capability orelse return unavailable(ctx);
     const durable_session_id = ctx.terminal_owner_session_id orelse return unavailable(ctx);
@@ -923,6 +1903,19 @@ fn callTtyRun(
     defer ctx.allocator.free(@constCast(cwd));
     var shell_arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
     defer mem_utils.deinit_arena(shell_arena_state);
+    // Admission refused every non-local tty run before this point, so the
+    // placement that gives the reason is local.
+    var refusal: sandbox_runner.Refusal = .{};
+    const placed = tool_admission.placeShellCommand(
+        ctx.sandbox_policy,
+        shell_arena_state.allocator(),
+        ctx.workspace_root,
+        command,
+        true,
+        runner,
+        &refusal,
+    ) catch |err| return placementFailure(ctx, err, refusal);
+    const reason_line = try sandbox_runner.reasonLine(shell_arena_state.allocator(), placed.reason, @tagName(placed.placement));
     var login_shell_buffer: [4096]u8 = undefined;
     const configured = shell_resolver.configuredLoginShellInto(&login_shell_buffer);
     const shell = ttyShell(shell_arena_state.allocator(), input, configured) catch |err|
@@ -957,15 +1950,20 @@ fn callTtyRun(
         .lifetime = .session,
     }) catch |err| return runtimeFailure(ctx, err);
     defer persistence.deinit();
+    // With a steering yield flag, the start returns once the command runs
+    // and a separate wait, which steering can end, waits for its exit.
+    // Cancelling the start itself would end the command.
+    const split_wait = ctx.tool_yield_flag != null and input.yield_time_ms != 0;
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
         .shell = shell,
         .backend = .native,
-        .return_when = if (input.yield_time_ms == 0) .started else .exit,
+        .return_when = if (input.yield_time_ms == 0 or split_wait) .started else .exit,
         .wait_ceiling_ms = @max(@as(u64, 1), input.yield_time_ms),
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
+        .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
         return runtimeFailure(ctx, err);
@@ -977,9 +1975,21 @@ fn callTtyRun(
             else => return runtimeFailure(ctx, error.InvalidTerminalResult),
         },
     };
+    // The terminal stays hidden from the other calls of this process until
+    // this call has indexed it, or has closed it on a failure, so a sync
+    // cannot index it first and have `registerTty` append its output again.
+    var start_marked = true;
+    defer if (start_marked) endTtyStartMark(ctx, started.session.session_id);
     var session_owned = true;
     defer if (session_owned) closeTtyBestEffort(ctx, started.session.session_id);
-    const initial_state = terminal_managed_observer.snapshotState(started.session, started.outcome);
+    if (builtin.is_test) if (test_after_start) |hook| hook(started.session.session_id);
+    var initial_state = terminal_managed_observer.snapshotState(started.session, started.outcome);
+    if (split_wait and initial_state == .running) {
+        switch (try waitTtyExitOrYield(ctx, started.session.session_id, input.yield_time_ms)) {
+            .state => |state| initial_state = state,
+            .failure => |failure| return failure,
+        }
+    }
     var observed = terminal_managed_observer.observe(
         ttyObserverContext(ctx, runtime) orelse return unavailable(ctx),
         started.session.session_id,
@@ -1006,9 +2016,16 @@ fn callTtyRun(
     }) catch |err| return runtimeFailure(ctx, err);
     capacity_reserved = false;
     session_owned = false;
+    endTtyStartMark(ctx, started.session.session_id);
+    start_marked = false;
     defer prepared.deinit(ctx.allocator);
     _ = owner;
-    return finishPrepared(ctx, runtime, &prepared, .command);
+    const result = try finishPrepared(withoutSteeringYield(ctx, input.yield_time_ms), runtime, &prepared, .run);
+    // A tty run is local (admission refuses any other), so no host timeout line applies.
+    return attachSnapshotNotice(ctx.allocator, result, reason_line, null) catch |err| {
+        result.deinit(ctx.allocator);
+        return err;
+    };
 }
 
 fn callTtyInteract(
@@ -1097,21 +2114,10 @@ fn callTtyInteract(
         return runtimeFailure(ctx, err);
     defer runtime.releaseExternalWait(session_id, waiter_id);
     if (state == .running and yield_time_ms != 0) {
-        var waited = executeAuthorizedTerminal(ctx, session_id, .{ .wait = .{
-            .session_id = session_id,
-            .return_when = .exit,
-            .safety_ceiling_ms = yield_time_ms,
-            .authority = null,
-        } }) catch |err| return runtimeFailure(ctx, err);
-        defer waited.deinit(ctx.allocator);
-        const result = switch (waited.result.view()) {
-            .failure => return cloneTerminalFailure(ctx, waited.result.view()),
-            .success => |success| switch (success) {
-                .wait => |value| value,
-                else => return runtimeFailure(ctx, error.InvalidTerminalResult),
-            },
-        };
-        state = terminal_managed_observer.snapshotState(result.session, result.outcome);
+        switch (try waitTtyExitOrYield(ctx, session_id, yield_time_ms)) {
+            .state => |waited_state| state = waited_state,
+            .failure => |failure| return failure,
+        }
     }
     if (accepted_bytes != null and yield_time_ms == 0) {
         io_mod.sleep(100 * std.time.ns_per_ms);
@@ -1142,10 +2148,11 @@ fn callTtyInteract(
         .published_running = true,
     }) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
+    const finish_ctx = withoutSteeringYield(ctx, yield_time_ms);
     return if (accepted_bytes) |count|
-        finishPreparedWithAccepted(ctx, runtime, &prepared, count)
+        finishPreparedWithAccepted(finish_ctx, runtime, &prepared, count)
     else
-        finishPrepared(ctx, runtime, &prepared, .command);
+        finishPrepared(finish_ctx, runtime, &prepared, .command);
 }
 
 fn callTtyStop(
@@ -1257,6 +2264,15 @@ fn requireTtyShellAuthority(
     }
 }
 
+/// Test builds only: a test sets it to hold a tty `run` call after its start
+/// returned and before the call indexes the terminal.
+var test_after_start: if (builtin.is_test) ?*const fn (session_id: []const u8) void else void = if (builtin.is_test) null else {};
+
+fn endTtyStartMark(ctx: tool_dispatch.DispatchContext, session_id: []const u8) void {
+    const client = ctx.terminal_client orelse return;
+    client.endStart(session_id);
+}
+
 fn executeTerminal(
     ctx: tool_dispatch.DispatchContext,
     request: terminal_contracts.ActionRequest,
@@ -1310,6 +2326,52 @@ fn executeAuthorizedTerminal(
         .start, .inspect, .list, .resize => return error.InvalidTerminalRequest,
     };
     return executeTerminal(ctx, authorized);
+}
+
+const TtyWaitOutcome = union(enum) {
+    state: managed_execution.SnapshotState,
+    failure: tool_dispatch.ToolResult,
+};
+
+/// Waits up to `ceiling_ms` for tty session `session_id` to exit. Steering
+/// (`ctx.tool_yield_flag`) ends the wait early with the session still
+/// running; only the wait is cancelled, never the session.
+fn waitTtyExitOrYield(
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    ceiling_ms: u32,
+) tool_dispatch.DispatchError!TtyWaitOutcome {
+    var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
+        return .{ .failure = try runtimeFailure(ctx, err) };
+    defer authority.deinit();
+    var waited: ParsedTerminalExecution = .{ .result = terminal_action_executor.execute(.{
+        .alloc = ctx.allocator,
+        .lifecycle_allocator = ctx.lifecycle_allocator,
+        .runtime = ctx.terminal_client orelse return .{ .failure = try unavailable(ctx) },
+        .cancel_flag = ctx.cancel_flag,
+        .yield_flag = ctx.tool_yield_flag,
+        .yield_grace_ms = managed_execution.steerYieldGraceMs(),
+    }, .{ .wait = .{
+        .session_id = session_id,
+        .return_when = .exit,
+        .safety_ceiling_ms = ceiling_ms,
+        .authority = authority.view(),
+    } }) catch |err| return .{ .failure = try runtimeFailure(ctx, err) } };
+    defer waited.deinit(ctx.allocator);
+    switch (waited.result.view()) {
+        .failure => |failure| {
+            const user_cancelled = if (ctx.cancel_flag) |flag| flag.load(.seq_cst) else false;
+            if (failure.code == .cancelled and !user_cancelled and steerYieldRequested(ctx)) {
+                debug_trace.logf("shell", "tty wait yielded for steering session={s}", .{session_id});
+                return .{ .state = .running };
+            }
+            return .{ .failure = try cloneTerminalFailure(ctx, waited.result.view()) };
+        },
+        .success => |success| switch (success) {
+            .wait => |value| return .{ .state = terminal_managed_observer.snapshotState(value.session, value.outcome) },
+            else => return .{ .failure = try runtimeFailure(ctx, error.InvalidTerminalResult) },
+        },
+    }
 }
 
 fn reloadTerminalAuthority(
@@ -1373,27 +2435,47 @@ fn releaseTtyLease(
     released.deinit(ctx.allocator);
 }
 
+/// Releases the agent's write lease on `session_id` at a turn's end. A
+/// release the busy terminal client refuses runs again after a short wait,
+/// up to `max_busy_terminal_attempts` times, as a steered stop does.
 pub fn releaseAgentWriteLease(
     ctx: tool_dispatch.DispatchContext,
     session_id: []const u8,
 ) !void {
-    var released = try executeAuthorizedTerminal(ctx, session_id, .{ .write = .{
-        .session_id = session_id,
-        .lease = .release,
-        .authority = null,
-    } });
-    defer released.deinit(ctx.allocator);
-    switch (released.result.view()) {
-        .success => |success| switch (success) {
-            .write => {},
-            else => return error.InvalidTerminalLeaseCleanupResult,
-        },
-        .failure => |failure| switch (failure.code) {
-            .session_not_found, .lease_conflict => {},
-            else => return error.TerminalLeaseCleanupFailed,
-        },
+    var runner: LeaseReleaseRun = .{ .ctx = ctx, .session_id = session_id };
+    const request: BusyRequest = .{ .what = "terminal lease release", .session_id = session_id, .dropped = "agent_write_lease_release" };
+    switch (try retryWhileBusy(void, ctx, request, &runner)) {
+        .done => {},
+        .gave_up => return error.TerminalLeaseCleanupFailed,
     }
 }
+
+/// One run of `releaseAgentWriteLease`.
+const LeaseReleaseRun = struct {
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+
+    /// Done, or null when the busy client refused the release.
+    fn attempt(self: *LeaseReleaseRun) !?void {
+        var released = try executeAuthorizedTerminal(self.ctx, self.session_id, .{ .write = .{
+            .session_id = self.session_id,
+            .lease = .release,
+            .authority = null,
+        } });
+        defer released.deinit(self.ctx.allocator);
+        switch (released.result.view()) {
+            .success => |success| switch (success) {
+                .write => return {},
+                else => return error.InvalidTerminalLeaseCleanupResult,
+            },
+            .failure => |failure| switch (failure.code) {
+                .session_not_found, .lease_conflict => return {},
+                // Only a busy refusal goes away when the release runs again.
+                else => return if (failure.isBusyRefusal()) null else error.TerminalLeaseCleanupFailed,
+            },
+        }
+    }
+};
 
 fn finalizeCompletedTty(
     ctx: tool_dispatch.DispatchContext,
@@ -1423,20 +2505,53 @@ fn closeTtyBestEffort(
     ctx: tool_dispatch.DispatchContext,
     session_id: []const u8,
 ) void {
-    var closed = executeAuthorizedTerminal(ctx, session_id, .{ .close = .{
-        .session_id = session_id,
-        .policy = .force,
-        .authority = null,
-    } }) catch |err| {
+    // The close ignores `cancel_flag`. A user cancel is when this cleanup
+    // matters most, and with the flag set the executor would cancel the
+    // close too and leave the command running.
+    var close_ctx = ctx;
+    close_ctx.cancel_flag = null;
+    var runner: UnpublishedCloseRun = .{ .ctx = close_ctx, .session_id = session_id };
+    const request: BusyRequest = .{ .what = "unpublished TTY cleanup", .session_id = session_id, .dropped = "unpublished_tty_close" };
+    // Each run logs its own failure, and the give-up line names the drop.
+    _ = retryWhileBusy(void, ctx, request, &runner) catch |err| switch (err) {};
+}
+
+/// One run of `closeTtyBestEffort`. It never fails: it logs a failed close
+/// itself.
+const UnpublishedCloseRun = struct {
+    ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+
+    /// Done, or null when the busy client refused the close.
+    fn attempt(self: *UnpublishedCloseRun) error{}!?void {
+        var closed = executeAuthorizedTerminal(self.ctx, self.session_id, .{ .close = .{
+            .session_id = self.session_id,
+            .policy = .force,
+            .authority = null,
+        } }) catch |err| {
+            debug_trace.logf(
+                "shell",
+                "unpublished TTY cleanup failed session_id={s} err={s} dropped=unpublished_tty_close",
+                .{ self.session_id, @errorName(err) },
+            );
+            return {};
+        };
+        defer closed.deinit(self.ctx.allocator);
+        const failure = switch (closed.result.view()) {
+            .success => return {},
+            .failure => |failure| failure,
+        };
+        // The terminal is already gone, so nothing is left to close.
+        if (failure.code == .session_not_found) return {};
+        if (failure.isBusyRefusal()) return null;
         debug_trace.logf(
             "shell",
-            "unpublished TTY cleanup failed session_id={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "unpublished TTY cleanup failed session_id={s} code={s} dropped=unpublished_tty_close",
+            .{ self.session_id, @tagName(failure.code) },
         );
-        return;
-    };
-    closed.deinit(ctx.allocator);
-}
+        return {};
+    }
+};
 
 fn finishPreparedWithAccepted(
     ctx: tool_dispatch.DispatchContext,
@@ -1444,7 +2559,7 @@ fn finishPreparedWithAccepted(
     prepared: *managed_execution.PreparedSnapshot,
     accepted_bytes: u32,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const body = formatSnapshotWithLimit(
+    var body = formatSnapshotWithLimit(
         ctx.allocator,
         prepared.snapshot,
         accepted_bytes,
@@ -1458,6 +2573,7 @@ fn finishPreparedWithAccepted(
         return runtimeFailure(ctx, err);
     };
     errdefer ctx.allocator.free(body);
+    body = try noteSteeringYield(ctx, runtime, prepared, body, false);
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -1550,13 +2666,29 @@ fn finishTerminalTtyStop(
     return finishPrepared(ctx, runtime, &prepared, .stop);
 }
 
+/// Whether the terminal behind the turn's MCP questions has hung up. The flag is set on the bridge's task
+/// by the question that found the terminal gone, so an acquire load is the only read the turn needs.
+fn mcpTerminalHungUp(ctx: tool_dispatch.DispatchContext) bool {
+    const responder = ctx.mcp_input_responder orelse return false;
+    const hung_up = responder.hung_up orelse return false;
+    return hung_up.load(.acquire);
+}
+
 fn finishPrepared(
     ctx: tool_dispatch.DispatchContext,
     runtime: *managed_execution.Runtime,
     prepared: *managed_execution.PreparedSnapshot,
-    action: enum { command, stop },
+    /// `run` is the result of the call that started the command, `command`
+    /// a later observation of it, and `stop` the result of a stop.
+    action: enum { run, command, stop },
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    const body = formatSnapshotWithLimit(
+    if (mcpTerminalHungUp(ctx)) {
+        debug_trace.logf("shell", "command result dropped: the terminal hung up during an MCP question", .{});
+        // The turn ends with this error, so a failed release has no caller left to report it to.
+        runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
+        return error.TerminalHungUp;
+    }
+    var body = formatSnapshotWithLimit(
         ctx.allocator,
         prepared.snapshot,
         null,
@@ -1570,6 +2702,12 @@ fn finishPrepared(
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result is unavailable") };
     };
     errdefer ctx.allocator.free(body);
+    switch (action) {
+        .run, .command => body = try noteSteeringYield(ctx, runtime, prepared, body, action == .run),
+        .stop => {},
+    }
+    // A run's host note goes with its reason line in `callRun`, so only the other actions attach it here.
+    if (action != .run) body = try withHostNote(ctx.allocator, runtime, prepared.snapshot.execution_id, prepared.snapshot.state, body);
     publishSnapshotMetadata(ctx, prepared.snapshot) catch |err| {
         runtime.cancelDelivery(
             prepared.snapshot.execution_id,
@@ -1582,7 +2720,7 @@ fn finishPrepared(
         return .{ .failure = try ctx.allocator.dupe(u8, "shell result commit failed") };
     };
     const failed = switch (action) {
-        .command => snapshotFailed(prepared.snapshot),
+        .run, .command => snapshotFailed(prepared.snapshot),
         .stop => stop_result_failed(prepared.snapshot.state),
     };
     return if (failed)
@@ -1601,7 +2739,7 @@ fn publishSnapshotMetadata(
         .completed => |value| value,
         .stopped => |value| value,
         .lost => .indeterminate,
-        .running => return,
+        .running => return publishQuietCrossing(ctx, snapshot),
     };
     const projection: command_contract.StatusProjection = if (status) |value|
         command_contract.projectStatus(value)
@@ -1611,10 +2749,7 @@ fn publishSnapshotMetadata(
             .signal = null,
             .termination_indeterminate = false,
         };
-    const timed_out = if (snapshot.error_name) |name|
-        std.mem.eql(u8, name, "TimeoutExpired")
-    else
-        false;
+    const timed_out = timedOutByHost(snapshot);
     var memory = types.ToolResultMemory{
         .output_bytes = snapshot.stdout_bytes +| snapshot.stderr_bytes,
         .stored_output_bytes = snapshot.stdout_bytes +| snapshot.stderr_bytes,
@@ -1668,6 +2803,24 @@ fn publishSnapshotMetadata(
     if (ctx.tool_result_memory_sink != null) {
         tool_dispatch.reportToolResultMemory(ctx, memory);
     }
+}
+
+/// A running result carries metadata only when its wait ended past the quiet
+/// limit after seeing the command under it: the command and its quiet time, for
+/// the note fx relays to a subagent's parent (`noteChildQuiet` in
+/// `src/core/subagent/tool_host.zig`).
+fn publishQuietCrossing(
+    ctx: tool_dispatch.DispatchContext,
+    snapshot: managed_execution.Snapshot,
+) !void {
+    if (!snapshot.quiet_crossed or ctx.tool_result_memory_sink == null) return;
+    const command = try ctx.allocator.dupe(u8, snapshot.command);
+    debug_trace.eventf("shell", "quiet_crossing", .{}, "session={s} quiet_ms={d} cpu={} writes={}", .{ snapshot.execution_id, snapshot.quiet_ms orelse 0, snapshot.quiet_activity.cpu, snapshot.quiet_activity.writes });
+    tool_dispatch.reportToolResultMemory(ctx, .{ .quiet_crossing = .{
+        .command = command,
+        .quiet_ms = snapshot.quiet_ms orelse 0,
+        .activity = snapshot.quiet_activity,
+    } });
 }
 
 fn handoffPreparedDelivery(
@@ -1919,9 +3072,11 @@ fn hasUsageBannerOutput(output: []const u8) bool {
 /// model can still use, and otherwise only when they are not the default
 /// `captured` and `process`, such as a command that ran on a terminal.
 /// `output_terminal_safe` marks output whose unsafe bytes were written as
-/// escapes (`escaped`). A running captured command also says how long it has
-/// run (`running_ms`) and printed nothing (`quiet_ms`), and once that quiet
-/// time reaches the limit, `quiet_notice` asks the model to check it
+/// escapes (`escaped`). `full_output_handle` comes only when `output_delta`
+/// is not the exact output: cut off, incomplete, or escaped. A running
+/// captured command also says how long it has run (`running_ms`) and printed
+/// nothing (`quiet_ms`), and once that quiet time reaches the limit,
+/// `quiet_notice` asks the model to check it
 /// (`src/core/execution/quiet_notice.zig`).
 fn formatSnapshotRaw(
     alloc: Allocator,
@@ -1958,12 +3113,13 @@ fn formatSnapshotRaw(
     };
     var notice_buffer: [quiet_notice_max_bytes]u8 = undefined;
     const notice: ?[]const u8 = if (snapshot.quiet_notice)
-        quietNoticeText(&notice_buffer, snapshot.quiet_ms orelse 0)
+        quietNoticeText(&notice_buffer, snapshot.quiet_ms orelse 0, snapshot.quiet_activity)
     else
         null;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const retained = snapshot.retained;
+    const output_exact = !(output_truncated or snapshot.output_incomplete or escaped);
     try std.json.Stringify.value(.{
         .session_id = if (retained) snapshot.execution_id else null,
         .state = snapshotStateName(snapshot.state),
@@ -1972,7 +3128,7 @@ fn formatSnapshotRaw(
         .output_truncated = presentFlag(output_truncated),
         .output_incomplete = presentFlag(snapshot.output_incomplete),
         .output_terminal_safe = presentFlag(escaped),
-        .full_output_handle = snapshot.output_file,
+        .full_output_handle = if (output_exact) null else snapshot.output_file,
         .exit_code = projection.exit_code,
         .signal = projection.signal,
         .termination_indeterminate = presentFlag(projection.termination_indeterminate),
@@ -1993,14 +3149,25 @@ const quiet_notice_max_bytes = 192;
 comptime {
     // The longest notice, for the largest quiet time, fits the buffer.
     std.debug.assert(quiet_notice_max_bytes >= "No output for 18446744073709551615 min. ".len + quiet_notice_check.len);
+    std.debug.assert(quiet_notice_max_bytes >= "No output for 18446744073709551615 min, still active (using CPU and writing files).".len);
 }
 
 /// The check a running command's result asks for once it has printed nothing
-/// for the quiet limit. fx never stops the command: it may have hung, or it
-/// may be a server or watcher at rest.
-fn quietNoticeText(buffer: *[quiet_notice_max_bytes]u8, quiet_ms: u64) []const u8 {
+/// for the quiet limit. fx never stops the command: when CPU or write activity
+/// grew, it says the command is still active; otherwise it warns that it may
+/// have hung or be a server or watcher at rest.
+fn quietNoticeText(
+    buffer: *[quiet_notice_max_bytes]u8,
+    quiet_ms: u64,
+    activity: quiet_notice.Activity,
+) []const u8 {
     const minutes = quiet_ms / std.time.ms_per_min;
-    const text = if (minutes > 0)
+    const text = if (quiet_notice.activityDetail(activity)) |detail|
+        if (minutes > 0)
+            std.mem.print(buffer, "No output for {d} min, {s}.", .{ minutes, detail })
+        else
+            std.mem.print(buffer, "No output for {d} s, {s}.", .{ quiet_ms / std.time.ms_per_s, detail })
+    else if (minutes > 0)
         std.mem.print(buffer, "No output for {d} min. " ++ quiet_notice_check, .{minutes})
     else
         std.mem.print(buffer, "No output for {d} s. " ++ quiet_notice_check, .{quiet_ms / std.time.ms_per_s});
@@ -2061,9 +3228,12 @@ fn runtimeFailure(
     err: anyerror,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    // A busy terminal client refuses a request without running it, so the
+    // same request can run again later.
+    const retryable = err == error.TerminalCapacityExceeded;
     return .{ .failure = try ctx.allocator.print(
-        "{{\"error\":{{\"tool\":\"shell\",\"code\":\"{s}\",\"retryable\":false}}}}",
-        .{@errorName(err)},
+        "{{\"error\":{{\"tool\":\"shell\",\"code\":\"{s}\",\"retryable\":{s}}}}}",
+        .{ @errorName(err), if (retryable) "true" else "false" },
     ) };
 }
 
@@ -2081,15 +3251,14 @@ fn resolveCwd(
     ctx: tool_dispatch.DispatchContext,
     requested: ?[]const u8,
 ) ![]const u8 {
-    const scope = ctx.access_scope orelse
-        workspace_access.AccessScope.primaryOnly(ctx.workspace_root);
-    const value = requested orelse return arena.dupe(u8, scope.primary_directory);
+    const primary = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
+    const value = requested orelse return arena.dupe(u8, primary);
     if (std.mem.eql(u8, value, ".")) {
-        return arena.dupe(u8, scope.primary_directory);
+        return arena.dupe(u8, primary);
     }
     return pathing.resolveWorkspaceOrExternalPath(
         arena,
-        scope.primary_directory,
+        primary,
         value,
     );
 }
@@ -2184,6 +3353,586 @@ test "shell action fields are closed and command authority covers every run" {
     );
 }
 
+fn decodeFailureText(alloc: Allocator, ctx: tool_dispatch.DispatchContext, args: []const u8) ![]u8 {
+    const decoded = try decode(ctx, args);
+    return switch (decoded) {
+        .failure => |reason| reason,
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+const remote_test_token = "fx-shell-token";
+const remote_rule_config = "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"}]}";
+const remote_ready_config = "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"remote\"}],\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
+const remote_e5_text = sandbox_runner.login_missing_text;
+const remote_e6_text = sandbox_runner.login_expired_text;
+const remote_e7_text = sandbox_runner.no_channel_text;
+const remote_e8_text = sandbox_runner.declined_text;
+const remote_e10_text = sandbox_runner.sub_agent_text;
+
+var remote_prompt_context: u8 = 0;
+
+/// A responder that must not be asked. A test that asks it fails.
+fn unexpectedRemotePrompt(
+    context: *anyopaque,
+    alloc: std.mem.Allocator,
+    origin: tool_mcp_runtime.InputOrigin,
+    required: tool_mcp_runtime.InputRequired,
+) anyerror![]const u8 {
+    _ = context;
+    _ = alloc;
+    _ = origin;
+    _ = required;
+    return error.UnexpectedRemotePrompt;
+}
+
+const form_responder: tool_mcp_runtime.InputResponder = .{
+    .context = &remote_prompt_context,
+    .capabilities = .{ .form = true },
+    .callback = unexpectedRemotePrompt,
+};
+
+/// A sandbox policy whose fx home holds `config` when it is not null. The PATH
+/// is fixed, and the login token is a test value, so the result does not
+/// depend on the developer's machine. The caller calls `policy.destroy()`.
+fn loadRemoteSetupPolicy(alloc: std.mem.Allocator, dir: std.Io.Dir, config: ?[]const u8) !*sandbox_runner.Policy {
+    try dir.createDirPath(io_mod.getIo(), "fxhome/sandbox");
+    if (config) |text| try dir.writeFile(io_mod.getIo(), .{ .sub_path = "fxhome/sandbox/config.json", .data = text });
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, dir, "fxhome");
+    defer alloc.free(fx_home);
+    const policy = try sandbox_runner.load(alloc, fx_home, "/Users/example", "/usr/bin:/bin");
+    policy.remote_host.env = .{ .vercel_token = remote_test_token, .home = "/Users/example" };
+    return policy;
+}
+
+/// Caches `usr_1` and default team `team_1` for the test token, so the login needs no request.
+fn primeRemoteLoginUser(policy: *sandbox_runner.Policy) !void {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(remote_test_token, &digest, .{});
+    try policy.remote_host.user_check.storeWithTeam(policy.gpa, digest, "usr_1", "team_1");
+}
+
+test "a default DispatchContext gives E10 for a remote run that needs setup" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+    };
+    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e10_text, text);
+}
+
+test "a sub-agent call gets E10 even with a session key, and its mark is left alone" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try policy.remote.recordMark("session-a", 5, .declined);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = false, .session_key = "session-a", .turn_id = 5 },
+    };
+    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e10_text, text);
+    try std.testing.expect(policy.remote.markFor("session-a", 5) == .declined);
+}
+
+test "a run with no prompt channel gets E7 and asks nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e7_text, text);
+}
+
+test "a declined mark refuses E8 in its turn, and asks nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try policy.remote.recordMark("session-a", 5, .declined);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e8_text, text);
+}
+
+test "a missing login gives E5 with no request" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    policy.remote_host.env = .{ .home = "/Users/example/no-login" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e5_text, text);
+}
+
+test "an expired login gives E6 with no request" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const policy = try loadRemoteSetupPolicy(alloc, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".local/share/com.vercel.cli");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".local/share/com.vercel.cli/auth.json",
+        .data = "{\"token\":\"fx-expired-token\",\"expiresAt\":1700000000}",
+    });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    policy.remote_host.env = .{ .home = home };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    const text = (try remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e6_text, text);
+}
+
+test "a canceled remote setup starts nothing and ends the run canceled" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_rule_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var cancel = std.atomic.Value(bool).init(true);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = "/Users/example/work",
+        .cancel_flag = &cancel,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    try std.testing.expectError(error.Cancelled, remoteSetupRefusal(ctx, arena_state.allocator(), "zig build test", .remote));
+}
+
+test "a ready remote setup lets the run go on, and the run is placed with its launch" {
+    try self_exe.requireInstalledForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // The workspace must exist: a built-in run keys its state folder by the canonical path (spec L5).
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const workspace = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", workspace);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = workspace,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
+    var refusal: sandbox_runner.Refusal = .{};
+    const placed = try tool_admission.placeShellCommand(policy, arena, workspace, "zig build test", true, .remote, &refusal);
+    try std.testing.expectEqual(command_environment.Placement.remote, placed.placement);
+    try std.testing.expect(placed.launch != null);
+}
+
+test "a built-in remote run with no config is admitted, and a refused setup starts nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const alloc = std.testing.allocator;
+    const policy = try loadRemoteSetupPolicy(alloc, tmp.dir, null);
+    defer policy.destroy();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Admission checks the cwd inside the workspace, so the workspace must exist.
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    // Admission admits the run as a remote run, so it reaches the setup.
+    try std.testing.expectEqual(
+        @as(?[]const u8, null),
+        try tool_admission.shellRunRefusal(arena, policy, root, "zig build test", .{ .runner = .remote }, true),
+    );
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .placement = .remote,
+    };
+    // The default context is a sub-agent's: its setup is refused, and nothing starts.
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = arena, .sandbox_policy = policy, .workspace_root = root };
+    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
+    switch (start) {
+        .placed => return error.TestUnexpectedPlacement,
+        .refused => |result| try std.testing.expectEqualStrings(remote_e10_text, result.failure),
+    }
+}
+
+test "FXC-2113: a shell placement refusal gives the plain provider reason as display text" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    policy.provider.state = .unavailable;
+    policy.provider.reason = "fx-test \"reason";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .placement = .remote,
+    };
+    var display: ?[]u8 = null;
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+        .display_output_sink = &display,
+    };
+    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
+    switch (start) {
+        .placed => return error.TestUnexpectedPlacement,
+        .refused => |result| try std.testing.expect(std.mem.find(u8, result.failure, "the sandbox provider cannot be used: fx-test &quot;reason") != null),
+    }
+    const plain = display orelse return error.TestExpectedDisplay;
+    try std.testing.expectEqualStrings(tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: fx-test \"reason", plain);
+}
+
+test "a run whose provider failed to prepare is refused, and starts nothing" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    policy.provider.state = .unavailable;
+    policy.provider.reason = "fx-test-reason";
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .placement = .remote,
+    };
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .mcp_input_responder = form_responder,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    const start = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, .remote);
+    switch (start) {
+        .placed => return error.TestUnexpectedPlacement,
+        .refused => |result| {
+            try std.testing.expect(std.mem.startsWith(u8, result.failure, tool_admission.refusal_prefix ++ "the sandbox provider cannot be used: "));
+            try std.testing.expect(std.mem.find(u8, result.failure, "fx-test-reason") != null);
+        },
+    }
+}
+
+test "placeRunStart refuses an unconsented repo without channel and allows isolated once consented" {
+    try self_exe.requireInstalledForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const isolated_ready_config = "{\"rules\":[{\"command\":\"zig build*\",\"runner\":\"isolated\"}],\"remote\":{\"backend\":\"vercel\",\"team_id\":\"team_1\",\"team_slug\":\"acme\",\"project_id\":\"prj_1\",\"project_name\":\"fx-sandbox\",\"user_id\":\"usr_1\",\"confirmed_at\":\"2026-11-21T10:00:00Z\"}}";
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, isolated_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const command_ctx: command_admission.CommandContext = .{
+        .command = "zig build test",
+        .resolved_cwd = root,
+        .target_os = builtin.target.os.tag,
+        .placement = .isolated,
+    };
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = arena,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+    const unconsented = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, null);
+    switch (unconsented) {
+        .placed => return error.TestUnexpectedPlacement,
+        .refused => |result| try std.testing.expectEqualStrings(remote_e7_text, result.failure),
+    }
+
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const consented = try placeRunStart(ctx, arena, command_admission.AdmissionFingerprint.init(command_ctx), command_ctx, null);
+    switch (consented) {
+        .refused => return error.TestUnexpectedPlacement,
+        .placed => |approved| {
+            try std.testing.expectEqual(command_environment.Placement.isolated, approved.ctx.placement);
+            try std.testing.expect(approved.ctx.sandbox != null);
+        },
+    }
+}
+
+test "remoteSetupRefusal reads live sandbox_team and sandbox_project settings and refuses unreadable settings" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "fxhome/settings.json",
+        .data = "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}",
+    });
+    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
+
+    // Updating settings.json without reloading Policy takes effect on the next call.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "fxhome/settings.json",
+        .data = "{\"sandbox_team\":\"other-team\",\"sandbox_project\":\"fx-sandbox\"}",
+    });
+    const changed = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqualStrings(remote_e7_text, changed);
+
+    // A malformed settings file refuses with a clear settings error.
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "fxhome/settings.json",
+        .data = "{not valid json",
+    });
+    const broken = (try remoteSetupRefusal(ctx, arena, "zig build test", .remote)) orelse return error.TestExpectedRefusal;
+    try std.testing.expect(std.mem.find(u8, broken, "could not read settings") != null);
+}
+
+test "remoteSetupRefusal ignores malformed workspace .fx.json" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const policy = try loadRemoteSetupPolicy(std.testing.allocator, tmp.dir, remote_ready_config);
+    defer policy.destroy();
+    try primeRemoteLoginUser(policy);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "work/.fx.json",
+        .data = "{not valid json}",
+    });
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "fxhome/settings.json",
+        .data = "{\"sandbox_team\":\"acme\",\"sandbox_project\":\"fx-sandbox\"}",
+    });
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "work");
+    const key = try sandbox_runner.repoKey(arena, "usr_1", root);
+    try sandbox_runner.writeConsentForTest(arena, policy.fx_home, key, "team_1", "prj_1", 1_800_000_000);
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = std.testing.allocator,
+        .sandbox_policy = policy,
+        .workspace_root = root,
+        .remote_setup = .{ .allowed = true, .session_key = "session-a", .turn_id = 5 },
+    };
+
+    try std.testing.expectEqual(@as(?[]const u8, null), try remoteSetupRefusal(ctx, arena, "zig build test", .remote));
+}
+
+test "runner with the runner field off gets the unknown field result that foo gets" {
+    const alloc = std.testing.allocator;
+    const off: tool_dispatch.DispatchContext = .{ .allocator = alloc };
+    const foo = try decodeFailureText(alloc, off, "{\"action\":\"run\",\"command\":\"true\",\"foo\":\"remote\"}");
+    defer alloc.free(foo);
+    const runner = try decodeFailureText(alloc, off, "{\"action\":\"run\",\"command\":\"true\",\"runner\":\"remote\"}");
+    defer alloc.free(runner);
+    const renamed = try std.mem.replaceOwned(u8, alloc, foo, "foo", "runner");
+    defer alloc.free(renamed);
+    try std.testing.expectEqualStrings(renamed, runner);
+    try std.testing.expect(std.mem.find(u8, runner, "runner is not accepted for run.") != null);
+}
+
+test "runner with the runner field on is accepted for run as local or remote" {
+    const alloc = std.testing.allocator;
+    // decode reads only whether a policy is present, so an unused value is enough.
+    var policy: sandbox_runner.Policy = undefined;
+    const on: tool_dispatch.DispatchContext = .{ .allocator = alloc, .sandbox_policy = &policy };
+    const cases = [_]struct { word: []const u8, want: sandbox_runner.Request }{
+        .{ .word = "local", .want = .local },
+        .{ .word = "remote", .want = .remote },
+    };
+    for (cases) |case| {
+        const args = try alloc.print("{{\"action\":\"run\",\"command\":\"true\",\"runner\":\"{s}\"}}", .{case.word});
+        defer alloc.free(args);
+        const decoded = try decode(on, args);
+        switch (decoded) {
+            .input => |input| {
+                defer input.deinit(alloc);
+                try std.testing.expectEqual(case.want, input.as(OwnedInput).runner.?);
+            },
+            .failure => |reason| {
+                defer alloc.free(reason);
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+}
+
+test "runner with a value other than local or remote is refused before anything runs" {
+    const alloc = std.testing.allocator;
+    var policy: sandbox_runner.Policy = undefined;
+    const on: tool_dispatch.DispatchContext = .{ .allocator = alloc, .sandbox_policy = &policy };
+    for ([_][]const u8{
+        "{\"action\":\"run\",\"command\":\"true\",\"runner\":\"gpu\"}",
+        "{\"action\":\"run\",\"command\":\"true\",\"runner\":3}",
+    }) |args| {
+        const reason = try decodeFailureText(alloc, on, args);
+        defer alloc.free(reason);
+        try std.testing.expectEqualStrings("runner must be \"local\" or \"remote\"", reason);
+    }
+}
+
+test "runner on interact or stop gets the existing correction for a field the action does not take" {
+    const alloc = std.testing.allocator;
+    var policy: sandbox_runner.Policy = undefined;
+    const on: tool_dispatch.DispatchContext = .{ .allocator = alloc, .sandbox_policy = &policy };
+    const interact = try decodeFailureText(alloc, on, "{\"action\":\"interact\",\"session_id\":\"s1\",\"runner\":\"remote\"}");
+    defer alloc.free(interact);
+    try std.testing.expect(std.mem.find(u8, interact, "runner is not accepted for interact.") != null);
+    const stop = try decodeFailureText(alloc, on, "{\"action\":\"stop\",\"session_id\":\"s1\",\"runner\":\"remote\"}");
+    defer alloc.free(stop);
+    try std.testing.expect(std.mem.find(u8, stop, "runner is not accepted for stop.") != null);
+}
+
+test "a runner key does not change which action a call's fields fit" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { args: []const u8, action: ?[]const u8 }{
+        .{ .args = "{\"command\":\"ls\",\"runner\":\"remote\"}", .action = "run" },
+        .{ .args = "{\"session_id\":\"shell-1\",\"chars\":\"y\",\"runner\":\"remote\"}", .action = "interact" },
+        .{ .args = "{\"runner\":\"remote\"}", .action = null },
+        .{ .args = "{}", .action = null },
+    };
+    for (cases) |case| {
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, case.args, .{});
+        defer parsed.deinit();
+        const inferred = inferAction(parsed.value.object);
+        if (case.action) |expected| {
+            try std.testing.expectEqualStrings(expected, inferred orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), inferred);
+        }
+    }
+}
+
+test "a call that names only runner is refused like an empty call" {
+    const alloc = std.testing.allocator;
+    var policy: sandbox_runner.Policy = undefined;
+    const on: tool_dispatch.DispatchContext = .{ .allocator = alloc, .sandbox_policy = &policy };
+    const runner_only = try decodeFailureText(alloc, on, "{\"runner\":\"remote\"}");
+    defer alloc.free(runner_only);
+    const empty = try decodeFailureText(alloc, on, "{}");
+    defer alloc.free(empty);
+    try std.testing.expectEqualStrings(empty, runner_only);
+    try std.testing.expect(std.mem.find(u8, empty, "action is required.") != null);
+}
+
+test "runner on a run with the runner field off is refused as an unknown field, with no action problem" {
+    const alloc = std.testing.allocator;
+    const off: tool_dispatch.DispatchContext = .{ .allocator = alloc };
+    const text = try decodeFailureText(alloc, off, "{\"action\":\"run\",\"command\":\"true\",\"runner\":\"remote\"}");
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"code\":\"invalid_shell_request\",\"executed\":false,\"problems\":[\"runner is not accepted for run.\"]}}",
+        text,
+    );
+}
+
+test "a suggested retry keeps a valid runner with the field on and adds none with it off" {
+    const alloc = std.testing.allocator;
+    var policy: sandbox_runner.Policy = undefined;
+    const on: tool_dispatch.DispatchContext = .{ .allocator = alloc, .sandbox_policy = &policy };
+    const off: tool_dispatch.DispatchContext = .{ .allocator = alloc };
+    const with_field = try decodeFailureText(alloc, on, "{\"command\":\"true\",\"runner\":\"remote\"}");
+    defer alloc.free(with_field);
+    try std.testing.expect(std.mem.find(
+        u8,
+        with_field,
+        "\"retry_with\":{\"action\":\"run\",\"command\":\"true\",\"runner\":\"remote\"}",
+    ) != null);
+    const without_field = try decodeFailureText(alloc, off, "{\"command\":\"true\",\"runner\":\"remote\"}");
+    defer alloc.free(without_field);
+    try std.testing.expect(std.mem.find(u8, without_field, "retry_with") == null);
+}
+
 test "shell timeout minimum is enforced before correction and execution" {
     const alloc = std.testing.allocator;
     const zero = try decode(.{ .allocator = alloc }, "{\"action\":\"run\",\"command\":\"true\",\"timeout_ms\":0}");
@@ -2240,6 +3989,11 @@ test "shell request correction suggests only unambiguous repairs without executi
         .{ .input = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":4294967296}", .retry = null },
         .{ .input = "{\"action\":\"stop\",\"session_id\":\"shell-3\",\"force\":\"true\"}", .retry = null },
         .{ .input = "{\"request\":{\"action\":\"run\",\"command\":\"true\"},\"command\":\"false\"}", .retry = null },
+        // Text nested deeper than tool input may be, and an object encoded
+        // twice, are refused without a suggestion.
+        .{ .input = "{\"request\":\"" ++ text_utils.repeat("{\\\"a\\\":", 300) ++ "1" ++ text_utils.repeat("}", 300) ++ "\",\"yield_time_ms\":1}", .retry = null },
+        .{ .input = "{\"request\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"true\\\",\\\"x\\\":" ++ text_utils.repeat("{\\\"a\\\":", 300) ++ "1" ++ text_utils.repeat("}", 300) ++ "}\",\"yield_time_ms\":1}", .retry = null },
+        .{ .input = "{\"request\":\"\\\"{\\\\\\\"action\\\\\\\":\\\\\\\"run\\\\\\\",\\\\\\\"command\\\\\\\":\\\\\\\"true\\\\\\\"}\\\"\"}", .retry = null },
         .{ .input = "{", .retry = null },
         .{ .input = "[]", .retry = null },
     };
@@ -2276,6 +4030,28 @@ test "shell request correction suggests only unambiguous repairs without executi
             try std.testing.expect(detail.get("retry_with") == null);
         }
     }
+}
+
+test "shell request correction does not read a text wrapper nested deeper than tool input may be" {
+    const alloc = std.testing.allocator;
+    const deep = text_utils.repeat("{\\\"a\\\":", 300) ++ "1" ++ text_utils.repeat("}", 300);
+    const input = "{\"request\":\"{\\\"action\\\":\\\"run\\\",\\\"command\\\":\\\"true\\\",\\\"x\\\":" ++ deep ++ "}\",\"yield_time_ms\":1}";
+    const failure = switch (try decode(.{ .allocator = alloc }, input)) {
+        .failure => |failure| failure,
+        .input => |decoded| {
+            decoded.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    };
+    defer alloc.free(failure);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, failure, .{});
+    defer parsed.deinit();
+    const detail = parsed.value.object.get("error").?.object;
+    // Only the wrapper is named: nothing inside the text was read.
+    const problems = detail.get("problems").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), problems.len);
+    try std.testing.expectEqualStrings("Put the action fields at the top level; shell takes no request wrapper.", problems[0].string);
+    try std.testing.expect(detail.get("retry_with") == null);
 }
 
 fn check_request_correction_allocations(alloc: Allocator, args_json: []const u8) !void {
@@ -2607,6 +4383,53 @@ test "shell decoder applies action specific observation defaults" {
     }
 }
 
+test "a command returned for steering tells the model it still runs" {
+    const alloc = std.testing.allocator;
+    const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-1\"}");
+    const updated = try attachSteeringNotice(alloc, body);
+    defer alloc.free(updated);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("shell-1", parsed.value.object.get("session_id").?.string);
+    try std.testing.expectEqualStrings(steering_notice, parsed.value.object.get("steering_notice").?.string);
+
+    var flag = std.atomic.Value(bool).init(false);
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc }));
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
+    flag.store(true, .seq_cst);
+    try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
+}
+
+test "a run result tells the model a running command's fx mcp calls stop" {
+    const alloc = std.testing.allocator;
+    const body = try alloc.dupe(u8, "{\"state\":\"running\",\"session_id\":\"shell-2\"}");
+    const updated = try attachResultField(alloc, .{ .success = body }, "mcp_call_notice", mcp_call_notice);
+    defer updated.deinit(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, updated.success, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("shell-2", parsed.value.object.get("session_id").?.string);
+    try std.testing.expectEqualStrings(mcp_call_notice, parsed.value.object.get("mcp_call_notice").?.string);
+}
+
+test "only a running command that used fx mcp call gets the notice" {
+    const State = managed_execution.SnapshotState;
+    try std.testing.expect(mcpCallNoticeDue(.running, true));
+    try std.testing.expect(!mcpCallNoticeDue(.running, false));
+    var others: usize = 0;
+    for (std.enums.values(std.meta.Tag(State))) |tag| {
+        const state: State = switch (tag) {
+            .running => .running,
+            .completed => .{ .completed = .finished },
+            .stopped => .{ .stopped = null },
+            .lost => .lost,
+        };
+        if (tag == .running) continue;
+        others += 1;
+        try std.testing.expect(!mcpCallNoticeDue(state, true));
+    }
+    try std.testing.expect(others > 0);
+}
+
 test "shell interaction wait bounds empty observations without delaying writes" {
     const cases = [_]struct {
         has_input: bool,
@@ -2650,8 +4473,8 @@ test "shell caps a wait over the action limit instead of refusing the call" {
     const alloc = std.testing.allocator;
     const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
     const cases = [_]struct { args: []const u8, expected_ms: u32 }{
-        .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":30001}", .expected_ms = managed_contract.max_yield_time_ms },
-        .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":300000}", .expected_ms = managed_contract.max_yield_time_ms },
+        .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":120000}", .expected_ms = 120_000 },
+        .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":300001}", .expected_ms = managed_contract.max_wait_ceiling_ms },
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1000}", .expected_ms = 1_000 },
         .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":300001}", .expected_ms = managed_contract.max_wait_ceiling_ms },
         .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":45000}", .expected_ms = 45_000 },
@@ -2668,6 +4491,14 @@ test "shell caps a wait over the action limit instead of refusing the call" {
             },
         }
     }
+}
+
+test "a run keeps the 30 s wait on fx acp and the longer wait elsewhere" {
+    try std.testing.expectEqual(@as(u32, 30_000), runYieldTimeFor(.acp, 120_000));
+    try std.testing.expectEqual(@as(u32, 20_000), runYieldTimeFor(.acp, 20_000));
+    try std.testing.expectEqual(@as(u32, 0), runYieldTimeFor(.acp, 0));
+    try std.testing.expectEqual(@as(u32, 120_000), runYieldTimeFor(.headless, 120_000));
+    try std.testing.expectEqual(@as(u32, 300_000), runYieldTimeFor(.interactive, 300_000));
 }
 
 test "shell decoder rejects removed handoff and legacy actions" {
@@ -2721,6 +4552,39 @@ test "stopped execution is a successful shell observation without command failur
             .output_truncated = false,
         });
         try std.testing.expect(memory != null);
+        try std.testing.expect(memory.?.command_process_presentation == null);
+    }
+}
+
+test "only a result whose wait ended past the limit after seeing it under carries the crossing" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |crossed| {
+        var memory: ?types.ToolResultMemory = null;
+        try publishSnapshotMetadata(.{
+            .allocator = alloc,
+            .tool_result_memory_sink = &memory,
+        }, .{
+            .execution_id = @constCast("shell-quiet"),
+            .command = @constCast("node verify.mjs --mock"),
+            .cwd = @constCast("/tmp"),
+            .retained = true,
+            .state = .running,
+            .output_delta = @constCast(""),
+            .output_truncated = false,
+            .running_ms = 130_000,
+            .quiet_ms = 125_000,
+            .quiet_notice = true,
+            // A later wait in the same spell gets the notice without crossing.
+            .quiet_crossed = crossed,
+        });
+        if (!crossed) {
+            try std.testing.expect(memory == null);
+            continue;
+        }
+        defer types.freeToolResultMemory(alloc, memory.?);
+        const crossing = memory.?.quiet_crossing.?;
+        try std.testing.expectEqualStrings("node verify.mjs --mock", crossing.command);
+        try std.testing.expectEqual(@as(u64, 125_000), crossing.quiet_ms);
         try std.testing.expect(memory.?.command_process_presentation == null);
     }
 }
@@ -2844,10 +4708,50 @@ test "a running command says how long it has run and been quiet, and asks for a 
 
 test "the quiet notice names seconds under a minute and fits its buffer for any quiet time" {
     var buffer: [quiet_notice_max_bytes]u8 = undefined;
-    try std.testing.expect(std.mem.startsWith(u8, quietNoticeText(&buffer, 1_500), "No output for 1 s. "));
-    try std.testing.expect(std.mem.startsWith(u8, quietNoticeText(&buffer, 59_999), "No output for 59 s. "));
-    try std.testing.expect(std.mem.startsWith(u8, quietNoticeText(&buffer, 60_000), "No output for 1 min. "));
-    try std.testing.expect(std.mem.endsWith(u8, quietNoticeText(&buffer, std.math.maxInt(u64)), quiet_notice_check));
+    try std.testing.expect(std.mem.startsWith(u8, quietNoticeText(&buffer, 1_500, .{}), "No output for 1 s. "));
+    try std.testing.expect(std.mem.startsWith(u8, quietNoticeText(&buffer, 59_999, .{}), "No output for 59 s. "));
+    try std.testing.expect(std.mem.startsWith(u8, quietNoticeText(&buffer, 60_000, .{}), "No output for 1 min. "));
+    try std.testing.expect(std.mem.endsWith(u8, quietNoticeText(&buffer, std.math.maxInt(u64), .{}), quiet_notice_check));
+}
+
+test "quietNoticeText reports active CPU, writes, or both, and leaves inactive text unchanged" {
+    var buffer: [quiet_notice_max_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "No output for 2 min. Check whether this command is still working or has hung; a server or watcher can stay quiet while it works.",
+        quietNoticeText(&buffer, 125_000, .{}),
+    );
+    try std.testing.expectEqualStrings(
+        "No output for 2 min, still active (using CPU).",
+        quietNoticeText(&buffer, 125_000, .{ .cpu = true }),
+    );
+    try std.testing.expectEqualStrings(
+        "No output for 2 s, still active (writing files).",
+        quietNoticeText(&buffer, 2_000, .{ .writes = true }),
+    );
+    try std.testing.expectEqualStrings(
+        "No output for 2 min, still active (using CPU and writing files).",
+        quietNoticeText(&buffer, 125_000, .{ .cpu = true, .writes = true }),
+    );
+
+    const alloc = std.testing.allocator;
+    const active_json = try formatSnapshot(alloc, .{
+        .execution_id = @constCast("shell-active"),
+        .command = @constCast("clang -c foo.c"),
+        .cwd = @constCast("/tmp"),
+        .retained = true,
+        .state = .running,
+        .output_delta = @constCast(""),
+        .output_truncated = false,
+        .running_ms = 185_000,
+        .quiet_ms = 150_000,
+        .quiet_notice = true,
+        .quiet_activity = .{ .cpu = true },
+    }, null);
+    defer alloc.free(active_json);
+    try std.testing.expectEqualStrings(
+        "{\"session_id\":\"shell-active\",\"state\":\"running\",\"backend\":\"captured\",\"persistence\":\"process\",\"running_ms\":185000,\"quiet_ms\":150000,\"quiet_notice\":\"No output for 2 min, still active (using CPU).\",\"output_delta\":\"\"}",
+        active_json,
+    );
 }
 
 test "completed shell snapshot reports incomplete output without losing status" {
@@ -3204,6 +5108,102 @@ test "shell snapshot keeps a hostile output tail within the result limit" {
     try std.testing.expect(parsed.value.object.get("output_truncated").?.bool);
 }
 
+const test_replay_handle = "fx-command-replay-test.bin";
+
+fn testReplaySnapshot(
+    state: managed_execution.SnapshotState,
+    output: []const u8,
+    output_truncated: bool,
+    output_incomplete: bool,
+    output_file: ?[]const u8,
+) managed_execution.Snapshot {
+    return .{
+        .execution_id = @constCast("shell-replay"),
+        .command = @constCast("replay-fixture"),
+        .cwd = @constCast("/tmp"),
+        .retained = state == .running,
+        .state = state,
+        .output_delta = @constCast(output),
+        .output_truncated = output_truncated,
+        .output_incomplete = output_incomplete,
+        .output_file = if (output_file) |handle| @constCast(handle) else null,
+    };
+}
+
+fn expectReplayHandle(snapshot: managed_execution.Snapshot, expected: ?[]const u8) !void {
+    const alloc = std.testing.allocator;
+    const body = try formatSnapshot(alloc, snapshot, null);
+    defer alloc.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const handle = parsed.value.object.get("full_output_handle");
+    if (expected) |value| {
+        try std.testing.expectEqualStrings(value, handle.?.string);
+    } else {
+        try std.testing.expect(handle == null);
+    }
+}
+
+test "a complete printable shell result leaves out its replay handle" {
+    const alloc = std.testing.allocator;
+    const body = try formatSnapshot(alloc, testReplaySnapshot(
+        .{ .completed = .{ .exit_code = 0 } },
+        "hi\n\x1b[1mbold\x1b[0m\n",
+        false,
+        false,
+        test_replay_handle,
+    ), null);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings(
+        "{\"state\":\"completed\",\"exit_code\":0,\"output_delta\":\"hi\\n\\u001b[1mbold\\u001b[0m\\n\"}",
+        body,
+    );
+}
+
+test "a shell result without exact output, or without a saved copy, says so through its handle" {
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    // Nothing printed, or nothing saved: there is nothing to read back.
+    try expectReplayHandle(testReplaySnapshot(completed, "", false, false, null), null);
+    try expectReplayHandle(testReplaySnapshot(completed, "ok\n", false, false, null), null);
+    try expectReplayHandle(testReplaySnapshot(completed, "\xff\n", false, false, null), null);
+    // Capture dropped bytes, or the output is partial: the handle reads the rest.
+    try expectReplayHandle(testReplaySnapshot(completed, "tail\n", true, false, test_replay_handle), test_replay_handle);
+    try expectReplayHandle(testReplaySnapshot(completed, "partial", false, true, test_replay_handle), test_replay_handle);
+    // NUL and invalid UTF-8 are written as escapes, so the text is not the bytes.
+    try expectReplayHandle(testReplaySnapshot(completed, "a\x00b\n", false, false, test_replay_handle), test_replay_handle);
+    try expectReplayHandle(testReplaySnapshot(completed, "a\xffb\n", false, false, test_replay_handle), test_replay_handle);
+}
+
+test "each observation of a running command carries a handle only when its own delta is not exact" {
+    const running: managed_execution.SnapshotState = .running;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+    try expectReplayHandle(testReplaySnapshot(running, "first\n", false, false, test_replay_handle), null);
+    try expectReplayHandle(testReplaySnapshot(completed, "second\n", false, false, test_replay_handle), null);
+    try expectReplayHandle(testReplaySnapshot(running, "first\xff\n", false, false, test_replay_handle), test_replay_handle);
+    try expectReplayHandle(testReplaySnapshot(completed, "second\n", true, false, test_replay_handle), test_replay_handle);
+}
+
+test "a shell result clipped only by the result limit keeps its handle" {
+    const alloc = std.testing.allocator;
+    const output = "HEAD\n" ++ text_utils.repeat("y", 4 * 1024) ++ "\nTAIL";
+    const snapshot = testReplaySnapshot(
+        .{ .completed = .{ .exit_code = 0 } },
+        output,
+        false,
+        false,
+        test_replay_handle,
+    );
+    const body = try formatSnapshotWithLimit(alloc, snapshot, null, 1024);
+    defer alloc.free(body);
+    try std.testing.expect(body.len <= 1024);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const object = parsed.value.object;
+    try std.testing.expect(object.get("output_truncated").?.bool);
+    try std.testing.expectEqualStrings(test_replay_handle, object.get("full_output_handle").?.string);
+    try std.testing.expect(std.mem.find(u8, object.get("output_delta").?.string, "use full_output_handle") != null);
+}
+
 test "running shell snapshot leaves continuation intent to the caller" {
     const alloc = std.testing.allocator;
     const body = try formatSnapshot(alloc, .{
@@ -3359,6 +5359,1313 @@ test "registered shell empty observation waits through one managed execution" {
     try std.testing.expect(replay == .available);
 }
 
+test "a shell correction parses in the scratch allocator and leaves only its text in the turn" {
+    var args: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer args.deinit();
+    try args.writer.writeAll("{\"action\":\"run\",\"bogus\":1,\"command\":\"");
+    for (0..12 * 1024 / "echo a\\n".len) |_| try args.writer.writeAll("echo a\\n");
+    try args.writer.writeAll("\"}");
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const correction = try requestCorrectionFor(turn.allocator(), std.testing.allocator, args.written(), false, false);
+    try std.testing.expect(std.mem.find(u8, correction, "bogus is not accepted for run.") != null);
+    try std.testing.expect(std.mem.find(u8, correction, "retry_with") == null);
+    // The parse of the 12 KiB command went back when the correction was made.
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "shell validate checks a run in the scratch allocator and leaves the turn untouched" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const decoded = try decode(.{ .allocator = std.testing.allocator }, "{\"action\":\"run\",\"command\":\"printf done\",\"cwd\":\"/tmp\",\"profile\":\"clean\"}");
+    const input = decoded.input;
+    defer input.deinit(std.testing.allocator);
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const refusal = try validate(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = scratch.allocator(),
+        .workspace_root = "/tmp",
+    }, input);
+    try std.testing.expectEqual(@as(?[]u8, null), refusal);
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
+    try std.testing.expect(scratch.requested_bytes > 0);
+}
+
+/// The text of `result`, which must be a success. Any other result fails the
+/// test and shows what came back, instead of a union access that aborts the
+/// whole test binary.
+fn expectSuccessText(result: tool_dispatch.ToolResult) ![]const u8 {
+    switch (result) {
+        .success => |text| return text,
+        .failure => |text| std.debug.print("expected a success, got the failure: {s}\n", .{text}),
+        .rich => |rich| std.debug.print("expected a success, got a rich result: {s}\n", .{rich.text}),
+    }
+    return error.TestExpectedSuccess;
+}
+
+test "a shell run that goes on in the background keeps only its result in the turn" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    // The command runs through the installed fx binary (`self_exe.pathForReexec`).
+    try self_exe.requireInstalledForTest();
+    const alloc = std.testing.allocator;
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var environment_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer environment_arena_state.deinit();
+    const environment = try commandEnvironment(environment_arena_state.allocator(), .{ .allocator = alloc, .workspace_root = "/tmp" }, .clean);
+    const command = "sleep 1; printf done";
+    const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+        .fingerprint = .init(.{
+            .command = command,
+            .resolved_cwd = "/tmp",
+            .target_os = builtin.target.os.tag,
+            .environment = environment,
+        }),
+        .source = .yolo,
+    } };
+    const decoded = try decode(.{ .allocator = alloc }, "{\"action\":\"run\",\"command\":\"" ++ command ++ "\",\"cwd\":\"/tmp\",\"profile\":\"clean\",\"yield_time_ms\":0}");
+    const input = decoded.input;
+    defer input.deinit(alloc);
+
+    var scratch: testing_allocator.Counting = .{};
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const started = try call(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = scratch.allocator(),
+        .workspace_root = "/tmp",
+        .tool_call_id = "background-run",
+        .managed_executions = &runtime,
+        .execution_authority = .{ .run_command = authority },
+        .max_command_output_bytes = 4096,
+    }, input);
+    const body = try expectSuccessText(started);
+    try std.testing.expect(std.mem.find(u8, body, "\"state\":\"running\"") != null);
+    // The working folder, environment, and placement are built in the
+    // scratch; the turn keeps the result, well under 1 KiB.
+    try std.testing.expect(scratch.requested_bytes > 0);
+    try std.testing.expect(turn.requested_bytes < 1024);
+
+    // The command goes on after its call's scratch is gone, and its output
+    // still comes back whole.
+    var started_json = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer started_json.deinit();
+    const session_id = started_json.value.object.get("session_id").?.string;
+    const interact_arguments = try alloc.print("{{\"action\":\"interact\",\"session_id\":\"{s}\",\"yield_time_ms\":5000}}", .{session_id});
+    defer alloc.free(interact_arguments);
+    const interact = (try decode(.{ .allocator = alloc }, interact_arguments)).input;
+    defer interact.deinit(alloc);
+    const waited = try call(.{
+        .allocator = alloc,
+        .workspace_root = "/tmp",
+        .tool_call_id = "background-wait",
+        .managed_executions = &runtime,
+        .max_command_output_bytes = 4096,
+    }, interact);
+    defer waited.deinit(alloc);
+    const waited_body = try expectSuccessText(waited);
+    try std.testing.expect(std.mem.find(u8, waited_body, "\"state\":\"completed\"") != null);
+    try std.testing.expect(std.mem.find(u8, waited_body, "done") != null);
+}
+
+/// The setup the steering cancel tests share: the managed runtime, the
+/// shell tool, a clean command environment, and a steering wait that never
+/// ends, as when the user types while a command runs.
+const SteeringCancelTest = struct {
+    alloc: Allocator,
+    runtime: managed_execution.Runtime,
+    environment_arena: std.heap.ArenaAllocator,
+    environment: command_environment.Environment,
+    yield_flag: std.atomic.Value(bool),
+
+    const Started = struct { id: []u8, notice: bool };
+
+    const registry = tool_dispatch.Registry{ .tools = &.{tool_dispatch.Tool{
+        .name = "shell",
+        .description = "shell",
+        .model_schema = .{ .name = "shell", .description = "shell" },
+        .executor_kind = .terminal,
+        .activity_kind = .command,
+        .requires_approval = true,
+        .decode = decode,
+        .validate = validate,
+        .call = call,
+        .captured_command_action = "run",
+        .captured_command_fn = isCapturedCommand,
+        .process_local_fn = isProcessLocal,
+        .reads_only_fn = readsOnly,
+        .irreversible_fn = isIrreversible,
+    }} };
+
+    fn init(self: *SteeringCancelTest, alloc: Allocator) !void {
+        self.* = .{
+            .alloc = alloc,
+            .runtime = managed_execution.Runtime.init(alloc),
+            .environment_arena = std.heap.ArenaAllocator.init(alloc),
+            .environment = undefined,
+            .yield_flag = .init(true),
+        };
+        errdefer self.deinit();
+        self.environment = try commandEnvironment(
+            self.environment_arena.allocator(),
+            .{ .allocator = alloc, .workspace_root = "/tmp" },
+            .clean,
+        );
+    }
+
+    fn deinit(self: *SteeringCancelTest) void {
+        self.environment_arena.deinit();
+        self.runtime.deinit();
+    }
+
+    /// Dispatches one shell call with `arguments` in turn `turn_id` while
+    /// steering waits. Its result must show the command running. Returns
+    /// the command's session id, which the caller frees, and whether the
+    /// result got the steering notice.
+    fn dispatch(
+        self: *SteeringCancelTest,
+        command: []const u8,
+        arguments: []const u8,
+        turn_id: u64,
+    ) !Started {
+        const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+            .fingerprint = .init(.{
+                .command = command,
+                .resolved_cwd = "/tmp",
+                .target_os = @import("builtin").target.os.tag,
+                .environment = self.environment,
+            }),
+            .source = .yolo,
+        } };
+        const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+            .allocator = self.alloc,
+            .workspace_root = "/tmp",
+            .tool_call_id = "steered-call",
+            .managed_executions = &self.runtime,
+            .execution_authority = .{ .run_command = authority },
+            .max_command_output_bytes = 4096,
+            .tool_yield_flag = &self.yield_flag,
+            .output_chunk_lifecycle_id = .{ .turn_id = turn_id, .call_id = "steered-call" },
+        }, registry, .{ .id = "steered-call", .name = "shell", .arguments_json = arguments });
+        defer result.deinit(self.alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, result.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("running", parsed.value.object.get("state").?.string);
+        return .{
+            .id = try self.alloc.dupe(u8, parsed.value.object.get("session_id").?.string),
+            .notice = parsed.value.object.get("steering_notice") != null,
+        };
+    }
+
+    /// Starts `command` in turn `turn_id` with a `run` that waits up to
+    /// `yield_time_ms`.
+    fn run(self: *SteeringCancelTest, command: []const u8, yield_time_ms: u32, turn_id: u64) !Started {
+        const arguments = try self.alloc.print(
+            "{{\"action\":\"run\",\"command\":\"{s}\",\"cwd\":\"/tmp\",\"profile\":\"clean\",\"yield_time_ms\":{d}}}",
+            .{ command, yield_time_ms },
+        );
+        defer self.alloc.free(arguments);
+        return self.dispatch(command, arguments, turn_id);
+    }
+
+    /// Waits on the output of `started`, which runs `command`, with an
+    /// `interact` poll in turn `turn_id`.
+    fn poll(self: *SteeringCancelTest, command: []const u8, started: Started, turn_id: u64) !Started {
+        const arguments = try self.alloc.print(
+            "{{\"action\":\"interact\",\"session_id\":\"{s}\",\"yield_time_ms\":30000}}",
+            .{started.id},
+        );
+        defer self.alloc.free(arguments);
+        return self.dispatch(command, arguments, turn_id);
+    }
+
+    /// What an explicit cancel of turn `turn_id` does. Its stops may still
+    /// run when it returns. Their job uses the testing allocator, so a job
+    /// the runtime's shutdown does not free fails the test.
+    fn cancelTurn(self: *SteeringCancelTest, turn_id: u64) !void {
+        try stopSteeringDetached(.{
+            .allocator = self.alloc,
+            .lifecycle_allocator = self.alloc,
+            .managed_executions = &self.runtime,
+        }, turn_id);
+    }
+
+    fn state(self: *SteeringCancelTest, started: Started) ?managed_execution.SnapshotState {
+        return self.runtime.stateFor(started.id);
+    }
+};
+
+test "a turn cancel stops the command steering detached and keeps a background one" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    var t: SteeringCancelTest = undefined;
+    try t.init(std.testing.allocator);
+    defer t.deinit();
+
+    // Two commands steering moved, which stop on threads of their own.
+    const steered = [_]SteeringCancelTest.Started{
+        try t.run("sleep 30", 30_000, 5),
+        try t.run("sleep 32", 30_000, 5),
+    };
+    defer for (steered) |started| t.alloc.free(started.id);
+    for (steered) |started| try std.testing.expect(started.notice);
+    // A call that asked to return at once was not moved by steering.
+    const background = try t.run("sleep 31", 0, 5);
+    defer t.alloc.free(background.id);
+    try std.testing.expect(!background.notice);
+
+    // A cancel of another turn stops nothing.
+    try t.cancelTurn(6);
+    for (steered) |started| try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(started).?);
+
+    try t.cancelTurn(5);
+    const deadline_ms = io_mod.milliTimestamp() + 10_000;
+    for (steered) |started| while (t.state(started)) |state| {
+        if (state != .running) break;
+        if (io_mod.milliTimestamp() > deadline_ms) return error.TestUnexpectedResult;
+        io_mod.sleep(20 * std.time.ns_per_ms);
+    };
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(background).?);
+}
+
+test "a turn cancel stops more steered commands than run at once, also when no task can start" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    for ([_]bool{ false, true }) |no_task| {
+        var t: SteeringCancelTest = undefined;
+        try t.init(std.testing.allocator);
+        defer t.deinit();
+
+        var steered: [max_parallel_detached_stops + 2]SteeringCancelTest.Started = undefined;
+        var started: usize = 0;
+        defer for (steered[0..started]) |command| t.alloc.free(command.id);
+        for (&steered) |*command| {
+            command.* = try t.run("sleep 30", 30_000, 5);
+            started += 1;
+            try std.testing.expect(command.notice);
+        }
+
+        if (no_task) {
+            // No background task can start, as in a single-threaded build,
+            // so the stops run on the caller before the cancel returns. The
+            // limit holds only for the cancel: the commands' own waits
+            // start tasks too.
+            const previous_limit = std.testing.io_instance.concurrent_limit;
+            std.testing.io_instance.concurrent_limit = .nothing;
+            defer std.testing.io_instance.concurrent_limit = previous_limit;
+            try t.cancelTurn(5);
+            for (steered) |command| try std.testing.expect(t.state(command).? != .running);
+            continue;
+        }
+        try t.cancelTurn(5);
+        const deadline_ms = io_mod.milliTimestamp() + 10_000;
+        for (steered) |command| while (t.state(command)) |state| {
+            if (state != .running) break;
+            if (io_mod.milliTimestamp() > deadline_ms) return error.TestUnexpectedResult;
+            io_mod.sleep(20 * std.time.ns_per_ms);
+        };
+    }
+}
+
+test "shutdown while a turn cancel's stops run ends every command and frees the stops" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    // An agent or instance close lets the stops finish; process exit cuts
+    // them short and ends the commands itself.
+    for ([_]bool{ false, true }) |process_exit| {
+        var t: SteeringCancelTest = undefined;
+        try t.init(std.testing.allocator);
+        defer t.deinit();
+
+        // Commands that ignore SIGTERM, so each graceful stop waits.
+        const stubborn = "trap '' TERM; while :; do sleep 1; done";
+        var steered: [3]SteeringCancelTest.Started = undefined;
+        var started: usize = 0;
+        defer for (steered[0..started]) |command| t.alloc.free(command.id);
+        for (&steered) |*command| {
+            command.* = try t.run(stubborn, 30_000, 5);
+            started += 1;
+            try std.testing.expect(command.notice);
+        }
+
+        // The cancel returns while its stops still run, and shutdown awaits
+        // them. The job uses the testing allocator, so one left behind
+        // fails.
+        try t.cancelTurn(5);
+        if (process_exit) t.runtime.terminateForProcessExit() else t.runtime.shutdown();
+        try std.testing.expectEqual(process_exit, t.runtime.backgroundCancelled());
+        for (steered) |command| try std.testing.expect(t.state(command).? != .running);
+    }
+}
+
+test "a turn cancel keeps a command that steering cut short only in an interact poll" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return;
+    var t: SteeringCancelTest = undefined;
+    try t.init(std.testing.allocator);
+    defer t.deinit();
+
+    // The model starts a server in the background itself, then polls it
+    // while steering waits. The poll returns for steering, but the cancel
+    // of its turn keeps the server.
+    const background = try t.run("sleep 30", 0, 5);
+    defer t.alloc.free(background.id);
+    try std.testing.expect(!background.notice);
+    const polled = try t.poll("sleep 30", background, 5);
+    defer t.alloc.free(polled.id);
+    try std.testing.expect(polled.notice);
+    try t.cancelTurn(5);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(background).?);
+
+    // A command steering cut short in turn 7 and polled in turn 8 stays
+    // with turn 7: the cancel of turn 8 keeps it.
+    const steered = try t.run("sleep 31", 30_000, 7);
+    defer t.alloc.free(steered.id);
+    try std.testing.expect(steered.notice);
+    const later_poll = try t.poll("sleep 31", steered, 8);
+    defer t.alloc.free(later_poll.id);
+    try std.testing.expect(later_poll.notice);
+    try t.cancelTurn(8);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(steered).?);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.state(background).?);
+}
+
+/// The steering cancel setup with a real terminal: the shell tool runs tty
+/// commands through an in-process terminal client in a private profile.
+const TtySteeringCancelTest = struct {
+    const owner_session_id = "steered-stop-owner";
+    const shell_path = "/bin/bash";
+    const terminal_client = @import("../../core/terminal/client.zig");
+
+    alloc: Allocator,
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    capability: session_child_store.SessionChildCapability,
+    client: terminal_client.Runtime,
+    runtime: managed_execution.Runtime,
+    yield_flag: std.atomic.Value(bool),
+    /// The call's user-cancel flag; null for a call that nobody cancels.
+    cancel: ?*std.atomic.Value(bool),
+
+    fn init(self: *TtySteeringCancelTest) !void {
+        const host = @import("../../core/hosts/host.zig");
+        if (comptime !host.terminalSupportForOs(builtin.target.os.tag).isSupported()) {
+            return error.SkipZigTest;
+        }
+        const alloc = std.testing.allocator;
+        self.alloc = alloc;
+        self.yield_flag = .init(true);
+        self.cancel = null;
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, ".");
+        errdefer alloc.free(self.home);
+        var root = io_mod.VerifiedDir{ .dir = try self.tmp.dir.openDir(
+            std.testing.io,
+            ".",
+            .{ .iterate = true, .follow_symlinks = false },
+        ) };
+        defer root.close();
+        var fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&root, ".fx");
+        defer fx_dir.close();
+        var sessions = try io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, "sessions");
+        defer sessions.close();
+        var owner = try io_mod.openOrCreateVerifiedPrivateDir(&sessions, owner_session_id);
+        defer owner.close();
+        const session_path = try std.Io.Dir.path.join(alloc, &.{ self.home, ".fx", "sessions", owner_session_id });
+        defer alloc.free(session_path);
+        self.capability = try session_child_store.SessionChildCapability.initForTesting(
+            alloc,
+            owner.dir,
+            session_path,
+            .writable,
+            .{},
+        );
+        errdefer self.capability.deinit();
+        self.client = terminal_client.Runtime.init(@import("process_provider.zig").provider);
+        self.client.profile_home = self.home;
+        self.runtime = managed_execution.Runtime.init(alloc);
+    }
+
+    fn deinit(self: *TtySteeringCancelTest) void {
+        self.client.closeOwnedTerminals();
+        self.client.joinExitDrainForTest(10_000);
+        self.client.deinit();
+        self.runtime.deinit();
+        self.capability.deinit();
+        self.alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// Starts writing the shell's trace lines to a file in the profile and
+    /// returns its path, which the caller frees. The caller resets the trace.
+    fn startTrace(self: *TtySteeringCancelTest) ![]u8 {
+        const trace_path = try std.Io.Dir.path.join(self.alloc, &.{ self.home, "trace.log" });
+        errdefer self.alloc.free(trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(self.alloc, trace_path, "shell");
+        return trace_path;
+    }
+
+    /// The context of a call outside any turn, as the cancel uses.
+    fn context(self: *TtySteeringCancelTest) tool_dispatch.DispatchContext {
+        return .{
+            .allocator = self.alloc,
+            .lifecycle_allocator = self.alloc,
+            .workspace_root = self.home,
+            .managed_executions = &self.runtime,
+            .terminal_client = &self.client,
+            .session_child_capability = &self.capability,
+            .terminal_owner_session_id = owner_session_id,
+            .max_command_output_bytes = 4096,
+        };
+    }
+
+    /// Dispatches the `shell` call `run` with a tty as the agent does, and
+    /// returns the result body, which the caller frees. With `steered` the
+    /// start returns once the command runs and a steering wait follows;
+    /// without it the start waits for the command to exit, for at most
+    /// `yield_ms`.
+    fn dispatchRun(
+        self: *TtySteeringCancelTest,
+        command: []const u8,
+        turn_id: u64,
+        yield_ms: u32,
+        steered: bool,
+    ) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var login_shell_buffer: [4096]u8 = undefined;
+        const environment = try shell_resolver.environmentForShellSpec(
+            arena,
+            shell_resolver.configuredLoginShellInto(&login_shell_buffer),
+            .{ .executable = .{ .path = shell_path, .clean_start = true } },
+        );
+        const authority = command_admission.CommandExecutionAuthority{ .shell_allowed = .{
+            .fingerprint = .init(.{
+                .command = command,
+                .resolved_cwd = self.home,
+                .target_os = builtin.target.os.tag,
+                .environment = environment,
+                .execution_mode = .tty,
+            }),
+            .source = .yolo,
+        } };
+        const arguments = try arena.print(
+            "{{\"action\":\"run\",\"tty\":true,\"command\":\"{s}\",\"shell\":{{\"kind\":\"executable\",\"path\":\"{s}\",\"clean_start\":true}},\"yield_time_ms\":{d}}}",
+            .{ command, shell_path, yield_ms },
+        );
+        var ctx = self.context();
+        ctx.tool_call_id = "steered-tty-call";
+        ctx.execution_authority = .{ .run_command = authority };
+        ctx.tool_yield_flag = if (steered) &self.yield_flag else null;
+        ctx.cancel_flag = self.cancel;
+        ctx.output_chunk_lifecycle_id = .{ .turn_id = turn_id, .call_id = "steered-tty-call" };
+        const result = try tool_dispatch.dispatchAuthorizedToolCall(
+            ctx,
+            SteeringCancelTest.registry,
+            .{ .id = "steered-tty-call", .name = "shell", .arguments_json = arguments },
+        );
+        defer result.deinit(self.alloc);
+        return self.alloc.dupe(u8, result.body);
+    }
+
+    /// Runs `command` in a tty in turn `turn_id` while steering waits, and
+    /// returns its session id, which the caller frees.
+    fn run(self: *TtySteeringCancelTest, command: []const u8, turn_id: u64) ![]u8 {
+        const body = try self.dispatchRun(command, turn_id, 30000, true);
+        defer self.alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, body, .{});
+        defer parsed.deinit();
+        std.testing.expectEqualStrings("running", parsed.value.object.get("state").?.string) catch |err| {
+            std.debug.print("tty run result: {s}\n", .{body});
+            return err;
+        };
+        try std.testing.expect(parsed.value.object.get("steering_notice") != null);
+        return self.alloc.dupe(u8, parsed.value.object.get("session_id").?.string);
+    }
+
+    /// Admits waits for the exit of `session_id` until the client has
+    /// refused them for 200 ms, so every request slot is taken and not only
+    /// the intake queue. Returns how many it admitted.
+    fn fill(self: *TtySteeringCancelTest, session_id: []const u8, out: []terminal_contracts.CorrelationId) !usize {
+        var authority = try reloadTerminalAuthority(self.context(), session_id);
+        defer authority.deinit();
+        var count: usize = 0;
+        var refused_since_ms: ?i64 = null;
+        while (count < out.len) {
+            const correlation_id = self.client.nextCorrelationId();
+            self.client.admit(self.alloc, correlation_id, .{ .wait = .{
+                .session_id = session_id,
+                .return_when = .exit,
+                .safety_ceiling_ms = 30_000,
+                .authority = authority.view(),
+            } }) catch |err| switch (err) {
+                error.QueueFull => {
+                    const now_ms = io_mod.milliTimestamp();
+                    const since_ms = refused_since_ms orelse now_ms;
+                    if (now_ms - since_ms >= 200) return count;
+                    refused_since_ms = since_ms;
+                    io_mod.sleep(10 * std.time.ns_per_ms);
+                    continue;
+                },
+                else => return err,
+            };
+            refused_since_ms = null;
+            out[count] = correlation_id;
+            count += 1;
+        }
+        return error.TestUnexpectedResult;
+    }
+
+    /// Waits `delay_ms`, then cancels the waits `fill` admitted and takes
+    /// their completions, which frees their slots.
+    fn release(self: *TtySteeringCancelTest, ids: []const terminal_contracts.CorrelationId, delay_ms: u64) void {
+        io_mod.sleep(delay_ms * std.time.ns_per_ms);
+        for (ids) |id| _ = self.client.cancel(id);
+        const deadline_ms = io_mod.milliTimestamp() + 10_000;
+        for (ids) |id| while (io_mod.milliTimestamp() < deadline_ms) {
+            if (self.client.takeCompletionFor(id)) |completion_value| {
+                var completion = completion_value;
+                completion.deinit();
+                break;
+            }
+            io_mod.sleep(5 * std.time.ns_per_ms);
+        };
+    }
+};
+
+/// Holds a start at a point of `start`, an `inspect` that holds a copy, and a
+/// tty `run` call just after its start returned, so a test can run another
+/// call while the terminal is not indexed yet. Every hold ends after
+/// `max_wait_ms`, so a test that fails cannot hang.
+const StartGate = struct {
+    const native = @import("../../core/terminal/native_session.zig");
+    const max_wait_ms: i64 = 10_000;
+
+    var hold_start_at: ?native.GapPoint = null;
+    var hold_copy = false;
+    var hold_after_start = false;
+    /// The start has saved its record, and `id` names it.
+    var saved: std.Io.Event = .unset;
+    /// The start waits at `hold_start_at`.
+    var held: std.Io.Event = .unset;
+    var release_start: std.Io.Event = .unset;
+    /// The command runs and the start waits for it.
+    var launched: std.Io.Event = .unset;
+    /// An `inspect` holds a copy, or the second caller finished.
+    var progress: std.Io.Event = .unset;
+    var release_copy: std.Io.Event = .unset;
+    /// The `run` call holds with the registry's start returned.
+    var shell_held: std.Io.Event = .unset;
+    var release_shell: std.Io.Event = .unset;
+    var copies = std.atomic.Value(u32).init(0);
+    var id_buf: [128]u8 = undefined;
+    var id_len: usize = 0;
+
+    fn arm(hold_at: ?native.GapPoint, hold_open_copy: bool, hold_after_return: bool) void {
+        hold_start_at = hold_at;
+        hold_copy = hold_open_copy;
+        hold_after_start = hold_after_return;
+        saved = .unset;
+        held = .unset;
+        release_start = .unset;
+        launched = .unset;
+        progress = .unset;
+        release_copy = .unset;
+        shell_held = .unset;
+        release_shell = .unset;
+        copies.store(0, .release);
+        id_len = 0;
+        native.test_gap = &hook;
+        test_after_start = &afterStart;
+    }
+
+    fn disarm() void {
+        native.test_gap = null;
+        test_after_start = null;
+        releaseAll();
+    }
+
+    fn releaseAll() void {
+        release_start.set(std.testing.io);
+        release_copy.set(std.testing.io);
+        release_shell.set(std.testing.io);
+    }
+
+    fn id() []const u8 {
+        return id_buf[0..id_len];
+    }
+
+    fn afterStart(session_id: []const u8) void {
+        _ = session_id;
+        if (!hold_after_start) return;
+        shell_held.set(std.testing.io);
+        waitBounded(&release_shell);
+    }
+
+    fn hook(point: native.GapPoint, session_id: []const u8) void {
+        switch (point) {
+            .record_saved => {
+                id_len = @min(session_id.len, id_buf.len);
+                @memcpy(id_buf[0..id_len], session_id[0..id_len]);
+                saved.set(std.testing.io);
+            },
+            .launched => launched.set(std.testing.io),
+            .resident_registered => {},
+            .copy_held => {
+                _ = copies.fetchAdd(1, .acq_rel);
+                progress.set(std.testing.io);
+                if (hold_copy) waitBounded(&release_copy);
+                return;
+            },
+        }
+        if (hold_start_at == point) {
+            held.set(std.testing.io);
+            waitBounded(&release_start);
+        }
+    }
+
+    fn timeout() std.Io.Timeout {
+        return .{ .duration = .{ .raw = .fromMilliseconds(max_wait_ms), .clock = .awake } };
+    }
+
+    fn waitBounded(event: *std.Io.Event) void {
+        // A timeout lets the held call go on, so a test that failed still ends.
+        event.waitTimeout(std.testing.io, timeout()) catch {};
+    }
+
+    fn waitFor(event: *std.Io.Event) !void {
+        event.waitTimeout(std.testing.io, timeout()) catch return error.TestStartGateTimedOut;
+    }
+};
+
+/// How a case starts its terminal. A real agent turn passes the yield flag,
+/// so its `run` with a nonzero yield asks the registry to return at
+/// `.started` and waits in the shell tool; `steered` does the same with the
+/// flag clear until the test sets it.
+const StartMode = struct { steered: bool, yield_ms: u32 };
+
+/// A `shell` call `run` on its own thread.
+const StartCall = struct {
+    t: *TtySteeringCancelTest,
+    command: []const u8,
+    yield_ms: u32,
+    steered: bool = false,
+    body: ?[]u8 = null,
+    failure: ?anyerror = null,
+    returned: std.Io.Event = .unset,
+
+    fn run(self: *StartCall) void {
+        defer self.returned.set(std.testing.io);
+        self.body = self.t.dispatchRun(self.command, 5, self.yield_ms, self.steered) catch |err| {
+            self.failure = err;
+            return;
+        };
+    }
+
+    fn deinit(self: *StartCall) void {
+        if (self.body) |body| self.t.alloc.free(body);
+    }
+
+    /// The string field `key` of the result body, which the caller frees.
+    fn field(self: *StartCall, key: []const u8) !?[]u8 {
+        const body = self.body orelse return null;
+        var parsed = try std.json.parseFromSlice(std.json.Value, self.t.alloc, body, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return null;
+        const value = parsed.value.object.get(key) orelse return null;
+        if (value != .string) return null;
+        return try self.t.alloc.dupe(u8, value.string);
+    }
+
+    /// The call returned a result that is not an error, in `state`.
+    fn expectState(self: *StartCall, state: []const u8) !void {
+        if (self.failure) |err| return err;
+        errdefer std.debug.print("start result: {?s}\n", .{self.body});
+        const body = self.body orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.find(u8, body, "\"error\"") == null);
+        const actual = try self.field("state") orelse return error.TestUnexpectedResult;
+        defer self.t.alloc.free(actual);
+        try std.testing.expectEqualStrings(state, actual);
+    }
+};
+
+/// What a `shell` call that names a terminal id the managed runtime does not
+/// know does first, on its own thread.
+const SyncCall = struct {
+    t: *TtySteeringCancelTest,
+    named_id: []const u8,
+    outcome: anyerror!terminal_managed_observer.SyncOutcome = error.TestSyncNotRun,
+    finished: std.Io.Event = .unset,
+
+    fn run(self: *SyncCall) void {
+        defer self.finished.set(std.testing.io);
+        defer StartGate.progress.set(std.testing.io);
+        self.outcome = ensureOwnedTtyIndexed(self.t.context(), &self.t.runtime, self.named_id);
+    }
+};
+
+/// A named pipe that the test writes one byte to, to let a command go on. The
+/// test holds both ends open, so the command's `read` blocks on that byte and
+/// a hang-up cannot pass for it. The command names the pipe relative to its
+/// working directory, which is `dir`.
+const GoSignal = struct {
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+
+    const name = "go";
+
+    read_fd: std.posix.fd_t,
+    write_fd: std.posix.fd_t,
+
+    fn init(signal: *GoSignal, dir: []const u8) !void {
+        var path_buf: [std.posix.PATH_MAX]u8 = undefined;
+        const fifo = try std.mem.printSentinel(&path_buf, "{s}/" ++ name, .{dir}, 0);
+        if (fifo_c.mkfifo(fifo, 0o600) != 0) return error.TestGoSignalFailed;
+        signal.read_fd = std.c.open(fifo, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true });
+        if (signal.read_fd < 0) return error.TestGoSignalFailed;
+        errdefer _ = std.c.close(signal.read_fd);
+        signal.write_fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .CLOEXEC = true });
+        if (signal.write_fd < 0) return error.TestGoSignalFailed;
+    }
+
+    fn deinit(signal: *GoSignal) void {
+        _ = std.c.close(signal.write_fd);
+        _ = std.c.close(signal.read_fd);
+    }
+
+    fn send(signal: *GoSignal) !void {
+        if (std.c.write(signal.write_fd, "\n", 1) != 1) return error.TestGoSignalFailed;
+    }
+};
+
+const unknown_terminal_id = "terminal-not-known-to-this-process";
+
+/// A command that never forks: the shell becomes `sleep`, so the exit close,
+/// which records the process tree once, always reaches it. A forked `sleep`
+/// that the tree misses outlives its terminal and keeps the PTY open.
+const idle_command = "exec sleep 30";
+
+/// Waits for `text` in the output of a running terminal, as another call that names it would.
+fn waitForTerminalOutput(t: *TtySteeringCancelTest, session_id: []const u8, text: []const u8) !void {
+    var authority = try reloadTerminalAuthority(t.context(), session_id);
+    defer authority.deinit();
+    var executed = try executeTerminal(t.context(), .{ .wait = .{
+        .session_id = session_id,
+        .return_when = .{ .match = text },
+        .safety_ceiling_ms = 10_000,
+        .authority = authority.view(),
+    } });
+    defer executed.deinit(t.alloc);
+    const outcome = switch (executed.result.view()) {
+        .success => |success| switch (success) {
+            .wait => |value| value.outcome,
+            else => return error.TestUnexpectedResult,
+        },
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(terminal_contracts.ReturnOutcome.condition_met, outcome);
+}
+
+const plain_mode = StartMode{ .steered = false, .yield_ms = 0 };
+const exit_wait_mode = StartMode{ .steered = false, .yield_ms = 20_000 };
+const steered_mode = StartMode{ .steered = true, .yield_ms = 20_000 };
+
+const SecondCall = struct {
+    outcome: anyerror!terminal_managed_observer.SyncOutcome,
+    /// The managed runtime knew the started terminal right after the call.
+    indexed: bool,
+};
+
+/// The sync that `interact` and `stop` run first, for an id the runtime does
+/// not know, on this thread.
+fn secondCall(t: *TtySteeringCancelTest, named_id: []const u8) SecondCall {
+    const outcome = ensureOwnedTtyIndexed(t.context(), &t.runtime, named_id);
+    return .{ .outcome = outcome, .indexed = t.runtime.stateFor(StartGate.id()) != null };
+}
+
+fn forgetIndex(t: *TtySteeringCancelTest) void {
+    t.runtime.deinit();
+    t.runtime = managed_execution.Runtime.init(t.alloc);
+}
+
+/// Once the call has returned, the terminal is listed like any other: a
+/// runtime that forgot it indexes it again.
+fn expectVisibleAgain(t: *TtySteeringCancelTest, session_id: []const u8) !void {
+    forgetIndex(t);
+    _ = try ensureOwnedTtyIndexed(t.context(), &t.runtime, unknown_terminal_id);
+    try std.testing.expect(t.runtime.stateFor(session_id) != null);
+}
+
+fn expectIndexedOutcome(result: SecondCall) !void {
+    try std.testing.expectEqual(terminal_managed_observer.SyncOutcome.indexed, try result.outcome);
+}
+
+fn caseBeforeResidentRegistered(mode: StartMode, starter: *testing_threads.Starter) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.yield_flag.store(false, .release);
+    StartGate.arm(.record_saved, true, true);
+    defer StartGate.disarm();
+    var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
+    defer start.deinit();
+    const start_thread = try starter.spawn(StartCall.run, .{&start});
+    defer start_thread.join();
+    // A failed wait or second spawn must release the start before its join, and
+    // a steered case must put the yield flag back first, or the start waits out
+    // its steer yield.
+    errdefer {
+        if (mode.steered) t.yield_flag.store(true, .release);
+        StartGate.releaseAll();
+    }
+    try StartGate.waitFor(&StartGate.held);
+
+    // The record is on disk and the start waits before it registers its
+    // resident. The second caller either finishes or holds a copy.
+    var sync = SyncCall{ .t = &t, .named_id = unknown_terminal_id };
+    const sync_thread = try starter.spawn(SyncCall.run, .{&sync});
+    defer sync_thread.join();
+    defer StartGate.releaseAll();
+    try StartGate.waitFor(&StartGate.progress);
+    try std.testing.expect(t.runtime.stateFor(StartGate.id()) == null);
+
+    StartGate.release_start.set(std.testing.io);
+    try StartGate.waitFor(&StartGate.shell_held);
+    // The registry's start has returned and the call has not indexed the
+    // terminal yet.
+    const after = secondCall(&t, unknown_terminal_id);
+    if (mode.steered) t.yield_flag.store(true, .release);
+    StartGate.release_shell.set(std.testing.io);
+    try StartGate.waitFor(&start.returned);
+    try StartGate.waitFor(&sync.finished);
+    try std.testing.expectEqual(@as(u32, 0), StartGate.copies.load(.acquire));
+    try std.testing.expectEqual(terminal_managed_observer.SyncOutcome.indexed, try sync.outcome);
+    try expectIndexedOutcome(after);
+    try std.testing.expect(!after.indexed);
+    try start.expectState("running");
+    try std.testing.expect(t.runtime.stateFor(StartGate.id()) != null);
+    try expectVisibleAgain(&t, StartGate.id());
+}
+
+fn caseBeforeSlotReserved(mode: StartMode) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.yield_flag.store(false, .release);
+    StartGate.arm(.resident_registered, false, true);
+    defer StartGate.disarm();
+    var start = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
+    defer start.deinit();
+    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    defer start_thread.join();
+    defer StartGate.releaseAll();
+    try StartGate.waitFor(&StartGate.held);
+
+    // The resident is registered and the registry cannot find the session.
+    const during = secondCall(&t, unknown_terminal_id);
+    StartGate.release_start.set(std.testing.io);
+    try StartGate.waitFor(&StartGate.shell_held);
+    const after = secondCall(&t, unknown_terminal_id);
+    if (mode.steered) t.yield_flag.store(true, .release);
+    StartGate.release_shell.set(std.testing.io);
+    try StartGate.waitFor(&start.returned);
+    try expectIndexedOutcome(during);
+    try std.testing.expect(!during.indexed);
+    try expectIndexedOutcome(after);
+    try std.testing.expect(!after.indexed);
+    try start.expectState("running");
+    try std.testing.expect(t.runtime.stateFor(StartGate.id()) != null);
+    try expectVisibleAgain(&t, StartGate.id());
+}
+
+fn caseNamesForgottenTerminal(mode: StartMode) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.yield_flag.store(false, .release);
+    // X is a terminal of this owner that the managed runtime does not know,
+    // as after a resume.
+    var first = StartCall{ .t = &t, .command = idle_command, .yield_ms = 0 };
+    defer first.deinit();
+    first.run();
+    try first.expectState("running");
+    const x_id = try first.field("session_id") orelse return error.TestUnexpectedResult;
+    defer t.alloc.free(x_id);
+    forgetIndex(&t);
+    try std.testing.expect(t.runtime.stateFor(x_id) == null);
+
+    StartGate.arm(.resident_registered, false, true);
+    defer StartGate.disarm();
+    var second = StartCall{ .t = &t, .command = idle_command, .yield_ms = mode.yield_ms, .steered = mode.steered };
+    defer second.deinit();
+    const second_thread = try std.Thread.spawn(.{}, StartCall.run, .{&second});
+    defer second_thread.join();
+    defer StartGate.releaseAll();
+    try StartGate.waitFor(&StartGate.held);
+
+    const during = secondCall(&t, x_id);
+    const x_indexed = t.runtime.stateFor(x_id) != null;
+    StartGate.release_start.set(std.testing.io);
+    try StartGate.waitFor(&StartGate.shell_held);
+    const after = secondCall(&t, unknown_terminal_id);
+    if (mode.steered) t.yield_flag.store(true, .release);
+    StartGate.release_shell.set(std.testing.io);
+    try StartGate.waitFor(&second.returned);
+    try expectIndexedOutcome(during);
+    try std.testing.expect(x_indexed);
+    try std.testing.expect(!during.indexed);
+    try expectIndexedOutcome(after);
+    try std.testing.expect(!after.indexed);
+    try second.expectState("running");
+
+    // Once the call has returned, a sync lists it like any other terminal.
+    try expectVisibleAgain(&t, StartGate.id());
+}
+
+fn caseWideWindow(mode: StartMode) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.yield_flag.store(false, .release);
+    var go: GoSignal = undefined;
+    try go.init(t.home);
+    defer go.deinit();
+    StartGate.arm(null, false, true);
+    defer StartGate.disarm();
+    var start = StartCall{
+        .t = &t,
+        .command = "printf FIRST; read -r _ < ./" ++ GoSignal.name ++ "; printf SECOND",
+        .yield_ms = mode.yield_ms,
+        .steered = mode.steered,
+    };
+    defer start.deinit();
+    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    defer start_thread.join();
+    defer StartGate.releaseAll();
+    // A test that failed lets the command go on, so the start returns.
+    defer go.send() catch {};
+
+    var second: ?SecondCall = null;
+    const first = blk: {
+        if (mode.steered) {
+            // The registry returned at `.started`, and the call holds before
+            // it waits for the exit and indexes the terminal.
+            try StartGate.waitFor(&StartGate.shell_held);
+            try waitForTerminalOutput(&t, StartGate.id(), "FIRST");
+            const seen = secondCall(&t, unknown_terminal_id);
+            StartGate.release_shell.set(std.testing.io);
+            try go.send();
+            break :blk seen;
+        }
+        // The registry's start waits for the exit.
+        try StartGate.waitFor(&StartGate.launched);
+        try waitForTerminalOutput(&t, StartGate.id(), "FIRST");
+        const seen = secondCall(&t, unknown_terminal_id);
+        try go.send();
+        // It returned, and the call has not indexed the terminal yet.
+        try StartGate.waitFor(&StartGate.shell_held);
+        second = secondCall(&t, unknown_terminal_id);
+        StartGate.release_shell.set(std.testing.io);
+        break :blk seen;
+    };
+    try StartGate.waitFor(&start.returned);
+    try start.expectState("completed");
+    const output = try start.field("output_delta") orelse return error.TestUnexpectedResult;
+    defer t.alloc.free(output);
+    try std.testing.expectEqualStrings("FIRSTSECOND", output);
+    try expectIndexedOutcome(first);
+    try std.testing.expect(!first.indexed);
+    if (second) |late| {
+        try expectIndexedOutcome(late);
+        try std.testing.expect(!late.indexed);
+    }
+}
+
+test "start in flight: a sync before the resident is registered opens no copy and the start survives" {
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(plain_mode, &starter);
+}
+
+test "start in flight, steered: a sync before the resident is registered opens no copy and the start survives" {
+    var starter: testing_threads.Starter = .{};
+    try caseBeforeResidentRegistered(steered_mode, &starter);
+}
+
+test "a start in flight, plain or steered, joins inside the gate's wait when the sync cannot start" {
+    // The start waits out its steer yield unless the failed sync puts the yield
+    // flag back, so both modes must end inside the gate's own bounded wait.
+    for ([_]StartMode{ plain_mode, steered_mode }) |mode| {
+        var starter: testing_threads.Starter = .{ .fail_at = 1 };
+        const began = io_mod.milliTimestamp();
+        try std.testing.expectError(error.SystemResources, caseBeforeResidentRegistered(mode, &starter));
+        const elapsed_ms = io_mod.milliTimestamp() - began;
+        try std.testing.expect(elapsed_ms < StartGate.max_wait_ms);
+    }
+}
+
+test "start in flight: a sync before the slot is reserved finds nothing to inspect and succeeds" {
+    try caseBeforeSlotReserved(plain_mode);
+}
+
+test "start in flight, steered: a sync before the slot is reserved finds nothing to inspect and succeeds" {
+    try caseBeforeSlotReserved(steered_mode);
+}
+
+test "start in flight: a sync that names a forgotten terminal indexes it while another start waits to be reserved" {
+    try caseNamesForgottenTerminal(plain_mode);
+}
+
+test "start in flight, steered: a sync that names a forgotten terminal indexes it while another start waits to be reserved" {
+    try caseNamesForgottenTerminal(steered_mode);
+}
+
+test "start in flight: a sync during a start that waits for exit does not double its output" {
+    try caseWideWindow(exit_wait_mode);
+}
+
+test "start in flight, steered: a sync during a start that waits for exit does not double its output" {
+    try caseWideWindow(steered_mode);
+}
+
+/// The command of a terminal that prints a marker once it runs, then stays
+/// idle. `exec` leaves no child behind.
+const ready_idle_command = "printf READY; exec sleep 30";
+
+const EarlyFailure = enum {
+    /// The instance shuts down between the start and `registerTty`, so
+    /// `registerTty` refuses with `RuntimeStopping`.
+    register_fails,
+    /// The user cancels the call while it waits for the command.
+    wait_cancelled,
+};
+
+const RecordedShell = struct {
+    pid: std.posix.pid_t,
+    closed: bool,
+};
+
+/// The shell's pid and whether its lifecycle is closed, from the terminal's
+/// durable record.
+fn recordedShell(t: *TtySteeringCancelTest, session_id: []const u8) !RecordedShell {
+    const name = try t.alloc.print("record-{s}.json", .{session_id});
+    defer t.alloc.free(name);
+    const path = try std.Io.Dir.path.join(t.alloc, &.{
+        ".fx", "sessions", TtySteeringCancelTest.owner_session_id, "terminal", "state", name,
+    });
+    defer t.alloc.free(path);
+    const bytes = try t.tmp.dir.readFileAlloc(std.testing.io, path, t.alloc, .limited(1024 * 1024));
+    defer t.alloc.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.alloc, bytes, .{});
+    defer parsed.deinit();
+    const record = parsed.value.object;
+    const pid_text = (record.get("pid") orelse return error.TestMissingPid).string;
+    const lifecycle = (record.get("lifecycle") orelse return error.TestUnexpectedResult).string;
+    return .{
+        .pid = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10),
+        .closed = std.mem.eql(u8, lifecycle, "closed"),
+    };
+}
+
+fn processGone(pid: std.posix.pid_t) bool {
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| return err == error.ProcessNotFound;
+    return false;
+}
+
+fn processGoneWithin(pid: std.posix.pid_t, timeout_ms: i64) bool {
+    const deadline = io_mod.milliTimestamp() + timeout_ms;
+    while (io_mod.milliTimestamp() < deadline) {
+        if (processGone(pid)) return true;
+        io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+    return processGone(pid);
+}
+
+/// Waits until the terminal client runs a request, which here is the call's
+/// own wait. The client moves a request from its queue to its active table in
+/// two steps, and a cancel that lands between them finds the request in
+/// neither, so a test that cancels a wait lets the wait start first.
+fn waitForActiveRequest(t: *TtySteeringCancelTest) !void {
+    const zio = io_mod.getIo();
+    const deadline = io_mod.milliTimestamp() + StartGate.max_wait_ms;
+    while (io_mod.milliTimestamp() < deadline) {
+        t.client.mutex.lockUncancelable(zio);
+        const active = t.client.active_count;
+        t.client.mutex.unlock(zio);
+        if (active != 0) return;
+        io_mod.sleep(1 * std.time.ns_per_ms);
+    }
+    return error.TestStartGateTimedOut;
+}
+
+/// A steered tty `run` whose path after `start` returned fails at `failure`.
+/// The call must return a failure, close the terminal, end the in-flight
+/// mark and register nothing, so no hidden terminal and no process is left.
+fn caseFailsAfterStart(failure: EarlyFailure) !void {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    t.yield_flag.store(false, .release);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    t.cancel = &cancel_flag;
+    StartGate.arm(null, false, true);
+    defer StartGate.disarm();
+    var start = StartCall{
+        .t = &t,
+        .command = ready_idle_command,
+        .yield_ms = steered_mode.yield_ms,
+        .steered = true,
+    };
+    defer start.deinit();
+    const start_thread = try std.Thread.spawn(.{}, StartCall.run, .{&start});
+    defer start_thread.join();
+    defer StartGate.releaseAll();
+
+    // The registry's start returned and the command runs; the call holds
+    // before it waits for the command and indexes the terminal.
+    try StartGate.waitFor(&StartGate.shell_held);
+    const session_id = StartGate.id();
+    try waitForTerminalOutput(&t, session_id, "READY");
+    switch (failure) {
+        .register_fails => {
+            t.runtime.shutdown();
+            t.yield_flag.store(true, .release);
+        },
+        .wait_cancelled => {},
+    }
+    StartGate.release_shell.set(std.testing.io);
+    if (failure == .wait_cancelled) {
+        try waitForActiveRequest(&t);
+        cancel_flag.store(true, .seq_cst);
+    }
+    try StartGate.waitFor(&start.returned);
+
+    // The call failed. A cancel may come back as the dispatcher's own error.
+    errdefer std.debug.print("start result: {?s} failure: {?}\n", .{ start.body, start.failure });
+    if (start.failure) |err| {
+        try std.testing.expectEqual(EarlyFailure.wait_cancelled, failure);
+        try std.testing.expectEqual(error.Cancelled, err);
+    } else {
+        const body = start.body orelse return error.TestUnexpectedResult;
+        const code: []const u8 = switch (failure) {
+            .register_fails => "RuntimeStopping",
+            .wait_cancelled => "cancelled",
+        };
+        try std.testing.expect(std.mem.find(u8, body, code) != null);
+    }
+    // It left nothing behind: no registered terminal, no hidden one, no process.
+    try std.testing.expect(t.runtime.stateFor(session_id) == null);
+    try std.testing.expect(!t.client.backend.?.store.is_starting(session_id));
+    const shell = try recordedShell(&t, session_id);
+    try std.testing.expect(shell.closed);
+    try std.testing.expect(processGoneWithin(shell.pid, 5_000));
+}
+
+test "start in flight: a steered run whose registerTty fails ends the mark and closes the terminal" {
+    try caseFailsAfterStart(.register_fails);
+}
+
+test "start in flight: a steered run whose wait is cancelled ends the mark and closes the terminal" {
+    try caseFailsAfterStart(.wait_cancelled);
+}
+
+test "a stop failure counts as busy only for a retryable capacity refusal" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { body: []const u8, busy: bool, code: []const u8 }{
+        // A cloned terminal failure, as the client's admission refusal gives.
+        .{ .body = "{\"failure\":{\"action\":\"signal\",\"code\":\"capacity_exceeded\",\"retryable\":true}}", .busy = true, .code = "capacity_exceeded" },
+        // The host's own limit, which a retry does not lift.
+        .{ .body = "{\"failure\":{\"action\":\"wait\",\"code\":\"capacity_exceeded\",\"retryable\":false}}", .busy = false, .code = "capacity_exceeded" },
+        // A lost host session is retryable for a wait, but not busy.
+        .{ .body = "{\"failure\":{\"action\":\"wait\",\"code\":\"session_lost\",\"retryable\":true}}", .busy = false, .code = "session_lost" },
+        // A shell failure.
+        .{ .body = "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalCapacityExceeded\",\"retryable\":true}}", .busy = true, .code = "TerminalCapacityExceeded" },
+        .{ .body = "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalObservationFailed\",\"retryable\":false}}", .busy = false, .code = "TerminalObservationFailed" },
+        .{ .body = "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalCapacityExceeded\",\"retryable\":\"true\"}}", .busy = false, .code = "TerminalCapacityExceeded" },
+        // Bodies that are not a failure object.
+        .{ .body = "not json", .busy = false, .code = "none" },
+        .{ .body = "[true]", .busy = false, .code = "none" },
+        .{ .body = "{\"retryable\":true}", .busy = false, .code = "none" },
+        .{ .body = "{\"error\":{\"retryable\":true}}", .busy = false, .code = "none" },
+    };
+    for (cases) |case| {
+        const body = try alloc.dupe(u8, case.body);
+        const result: tool_dispatch.ToolResult = .{ .failure = body };
+        defer result.deinit(alloc);
+        var code_buffer: [64]u8 = undefined;
+        const failure = try stopFailure(alloc, result, &code_buffer);
+        std.testing.expectEqual(case.busy, failure.busy) catch |err| {
+            std.debug.print("body: {s}\n", .{case.body});
+            return err;
+        };
+        try std.testing.expectEqualStrings(case.code, failure.code);
+    }
+    const success: tool_dispatch.ToolResult = .{ .success = try alloc.dupe(u8, "{\"retryable\":true}") };
+    defer success.deinit(alloc);
+    var code_buffer: [64]u8 = undefined;
+    try std.testing.expect(!(try stopFailure(alloc, success, &code_buffer)).busy);
+}
+
+test "FXC-2254: stopFailure returns OutOfMemory instead of none on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const body = try alloc.dupe(u8, "{\"error\":{\"code\":\"TerminalCapacityExceeded\",\"retryable\":true}}");
+    const result: tool_dispatch.ToolResult = .{ .failure = body };
+    defer result.deinit(alloc);
+    var code_buffer: [64]u8 = undefined;
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, stopFailure(failing.allocator(), result, &code_buffer));
+    try std.testing.expect(failing.has_induced_failure);
+}
+
+test "a turn cancel stops a steered tty command while the terminal client is full" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    const steered = try t.run("sleep 30", 5);
+    defer t.alloc.free(steered);
+
+    // Other agents hold every request slot of the terminal client.
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(steered, &fillers);
+    try std.testing.expect(filled > 0);
+    {
+        var authority = try reloadTerminalAuthority(t.context(), steered);
+        defer authority.deinit();
+        var refused = try terminal_action_executor.execute(.{
+            .alloc = t.alloc,
+            .lifecycle_allocator = t.alloc,
+            .runtime = &t.client,
+        }, .{ .screen = .{ .session_id = steered, .authority = authority.view() } });
+        defer refused.deinit(t.alloc);
+        switch (refused.view()) {
+            .failure => |failure| try std.testing.expect(failure.retryable),
+            .success => return error.TestUnexpectedResult,
+        }
+    }
+
+    // The slots free up while the cancel runs, after its first stop was
+    // refused. The stop runs again and ends the command.
+    const io = io_mod.getIo();
+    var releaser: std.Io.Group = .init;
+    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
+        t.release(fillers[0..filled], 0);
+        return error.SkipZigTest;
+    };
+    try stopSteeringDetached(t.context(), 5);
+    // The stops run in the background; a close's shutdown awaits them.
+    t.runtime.shutdown();
+    releaser.await(io) catch {};
+    // A stopped command is either marked stopped or already gone.
+    if (t.runtime.stateFor(steered)) |state| try std.testing.expect(state != .running);
+}
+
 test "shell delivery advances only after result commit" {
     if (comptime @import("builtin").target.os.tag == .wasi) return;
     const alloc = std.testing.allocator;
@@ -3425,11 +6732,11 @@ test "shell run result carries a snapshot fallback notice once" {
     defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     try std.testing.expect((try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
 
-    const plain = try attachSnapshotNotice(alloc, .{ .failure = try alloc.dupe(u8, "shell result is unavailable") });
+    const plain = try attachSnapshotNotice(alloc, .{ .failure = try alloc.dupe(u8, "shell result is unavailable") }, null, null);
     defer plain.deinit(alloc);
     try std.testing.expectEqualStrings("shell result is unavailable", plain.failure);
 
-    const first = try attachSnapshotNotice(alloc, .{ .success = try alloc.dupe(u8, "{\"state\":\"completed\"}") });
+    const first = try attachSnapshotNotice(alloc, .{ .success = try alloc.dupe(u8, "{\"state\":\"completed\"}") }, null, null);
     defer first.deinit(alloc);
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, first.success, .{});
     defer parsed.deinit();
@@ -3437,7 +6744,310 @@ test "shell run result carries a snapshot fallback notice once" {
     const notice = parsed.value.object.get("notice").?.string;
     try std.testing.expect(std.mem.find(u8, notice, "did not finish within 10 s") != null);
 
-    const second = try attachSnapshotNotice(alloc, .{ .success = try alloc.dupe(u8, "{\"state\":\"completed\"}") });
+    const second = try attachSnapshotNotice(alloc, .{ .success = try alloc.dupe(u8, "{\"state\":\"completed\"}") }, null, null);
     defer second.deinit(alloc);
     try std.testing.expectEqualStrings("{\"state\":\"completed\"}", second.success);
+}
+
+test "a reason line is the notice of a shell result, once" {
+    const alloc = std.testing.allocator;
+    if (try shell_snapshot.processOwner().takeResultNotice(alloc)) |pending| alloc.free(pending);
+    const line = "fx: ran on local because of your rule for echo*";
+    const result = try attachSnapshotNotice(
+        alloc,
+        .{ .success = try alloc.dupe(u8, "{\"state\":\"completed\",\"output_delta\":\"hi\\n\"}") },
+        line,
+        null,
+    );
+    defer result.deinit(alloc);
+    const body = result.success;
+    try std.testing.expect(std.mem.endsWith(u8, body, "\"notice\":\"" ++ line ++ "\"}"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"notice\""));
+}
+
+test "a host timeout line is the notice of its result, once, after the reason line" {
+    const alloc = std.testing.allocator;
+    if (try shell_snapshot.processOwner().takeResultNotice(alloc)) |pending| alloc.free(pending);
+    const reason = "fx: ran on remote because of your rule for make*";
+    const timeout = "fx: timed out after 1000 ms";
+    const result = try attachSnapshotNotice(
+        alloc,
+        .{ .success = try alloc.dupe(u8, "{\"state\":\"stopped\",\"error\":\"TimeoutExpired\",\"output_delta\":\"\"}") },
+        reason,
+        timeout,
+    );
+    defer result.deinit(alloc);
+    const body = result.success;
+    try std.testing.expect(std.mem.endsWith(u8, body, "\"notice\":\"" ++ reason ++ "\\n" ++ timeout ++ "\"}"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\"notice\""));
+}
+
+test "joinedNotice keeps the present lines in order and gives nothing when none is present" {
+    const alloc = std.testing.allocator;
+    const all = (try joinedNotice(alloc, &.{ "snapshot notice", "fx: ran on local because of your rule for echo*", "fx: timed out after 1000 ms" })).?;
+    defer alloc.free(all);
+    try std.testing.expectEqualStrings("snapshot notice\nfx: ran on local because of your rule for echo*\nfx: timed out after 1000 ms", all);
+    const reason_only = (try joinedNotice(alloc, &.{ null, "fx: ran isolated because of your folder rule for /w", null })).?;
+    defer alloc.free(reason_only);
+    try std.testing.expectEqualStrings("fx: ran isolated because of your folder rule for /w", reason_only);
+    try std.testing.expect((try joinedNotice(alloc, &.{ null, null, null })) == null);
+}
+
+test "a pending process notice and a reason line share one notice, process first" {
+    const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(timedOutSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
+    try std.testing.expect((try shell_snapshot.processOwner().acquire("/bin/zsh", "/tmp", .{})) == .full_startup);
+    const line = "fx: ran on local because of your rule for echo*";
+    const result = try attachSnapshotNotice(alloc, .{ .success = try alloc.dupe(u8, "{\"state\":\"completed\"}") }, line, null);
+    defer result.deinit(alloc);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.success, .{});
+    defer parsed.deinit();
+    const notice = parsed.value.object.get("notice").?.string;
+    try std.testing.expect(std.mem.endsWith(u8, notice, "\n" ++ line));
+    const process = notice[0 .. notice.len - line.len - 1];
+    try std.testing.expect(std.mem.find(u8, process, "did not finish within 10 s") != null);
+}
+
+test "a turn cancel gives up a steered tty stop the full terminal client keeps refusing" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    const trace_path = try t.startTrace();
+    defer t.alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    const steered = try t.run("sleep 30", 5);
+    defer t.alloc.free(steered);
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(steered, &fillers);
+    defer t.release(fillers[0..filled], 0);
+
+    // The client stays full, so the graceful and the forced stop each run
+    // `max_busy_terminal_attempts` times and give up, and the command still
+    // runs. The waits between the runs add up to about 3.1 s.
+    const started_ms = io_mod.milliTimestamp();
+    try stopSteeringDetached(t.context(), 5);
+    // The stops run in the background; a close's shutdown awaits them, and
+    // does not cut the retries short.
+    t.runtime.shutdown();
+    const took_ms = io_mod.milliTimestamp() - started_ms;
+    try std.testing.expect(took_ms >= 2 * 1_550);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, t.runtime.stateFor(steered).?);
+
+    // The graceful stop's give-up drops nothing, since the forced stop runs
+    // next. Only the forced stop's give-up leaves the command running.
+    const trace = try readTraceForTest(t.alloc, trace_path);
+    defer t.alloc.free(trace);
+    const graceful = try traceLineWith(trace, "steering-detached command stop gave up session_id=", " force=false attempts=6 reason=terminal_busy");
+    try std.testing.expect(std.mem.find(u8, graceful, "dropped=") == null);
+    const forced = try traceLineWith(trace, "steering-detached command stop gave up session_id=", " force=true attempts=6 reason=terminal_busy");
+    try std.testing.expect(std.mem.find(u8, forced, "dropped=") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "dropped=background_command_stop"));
+    _ = try traceLineWith(trace, "steering-detached command stop failed session_id=", " err=terminal_busy dropped=background_command_stop");
+}
+
+test "a turn-end lease release runs again while the terminal client is full" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    const steered = try t.run("sleep 30", 5);
+    defer t.alloc.free(steered);
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(steered, &fillers);
+
+    // The slots free up 300 ms into the release, after its first run was
+    // refused, and it runs again.
+    const io = io_mod.getIo();
+    var releaser: std.Io.Group = .init;
+    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
+        t.release(fillers[0..filled], 0);
+        return error.SkipZigTest;
+    };
+    const result = releaseAgentWriteLease(t.context(), steered);
+    releaser.await(io) catch {};
+    try result;
+
+    // With the client still full at the end, the release gives up.
+    const refilled = try t.fill(steered, &fillers);
+    defer t.release(fillers[0..refilled], 0);
+    try std.testing.expectError(error.TerminalLeaseCleanupFailed, releaseAgentWriteLease(t.context(), steered));
+}
+
+test "an unpublished tty close runs again while the terminal client is full" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    const command = try t.run("sleep 30", 5);
+    defer t.alloc.free(command);
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(command, &fillers);
+
+    // The slots free up 300 ms into the close, after its first run was
+    // refused, and it runs again and ends the terminal.
+    const io = io_mod.getIo();
+    var releaser: std.Io.Group = .init;
+    releaser.concurrent(io, TtySteeringCancelTest.release, .{ &t, fillers[0..filled], 300 }) catch {
+        t.release(fillers[0..filled], 0);
+        return error.SkipZigTest;
+    };
+    closeTtyBestEffort(t.context(), command);
+    releaser.await(io) catch {};
+
+    // A closed terminal's authority is revoked; a running one still loads.
+    var authority = reloadTerminalAuthority(t.context(), command) catch |err| {
+        try std.testing.expectEqual(error.AuthorityRevoked, err);
+        return;
+    };
+    defer authority.deinit();
+    var inspected = try terminal_action_executor.execute(.{
+        .alloc = t.alloc,
+        .lifecycle_allocator = t.alloc,
+        .runtime = &t.client,
+    }, .{ .inspect = .{ .session_id = command, .authority = authority.view() } });
+    defer inspected.deinit(t.alloc);
+    switch (inspected.view()) {
+        .failure => |failure| try std.testing.expectEqual(terminal_contracts.StructuredErrorCode.session_not_found, failure.code),
+        .success => |success| switch (success) {
+            .inspect => |value| try std.testing.expect(value.session.lifecycle != .running),
+            else => return error.TestUnexpectedResult,
+        },
+    }
+}
+
+test "process exit during a busy-client retry ends the steered stop at once and logs it dropped" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try t.startTrace();
+    defer t.alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    const steered = try t.run("sleep 30", 5);
+    defer t.alloc.free(steered);
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(steered, &fillers);
+    defer t.release(fillers[0..filled], 0);
+
+    // The stop runs in the background and waits between refused runs while
+    // the client stays full; left alone it gives up after about 3.1 s. Its
+    // first run is refused at once, so it waits by now.
+    try stopSteeringDetached(t.context(), 5);
+    io_mod.sleep(300 * std.time.ns_per_ms);
+
+    // Exit ends the waits at once, and the stop logs what it dropped.
+    const started_ms = io_mod.milliTimestamp();
+    t.runtime.terminateForProcessExit();
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    const trace = try readTraceForTest(t.alloc, trace_path);
+    defer t.alloc.free(trace);
+    _ = try traceLineWith(trace, "steering-detached command stop refused session_id=", " reason=terminal_busy");
+    _ = try traceLineWith(trace, "steering-detached command stop gave up session_id=", " reason=runtime_stopping");
+    _ = try traceLineWith(trace, "steering-detached command stop failed session_id=", " err=runtime_stopping dropped=background_command_stop");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "dropped=background_command_stop"));
+}
+
+/// Flushes the trace and returns the file at `trace_path`, which the caller
+/// frees.
+fn readTraceForTest(alloc: Allocator, trace_path: []const u8) ![]u8 {
+    debug_trace.shutdown();
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer trace_file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &trace_file, 1 << 20);
+}
+
+/// The first line of `trace` that holds `start` and, after it, `rest`.
+fn traceLineWith(trace: []const u8, start: []const u8, rest: []const u8) ![]const u8 {
+    var lines = std.mem.splitScalar(u8, trace, '\n');
+    while (lines.next()) |line| {
+        const at = std.mem.find(u8, line, start) orelse continue;
+        if (std.mem.find(u8, line[at..], rest) != null) return line;
+    }
+    std.debug.print("no trace line with {s}...{s} in:\n{s}\n", .{ start, rest, trace });
+    return error.TestUnexpectedResult;
+}
+
+test "a request the busy client refuses runs at most six times with doubling waits" {
+    const expected = [_]?u64{ 50, 100, 200, 400, 800, null };
+    for (expected, 1..) |delay_ms, attempt| {
+        try std.testing.expectEqual(delay_ms, busyRetryDelayMs(attempt));
+    }
+}
+
+/// Runs `releaseAgentWriteLease` and keeps its result, for a test task.
+fn releaseLeaseForTest(ctx: tool_dispatch.DispatchContext, session_id: []const u8, result: *anyerror!void) void {
+    result.* = releaseAgentWriteLease(ctx, session_id);
+}
+
+test "process exit during a busy-client retry of the lease release ends it at once and logs it dropped" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try t.startTrace();
+    defer t.alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    const command = try t.run("sleep 30", 5);
+    defer t.alloc.free(command);
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(command, &fillers);
+    defer t.release(fillers[0..filled], 0);
+
+    // The release waits between refused runs while the client stays full;
+    // its first run is refused at once, so it waits by now.
+    const io = io_mod.getIo();
+    var task: std.Io.Group = .init;
+    var result: anyerror!void = {};
+    task.concurrent(io, releaseLeaseForTest, .{ t.context(), command, &result }) catch return error.SkipZigTest;
+    io_mod.sleep(300 * std.time.ns_per_ms);
+
+    const started_ms = io_mod.milliTimestamp();
+    t.runtime.terminateForProcessExit();
+    task.await(io) catch {};
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    try std.testing.expectError(error.TerminalLeaseCleanupFailed, result);
+    const trace = try readTraceForTest(t.alloc, trace_path);
+    defer t.alloc.free(trace);
+    _ = try traceLineWith(trace, "terminal lease release refused session_id=", " reason=terminal_busy");
+    _ = try traceLineWith(trace, "terminal lease release gave up session_id=", " reason=runtime_stopping dropped=agent_write_lease_release");
+}
+
+test "process exit during a busy-client retry of the unpublished tty close ends it at once and logs it dropped" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const trace_path = try t.startTrace();
+    defer t.alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    const command = try t.run("sleep 30", 5);
+    defer t.alloc.free(command);
+    var fillers: [64]terminal_contracts.CorrelationId = undefined;
+    const filled = try t.fill(command, &fillers);
+    defer t.release(fillers[0..filled], 0);
+
+    // The close waits between refused runs while the client stays full; its
+    // first run is refused at once, so it waits by now.
+    const io = io_mod.getIo();
+    var task: std.Io.Group = .init;
+    task.concurrent(io, closeTtyBestEffort, .{ t.context(), command }) catch return error.SkipZigTest;
+    io_mod.sleep(300 * std.time.ns_per_ms);
+
+    const started_ms = io_mod.milliTimestamp();
+    t.runtime.terminateForProcessExit();
+    task.await(io) catch {};
+    try std.testing.expect(io_mod.milliTimestamp() - started_ms < 1_000);
+    const trace = try readTraceForTest(t.alloc, trace_path);
+    defer t.alloc.free(trace);
+    _ = try traceLineWith(trace, "unpublished TTY cleanup refused session_id=", " reason=terminal_busy");
+    _ = try traceLineWith(trace, "unpublished TTY cleanup gave up session_id=", " reason=runtime_stopping dropped=unpublished_tty_close");
 }

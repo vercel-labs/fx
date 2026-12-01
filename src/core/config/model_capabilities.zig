@@ -7,6 +7,10 @@ const image_route = @import("../images/image_route.zig");
 /// `ChatMessage.cache_breakpoint`.
 pub const CacheMarkers = enum { none, anthropic, openai, bedrock };
 
+/// The provider whose own on-demand compaction writes a model's compaction
+/// block (`vercel_model_policy.providerCompaction`).
+pub const ProviderCompaction = enum { anthropic, openai };
+
 pub const ResolvedProviderOptions = struct {
     reasoning: ?types.ReasoningEffort = null,
     fast: bool = false,
@@ -24,6 +28,10 @@ pub const ResolvedProviderOptions = struct {
     /// The model takes one system message, at the start of the conversation,
     /// so the Gateway request joins the leading system messages into one.
     single_system_message: bool = false,
+    /// Asks the provider's own on-demand compaction for this request: its
+    /// reply is the provider's compaction block over the conversation sent,
+    /// not an answer. Only a compaction request sets it.
+    compaction: ?ProviderCompaction = null,
     /// Borrowed gateway provider slugs in preference order. Empty leaves
     /// provider selection to the gateway. The backing memory must outlive
     /// request-body serialization.
@@ -31,6 +39,21 @@ pub const ResolvedProviderOptions = struct {
     /// Sends `provider_order` as the gateway's hard `only` restriction
     /// instead of its `order` preference.
     provider_strict: bool = false,
+    /// Set only for a model that takes effort changes as messages: then
+    /// `reasoning` holds the session's first effort, and the request writer
+    /// prints each turn's saved update before its message (D106).
+    effort_updates: ?EffortUpdates = null,
+};
+
+pub const EffortUpdates = struct {
+    /// The efforts the model lists. A saved update to any other is left out,
+    /// as the provider rejects it.
+    listed: ReasoningEffortOptions,
+
+    /// Whether a request writes the saved `update` as an update message.
+    pub fn sends(self: *const EffortUpdates, update: types.ReasoningEffort) bool {
+        return listsEffort(self.listed.slice(), update);
+    }
 };
 
 pub const ReasoningEffortOptions = struct {
@@ -71,6 +94,12 @@ pub const Capabilities = struct {
     reasoning_efforts: ReasoningEffortOptions = .{},
     supports_fast_mode: bool = false,
     supports_ultrafast_mode: bool = false,
+    /// True when a model catalog entry supplied these capabilities. It comes from the same read as the
+    /// capabilities, so a decision and its explanation never see two different catalogs.
+    catalog_listed: bool = false,
+    /// True when the model catalog was still loading at the read that produced these capabilities, so an
+    /// unlisted model may still get an entry.
+    catalog_loading: bool = false,
     intrinsic_fast: bool = false,
     supports_tool_use: bool = false,
     supports_vision: bool = false,
@@ -114,6 +143,7 @@ pub const Resolver = struct {
 pub fn mergeCapabilities(capabilities_value: Capabilities, gateway_metadata: ?GatewayMetadata) Capabilities {
     var capabilities = capabilities_value;
     if (gateway_metadata) |metadata| {
+        capabilities.catalog_listed = true;
         capabilities.supports_reasoning = metadata.supports_reasoning or metadata.reasoning_efforts.len > 0;
         capabilities.reasoning_efforts = metadata.reasoning_efforts;
         capabilities.supports_fast_mode = metadata.supports_fast_mode;
@@ -172,6 +202,40 @@ test "empty length retry limit stays inside a known context window" {
     try std.testing.expectEqual(@as(?u32, 32_768), emptyLengthRetryOutputTokens(.{ .context_window = 1_000_000 }));
     try std.testing.expectEqual(@as(?u32, 8_192), emptyLengthRetryOutputTokens(.{ .context_window = 65_536 }));
     try std.testing.expectEqual(@as(?u32, null), emptyLengthRetryOutputTokens(.{ .context_window = 7 }));
+}
+
+// The raised limit after a reply was cut while calling tools, when fx chose
+// the first limit itself. Twice the full-window bound, so a reply that needed
+// a little more room fits, and well inside every provider limit fx has seen.
+const cut_reply_output_tokens: u32 = 65_536;
+
+/// The output limit for the rest of a turn after a reply was cut off while
+/// calling tools, or null to keep the limit the request had. Only a limit fx
+/// chose itself goes up: no limit, when the provider's own default ran out,
+/// or its bound on a catalog limit that fills the whole context window. A
+/// catalog limit below the window is the model's own and stays.
+pub fn cutReplyOutputTokens(capabilities: Capabilities) ?u32 {
+    const advertised = capabilities.max_output_tokens orelse return emptyLengthRetryOutputTokens(capabilities);
+    const window = capabilities.context_window orelse return null;
+    if (advertised < window) return null;
+    const bound = @min(full_window_output_tokens, window / full_window_output_divisor);
+    const raised = @min(@min(cut_reply_output_tokens, window / full_window_output_divisor), advertised);
+    return if (raised > bound) raised else null;
+}
+
+test "a cut reply raises only a limit fx chose itself" {
+    const cases = [_]struct { capabilities: Capabilities, expected: ?u32 }{
+        .{ .capabilities = .{}, .expected = 32_768 },
+        .{ .capabilities = .{ .context_window = 1_000_000 }, .expected = 32_768 },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 1_000_000 }, .expected = 65_536 },
+        .{ .capabilities = .{ .context_window = 400_000, .max_output_tokens = 400_000 }, .expected = 50_000 },
+        .{ .capabilities = .{ .context_window = 131_072, .max_output_tokens = 131_072 }, .expected = null },
+        .{ .capabilities = .{ .context_window = 1_000_000, .max_output_tokens = 64_000 }, .expected = null },
+        .{ .capabilities = .{ .max_output_tokens = 8_192 }, .expected = null },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, cutReplyOutputTokens(case.capabilities));
+    }
 }
 
 /// The effort for the one resend of a reply that spent its whole output limit
@@ -277,6 +341,21 @@ pub fn reasoningEffortOptionCount(capabilities: Capabilities) usize {
     return if (capabilities.reasoning_efforts.len == 0) 0 else capabilities.reasoning_efforts.len + 1;
 }
 
+/// The effort after `current` in the cycle `default`, then each level the
+/// model declares in its order, then `default` again. The Gateway catalog
+/// lists levels lowest first; a custom connection keeps the order of its
+/// settings. Null when the model declares no levels.
+///
+/// A level the model does not declare, such as one saved for another model,
+/// goes back to `default`. The `/settings` cycle reads such a level as
+/// `default` and steps to the first level instead.
+pub fn nextReasoningEffort(capabilities: Capabilities, current: types.ReasoningEffort) ?types.ReasoningEffort {
+    const count = reasoningEffortOptionCount(capabilities);
+    if (count == 0) return null;
+    if (!reasoningEffortSupported(capabilities, current)) return .auto;
+    return reasoningEffortAtIndex(capabilities, (reasoningEffortIndex(capabilities, current) + 1) % count);
+}
+
 pub fn resolveProviderOptionsForCapabilities(
     capabilities: Capabilities,
     effort: types.ReasoningEffort,
@@ -292,6 +371,133 @@ pub fn resolveProviderOptionsForCapabilities(
     return resolved;
 }
 
+test "effort updates send the session's first effort through the same check as the current one" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const caps = Capabilities{ .reasoning_efforts = .fromSlice(&listed) };
+    const current = resolveProviderOptionsForCapabilities(caps, effort("low"), false);
+    try std.testing.expect(current.reasoning.?.eql(effort("low")));
+
+    const anchored = withEffortUpdates(caps, current, effort("high"));
+    try std.testing.expect(anchored.reasoning.?.eql(effort("high")));
+    try std.testing.expectEqual(@as(usize, 2), anchored.effort_updates.?.listed.len);
+    // Auto, or a value the model does not list, sends no request effort.
+    try std.testing.expect(withEffortUpdates(caps, current, .auto).reasoning == null);
+    try std.testing.expect(withEffortUpdates(caps, current, effort("max")).reasoning == null);
+}
+
+/// The effort an update names for a turn on `auto`, and the one the model
+/// runs at for a request that names none: OpenAI's default. Only OpenAI
+/// models take effort changes as messages.
+const default_update_effort = types.ReasoningEffort.literal("medium");
+
+/// Whether the model lists `effort`. The turn-start decision and the request
+/// writer both ask this, so an update the writer leaves out never counts as
+/// sent.
+pub fn listsEffort(listed: []const types.ReasoningEffort, effort: types.ReasoningEffort) bool {
+    for (listed) |option| {
+        if (option.eql(effort)) return true;
+    }
+    return false;
+}
+
+/// How many effort update messages a request with `options` writes for
+/// `messages`, as the request writer picks them (`EffortUpdates.sends`).
+/// Their efforts go to `labels`, comma-separated. A label is written only
+/// whole; when the next one does not fit, the list ends with "…", so a
+/// trace never shows a cut label or hides that some are missing.
+pub fn sentEffortUpdates(options: ResolvedProviderOptions, messages: []const types.ChatMessage, labels: *std.Io.Writer) usize {
+    const updates = options.effort_updates orelse return 0;
+    var count: usize = 0;
+    var listed_all = true;
+    for (messages) |message| {
+        const update = message.effort_update orelse continue;
+        if (!updates.sends(update)) continue;
+        if (listed_all) listed_all = writeEffortLabel(labels, if (count > 0) "," else "", update.label());
+        count += 1;
+    }
+    return count;
+}
+
+const more_labels = ",…";
+
+/// Writes `separator` and `label` if they fit with room left for a later
+/// `more_labels`, and returns true. Otherwise writes `separator` and "…"
+/// and returns false.
+fn writeEffortLabel(labels: *std.Io.Writer, separator: []const u8, label: []const u8) bool {
+    const fits = labels.unusedCapacityLen() >= separator.len + label.len + more_labels.len;
+    const text = if (fits) label else "…";
+    // The room was checked above, and the labels only feed a trace line, so
+    // a failed write could cost trace text but never the request.
+    labels.print("{s}{s}", .{ separator, text }) catch {};
+    return fits;
+}
+
+test "a request counts the effort updates its writer prints, and names them" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "one", .effort_update = effort("low") },
+        .{ .role = .user, .content = "two", .effort_update = effort("max") },
+        .{ .role = .user, .content = "three", .effort_update = effort("high") },
+        .{ .role = .user, .content = "four" },
+    };
+    var buffer: [32]u8 = undefined;
+    var labels: std.Io.Writer = .fixed(&buffer);
+    const options: ResolvedProviderOptions = .{ .effort_updates = .{ .listed = .fromSlice(&listed) } };
+    try std.testing.expectEqual(@as(usize, 2), sentEffortUpdates(options, &messages, &labels));
+    try std.testing.expectEqualStrings("low,high", labels.buffered());
+    var none: std.Io.Writer = .fixed(&buffer);
+    try std.testing.expectEqual(@as(usize, 0), sentEffortUpdates(.{}, &messages, &none));
+
+    // A label that does not fit whole is not cut: the list says some are
+    // missing, and the count still has them all.
+    var short: std.Io.Writer = .fixed(buffer[0..10]);
+    try std.testing.expectEqual(@as(usize, 2), sentEffortUpdates(options, &messages, &short));
+    try std.testing.expectEqualStrings("low,…", short.buffered());
+}
+
+/// The effort the model runs at for a request whose own effort is `named`:
+/// the provider's default when it is `auto` or one the model does not list,
+/// which the request leaves out.
+pub fn requestEffort(listed: []const types.ReasoningEffort, named: types.ReasoningEffort) types.ReasoningEffort {
+    if (!named.isDefault() and listsEffort(listed, named)) return named;
+    return default_update_effort;
+}
+
+/// The update a turn that asks for `asked` sends when the model runs at
+/// `runs_at`: none when it already runs there, or when the model does not
+/// list the effort, since the provider rejects that.
+pub fn effortUpdate(listed: []const types.ReasoningEffort, runs_at: types.ReasoningEffort, asked: types.ReasoningEffort) ?types.ReasoningEffort {
+    const sent = if (asked.isDefault()) default_update_effort else asked;
+    if (sent.eql(runs_at) or !listsEffort(listed, sent)) return null;
+    return sent;
+}
+
+test "a turn's update is the effort it asks for, unless the model runs there or does not list it" {
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high") };
+    try std.testing.expect(effortUpdate(&listed, effort("high"), effort("low")).?.eql(effort("low")));
+    try std.testing.expect(effortUpdate(&listed, effort("low"), effort("low")) == null);
+    try std.testing.expect(effortUpdate(&listed, effort("high"), .auto).?.eql(effort("medium")));
+    try std.testing.expect(effortUpdate(&listed, effort("medium"), .auto) == null);
+    try std.testing.expect(effortUpdate(&listed, effort("high"), effort("max")) == null);
+    // A request that names auto, or an effort the model does not list, runs at the default.
+    try std.testing.expect(requestEffort(&listed, .auto).eql(effort("medium")));
+    try std.testing.expect(requestEffort(&listed, effort("max")).eql(effort("medium")));
+    try std.testing.expect(requestEffort(&listed, effort("high")).eql(effort("high")));
+}
+
+/// `options` for a model that takes effort changes as messages: the request
+/// names the session's first effort, `anchor`, through the same check as the
+/// current one, and later changes go as updates.
+pub fn withEffortUpdates(capabilities: Capabilities, options: ResolvedProviderOptions, anchor: types.ReasoningEffort) ResolvedProviderOptions {
+    var anchored = options;
+    anchored.reasoning = resolveProviderOptionsForCapabilities(capabilities, anchor, false).reasoning;
+    anchored.effort_updates = .{ .listed = capabilities.reasoning_efforts };
+    return anchored;
+}
+
 /// Ultrafast is an explicit, catalog-verified OpenAI Gateway opt-in. Unlike Fast,
 /// unsupported or unknown capabilities must not silently downgrade before sending.
 pub fn resolveUltrafastProviderOptions(
@@ -304,12 +510,126 @@ pub fn resolveUltrafastProviderOptions(
 ) error{UltrafastUnavailable}!ResolvedProviderOptions {
     var options = resolveProviderOptionsForCapabilities(capabilities, effort, fast_mode);
     if (!ultrafast_mode) return options;
-    if (provider != .gateway or !std.mem.startsWith(u8, model, "openai/") or !capabilities.supports_ultrafast_mode) {
-        return error.UltrafastUnavailable;
-    }
+    if (!ultrafastSupported(capabilities, provider, model)) return error.UltrafastUnavailable;
     options.fast = false;
     options.ultrafast = true;
     return options;
+}
+
+/// Ultrafast goes only to OpenAI models on AI Gateway.
+fn ultrafastRoute(provider: model_provider.ProviderId, model: []const u8) bool {
+    return provider == .gateway and std.mem.startsWith(u8, model, "openai/");
+}
+
+/// The one rule for whether fx may turn on, offer, or send Ultrafast for `model` under `provider`: the
+/// model is on the Ultrafast route and its catalog entry has the tier. A catalog entry with the tier off
+/// the route does not count, because every request for it would fail.
+pub fn ultrafastSupported(capabilities: Capabilities, provider: model_provider.ProviderId, model: []const u8) bool {
+    return ultrafastRoute(provider, model) and capabilities.supports_ultrafast_mode;
+}
+
+/// `capabilities` with Ultrafast kept only where `ultrafastSupported` allows it, for code that reads the
+/// capability flag of a model under a known provider.
+pub fn withUltrafastRule(capabilities: Capabilities, provider: model_provider.ProviderId, model: []const u8) Capabilities {
+    var ruled = capabilities;
+    ruled.supports_ultrafast_mode = ultrafastSupported(capabilities, provider, model);
+    return ruled;
+}
+
+/// `loading` and `unconfirmed` are the two unknown answers: the catalog entry has not loaded yet, or the
+/// catalog finished without it.
+pub const UltrafastAvailability = enum { available, missing, loading, unconfirmed };
+
+/// What fx knows about `model`'s Ultrafast mode, from one read of its capabilities. A model off the
+/// Ultrafast route never has it. On the route only a catalog entry can say it has none, so before that
+/// entry loads the answer is unknown.
+pub fn ultrafastAvailability(
+    capabilities: Capabilities,
+    provider: model_provider.ProviderId,
+    model: []const u8,
+) UltrafastAvailability {
+    if (ultrafastSupported(capabilities, provider, model)) return .available;
+    if (!ultrafastRoute(provider, model) or capabilities.catalog_listed) return .missing;
+    return if (capabilities.catalog_loading) .loading else .unconfirmed;
+}
+
+/// What fx knows about a model's fast mode, with the same unknown answers as `UltrafastAvailability`.
+pub const FastAvailability = enum { available, missing, loading, unconfirmed };
+
+/// What fx knows about `model`'s fast mode, from one read of its capabilities. The providers whose catalog decides
+/// fast mode are AI Gateway, Codex, and Grok. A model they do not list is unknown until the catalog finishes loading.
+/// A model the catalog lists without fast mode has none, and so does any model of another provider.
+pub fn fastAvailability(capabilities: Capabilities, provider: model_provider.ProviderId) FastAvailability {
+    if (capabilities.supports_fast_mode) return .available;
+    if (!catalogDecidesFast(provider) or capabilities.catalog_listed) return .missing;
+    return if (capabilities.catalog_loading) .loading else .unconfirmed;
+}
+
+fn catalogDecidesFast(provider: model_provider.ProviderId) bool {
+    return provider == .gateway or provider == .codex or provider == .grok;
+}
+
+test "fast availability says what is known about a model's fast mode" {
+    const fast = Capabilities{ .supports_fast_mode = true, .catalog_listed = true };
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        provider: model_provider.ProviderId,
+        expected: FastAvailability,
+    }{
+        .{ .capabilities = fast, .provider = .gateway, .expected = .available },
+        .{ .capabilities = .{ .supports_fast_mode = true }, .provider = .codex, .expected = .available },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .gateway, .expected = .missing },
+        .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .codex, .expected = .unconfirmed },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .codex, .expected = .loading },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .codex, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .grok, .expected = .loading },
+        .{ .capabilities = .{}, .provider = .grok, .expected = .unconfirmed },
+        .{ .capabilities = .{ .catalog_listed = true }, .provider = .grok, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .google, .expected = .missing },
+        .{ .capabilities = .{}, .provider = .{ .configured = .{ .len = 0 } }, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .{ .configured = .{ .len = 0 } }, .expected = .missing },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .expected = .loading },
+        .{ .capabilities = .{}, .provider = .gateway, .expected = .unconfirmed },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, fastAvailability(case.capabilities, case.provider));
+    }
+}
+
+test "Ultrafast availability is unknown only for a Gateway OpenAI model whose catalog entry has not loaded" {
+    const priced = Capabilities{ .supports_ultrafast_mode = true, .catalog_listed = true };
+    const listed = Capabilities{ .catalog_listed = true };
+    const cases = [_]struct {
+        capabilities: Capabilities,
+        provider: model_provider.ProviderId,
+        model: []const u8,
+        expected: UltrafastAvailability,
+        supported: bool,
+    }{
+        .{ .capabilities = priced, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .available, .supported = true },
+        .{ .capabilities = listed, .provider = .gateway, .model = "openai/gpt-5.6-sol", .expected = .missing, .supported = false },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .unconfirmed, .supported = false },
+        .{ .capabilities = .{ .catalog_loading = true }, .provider = .gateway, .model = "openai/gpt-6-astra", .expected = .loading, .supported = false },
+        // A loaded entry decides even when another catalog read is still in flight.
+        .{ .capabilities = .{ .catalog_listed = true, .catalog_loading = true }, .provider = .gateway, .model = "openai/gpt-5.6-sol", .expected = .missing, .supported = false },
+        .{ .capabilities = .{}, .provider = .gateway, .model = "google/gemini-4-neon", .expected = .missing, .supported = false },
+        .{ .capabilities = .{}, .provider = .google, .model = "gemini-4-neon", .expected = .missing, .supported = false },
+        .{ .capabilities = priced, .provider = .codex, .model = "openai/gpt-6-astra", .expected = .missing, .supported = false },
+        // An OpenAI-owned catalog entry with the tier off the `openai/` route.
+        .{ .capabilities = priced, .provider = .gateway, .model = "partner/gpt-6-astra", .expected = .missing, .supported = false },
+    };
+    for (cases) |case| {
+        try std.testing.expectEqual(case.expected, ultrafastAvailability(case.capabilities, case.provider, case.model));
+        try std.testing.expectEqual(case.supported, ultrafastSupported(case.capabilities, case.provider, case.model));
+        try std.testing.expectEqual(case.supported, withUltrafastRule(case.capabilities, case.provider, case.model).supports_ultrafast_mode);
+    }
+}
+
+test "a merged catalog entry marks its capabilities as listed" {
+    try std.testing.expect(!resolveCapabilities("openai/gpt-6-astra", null).catalog_listed);
+    try std.testing.expect(resolveCapabilities("openai/gpt-6-astra", .{}).catalog_listed);
 }
 
 test "Ultrafast requires explicit opt-in and verified OpenAI Gateway capability" {
@@ -418,6 +738,28 @@ test "reasoning effort picker helpers prepend default and preserve Gateway order
     try std.testing.expectEqualStrings("high", reasoningEffortLabelAtIndex(&capabilities, 2));
     try std.testing.expectEqual(@as(usize, 1), reasoningEffortIndex(capabilities, types.ReasoningEffort.literal("future-tier")));
     try std.testing.expectEqual(@as(usize, 0), reasoningEffortIndex(capabilities, types.ReasoningEffort.literal("stale")));
+}
+
+test "next reasoning effort steps from default through the declared levels and back to default" {
+    const low = types.ReasoningEffort.literal("low");
+    const medium = types.ReasoningEffort.literal("medium");
+    const high = types.ReasoningEffort.literal("high");
+    const capabilities = Capabilities{ .reasoning_efforts = .fromSlice(&.{ low, medium, high }) };
+
+    try std.testing.expect(nextReasoningEffort(capabilities, .auto).?.eql(low));
+    try std.testing.expect(nextReasoningEffort(capabilities, low).?.eql(medium));
+    try std.testing.expect(nextReasoningEffort(capabilities, medium).?.eql(high));
+    try std.testing.expect(nextReasoningEffort(capabilities, high).?.isDefault());
+    // A level saved for another model is not in the list.
+    try std.testing.expect(nextReasoningEffort(capabilities, types.ReasoningEffort.literal("stale")).?.isDefault());
+
+    // One level toggles with `default`.
+    const single = Capabilities{ .reasoning_efforts = .fromSlice(&.{high}) };
+    try std.testing.expect(nextReasoningEffort(single, .auto).?.eql(high));
+    try std.testing.expect(nextReasoningEffort(single, high).?.isDefault());
+
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), nextReasoningEffort(.{}, .auto));
+    try std.testing.expectEqual(@as(?types.ReasoningEffort, null), nextReasoningEffort(.{}, high));
 }
 
 test "request controls form a total fail-closed state machine" {

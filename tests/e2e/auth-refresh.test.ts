@@ -11,7 +11,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   TITLE_GENERATION_MARKER,
@@ -30,6 +30,20 @@ import {
   writeFxLogin as writeSharedFxLogin,
 } from "./fx-login-fakes";
 import { logLines, savedSessionIds } from "./saved-sessions";
+import {
+  authPath,
+  barrier,
+  refreshTokenFor,
+  savedGeneration,
+  seededRandom,
+  sharedAskAnswer,
+  sharedRefresh,
+  spawnSharedAsk,
+  startSharedLoginWorld,
+  type SharedHoldResult,
+  type SharedLoginWorld,
+  type SharedProvider,
+} from "./shared-login-fakes";
 
 const TIMEOUT = 30_000;
 const EXPIRED_REFRESH_TOKEN = "expired-refresh-token";
@@ -206,38 +220,47 @@ function subscriptionAccessToken(provider: Subscription, signature: string): str
   return `header.${payload}.${signature}`;
 }
 
+function subscriptionAuthPath(home: string, provider: Subscription): string {
+  return join(home, ".fx", provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json");
+}
+
+/** `expiresAtMs` is JSON text, so it can hold an i64 that a JS number can't. */
 function writeExpiredSubscriptionLogin(
   home: string,
   provider: Subscription,
   accessToken: string,
-  expiresAtMs = Date.now() - 60_000,
+  expiresAtMs: number | string = String(Date.now() - 60_000),
 ): void {
   const fxDir = join(home, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
   chmodSync(fxDir, 0o700);
-  const authPath = join(fxDir, provider === "codex" ? "chatgpt-auth.json" : "grok-auth.json");
-  writeFileSync(authPath, JSON.stringify({
+  const authPath = subscriptionAuthPath(home, provider);
+  const login = JSON.stringify({
     version: 1,
     access_token: accessToken,
     refresh_token: `${provider}-refresh`,
-    expires_at_ms: expiresAtMs,
+    expires_at_ms: 0,
     account_id: SUBSCRIPTION_ACCOUNT,
-  }) + "\n", { mode: 0o600 });
+  }).replace('"expires_at_ms":0', `"expires_at_ms":${expiresAtMs}`);
+  writeFileSync(authPath, login + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
 }
 
 /**
  * Codex's or Grok's sign-in and model endpoints, answering refreshes after
  * `beforeTokenResponse`. `respond`, when given, answers model requests in
- * place of the default reply.
+ * place of the default reply, and `tokenReply`, when given, is the body of
+ * the refresh reply.
  */
 function startFakeSubscription(
   provider: Subscription,
   refreshedAccessToken: string,
   beforeTokenResponse: () => Promise<void>,
   respond?: (request: Request) => Response,
+  tokenReply?: string,
 ) {
   const tokenRequests: string[] = [];
+  const userinfoRequests: string[] = [];
   /** Each model request's headers. */
   const modelRequests: string[] = [];
   const server = Bun.serve({
@@ -256,9 +279,13 @@ function startFakeSubscription(
       if (path === "/token") {
         tokenRequests.push(path);
         await beforeTokenResponse();
+        if (tokenReply) return new Response(tokenReply, { headers: { "content-type": "application/json" } });
         return Response.json({ access_token: refreshedAccessToken, refresh_token: `${provider}-refresh-next`, expires_in: 3600 });
       }
-      if (path === "/userinfo") return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+      if (path === "/userinfo") {
+        userinfoRequests.push(path);
+        return Response.json({ sub: SUBSCRIPTION_ACCOUNT });
+      }
       const body = await request.text();
       if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
       modelRequests.push(JSON.stringify([...request.headers.entries()]));
@@ -288,7 +315,7 @@ function startFakeSubscription(
       FX_TEST_GROK_TOKEN_URL: `${base}/token`,
       FX_TEST_GROK_USERINFO_URL: `${base}/userinfo`,
     };
-  return { tokenRequests, modelRequests, env, stop() { server.stop(true); } };
+  return { tokenRequests, userinfoRequests, modelRequests, env, stop() { server.stop(true); } };
 }
 
 // The Codex and Grok subscriptions refresh under a lock of their own, and a
@@ -1123,3 +1150,850 @@ test(
   },
   TIMEOUT,
 );
+
+// fx processes that share one saved fx login (tests/e2e/shared-login-fakes.ts).
+// The fake issuer rotates the refresh token on every refresh and the gateway
+// then takes only the newest access token, so one process's refresh leaves
+// the others holding a token the gateway rejects. A 401 rotates the login
+// only when the saved token is the one the gateway rejected, or is past its
+// refresh deadline; otherwise fx retries with the login another process
+// saved (`tests/tla/auth/SharedLoginRefresh.tla` NoRedundantRotation).
+
+const SHARED_TIMEOUT = 60_000;
+
+type SharedHold = (label: string, attempt: number) => Promise<SharedHoldResult> | SharedHoldResult;
+
+async function inSharedLogin(
+  name: string,
+  issuer: Parameters<typeof startSharedLoginWorld>[0]["issuer"],
+  run: (world: SharedLoginWorld, hooks: { hold?: SharedHold }) => Promise<void>,
+  provider: SharedProvider = "fx",
+): Promise<void> {
+  const home = mkdtempSync(join(tmpdir(), `fx-shared-login-${name}-`));
+  const hooks: { hold?: SharedHold } = {};
+  const world = startSharedLoginWorld({ home, provider, issuer, hold: (label, attempt) => hooks.hold?.(label, attempt) });
+  try {
+    await run(world, hooks);
+  } finally {
+    world.stop();
+    rmSync(home, { recursive: true, force: true });
+  }
+}
+
+function described(result: { code: number | null; stdout: string; stderr: string }): string {
+  return `exit ${result.code}\nstdout: ${result.stdout}\nstderr: ${result.stderr}`;
+}
+
+/** The token generations each process sent, or that the gateway accepted. */
+function tokensBy(world: SharedLoginWorld, kind: "send" | "accepted"): Record<string, number[]> {
+  const by: Record<string, number[]> = {};
+  for (const e of world.events) {
+    if (kind === "send" && e.event === "send") (by[e.data.p] ??= []).push(e.data.tok);
+    if (kind === "accepted" && e.event === "answer" && e.data.ok) (by[e.data.p] ??= []).push(e.data.tok);
+  }
+  return by;
+}
+
+async function waitUntil(what: string, condition: () => boolean, timeoutMs = 20_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
+    await Bun.sleep(10);
+  }
+}
+
+/**
+ * `count` processes holding generation 0, which the gateway no longer takes,
+ * all get their 401 at once. Each must exit 0 on generation 1, the one
+ * refresh between them.
+ */
+async function expectOneSharedRefresh(
+  name: string,
+  count: number,
+  opts: { issuerDelayMs?: () => number; answerDelayMs?: () => number; provider?: SharedProvider } = {},
+): Promise<void> {
+  const provider = opts.provider ?? "fx";
+  const allSent = barrier(count);
+  await inSharedLogin(
+    name,
+    { beforeAnswer: async () => { if (opts.issuerDelayMs) await Bun.sleep(opts.issuerDelayMs()); } },
+    async (world, hooks) => {
+      hooks.hold = async (_label, attempt) => {
+        if (attempt !== 0) return;
+        await allSent();
+        if (opts.answerDelayMs) await Bun.sleep(opts.answerDelayMs());
+      };
+      world.revoke(0);
+      const labels = Array.from({ length: count }, (_, i) => `p${i + 1}`);
+      const asks = labels.map((label) => spawnSharedAsk(world, label));
+      const results = await Promise.all(asks.map((ask) => ask.done));
+      for (const [i, result] of results.entries()) {
+        expect(result.code, described(result)).toBe(0);
+        expect(JSON.parse(result.stdout).output).toContain(sharedAskAnswer(labels[i]!));
+      }
+      expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+      expect(tokensBy(world, "accepted")).toEqual(Object.fromEntries(labels.map((label) => [label, [1]])));
+      expect(savedGeneration(world.home, provider)).toBe(1);
+    },
+    provider,
+  );
+}
+
+test(
+  "two fx processes that get a 401 together share one refresh of their login",
+  () => expectOneSharedRefresh("together", 2),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "an fx whose token another fx replaced uses the login another fx saved after a 401",
+  () =>
+    inSharedLogin("replaced", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt === 0) world.replaceOutside();
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+// The saved login's refresh deadline is a minute before expires_at_ms
+// (src/core/auth/oauth_session.zig expiry_skew_ms). These two put it half a
+// minute to either side of now instead of waiting for it.
+test(
+  "a 401 rotates a login another fx saved once it is past its refresh deadline",
+  () =>
+    inSharedLogin("past-deadline", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt === 0) world.replaceOutside(Date.now() + 30_000);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(1)]);
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [2] });
+      expect(savedGeneration(world.home)).toBe(2);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a 401 uses a login another fx saved just before its refresh deadline",
+  () =>
+    inSharedLogin("before-deadline", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt === 0) world.replaceOutside(Date.now() + 90_000);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a saved login the gateway rejects too ends the ask without another refresh or retry",
+  () =>
+    inSharedLogin("both-rejected", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt !== 0) return;
+        world.replaceOutside();
+        world.revoke(1);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+      expect(tokensBy(world, "accepted")).toEqual({});
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a 401 after the saved login was signed out refreshes nothing and asks to sign in",
+  () =>
+    inSharedLogin("signed-out", {}, async (world, hooks) => {
+      hooks.hold = (_label, attempt) => {
+        if (attempt !== 0) return;
+        // Signing out elsewhere deletes the saved login and its tokens stop working.
+        world.removeSaved();
+        world.revoke(0);
+      };
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([]);
+      expect(tokensBy(world, "send")).toEqual({ p1: [0] });
+      expect(existsSync(authPath(world.home))).toBe(false);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a refused refresh of the rejected login retires it",
+  () =>
+    inSharedLogin("refused", { refuseAll: true }, async (world) => {
+      world.revoke(0);
+      const result = await spawnSharedAsk(world, "p1").done;
+      expect(result.code, described(result)).not.toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
+      expect(existsSync(authPath(world.home))).toBe(false);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "a second fx waits for a slow refresh another fx started and uses its login",
+  () => expectOneSharedRefresh("slow-issuer", 2, { issuerDelayMs: () => 2_000 }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "when the first refresh fails, the next fx holding the rejected login refreshes it",
+  () =>
+    inSharedLogin("issuer-500", { failWith: (index) => (index === 0 ? 500 : null) }, async (world, hooks) => {
+      const bothSent = barrier(2);
+      hooks.hold = async (_label, attempt) => {
+        if (attempt === 0) await bothSent();
+      };
+      world.revoke(0);
+      const results = await Promise.all(["p1", "p2"].map((label) => spawnSharedAsk(world, label).done));
+      expect(results.filter((result) => result.code === 0), results.map(described).join("\n")).toHaveLength(1);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0), sharedRefresh(0)]);
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "an fx killed after it saved a refreshed login leaves it to the next fx, which refreshes nothing",
+  () =>
+    inSharedLogin("killed-after-save", {}, async (world, hooks) => {
+      const bothSent = barrier(2);
+      let markKilled = () => {};
+      const killed = new Promise<void>((resolve) => {
+        markKilled = resolve;
+      });
+      hooks.hold = async (label, attempt) => {
+        if (attempt === 0) {
+          await bothSent();
+          if (label === "p2") await killed;
+        } else if (label === "p1") {
+          // p1's retry, sent after it saved the refreshed login, never gets an answer.
+          await killed;
+          return "drop";
+        }
+      };
+      world.revoke(0);
+      const p1 = spawnSharedAsk(world, "p1");
+      const p2 = spawnSharedAsk(world, "p2");
+      await waitUntil("p1's retry", () => world.events.some((e) => e.event === "send" && e.data.p === "p1" && e.data.tok === 1));
+      expect(savedGeneration(world.home)).toBe(1);
+      p1.kill();
+      world.noteKill("p1");
+      await p1.done;
+      markKilled();
+      const result = await p2.done;
+      expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([sharedRefresh(0)]);
+      expect(tokensBy(world, "accepted")).toEqual({ p2: [1] });
+      expect(savedGeneration(world.home)).toBe(1);
+    }),
+  SHARED_TIMEOUT,
+);
+
+test(
+  "an fx killed while its refresh is in flight leaves the saved login whole for the next fx",
+  async () => {
+    let markKilled = () => {};
+    const killed = new Promise<void>((resolve) => {
+      markKilled = resolve;
+    });
+    await inSharedLogin(
+      "killed-mid-refresh",
+      { reuseGrace: true, beforeAnswer: async (index) => { if (index === 0) await killed; } },
+      async (world, hooks) => {
+        const bothSent = barrier(2);
+        hooks.hold = async (label, attempt) => {
+          if (attempt !== 0) return;
+          await bothSent();
+          if (label === "p2") await killed;
+        };
+        world.revoke(0);
+        const p1 = spawnSharedAsk(world, "p1");
+        const p2 = spawnSharedAsk(world, "p2");
+        await waitUntil("p1's refresh", () => world.tokenRequests.length === 1);
+        p1.kill();
+        world.noteKill("p1");
+        await p1.done;
+        expect(savedGeneration(world.home)).toBe(0);
+        markKilled();
+        const result = await p2.done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([sharedRefresh(0), sharedRefresh(0)]);
+        expect(tokensBy(world, "accepted")).toEqual({ p2: [2] });
+        expect(savedGeneration(world.home)).toBe(2);
+      },
+    );
+  },
+  SHARED_TIMEOUT,
+);
+
+// FX_AUTH_REFRESH_RACE_ROUNDS and FX_AUTH_REFRESH_RACE_SEED replay a run; the
+// seed is printed so a failing interleaving can be run again.
+test(
+  "fx processes that get a 401 together share one refresh however their requests interleave",
+  async () => {
+    const rounds = Number(process.env.FX_AUTH_REFRESH_RACE_ROUNDS ?? "3");
+    const seed = Number(process.env.FX_AUTH_REFRESH_RACE_SEED ?? String(Date.now() % 2_147_483_647));
+    console.log(`shared login race: seed=${seed} rounds=${rounds}`);
+    const random = seededRandom(seed);
+    for (let round = 0; round < rounds; round += 1) {
+      await expectOneSharedRefresh(`race-${round}`, 3, {
+        answerDelayMs: () => Math.floor(random() * 80),
+        issuerDelayMs: () => Math.floor(random() * 150),
+      });
+    }
+  },
+  SHARED_TIMEOUT * 4,
+);
+
+// FX_AUTH_REFRESH_STRESS sets how many processes share the login.
+test(
+  "many fx processes that get a 401 together share one refresh of their login",
+  async () => {
+    const count = Number(process.env.FX_AUTH_REFRESH_STRESS ?? "8");
+    const started = Date.now();
+    await expectOneSharedRefresh(`stress-${count}`, count);
+    console.log(`shared login stress: ${count} processes in ${Date.now() - started} ms`);
+  },
+  SHARED_TIMEOUT * 4,
+);
+
+// The same rules for a Codex or Grok subscription login, which fx refreshes
+// at OpenAI or xAI under its own lock.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `two fx processes on one ${provider} login that get a 401 together share one refresh`,
+    () => expectOneSharedRefresh(`${provider}-together`, 2, { provider }),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a ${provider} fx whose token another fx replaced uses the subscription login another fx saved after a 401`,
+    () =>
+      inSharedLogin(`${provider}-replaced`, {}, async (world, hooks) => {
+        hooks.hold = (_label, attempt) => {
+          if (attempt === 0) world.replaceOutside();
+        };
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([]);
+        expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+        expect(savedGeneration(world.home, provider)).toBe(1);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  // A subscription login's refresh deadline is also a minute before
+  // expires_at_ms (src/core/auth/subscription_session.zig expiry_skew_ms).
+  test(
+    `a ${provider} 401 rotates a login another fx saved once it is past its refresh deadline`,
+    () =>
+      inSharedLogin(`${provider}-past-deadline`, {}, async (world, hooks) => {
+        hooks.hold = (_label, attempt) => {
+          if (attempt === 0) world.replaceOutside(Date.now() + 30_000);
+        };
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 1)]);
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [2] });
+        expect(savedGeneration(world.home, provider)).toBe(2);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a ${provider} 401 uses a login another fx saved just before its refresh deadline`,
+    () =>
+      inSharedLogin(`${provider}-before-deadline`, {}, async (world, hooks) => {
+        hooks.hold = (_label, attempt) => {
+          if (attempt === 0) world.replaceOutside(Date.now() + 90_000);
+        };
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([]);
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a lone ${provider} fx whose saved token is the rejected one refreshes it once after a 401`,
+    () =>
+      inSharedLogin(`${provider}-lone`, {}, async (world) => {
+        world.revoke(0);
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+        expect(tokensBy(world, "send")).toEqual({ p1: [0, 1] });
+        expect(tokensBy(world, "accepted")).toEqual({ p1: [1] });
+        expect(savedGeneration(world.home, provider)).toBe(1);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a refused ${provider} refresh of the rejected login retires it`,
+    () =>
+      inSharedLogin(`${provider}-refused`, { refuseAll: true }, async (world) => {
+        world.revoke(0);
+        const result = await spawnSharedAsk(world, "p1").done;
+        expect(result.code, described(result)).not.toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+        expect(existsSync(authPath(world.home, provider))).toBe(false);
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `a ${provider} fx killed after it saved a refreshed login leaves it to the next fx, which refreshes nothing`,
+    () =>
+      inSharedLogin(`${provider}-killed-after-save`, {}, async (world, hooks) => {
+        const bothSent = barrier(2);
+        let markKilled = () => {};
+        const killed = new Promise<void>((resolve) => {
+          markKilled = resolve;
+        });
+        hooks.hold = async (label, attempt) => {
+          if (attempt === 0) {
+            await bothSent();
+            if (label === "p2") await killed;
+          } else if (label === "p1") {
+            // p1's retry, sent after it saved the refreshed login, never gets an answer.
+            await killed;
+            return "drop";
+          }
+        };
+        world.revoke(0);
+        const p1 = spawnSharedAsk(world, "p1");
+        const p2 = spawnSharedAsk(world, "p2");
+        await waitUntil("p1's retry", () => world.events.some((e) => e.event === "send" && e.data.p === "p1" && e.data.tok === 1));
+        expect(savedGeneration(world.home, provider)).toBe(1);
+        p1.kill();
+        world.noteKill("p1");
+        await p1.done;
+        markKilled();
+        const result = await p2.done;
+        expect(result.code, described(result)).toBe(0);
+        expect(world.tokenRequests).toEqual([refreshTokenFor(provider, 0)]);
+        expect(tokensBy(world, "accepted")).toEqual({ p2: [1] });
+      }, provider),
+    SHARED_TIMEOUT,
+  );
+
+  test(
+    `${provider} fx processes that get a 401 together share one refresh however their requests interleave`,
+    async () => {
+      const rounds = Number(process.env.FX_AUTH_REFRESH_RACE_ROUNDS ?? "2");
+      const seed = Number(process.env.FX_AUTH_REFRESH_RACE_SEED ?? String(Date.now() % 2_147_483_647));
+      console.log(`shared ${provider} login race: seed=${seed} rounds=${rounds}`);
+      const random = seededRandom(seed);
+      for (let round = 0; round < rounds; round += 1) {
+        await expectOneSharedRefresh(`${provider}-race-${round}`, 3, {
+          provider,
+          answerDelayMs: () => Math.floor(random() * 80),
+          issuerDelayMs: () => Math.floor(random() * 150),
+        });
+      }
+    },
+    SHARED_TIMEOUT * 4,
+  );
+
+  test(
+    `many fx processes on one ${provider} login that get a 401 together share one refresh`,
+    async () => {
+      const count = Number(process.env.FX_AUTH_REFRESH_STRESS ?? "6");
+      const started = Date.now();
+      await expectOneSharedRefresh(`${provider}-stress-${count}`, count, { provider });
+      console.log(`shared ${provider} login stress: ${count} processes in ${Date.now() - started} ms`);
+    },
+    SHARED_TIMEOUT * 4,
+  );
+}
+
+test(
+  "a Codex refresh that keeps its refresh token still lets the next fx use the saved login",
+  () =>
+    inSharedLogin("codex-kept-refresh", { keepRefreshToken: true }, async (world, hooks) => {
+      const bothSent = barrier(2);
+      hooks.hold = async (_label, attempt) => {
+        if (attempt === 0) await bothSent();
+      };
+      world.revoke(0);
+      const results = await Promise.all(["p1", "p2"].map((label) => spawnSharedAsk(world, label).done));
+      for (const result of results) expect(result.code, described(result)).toBe(0);
+      expect(world.tokenRequests).toEqual([refreshTokenFor("codex", 0)]);
+      expect(tokensBy(world, "accepted")).toEqual({ p1: [1], p2: [1] });
+      expect(savedGeneration(world.home, "codex")).toBe(1);
+    }, "codex"),
+  SHARED_TIMEOUT,
+);
+
+// A listener whose accept queue is full drops new SYNs, so a connect to it
+// stalls before anything is sent. The port is printed once the queue is full.
+async function startStalledListener(): Promise<{ url: string; port: number; stop: () => void }> {
+  const script = [
+    "import socket, sys",
+    "s = socket.socket()",
+    "s.bind(('127.0.0.1', 0))",
+    "s.listen(0)",
+    "filler = socket.create_connection(s.getsockname())",
+    "print(s.getsockname()[1], flush=True)",
+    "sys.stdin.read()",
+  ].join("\n");
+  const proc = Bun.spawn(["python3", "-c", script], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const { value } = await proc.stdout.getReader().read();
+  const port = Number(new TextDecoder().decode(value).trim());
+  return {
+    url: `http://127.0.0.1:${port}`,
+    port,
+    stop: () => proc.kill("SIGKILL"),
+  };
+}
+
+// Resolves once fx has a connect to `port` in SYN_SENT, read from the kernel table.
+async function waitForSynSent(port: number, timeoutMs: number): Promise<void> {
+  const hexPort = port.toString(16).toUpperCase().padStart(4, "0");
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const rows = readFileSync("/proc/net/tcp", "utf8").split("\n").slice(1);
+    for (const row of rows) {
+      const columns = row.trim().split(/\s+/);
+      if (columns.length > 3 && columns[2].endsWith(`:${hexPort}`) && columns[3] === "02") return;
+    }
+    await Bun.sleep(10);
+  }
+  throw new Error(`fx never started a connect to port ${port}`);
+}
+
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C ends an ask whose login refresh is stalled before its send, and leaves the login as it was",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-stalled-connect-e2e-"));
+    const issuer = await startStalledListener();
+    try {
+      writeFxLogin(home, issuer.url);
+      const authFile = join(home, ".fx", "auth.json");
+      const before = readFileSync(authFile);
+      const proc = Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], {
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+        env: fxChildEnv({
+          HOME: home,
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.url,
+          NO_COLOR: "1",
+        }),
+      });
+      try {
+        await waitForSynSent(issuer.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        expect(elapsedMs).toBeLessThan(2_000);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      issuer.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+/** `fx ask` with no terminal, ready for a Ctrl-C (SIGINT). */
+function spawnInterruptibleAsk(home: string, env: Record<string, string>) {
+  return Bun.spawn([FX_BIN, "ask", "--json", "--no-save", "hello"], {
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+    env: fxChildEnv({
+      HOME: home,
+      FX_SOUND: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      NO_COLOR: "1",
+      ...env,
+    }),
+  });
+}
+
+/** Resolves `hold` once the test calls the returned `release`. */
+function heldUntil(): { hold: Promise<void>; release: () => void } {
+  let release = () => {};
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  return { hold, release };
+}
+
+// A warm-up connect to a stalled gateway holds fx's exit for 500 ms and then
+// leaves the connect behind (`pool_deinit result=abandoned_warm_flight`).
+const WARM_UP_EXIT_WAIT_MS = 500;
+
+test.skipIf(!existsSync("/proc/net/tcp"))(
+  "Ctrl-C during an fx login refresh whose token request is stalled before its send ends the ask before the gateway warm-up",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-stalled-token-e2e-"));
+    const tokenEndpoint = await startStalledListener();
+    const gateway = await startStalledListener();
+    const issuer = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+        if (new URL(request.url).pathname !== "/.well-known/openid-configuration") {
+          return new Response("not found", { status: 404 });
+        }
+        return Response.json({
+          issuer: issuerUrl,
+          device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+          token_endpoint: `${tokenEndpoint.url}/oauth/token`,
+        });
+      },
+    });
+    const tracePath = join(home, "trace.log");
+    try {
+      const issuerUrl = `http://127.0.0.1:${issuer.port}`;
+      writeFxLogin(home, issuerUrl);
+      const authFile = join(home, ".fx", "auth.json");
+      const before = readFileSync(authFile);
+      const proc = spawnInterruptibleAsk(home, {
+        FX_TEST_OAUTH_ISSUER_URL: issuerUrl,
+        FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        FX_TRACE_LOG: tracePath,
+      });
+      try {
+        await waitForSynSent(tokenEndpoint.port, 10_000);
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).toContain("bounded termination cause=cancellation");
+        expect(trace).not.toContain("abandoned_warm_flight");
+        expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
+        expect(readFileSync(authFile).equals(before)).toBe(true);
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      issuer.stop(true);
+      tokenEndpoint.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+// xAI has retired the old refresh token by the time it answers, so the
+// refresh must still ask userinfo for the account and save the new login.
+test(
+  "Ctrl-C after a Grok refresh starts to send lets it save the rotated login, then ends the ask",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-grok-sent-e2e-"));
+    const tokenSent = heldUntil();
+    const interrupted = heldUntil();
+    const fake = startFakeSubscription("grok", subscriptionAccessToken("grok", "fresh"), async () => {
+      tokenSent.release();
+      await interrupted.hold;
+    });
+    writeExpiredSubscriptionLogin(home, "grok", subscriptionAccessToken("grok", "stale"));
+    // Unused: keeps fx away from the real gateway.
+    const gateway = startFakeGateway([]);
+    try {
+      const proc = spawnInterruptibleAsk(home, {
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        ...fake.env,
+      });
+      try {
+        await tokenSent.hold;
+        proc.kill("SIGINT");
+        interrupted.release();
+        expect(await proc.exited).toBe(130);
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.userinfoRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        const saved = JSON.parse(readFileSync(subscriptionAuthPath(home, "grok"), "utf8"));
+        expect(saved.refresh_token).toBe("grok-refresh-next");
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      gateway.stop();
+      fake.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+test(
+  "Ctrl-C after an fx login refresh starts to send saves the rotated login and ends the ask before the gateway warm-up",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-auth-refresh-fx-login-sent-e2e-"));
+    const tokenSent = heldUntil();
+    const interrupted = heldUntil();
+    const oauth = startFakeOAuth([ISSUER_A_ACCESS_TOKEN], "", async () => {
+      tokenSent.release();
+      await interrupted.hold;
+    });
+    const gateway = await startStalledListener();
+    const tracePath = join(home, "trace.log");
+    try {
+      writeFxLogin(home, oauth.issuerUrl);
+      const proc = spawnInterruptibleAsk(home, {
+        FX_TEST_OAUTH_ISSUER_URL: oauth.issuerUrl,
+        FX_TEST_GATEWAY_CHAT_URL: `${gateway.url}/v1/chat/completions`,
+        FX_TRACE_LOG: tracePath,
+      });
+      try {
+        await tokenSent.hold;
+        const interruptedAt = Date.now();
+        proc.kill("SIGINT");
+        interrupted.release();
+        const exitCode = await proc.exited;
+        const elapsedMs = Date.now() - interruptedAt;
+        expect(exitCode).toBe(130);
+        const saved = JSON.parse(readFileSync(join(home, ".fx", "auth.json"), "utf8"));
+        expect(saved.refresh_token).toBe("rotated-refresh-token");
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace).not.toContain("abandoned_warm_flight");
+        expect(elapsedMs).toBeLessThan(WARM_UP_EXIT_WAIT_MS);
+        const stderr = await new Response(proc.stderr).text();
+        for (const token of ["rotated-refresh-token", ISSUER_A_ACCESS_TOKEN, "seeded-refresh-token"]) {
+          expect(trace).not.toContain(token);
+          expect(stderr).not.toContain(token);
+        }
+      } finally {
+        if (proc.exitCode === null) proc.kill("SIGKILL");
+      }
+    } finally {
+      gateway.stop();
+      oauth.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT,
+);
+
+// The saved expiry is any JSON integer. The smallest i64 used to overflow
+// when fx subtracted its one-minute margin, and abort every command.
+for (const provider of ["codex", "grok"] as const) {
+  test(
+    `status reads an out-of-range saved ${provider} expiry as expired`,
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), `fx-auth-expiry-range-${provider}-e2e-`));
+      const fake = startFakeSubscription(provider, subscriptionAccessToken(provider, "fresh"), async () => {});
+      writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"), "-9223372036854775808");
+      const authPath = subscriptionAuthPath(home, provider);
+      const seeded = readFileSync(authPath, "utf8");
+      const env = {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        FX_AUTO_UPGRADE: "0",
+        ...fake.env,
+      };
+
+      try {
+        const status = await runFx(["status", "--json"], { env, timeoutMs: TIMEOUT });
+        expect(
+          status.code,
+          `signal: ${status.signal}\nstdout: ${status.stdout}\nstderr: ${status.stderr}`,
+        ).toBe(0);
+        expect(JSON.parse(status.stdout).auth_expired).toBe(true);
+        expect(fake.tokenRequests).toEqual([]);
+        expect(readFileSync(authPath, "utf8")).toBe(seeded);
+      } finally {
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
+
+// A refresh reply that rotates the refresh token but gives a lifetime fx
+// can't use retires the login. fx used to free the rotated token twice here.
+const unusableLifetimes = [
+  { provider: "codex", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
+  { provider: "grok", lifetime: "an overflowing", extra: ',"expires_in":9223372036854775807' },
+  { provider: "grok", lifetime: "no", extra: "" },
+] as const;
+for (const { provider, lifetime, extra } of unusableLifetimes) {
+  test(
+    `a ${provider} refresh that rotates the token with ${lifetime} lifetime retires the login`,
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-lifetime-${provider}-e2e-`));
+      const fresh = subscriptionAccessToken(provider, "fresh");
+      const reply = `{"access_token":${JSON.stringify(fresh)},"refresh_token":"${provider}-refresh-next"${extra}}`;
+      const fake = startFakeSubscription(provider, fresh, async () => {}, undefined, reply);
+      writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "stale"));
+      // Unused: keeps fx away from the real gateway.
+      const gateway = startFakeGateway([]);
+
+      try {
+        const result = await runFx(["ask", "--json", "--no-save", "refresh first"], {
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            ...fake.env,
+          },
+          timeoutMs: TIMEOUT,
+        });
+        expect(
+          { code: result.code, signal: result.signal },
+          `stdout: ${result.stdout}\nstderr: ${result.stderr}`,
+        ).toEqual({ code: 1, signal: null });
+        expect(result.stderr).not.toContain("panic");
+        expect(fake.tokenRequests).toHaveLength(1);
+        expect(fake.modelRequests).toEqual([]);
+        expect(gateway.requests).toHaveLength(0);
+        expect(existsSync(subscriptionAuthPath(home, provider))).toBe(false);
+      } finally {
+        gateway.stop();
+        fake.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}

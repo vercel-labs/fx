@@ -315,6 +315,37 @@ async function runFirstCallToolScenario(args: {
   }
 }
 
+/// Runs one `fx ask` turn whose model calls each tool in `calls` in order,
+/// one per step, and returns each tool result's text.
+async function runToolSequence(
+  root: ReturnType<typeof createIsolatedRoot>,
+  calls: Array<{ name: string; input: object }>,
+): Promise<string[]> {
+  const outputs: string[] = [];
+  const responses: GatewayResponse[] = calls.map((call, index) => (body: string) => {
+    if (index > 0) outputs.push(toolResultOutput(body, `sequence_${index - 1}`));
+    return toolCall(`sequence_${index}`, call.name, call.input);
+  });
+  responses.push((body) => {
+    outputs.push(toolResultOutput(body, `sequence_${calls.length - 1}`));
+    return finalText("sequence handled");
+  });
+  const gateway = startFakeGateway(responses);
+  try {
+    const result = await runFx(
+      ["ask", "--auto", "--json", "--no-save", "Run the requested searches."],
+      { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+    );
+    const json = parseFxJson(result);
+    expect(gateway.requests).toHaveLength(calls.length + 1);
+    expect(gateway.remainingResponseCount()).toBe(0);
+    expect(json.tool_calls).toEqual(calls.map((call) => ({ name: call.name, status: "success" })));
+    return outputs;
+  } finally {
+    gateway.stop();
+  }
+}
+
 async function runTerminalToolScenario(args: {
   root: ReturnType<typeof createIsolatedRoot>;
   id: string;
@@ -1643,6 +1674,62 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "glob_files and grep_files outside a git repository name the entries they skip",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        for (const path of ["src/app.py", "build/config.py", "dist/old.py", "coverage/c.py"]) {
+          mkdirSync(join(root.workspace, path, ".."), { recursive: true });
+          writeFileSync(join(root.workspace, path), "MAX_RETRIES = 3\n");
+        }
+        const note = "... skipped 3 entries named build, coverage, dist outside a git repository; pass path to search one\n";
+        const grep = { pattern: "MAX_RETRIES", mode: "files_with_matches" };
+        const outputs = await runToolSequence(root, [
+          { name: "grep_files", input: grep },
+          { name: "glob_files", input: { pattern: "**/*.py" } },
+          { name: "grep_files", input: { pattern: "MAX_RETRIES", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.py", mode: "count" } },
+          { name: "grep_files", input: { ...grep, path: "build" } },
+          { name: "grep_files", input: { ...grep, path: "src" } },
+        ]);
+        expect(outputs).toEqual([
+          `[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n${note}`,
+          `[glob] 1 matches for **/*.py\n - src/app.py\n${note}`,
+          `[grep] count 1 matching lines in 1 files for MAX_RETRIES\n${note}`,
+          `[glob] count 1 matches for **/*.py\n${note}`,
+          "[grep] 1 files with matches for MAX_RETRIES\n - build/config.py\n",
+          "[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n",
+        ]);
+
+        // A skipped folder is never opened, so one fx can't read is still named.
+        chmodSync(join(root.workspace, "build"), 0o000);
+        try {
+          const unreadable = await runToolSequence(root, [{ name: "grep_files", input: grep }]);
+          expect(unreadable).toEqual([`[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n${note}`]);
+        } finally {
+          chmodSync(join(root.workspace, "build"), 0o755);
+        }
+
+        // Inside a git repository git's rules decide, so nothing is skipped
+        // by name and there is no note.
+        const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root.workspace });
+        expect(init.exitCode).toBe(0);
+        const inRepository = await runToolSequence(root, [
+          { name: "grep_files", input: grep },
+          { name: "glob_files", input: { pattern: "**/*.py" } },
+        ]);
+        expect(inRepository).toEqual([
+          "[grep] 4 files with matches for MAX_RETRIES\n - build/config.py\n - coverage/c.py\n - dist/old.py\n - src/app.py\n",
+          "[glob] 4 matches for **/*.py\n - build/config.py\n - coverage/c.py\n - dist/old.py\n - src/app.py\n",
+        ]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();
@@ -1868,6 +1955,62 @@ describe("filesystem path handling", () => {
         expect(gateway.remainingResponseCount()).toBe(0);
         expect(json.tool_calls).toEqual([
           expect.objectContaining({ name: "shell", status: "success" }),
+        ]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file of a file that a shell call created in the same step runs",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        sse([
+          {
+            type: "tool-call",
+            toolCallId: "make_file_1",
+            toolName: "shell",
+            input: { action: "run", command: "printf made-content > made.txt" },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "read_made_1",
+            toolName: "read_file",
+            input: { path: "made.txt" },
+          },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          },
+        ]),
+        finalText("read after write handled"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Create made.txt, then read it."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(readFileSync(join(root.workspace, "made.txt"), "utf8")).toBe(
+          "made-content",
+        );
+        const readOutput = toolResultOutput(gateway.requests[1].body, "read_made_1");
+        expect(readOutput).toContain("made-content");
+        expect(readOutput).not.toContain("Not executed");
+        expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "shell", status: "success" },
+          { name: "read_file", status: "success" },
         ]);
       } finally {
         gateway.stop();

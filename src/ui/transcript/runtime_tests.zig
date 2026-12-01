@@ -9599,8 +9599,10 @@ test "clearTranscript frees entries and command output blocks" {
     try runtime.writeCommandOutputChunk(alloc, &metrics, styles, .stdout, "hidden-command-line\n", true);
     try runtime.flushCommandOutputSummary(alloc, &metrics, styles, true);
 
+    runtime.unpainted_resume_hold = true;
     runtime.clearTranscript(alloc);
 
+    try std.testing.expect(!runtime.unpainted_resume_hold);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.entries.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.folded_command_blocks.items.len);
     try std.testing.expectEqual(@as(usize, 0), runtime.notebook.command_output_blocks.items.len);
@@ -10599,6 +10601,80 @@ test "recorded user prompt card preserves a committed anchor after a non-prefix 
         @as(usize, 1),
         std.mem.count(u8, appended_source.bytes, "queued prompt"),
     );
+}
+
+test "a frame between the on-screen history offset and the logical offset commits without a rewind" {
+    const alloc = std.testing.allocator;
+    // A footer shrink leaves the committed anchor at logical offset 30 while
+    // the screen shows 27. The 38-row flow tails into this 10-row area, so the
+    // next frame's target is 28: between the two offsets.
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(60, 14, 10),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    const flow = try makeLongPastePrompt(alloc, 36);
+    defer alloc.free(flow);
+    try installStableAnchorForTest(&runtime, alloc, flow, testSelection(30), 30, 12, 1, 73);
+    switch (runtime.transcript_commit_state) {
+        .stable => |*anchor| {
+            anchor.history_visual_offset = 27;
+            anchor.total_visual_rows = 38;
+            anchor.normal_buffer_recovery_pending = true;
+        },
+        .invalid, .recovering => return error.TestExpectedStableTranscript,
+    }
+    try expectStableNormalBufferRecoveryForTest(&runtime, 27);
+
+    var source = try testSource(alloc, flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScrollForFrame(&prepared, false, false);
+    try std.testing.expect(facts.source_compatible);
+    try std.testing.expect(!facts.geometry_rebase);
+    try std.testing.expectEqual(@as(u32, 28), facts.target_visual_offset);
+
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    var transition = try runtime.finalizeTranscriptTransitionForFrame(
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+        false,
+        false,
+    );
+    defer transition.deinit(alloc);
+    runtime.consumeFrameScrollCommit(alloc, scroll_plan, .{
+        .bytes_written = 1,
+        .changed_cells = 1,
+        .full_repaint = true,
+        .terminal_scroll_rows_committed = scroll_plan.terminal_scroll_rows,
+        .document_append_committed = !transition.document_append.isEmpty(),
+        .committed_cursor_row = transition.cursor_row,
+        .committed_cursor_col = transition.cursor_col,
+        .shadow_state = .committed,
+        .next_invalidation = render_engine.paint_plan.FrameInvalidationSet.empty(),
+    }, &transition);
+
+    try std.testing.expectEqual(
+        transcript_runtime.TranscriptCommitDiagnosticState.stable,
+        runtime.transcriptCommitDiagnostic().state,
+    );
+    try std.testing.expectEqual(
+        @as(u32, 28),
+        try stableHistoryVisualOffsetForTest(&runtime),
+    );
+    try std.testing.expect(!runtime.normalBufferRecoveryPending());
 }
 
 test "recorded transcript append preserves an authoritative committed anchor" {
@@ -12581,12 +12657,14 @@ test "current compact projection groups tool rows without mutating entries" {
     const entry_count = runtime.notebook.entries.items.len;
     var compact = try runtime.prepareTranscriptSource(alloc, null);
     defer compact.deinit(alloc);
+    // The failed edit is not a command, so its row says only that it failed,
+    // in the failure style, and the header does not count it.
     try std.testing.expect(std.mem.find(
         u8,
         compact.bytes,
-        "\x1b[38;5;255m●\x1b[0m \x1b[38;5;245m2 tool calls · 1 read · 1 edit · 1 failed\x1b[0m\n" ++
+        "\x1b[38;5;255m●\x1b[0m \x1b[38;5;245mRead a file\x1b[0m\n" ++
             "\x1b[38;5;245m├ Read file\x1b[0m\n" ++
-            "\x1b[38;5;245m└ Edit failed\x1b[0m",
+            "\x1b[38;5;245m└ \x1b[38;5;245mEdit failed\x1b[0m\x1b[38;5;245m\x1b[0m",
     ) != null);
     try std.testing.expectEqual(entry_count, runtime.notebook.entries.items.len);
 }
@@ -12601,9 +12679,9 @@ test "current compact projection finalizes tool groups from turn finished fallba
         fallback_disposition: ?transcript_blocks.ToolFallbackDisposition,
         summary_text: []const u8,
     }{
-        .{ .call_id = "unreported", .provisional = false, .turn_outcome = .completed, .detail_outcome = .completed, .fallback_disposition = .completion_unreported, .summary_text = "1 tool call · 1 read · 1 unreported" },
-        .{ .call_id = "not-executed", .provisional = true, .turn_outcome = .completed, .detail_outcome = .completed, .fallback_disposition = .not_executed, .summary_text = "1 tool call · 1 read · 1 not executed" },
-        .{ .call_id = "interrupted", .provisional = false, .turn_outcome = .interrupted, .detail_outcome = .cancelled, .fallback_disposition = null, .summary_text = "1 cancelled" },
+        .{ .call_id = "unreported", .provisional = false, .turn_outcome = .completed, .detail_outcome = .completed, .fallback_disposition = .completion_unreported, .summary_text = "Tool completion was not reported" },
+        .{ .call_id = "not-executed", .provisional = true, .turn_outcome = .completed, .detail_outcome = .completed, .fallback_disposition = .not_executed, .summary_text = "Tool was not executed" },
+        .{ .call_id = "interrupted", .provisional = false, .turn_outcome = .interrupted, .detail_outcome = .cancelled, .fallback_disposition = null, .summary_text = "Tool cancelled" },
         .{ .call_id = "failed", .provisional = false, .turn_outcome = .failed, .detail_outcome = .failed, .fallback_disposition = null, .summary_text = "Tool failed" },
     };
 
@@ -13707,6 +13785,8 @@ test "coalesced approval lifecycle reposition preserves an authoritative committ
         .arguments_json = "{\"command\":\"seq 1 1\"}",
         .place_after_current_transcript = true,
     } });
+    // Core names the call right after it starts; until then it has no row.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Running seq 1 1" } });
 
     try std.testing.expectEqualDeep(
         committed_diagnostic,
@@ -13718,7 +13798,7 @@ test "coalesced approval lifecycle reposition preserves an authoritative committ
     try std.testing.expect(std.mem.find(
         u8,
         repositioned_source.bytes,
-        "run_command",
+        "Running",
     ) != null);
     var projection = try runtime.buildFullTranscriptProjection(alloc, null);
     defer projection.deinit(alloc);
@@ -13734,7 +13814,7 @@ test "coalesced approval lifecycle reposition preserves an authoritative committ
     defer alloc.free(full);
     const notice_index = std.mem.find(u8, full, "Auto agent approved") orelse
         return error.TestExpectedEqual;
-    const full_status_index = std.mem.find(u8, full, "run_command") orelse
+    const full_status_index = std.mem.find(u8, full, "Running") orelse
         return error.TestExpectedEqual;
     try std.testing.expect(notice_index < full_status_index);
 
@@ -14497,7 +14577,7 @@ fn checkLateTerminalFallbackAllocationFailuresImpl(alloc: Allocator) !void {
         );
         var compact = try runtime.prepareTranscriptSource(std.testing.allocator, null);
         defer compact.deinit(std.testing.allocator);
-        try std.testing.expect(std.mem.find(u8, compact.bytes, "1 not executed") != null);
+        try std.testing.expect(std.mem.find(u8, compact.bytes, "Tool was not executed") != null);
         return err;
     };
 
@@ -14512,7 +14592,7 @@ fn checkLateTerminalFallbackAllocationFailuresImpl(alloc: Allocator) !void {
     try std.testing.expect(detail.fallback_disposition == null);
     var compact = try runtime.prepareTranscriptSource(std.testing.allocator, null);
     defer compact.deinit(std.testing.allocator);
-    try std.testing.expect(std.mem.find(u8, compact.bytes, "1 not executed") == null);
+    try std.testing.expect(std.mem.find(u8, compact.bytes, "Tool was not executed") == null);
     try std.testing.expect(std.mem.find(u8, compact.bytes, "Late completion") != null);
 }
 
@@ -14953,6 +15033,341 @@ test "finality floor holds unfenced tool turn across quiet ticks and settles aft
     try std.testing.expectEqual(settled.visual_offset, settled.history_visual_offset);
 }
 
+const debt_base_flow =
+    "row-00\nrow-01\nrow-02\nrow-03\n" ++
+    "row-04\nrow-05\nrow-06\nrow-07\n" ++
+    "row-08\nrow-09\nrow-10\nrow-11\n";
+const debt_mid_rows = "row-12\nrow-13\nrow-14\n";
+const debt_grown_flow = debt_base_flow ++ debt_mid_rows ++ "row-15\n";
+// Each rewrite changes the last row it has in common with the one before, so
+// it is not a prefix growth, and leaves the rows a replay would write intact.
+const debt_rewrite_1_flow = debt_base_flow ++ debt_mid_rows ++ "row-15 rewrite 1\n";
+const debt_rewrite_2_flow = debt_base_flow ++ debt_mid_rows ++ "row-15 rewrite 2\nrow-16\n";
+const debt_rewrite_3_flow = debt_base_flow ++ debt_mid_rows ++ "row-15 rewrite 3\nrow-16\nrow-17\n";
+const debt_growth_flow = debt_rewrite_2_flow ++ "row-17\n";
+
+const debt_history_for_test: u32 = 8;
+
+/// Leaves a stable anchor whose history trails the viewport by four rows, the
+/// way a recovery does: a frame whose terminal write fails leaves a receipt
+/// that owes rows, and the next frame, over a rewritten source, drops that
+/// debt and commits stable. The receipt keeps count of the rows it dropped,
+/// so the anchor carries the catch-up flag.
+fn leaveHistoryDebtForTest(runtime: *TranscriptRuntime, alloc: Allocator) !void {
+    var base = try testSource(alloc, debt_base_flow, runtime.layout.cols);
+    defer base.deinit(alloc);
+    var base_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &base);
+    defer base_prepared.deinit(alloc);
+    try commitPreparedForTest(runtime, alloc, &base, &base_prepared);
+
+    var grown = try testSource(alloc, debt_grown_flow, runtime.layout.cols);
+    defer grown.deinit(alloc);
+    var grown_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &grown);
+    defer grown_prepared.deinit(alloc);
+    try commitPreparedPartiallyForTest(runtime, alloc, &grown, &grown_prepared);
+    try std.testing.expectEqual(
+        transcript_runtime.TranscriptCommitDiagnosticState.recovering,
+        runtime.transcriptCommitDiagnostic().state,
+    );
+
+    var rewritten = try testSource(alloc, debt_rewrite_1_flow, runtime.layout.cols);
+    defer rewritten.deinit(alloc);
+    var rewritten_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &rewritten);
+    defer rewritten_prepared.deinit(alloc);
+    try commitPreparedForTest(runtime, alloc, &rewritten, &rewritten_prepared);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(debt_history_for_test, anchor.history_visual_offset);
+    try std.testing.expectEqual(debt_history_for_test + 4, anchor.visual_offset);
+    try std.testing.expect(anchor.history_catchup_pending);
+    try std.testing.expect(!anchor.normal_buffer_recovery_pending);
+}
+
+/// Clears the catch-up flag of the anchor `leaveHistoryDebtForTest` leaves, so
+/// no frame is asked to replay the rows between its history and its viewport.
+/// A recovery from an invalid origin still leaves an anchor like that, and a
+/// frame over it must hold those rows instead of scrolling rows nothing writes.
+fn unflagHistoryDebtForTest(runtime: *TranscriptRuntime) void {
+    runtime.transcript_commit_state.stable.history_catchup_pending = false;
+}
+
+/// Commits one more rewritten frame over the debt. It cannot replay the owed
+/// rows, so it holds them and flags the next frame to replay.
+fn holdHistoryDebtForTest(runtime: *TranscriptRuntime, alloc: Allocator) !void {
+    var source = try testSource(alloc, debt_rewrite_2_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    try commitPreparedForTest(runtime, alloc, &source, &prepared);
+    const held = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(debt_history_for_test, held.history_visual_offset);
+    try std.testing.expect(held.visual_offset > held.history_visual_offset);
+    try std.testing.expect(held.history_catchup_pending);
+}
+
+const DebtFrameForTest = struct {
+    semantic_rows: u32,
+    terminal_scroll_rows: u16,
+    appends: bool,
+    history_visual_offset: u32,
+};
+
+/// Plans and seals one frame over `flow` without committing it.
+fn sealDebtFrameForTest(
+    runtime: *TranscriptRuntime,
+    alloc: Allocator,
+    flow: []const u8,
+    destructive: bool,
+) !DebtFrameForTest {
+    var source = try testSource(alloc, flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(runtime, prepared.selection);
+    if (destructive) {
+        try plan.invalidation.append(.{
+            .reason = .external_clear,
+            .top = runtime.owned_top_row,
+            .bottom = runtime.layout.content_bottom,
+        });
+    }
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    return .{
+        .semantic_rows = facts.semantic_rows,
+        .terminal_scroll_rows = scroll_plan.terminal_scroll_rows,
+        .appends = !transition.document_append.isEmpty(),
+        .history_visual_offset = transition.history_visual_offset,
+    };
+}
+
+fn expectDebtFrameHeld(frame: DebtFrameForTest) !void {
+    // Rows above the viewport sit on no screen, so a frame without a replay
+    // for them must not scroll them: the terminal would push blank rows into
+    // native scrollback and history would claim rows nothing wrote.
+    try std.testing.expectEqual(@as(u32, 0), frame.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 0), frame.terminal_scroll_rows);
+    try std.testing.expect(!frame.appends);
+    try std.testing.expectEqual(debt_history_for_test, frame.history_visual_offset);
+}
+
+fn expectDebtFrameReplayed(frame: DebtFrameForTest) !void {
+    try std.testing.expect(frame.semantic_rows > 0);
+    try std.testing.expect(frame.terminal_scroll_rows > 0);
+    try std.testing.expect(frame.appends);
+    try std.testing.expect(frame.history_visual_offset > debt_history_for_test);
+}
+
+test "stable frame after a source rewrite scrolls no rows its anchor cannot replay" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+    unflagHistoryDebtForTest(&runtime);
+
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_rewrite_2_flow, false);
+    try expectDebtFrameHeld(frame);
+}
+
+test "stable frame under an external clear scrolls no rows its anchor cannot replay" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+    unflagHistoryDebtForTest(&runtime);
+
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_rewrite_2_flow, true);
+    try expectDebtFrameHeld(frame);
+}
+
+test "stable frame after a source rewrite replays the owed rows once a frame held them" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+    unflagHistoryDebtForTest(&runtime);
+    try holdHistoryDebtForTest(&runtime, alloc);
+
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_rewrite_3_flow, false);
+    try expectDebtFrameReplayed(frame);
+}
+
+test "stable frame under an external clear replays the owed rows once a frame held them" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+    unflagHistoryDebtForTest(&runtime);
+    try holdHistoryDebtForTest(&runtime, alloc);
+
+    // The plan cannot see the invalidation, so the replay must not wait on it.
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_rewrite_3_flow, true);
+    try expectDebtFrameReplayed(frame);
+}
+
+test "stable frame after a source rewrite replays the rows a recovered frame left owed" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+
+    // The flag the dropped rows set needs no held frame first.
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_rewrite_2_flow, false);
+    try expectDebtFrameReplayed(frame);
+}
+
+test "compatible stable frame without a replay range grants no owed rows" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+    unflagHistoryDebtForTest(&runtime);
+    try holdHistoryDebtForTest(&runtime, alloc);
+    // The committed layout no longer matches the anchor, so neither a history
+    // replay nor an append on the retained screen can write the owed rows.
+    runtime.committed_frame_layout.layout_id +%= 1;
+
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_growth_flow, false);
+    try expectDebtFrameHeld(frame);
+}
+
+test "history debt a stable frame could not write is replayed by the next frame" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveHistoryDebtForTest(&runtime, alloc);
+    unflagHistoryDebtForTest(&runtime);
+    try holdHistoryDebtForTest(&runtime, alloc);
+
+    const frame = try sealDebtFrameForTest(&runtime, alloc, debt_growth_flow, false);
+    try expectDebtFrameReplayed(frame);
+}
+
+test "recovery rebase frame beyond painted screen rows holds history until next frame replays it" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    var metrics: Metrics = .{};
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "row-00\nrow-01\nrow-02\n");
+    var tail_events = [_]assistant_presentation.Event{.{ .text = @constCast("provisional tail") }};
+    transcript_store.setAssistantTail(&runtime, alloc, try transcript_store.tailEntriesFromEvents(alloc, &tail_events));
+    var initial = try runtime.prepareTranscriptSource(alloc, null);
+    defer initial.deinit(alloc);
+    var initial_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &initial);
+    defer initial_prepared.deinit(alloc);
+    try commitPreparedForTest(&runtime, alloc, &initial, &initial_prepared);
+    const initial_anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 0), initial_anchor.history_visual_offset);
+    try std.testing.expectEqual(@as(u32, 0), initial_anchor.visual_offset);
+    try std.testing.expectEqual(@as(u32, 4), initial_anchor.total_visual_rows);
+
+    runtime.clearAssistantTail(alloc);
+    _ = try runtime.streamAssistantChunk(
+        alloc,
+        &metrics,
+        "row-03\nrow-04\nrow-05\nrow-06\nrow-07\nrow-08\nrow-09\nrow-10\nrow-11\n",
+    );
+    var grown = try runtime.prepareTranscriptSource(alloc, null);
+    defer grown.deinit(alloc);
+    var grown_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &grown);
+    defer grown_prepared.deinit(alloc);
+    const held_facts = runtime.planTranscriptScroll(&grown_prepared);
+    const held_scroll = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        held_facts.planned_rows,
+    );
+    var held_plan = testPaintPlan(&runtime, grown_prepared.selection);
+    var held_transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &grown,
+        &grown_prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(held_plan),
+        &held_plan,
+        held_scroll,
+    );
+    defer held_transition.deinit(alloc);
+    try std.testing.expectEqual(@as(u32, 0), held_facts.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 0), held_scroll.terminal_scroll_rows);
+    try std.testing.expect(held_transition.document_append.isEmpty());
+    try std.testing.expectEqual(@as(u32, 0), held_transition.history_visual_offset);
+
+    try commitPreparedForTest(&runtime, alloc, &grown, &grown_prepared);
+    const held = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 0), held.history_visual_offset);
+    try std.testing.expect(held.history_catchup_pending);
+
+    _ = try runtime.streamAssistantChunk(alloc, &metrics, "row-12\n");
+    var next_src = try runtime.prepareTranscriptSource(alloc, null);
+    defer next_src.deinit(alloc);
+    var next_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &next_src);
+    defer next_prepared.deinit(alloc);
+    const next_facts = runtime.planTranscriptScroll(&next_prepared);
+    const next_scroll = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        next_facts.planned_rows,
+    );
+    var next_plan = testPaintPlan(&runtime, next_prepared.selection);
+    var next_transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &next_src,
+        &next_prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(next_plan),
+        &next_plan,
+        next_scroll,
+    );
+    defer next_transition.deinit(alloc);
+    try std.testing.expect(next_facts.semantic_rows > 0);
+    try std.testing.expect(next_scroll.terminal_scroll_rows > 0);
+    try std.testing.expect(!next_transition.document_append.isEmpty());
+    try std.testing.expect(next_transition.history_visual_offset > 0);
+}
+
 test "catch-up release materializes history before staging a larger finality hold" {
     const alloc = std.testing.allocator;
     const committed_flow =
@@ -15033,6 +15448,551 @@ test "catch-up release materializes history before staging a larger finality hol
         .rows => |rows| try std.testing.expectEqual(@as(u16, 3), rows),
         .remainder => return error.TestExpectedHistoryReplay,
     }
+}
+
+const recovered_base_flow =
+    "row-00\nrow-01\nrow-02\nrow-03\n" ++
+    "row-04\nrow-05\nrow-06\nrow-07\n" ++
+    "row-08\nrow-09\nrow-10\nrow-11\n";
+const recovered_mid_rows = "row-12\nrow-13\nrow-14\n";
+const recovered_grown_flow = recovered_base_flow ++ recovered_mid_rows ++ "row-15\n";
+// The rewrite changes the last row the receipt's flow ends with, so it is
+// not a prefix growth, and leaves every row a replay would write intact.
+const recovered_rewrite_flow = recovered_base_flow ++ recovered_mid_rows ++ "row-15 rewrite\n";
+const recovered_growth_flow = recovered_rewrite_flow ++ "row-16\n";
+
+/// Leaves the runtime recovering: a frame whose terminal write fails commits
+/// a receipt that owes the four rows it wanted to scroll.
+fn leaveRecoveringReceiptForTest(runtime: *TranscriptRuntime, alloc: Allocator) !void {
+    var base = try testSource(alloc, recovered_base_flow, runtime.layout.cols);
+    defer base.deinit(alloc);
+    var base_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &base);
+    defer base_prepared.deinit(alloc);
+    try commitPreparedForTest(runtime, alloc, &base, &base_prepared);
+
+    var grown = try testSource(alloc, recovered_grown_flow, runtime.layout.cols);
+    defer grown.deinit(alloc);
+    var grown_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &grown);
+    defer grown_prepared.deinit(alloc);
+    try commitPreparedPartiallyForTest(runtime, alloc, &grown, &grown_prepared);
+    try std.testing.expectEqual(
+        transcript_runtime.TranscriptCommitDiagnosticState.recovering,
+        runtime.transcriptCommitDiagnostic().state,
+    );
+}
+
+fn commitRecoveredFrameForTest(
+    runtime: *TranscriptRuntime,
+    alloc: Allocator,
+    flow: []const u8,
+) !void {
+    var source = try testSource(alloc, flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    try commitPreparedForTest(runtime, alloc, &source, &prepared);
+}
+
+test "recovered frame that leaves history behind the viewport flags the debt" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+
+    // The frame's source no longer extends the receipt's flow, so its plan
+    // drops the receipt's four rows (the store's own rewrite path is covered
+    // by the tests below) and it commits stable with them still above the
+    // viewport.
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 8), anchor.history_visual_offset);
+    try std.testing.expectEqual(@as(u32, 12), anchor.visual_offset);
+    try std.testing.expect(anchor.history_catchup_pending);
+}
+
+test "compatible growth after a recovered frame replays the rows it never wrote" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+
+    // Only compatible growth follows, and the finality floor sits at the
+    // target, so a frame that releases just the rows leaving the screen top
+    // would leave the gap in scrollback for good.
+    var source = try testSource(alloc, recovered_growth_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expect(facts.source_compatible);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    try std.testing.expect(!transition.document_append.isEmpty());
+    try std.testing.expectEqual(transition.visual_offset, transition.history_visual_offset);
+}
+
+test "recovered frame that leaves no debt is not flagged" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+
+    // The same flow again writes the rows the receipt owed.
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(anchor.visual_offset, anchor.history_visual_offset);
+    try std.testing.expect(!anchor.history_catchup_pending);
+}
+
+fn reconcileRecoveredRewriteForTest(
+    runtime: *TranscriptRuntime,
+    mode: transcript_store.TranscriptSourceRewriteMode,
+) void {
+    runtime.reconcileTranscriptCommitSourceWithRewriteMode(
+        recovered_rewrite_flow,
+        false,
+        "test source rewrite",
+        mode,
+    );
+}
+
+fn expectRecoveringDebtDroppedForTest(runtime: *const TranscriptRuntime) !void {
+    // The store zeroed the receipt's debt before any frame saw the rewrite.
+    const receipt = runtime.transcript_commit_state.recovering;
+    try std.testing.expectEqual(@as(u32, 0), receipt.remaining_semantic_rows);
+    try std.testing.expect(receipt.projection_rebase_pending);
+}
+
+fn expectFlaggedDebtIsReplayedForTest(runtime: *TranscriptRuntime, alloc: Allocator) !void {
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 8), anchor.history_visual_offset);
+    try std.testing.expectEqual(@as(u32, 12), anchor.visual_offset);
+    try std.testing.expect(anchor.history_catchup_pending);
+
+    var source = try testSource(alloc, recovered_growth_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expect(facts.source_compatible);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    try std.testing.expect(!transition.document_append.isEmpty());
+    try std.testing.expectEqual(transition.visual_offset, transition.history_visual_offset);
+}
+
+test "source rewrite through the store keeps the rows it dropped owed" {
+    const alloc = std.testing.allocator;
+    const modes = [_]transcript_store.TranscriptSourceRewriteMode{ .strict, .preserve_same_epoch };
+    for (modes) |mode| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(20, 8, 4),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try leaveRecoveringReceiptForTest(&runtime, alloc);
+        reconcileRecoveredRewriteForTest(&runtime, mode);
+        try expectRecoveringDebtDroppedForTest(&runtime);
+
+        try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+        try expectFlaggedDebtIsReplayedForTest(&runtime, alloc);
+    }
+}
+
+test "a second source rewrite over the zeroed receipt keeps the dropped rows owed" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+    reconcileRecoveredRewriteForTest(&runtime, .strict);
+    // The receipt now owes nothing, so the second rewrite returns early and
+    // must not forget what the first one dropped.
+    reconcileRecoveredRewriteForTest(&runtime, .strict);
+    try expectRecoveringDebtDroppedForTest(&runtime);
+
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+    try expectFlaggedDebtIsReplayedForTest(&runtime, alloc);
+}
+
+test "a rewritten frame that is itself a partial write keeps the dropped rows owed" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+    reconcileRecoveredRewriteForTest(&runtime, .strict);
+
+    var rewritten = try testSource(alloc, recovered_rewrite_flow, runtime.layout.cols);
+    defer rewritten.deinit(alloc);
+    var rewritten_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &rewritten);
+    defer rewritten_prepared.deinit(alloc);
+    try commitPreparedPartiallyForTest(&runtime, alloc, &rewritten, &rewritten_prepared);
+    try expectRecoveringDebtDroppedForTest(&runtime);
+
+    // The next frame commits stable, and the count survived the receipt that
+    // was rebuilt in between.
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+    try expectFlaggedDebtIsReplayedForTest(&runtime, alloc);
+}
+
+test "a source rewrite over a receipt that owed nothing flags nothing" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    // An invalid origin recovers with nothing owed: the rows above the
+    // viewport were never this runtime's to write.
+    var first = try testSource(alloc, recovered_base_flow, runtime.layout.cols);
+    defer first.deinit(alloc);
+    var first_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &first);
+    defer first_prepared.deinit(alloc);
+    try commitPreparedPartiallyForTest(&runtime, alloc, &first, &first_prepared);
+    const receipt = runtime.transcript_commit_state.recovering;
+    try std.testing.expectEqual(@as(u32, 0), receipt.remaining_semantic_rows);
+
+    runtime.reconcileTranscriptCommitSourceWithRewriteMode(
+        recovered_rewrite_flow,
+        false,
+        "test source rewrite",
+        .strict,
+    );
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expect(anchor.history_visual_offset < anchor.visual_offset);
+    try std.testing.expect(!anchor.history_catchup_pending);
+}
+
+test "stable frame over an unflagged recovered anchor scrolls no rows above its viewport" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+
+    // The recovery of an invalid origin leaves history behind the viewport
+    // and nothing flagged to replay it.
+    var first = try testSource(alloc, recovered_base_flow, runtime.layout.cols);
+    defer first.deinit(alloc);
+    var first_prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &first);
+    defer first_prepared.deinit(alloc);
+    try commitPreparedPartiallyForTest(&runtime, alloc, &first, &first_prepared);
+    runtime.reconcileTranscriptCommitSourceWithRewriteMode(
+        recovered_rewrite_flow,
+        false,
+        "test source rewrite",
+        .strict,
+    );
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expect(anchor.history_visual_offset < anchor.visual_offset);
+    try std.testing.expect(!anchor.history_catchup_pending);
+
+    // Another rewrite has no replay for those rows, so its frame holds them.
+    const frame = try sealDebtFrameForTest(
+        &runtime,
+        alloc,
+        recovered_base_flow ++ recovered_mid_rows ++ "row-15 rewrite 2\nrow-16\n",
+        false,
+    );
+    try std.testing.expectEqual(@as(u32, 0), frame.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 0), frame.terminal_scroll_rows);
+    try std.testing.expect(!frame.appends);
+    try std.testing.expectEqual(anchor.history_visual_offset, frame.history_visual_offset);
+}
+
+test "invalidating a receipt that holds a publication keeps its owed rows flagged" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+    // Only a published projection makes the invalidation defer instead of
+    // resetting the anchor, so the receipt gets one.
+    runtime.transcript_commit_state.recovering.retention_identity.publication_entries =
+        try alloc.dupe(u32, &.{1});
+    runtime.committed_frame_layout.terminal_cols = 20;
+    runtime.committed_frame_layout.terminal_rows = 8;
+    runtime.invalidateTranscriptAnchor("test invalidation");
+
+    // The invalidation rebases the receipt but keeps the four rows it owes.
+    const receipt = runtime.transcript_commit_state.recovering;
+    try std.testing.expectEqual(@as(u32, 4), receipt.remaining_semantic_rows);
+    try std.testing.expect(receipt.projection_rebase_pending);
+
+    // The anchor it commits keeps them owed through the restore and catch-up
+    // flags, so no gap stays behind.
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_grown_flow);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expect(anchor.normal_buffer_recovery_pending);
+    try std.testing.expect(anchor.history_catchup_pending);
+}
+
+// Rows of 19 characters fit 20 columns and wrap to two rows at 12 columns.
+fn wrappedRowsFlow(comptime first: usize, comptime last: usize) []const u8 {
+    comptime var flow: []const u8 = "";
+    inline for (first..last + 1) |n| {
+        flow = flow ++ std.fmt.comptimePrint("row-{d:0>2} aaaaaaaaaaaa\n", .{n});
+    }
+    return flow;
+}
+
+const wrapped_base_flow = wrappedRowsFlow(0, 11);
+const wrapped_grown_flow = wrapped_base_flow ++ wrappedRowsFlow(12, 15);
+const wrapped_rewrite_flow = wrapped_base_flow ++ wrappedRowsFlow(12, 14) ++ "row-15 bbbbbbbbbbbb\n";
+const wrapped_grown_next_flow = wrapped_grown_flow ++ wrappedRowsFlow(16, 16);
+const wrapped_rewrite_next_flow = wrapped_rewrite_flow ++ wrappedRowsFlow(16, 16);
+
+/// Leaves the runtime recovering with the four owed rows, like
+/// `leaveRecoveringReceiptForTest`, for rows that wrap when the width shrinks.
+fn leaveWrappedRecoveringReceiptForTest(runtime: *TranscriptRuntime, alloc: Allocator) !void {
+    var base = try testSource(alloc, wrapped_base_flow, runtime.layout.cols);
+    defer base.deinit(alloc);
+    var base_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &base);
+    defer base_prepared.deinit(alloc);
+    try commitPreparedForTest(runtime, alloc, &base, &base_prepared);
+
+    var grown = try testSource(alloc, wrapped_grown_flow, runtime.layout.cols);
+    defer grown.deinit(alloc);
+    var grown_prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &grown);
+    defer grown_prepared.deinit(alloc);
+    try commitPreparedPartiallyForTest(runtime, alloc, &grown, &grown_prepared);
+    try std.testing.expectEqual(
+        transcript_runtime.TranscriptCommitDiagnosticState.recovering,
+        runtime.transcriptCommitDiagnostic().state,
+    );
+}
+
+fn commitWrappedFrameForTest(
+    runtime: *TranscriptRuntime,
+    alloc: Allocator,
+    flow: []const u8,
+    partial: bool,
+) !void {
+    var source = try testSource(alloc, flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    if (partial) {
+        try commitPreparedPartiallyForTest(runtime, alloc, &source, &prepared);
+    } else {
+        try commitPreparedForTest(runtime, alloc, &source, &prepared);
+    }
+}
+
+const ResizeCase = struct {
+    cols: u16,
+    history_row_delta: ?i32,
+};
+
+/// A width where every row wraps with its measured history delta, the same
+/// width with a delta that is still pending, and a width change the terminal
+/// could not measure.
+const resize_cases = [_]ResizeCase{
+    .{ .cols = 12, .history_row_delta = 8 },
+    .{ .cols = 12, .history_row_delta = null },
+    .{ .cols = 20, .history_row_delta = 3 },
+};
+
+/// Resizes, commits a partial resize frame and then the settled frame, and
+/// checks that nothing is flagged and the next growth frame does not write
+/// rows again that the old width already put in scrollback.
+fn expectResizeSettlesWithoutReplayForTest(
+    runtime: *TranscriptRuntime,
+    alloc: Allocator,
+    flow: []const u8,
+    next_flow: []const u8,
+    resize: ResizeCase,
+) !void {
+    runtime.layout = transcriptTestLayout(resize.cols, 8, 4);
+    runtime.resize_history_row_delta = resize.history_row_delta;
+    try commitWrappedFrameForTest(runtime, alloc, flow, true);
+    runtime.resize_history_row_delta = null;
+    try commitWrappedFrameForTest(runtime, alloc, flow, false);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expect(!anchor.history_catchup_pending);
+
+    var source = try testSource(alloc, next_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    // Rows 4 to 7 were already in scrollback at the old width.
+    try std.testing.expect(std.mem.find(u8, transition.document_append.bytes, "row-04") == null);
+}
+
+test "a width resize leaves the rows a rewrite left owed at the old width alone" {
+    const alloc = std.testing.allocator;
+    for (resize_cases) |resize| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(20, 8, 4),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try leaveWrappedRecoveringReceiptForTest(&runtime, alloc);
+        runtime.reconcileTranscriptCommitSourceWithRewriteMode(
+            wrapped_rewrite_flow,
+            false,
+            "test source rewrite",
+            .strict,
+        );
+        try expectResizeSettlesWithoutReplayForTest(
+            &runtime,
+            alloc,
+            wrapped_rewrite_flow,
+            wrapped_rewrite_next_flow,
+            resize,
+        );
+    }
+}
+
+test "a width resize leaves the rows a partial write left owed at the old width alone" {
+    const alloc = std.testing.allocator;
+    for (resize_cases) |resize| {
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(20, 8, 4),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        try leaveWrappedRecoveringReceiptForTest(&runtime, alloc);
+        // A terminal reset keeps a receipt that holds a publication and rebases
+        // it, and the first frame after the resize then drops its rows.
+        runtime.transcript_commit_state.recovering.retention_identity.publication_entries =
+            try alloc.dupe(u32, &.{1});
+        runtime.committed_frame_layout.terminal_cols = 20;
+        runtime.committed_frame_layout.terminal_rows = 8;
+        runtime.invalidateTranscriptAnchor("test terminal reset");
+        runtime.terminal_reset_pending = true;
+        try expectResizeSettlesWithoutReplayForTest(
+            &runtime,
+            alloc,
+            wrapped_grown_flow,
+            wrapped_grown_next_flow,
+            resize,
+        );
+    }
+}
+
+test "a retry that writes some owed rows before a rewrite replays only the rest" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try leaveRecoveringReceiptForTest(&runtime, alloc);
+
+    // The retry writes two of the four owed rows.
+    _ = try consumeRendererRecoveryAttempt(
+        &runtime,
+        alloc,
+        recovered_grown_flow,
+        2,
+        .terminal_partial_write,
+    );
+    const receipt = runtime.transcript_commit_state.recovering;
+    try std.testing.expectEqual(@as(u32, 2), receipt.remaining_semantic_rows);
+    try std.testing.expectEqual(@as(u32, 10), receipt.accepted_history_visual_offset);
+
+    reconcileRecoveredRewriteForTest(&runtime, .strict);
+    try commitRecoveredFrameForTest(&runtime, alloc, recovered_rewrite_flow);
+    const anchor = runtime.transcript_commit_state.stable;
+    try std.testing.expectEqual(@as(u32, 10), anchor.history_visual_offset);
+    try std.testing.expectEqual(@as(u32, 12), anchor.visual_offset);
+    try std.testing.expect(anchor.history_catchup_pending);
+
+    var source = try testSource(alloc, recovered_growth_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+    const facts = runtime.planTranscriptScroll(&prepared);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+    // Rows 8 and 9 were written by the retry, so the replay starts at row 10.
+    try std.testing.expect(std.mem.startsWith(u8, transition.document_append.bytes, "row-10"));
+    try std.testing.expect(std.mem.find(u8, transition.document_append.bytes, "row-09") == null);
 }
 
 test "partial finality release bounds append before staging withheld viewport" {
@@ -15151,6 +16111,153 @@ test "recovery growth does not release rows past the finality floor" {
     try std.testing.expectEqual(@as(u32, 8), facts.target_visual_offset);
     try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
     try std.testing.expectEqual(@as(u32, 0), facts.semantic_progress_rows);
+    try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+}
+
+const rebase_retained_attempt_flow =
+    "row-00\nrow-01\nrow-02\nrow-03\n" ++
+    "row-04\nrow-05\nrow-06\nrow-07\n";
+const rebase_retained_grown_flow = rebase_retained_attempt_flow ++
+    "row-08\nrow-09\nrow-10\nrow-11\n";
+
+/// Leaves the runtime holding the receipt of a partial frame that still owes
+/// four semantic rows.
+fn installRetainedRowsReceiptForTest(
+    runtime: *TranscriptRuntime,
+    alloc: Allocator,
+    rebase_pending: bool,
+) !void {
+    runtime.transcript_commit_state = .{
+        .recovering = .{
+            .accepted_visual_offset = 4,
+            .accepted_history_visual_offset = 4,
+            .attempt_visual_offset = 4,
+            .attempt_total_visual_rows = 8,
+            .materialized_visual_offset = 4,
+            .materialized_visual_rows = 4,
+            .materialized_flow_len = if (rebase_pending) null else rebase_retained_attempt_flow.len,
+            .remaining_semantic_rows = 4,
+            .remaining_semantic_progress_rows = if (rebase_pending) 0 else 4,
+            .attempt_cols = 20,
+            .projection_rebase_pending = rebase_pending,
+            .tracks_semantic_progress = !rebase_pending,
+            .flow = try alloc.dupe(u8, rebase_retained_attempt_flow),
+            .cursor_row = 4,
+            .cursor_col = 1,
+            // A rebase frame defers history it could not write.
+            .normal_buffer_recovery_pending = rebase_pending,
+        },
+    };
+}
+
+test "rebase receipt without publication entries plans no retained scroll rows" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try installRetainedRowsReceiptForTest(&runtime, alloc, true);
+
+    var source = try testSource(alloc, rebase_retained_grown_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+
+    // A rebase receipt can append only through its publication replay. With
+    // none, the retained rows cannot be written, so scrolling them would push
+    // blank rows into native scrollback while history stays behind.
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expect(facts.source_compatible);
+    try std.testing.expect(facts.recovery_rebase);
+    try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
+    try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
+}
+
+test "frame from a rebase receipt without publication entries scrolls only rows it writes" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try installRetainedRowsReceiptForTest(&runtime, alloc, true);
+
+    var source = try testSource(alloc, rebase_retained_grown_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+
+    const facts = runtime.planTranscriptScroll(&prepared);
+    const scroll_plan = render_engine.frame_scroll_plan.merge(
+        runtime.layout.rows,
+        runtime.owned_top_row,
+        0,
+        facts.planned_rows,
+    );
+    var plan = testPaintPlan(&runtime, prepared.selection);
+    var transition = try resolveAndSealTranscriptTransitionForTest(
+        &runtime,
+        alloc,
+        &source,
+        &prepared,
+        render_engine.frame_layout.CommittedLayoutSnapshot.fromPaintPlan(plan),
+        &plan,
+        scroll_plan,
+    );
+    defer transition.deinit(alloc);
+
+    // No append base exists for this receipt, so history stays where it was.
+    // Scrolling the terminal anyway would push blank rows into native
+    // scrollback, and the next frame would write the same rows again.
+    try std.testing.expect(transition.document_append.isEmpty());
+    try std.testing.expectEqual(@as(u32, 4), transition.history_visual_offset);
+    try std.testing.expectEqual(@as(u16, 0), scroll_plan.terminal_scroll_rows);
+}
+
+test "progress receipt keeps planning its retained scroll rows on growth" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try installRetainedRowsReceiptForTest(&runtime, alloc, false);
+
+    var source = try testSource(alloc, rebase_retained_grown_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expect(facts.source_compatible);
+    try std.testing.expect(!facts.recovery_rebase);
+    try std.testing.expect(facts.semantic_rows >= 4);
+    try std.testing.expect(facts.planned_rows > 0);
+}
+
+test "rebase receipt with publication entries also releases no retained scroll rows" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(20, 8, 4),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try installRetainedRowsReceiptForTest(&runtime, alloc, true);
+    runtime.transcript_commit_state.recovering.retention_identity.publication_entries =
+        try alloc.dupe(u32, &.{1});
+    runtime.committed_frame_layout.terminal_cols = 20;
+    runtime.committed_frame_layout.terminal_rows = 8;
+
+    var source = try testSource(alloc, rebase_retained_grown_flow, runtime.layout.cols);
+    defer source.deinit(alloc);
+    var prepared = try prepareTestSourceForCurrentArea(&runtime, alloc, &source);
+    defer prepared.deinit(alloc);
+
+    // The publication hold already releases nothing for a rebase receipt.
+    const facts = runtime.planTranscriptScroll(&prepared);
+    try std.testing.expectEqual(true, facts.recovery_rebase);
+    try std.testing.expectEqual(@as(u32, 0), facts.semantic_rows);
     try std.testing.expectEqual(@as(u16, 0), facts.planned_rows);
 }
 
@@ -15281,6 +16388,29 @@ test "recorded tool finality does not depend on the current turn watermark" {
     }
 }
 
+test "a provisional call's detail is streaming until the call starts" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(88, 24, 20) };
+    defer runtime.deinit(alloc);
+    const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = "streaming-read" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .presentation_group_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.tool_details.items.len);
+    try std.testing.expect(runtime.notebook.tool_details.items[0].streaming);
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "read_file",
+        .activity_kind = .read,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.tool_details.items.len);
+    try std.testing.expect(!runtime.notebook.tool_details.items[0].streaming);
+}
+
 test "recorded tool finality stays independent of a live turn with the same number" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{ .layout = transcriptTestLayout(88, 24, 20) };
@@ -15294,6 +16424,8 @@ test "recorded tool finality stays independent of a live turn with the same numb
         .tool_name = "write_file",
         .activity_kind = .write,
     } });
+    // Core names the call right after it starts; until then it has no row.
+    _ = try runtime.applyToolLifecycle(alloc, .{ .progress = .{ .id = live_id, .text = "● Writing live file" } });
     for ([_]bool{ false, true }) |terminal| {
         if (terminal) _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{
             .id = live_id,
@@ -15310,6 +16442,19 @@ test "recorded tool finality stays independent of a live turn with the same numb
     var finished = try runtime.prepareTranscriptSource(alloc, null);
     defer finished.deinit(alloc);
     try std.testing.expectEqual(@as(?usize, null), runtime.notebook.transcript_release.finality_floor(finished.finality, runtime.finalizedToolTurnWatermark(), null));
+}
+
+test "a snapshot copy of a shell result keeps the notice the person sees" {
+    const alloc = std.testing.allocator;
+    var copy = try transcript_store.cloneToolDetailForSnapshot(alloc, .{
+        .entry_id = 4,
+        .tool_name = @constCast("shell"),
+        .activity_kind = .command,
+        .arguments_json = @constCast("{}"),
+        .notice = @constCast("fx: ran on local because of your rule for uname -s*"),
+    });
+    defer copy.deinit(alloc);
+    try std.testing.expectEqualStrings("fx: ran on local because of your rule for uname -s*", copy.notice.?);
 }
 
 test "recorded tool finality survives an owned snapshot after source retirement" {
@@ -15419,12 +16564,12 @@ test "finality candidates anchor a fully grouped turn at its newest rendered gro
     try std.testing.expect(source.finality.mutation_pin_start == null);
 
     const group_a_header = try alloc.print(
-        "{s}●\x1b[0m {s}3 tool calls · 3 read\x1b[0m",
+        "{s}●\x1b[0m {s}Read files\x1b[0m",
         .{ user_message_card.promptMarkerStyle(), ui_render.statusline_style },
     );
     defer alloc.free(group_a_header);
     const group_b_header = try alloc.print(
-        "{s}●\x1b[0m {s}1 tool call · 1 read\x1b[0m",
+        "{s}●\x1b[0m {s}Read finality fixture\x1b[0m",
         .{ user_message_card.promptMarkerStyle(), ui_render.statusline_style },
     );
     defer alloc.free(group_b_header);
@@ -15460,7 +16605,7 @@ test "finality candidates keep a mixed legacy turn at its earliest rendered tool
     try std.testing.expect(source.finality.mutation_pin_start == null);
 
     const group_a_header = try alloc.print(
-        "{s}●\x1b[0m {s}1 tool call · 1 read\x1b[0m",
+        "{s}●\x1b[0m {s}Read finality fixture\x1b[0m",
         .{ user_message_card.promptMarkerStyle(), ui_render.statusline_style },
     );
     defer alloc.free(group_a_header);
@@ -15596,6 +16741,203 @@ test "retint rewrites custom theme colors on a variant flip" {
     try std.testing.expect(std.mem.find(u8, muted, "\x1b[38;5;89mMuted row") != null);
     try std.testing.expect(std.mem.find(u8, muted, "\x1b[38;5;90mKeyword row") != null);
     try std.testing.expect(std.mem.find(u8, muted, "\x1b[38;5;201muser output") != null);
+}
+
+test "retint rewrites inline code and links inside table cells" {
+    const alloc = std.testing.allocator;
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    var runtime = TranscriptRuntime{
+        .layout = transcriptTestLayout(80, 14, 10),
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    try runtime.enableShadowVt(alloc);
+
+    var custom_dark = shared_theme.fx_dark;
+    custom_dark.name = "probe-dark";
+    custom_dark.inline_code_open = "\x1b[38;2;136;192;208m";
+    custom_dark.link_style = "\x1b[38;2;129;161;193m";
+    var custom_light = shared_theme.fx_light;
+    custom_light.name = "probe-light";
+    custom_light.inline_code_open = "\x1b[38;2;23;108;116m";
+    custom_light.link_style = "\x1b[38;2;0;100;176m";
+
+    // The table renders its cells in the theme active when it finishes.
+    const previous = shared_theme.current();
+    shared_theme.activate(custom_dark);
+    assistant_presentation.applyTheme(custom_dark);
+    defer {
+        shared_theme.activate(previous);
+        assistant_presentation.applyTheme(previous);
+    }
+    var table = try assistant_presentation.parseTablePayload(
+        alloc,
+        "| Command | Docs |\n" ++
+            "|---------|------|\n" ++
+            "| `zig build` | [guide](https://example.com/guide) |\n",
+    );
+    _ = runtime.appendAssistantTableOwned(alloc, table) catch |err| {
+        table.deinit(alloc);
+        return err;
+    };
+    const drawn = runtime.notebook.transcript.items;
+    try std.testing.expect(std.mem.find(u8, drawn, "\x1b[38;2;136;192;208mzig build") != null);
+    try std.testing.expect(std.mem.find(u8, drawn, "\x1b[38;2;129;161;193m") != null);
+
+    try runtime.retintEntriesForTheme(alloc, custom_dark, custom_light);
+
+    const retinted = runtime.notebook.transcript.items;
+    try std.testing.expect(std.mem.find(u8, retinted, "\x1b[38;2;23;108;116mzig build") != null);
+    try std.testing.expect(std.mem.find(u8, retinted, "\x1b[38;2;0;100;176m") != null);
+    try std.testing.expect(std.mem.find(u8, retinted, "136;192;208") == null);
+    try std.testing.expect(std.mem.find(u8, retinted, "129;161;193") == null);
+}
+
+test "a table append that runs out of memory before a frame commits leaves the transcript as it was" {
+    // Pins that a failed allocation on the uncommitted append path leaves the transcript and its entries as they were.
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const backing = testing_allocator.no_resize;
+    var induced_failures: usize = 0;
+    var fail_after: usize = 0;
+    while (true) : (fail_after += 1) {
+        var failing = std.testing.FailingAllocator.init(backing, .{});
+        const alloc = failing.allocator();
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(80, 14, 10),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "KEPT_ROW\n", .unknown_raw);
+        try std.testing.expect(runtime.transcript_commit_state == .invalid);
+
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(backing);
+        for (runtime.notebook.entries.items) |entry| try ids.append(backing, entry.id());
+        const transcript_before = try backing.dupe(u8, runtime.notebook.transcript.items);
+        defer backing.free(transcript_before);
+        const next_before = runtime.notebook.next_entry_id;
+
+        var table = try assistant_presentation.parseTablePayload(
+            backing,
+            "| Command | Docs |\n|---------|------|\n| `zig build` | guide |\n",
+        );
+        failing.fail_index = failing.alloc_index + fail_after;
+        const result = runtime.appendAssistantTableOwned(alloc, table);
+        const induced = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        if (induced) induced_failures += 1;
+        if (result) |id| {
+            try std.testing.expect(!induced);
+            try std.testing.expectEqual(id, runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id());
+            try std.testing.expect(std.mem.find(u8, runtime.notebook.transcript.items, "zig build") != null);
+            break;
+        } else |err| {
+            table.deinit(backing);
+            try std.testing.expect(induced);
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            try std.testing.expectEqualStrings(transcript_before, runtime.notebook.transcript.items);
+            try std.testing.expectEqual(ids.items.len, runtime.notebook.entries.items.len);
+            for (ids.items, runtime.notebook.entries.items) |id, entry| try std.testing.expectEqual(id, entry.id());
+            try std.testing.expectEqual(next_before, runtime.notebook.next_entry_id);
+        }
+    }
+    try std.testing.expect(induced_failures > 0);
+}
+
+test "a code block append that runs out of memory before a frame commits leaves the transcript as it was" {
+    // Pins that a failed allocation on the uncommitted append path leaves the transcript and its entries as they were.
+    const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
+    const backing = testing_allocator.no_resize;
+    var induced_failures: usize = 0;
+    var fail_after: usize = 0;
+    while (true) : (fail_after += 1) {
+        var failing = std.testing.FailingAllocator.init(backing, .{});
+        const alloc = failing.allocator();
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(80, 14, 10),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "KEPT_ROW\n", .unknown_raw);
+        try std.testing.expect(runtime.transcript_commit_state == .invalid);
+
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(backing);
+        for (runtime.notebook.entries.items) |entry| try ids.append(backing, entry.id());
+        const transcript_before = try backing.dupe(u8, runtime.notebook.transcript.items);
+        defer backing.free(transcript_before);
+        const next_before = runtime.notebook.next_entry_id;
+
+        var block = assistant_presentation.CodeBlockPayload{
+            .language = try backing.dupe(u8, ""),
+            .code = try backing.dupe(u8, "CODE_BODY_MARK\n"),
+        };
+        failing.fail_index = failing.alloc_index + fail_after;
+        const result = runtime.appendAssistantCodeBlockOwned(alloc, block);
+        const induced = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        if (induced) induced_failures += 1;
+        if (result) |id| {
+            try std.testing.expect(!induced);
+            try std.testing.expectEqual(id, runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id());
+            try std.testing.expect(std.mem.find(u8, runtime.notebook.transcript.items, "CODE_BODY_MARK") != null);
+            break;
+        } else |err| {
+            block.deinit(backing);
+            try std.testing.expect(induced);
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            try std.testing.expectEqualStrings(transcript_before, runtime.notebook.transcript.items);
+            try std.testing.expectEqual(ids.items.len, runtime.notebook.entries.items.len);
+            for (ids.items, runtime.notebook.entries.items) |id, entry| try std.testing.expectEqual(id, entry.id());
+            try std.testing.expectEqual(next_before, runtime.notebook.next_entry_id);
+        }
+    }
+    try std.testing.expect(induced_failures > 0);
+}
+
+test "a rule append that runs out of memory before a frame commits leaves the transcript as it was" {
+    // Pins that a failed allocation on the uncommitted append path leaves the transcript and its entries as they were.
+    const backing = testing_allocator.no_resize;
+    var induced_failures: usize = 0;
+    var fail_after: usize = 0;
+    while (true) : (fail_after += 1) {
+        var failing = std.testing.FailingAllocator.init(backing, .{});
+        const alloc = failing.allocator();
+        var runtime = TranscriptRuntime{
+            .layout = transcriptTestLayout(80, 14, 10),
+            .owned_top_row = 1,
+        };
+        defer runtime.deinit(alloc);
+        _ = try runtime.appendRawTranscriptEntryClassified(alloc, "KEPT_ROW\n", .unknown_raw);
+        try std.testing.expect(runtime.transcript_commit_state == .invalid);
+
+        var ids: std.ArrayList(u32) = .empty;
+        defer ids.deinit(backing);
+        for (runtime.notebook.entries.items) |entry| try ids.append(backing, entry.id());
+        const transcript_before = try backing.dupe(u8, runtime.notebook.transcript.items);
+        defer backing.free(transcript_before);
+        const next_before = runtime.notebook.next_entry_id;
+
+        failing.fail_index = failing.alloc_index + fail_after;
+        const result = runtime.appendAssistantThematicRule(alloc);
+        const induced = failing.has_induced_failure;
+        failing.fail_index = std.math.maxInt(usize);
+        if (induced) induced_failures += 1;
+        if (result) |id| {
+            try std.testing.expect(!induced);
+            try std.testing.expectEqual(id, runtime.notebook.entries.items[runtime.notebook.entries.items.len - 1].id());
+            try std.testing.expect(runtime.notebook.transcript.items.len > transcript_before.len);
+            break;
+        } else |err| {
+            try std.testing.expect(induced);
+            try std.testing.expect(err == error.OutOfMemory or err == error.WriteFailed);
+            try std.testing.expectEqualStrings(transcript_before, runtime.notebook.transcript.items);
+            try std.testing.expectEqual(ids.items.len, runtime.notebook.entries.items.len);
+            for (ids.items, runtime.notebook.entries.items) |id, entry| try std.testing.expectEqual(id, entry.id());
+            try std.testing.expectEqual(next_before, runtime.notebook.next_entry_id);
+        }
+    }
+    try std.testing.expect(induced_failures > 0);
 }
 
 test "rewrite publication keeps the frozen prefix when a finished turn holds a hidden notice" {

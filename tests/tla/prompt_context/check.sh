@@ -5,7 +5,7 @@
 # (src/core/agent/runtime/prompt_context.zig, orchestrator.zig
 # appendStablePromptContext) and how an explicit-caching provider reuses it
 # through AI Gateway with caching "auto". proposed.cfg is fx: the two stable
-# markers and workspace-relative paths in the skill catalog and project rules;
+# markers and workspace-relative paths in the toolbox menu and project rules;
 # it and current-holds.cfg must pass. Each current-*.cfg shows a reuse fx missed
 # before the markers. gap-history.cfg shows reuse the markers cannot give: the
 # turn context sits ahead of the history. Each mutant-*.cfg plants a known-bad
@@ -29,6 +29,27 @@
 # with a change carried on a message, even a family fx sends no markers to
 # reads the stable instructions after it, which openai-current-context.cfg
 # shows fx did not before.
+#
+# p6-openai-effort.cfg adds a turn that asks for another reasoning effort on
+# GPT-6: the request keeps the session's first effort and an update block rides
+# right before that turn's message (D106). p6-mutant-effort-follows-current.cfg
+# lets the request's own effort follow the turn, as fx did, which
+# MidSessionKeepsHistory catches.
+# p6-summary.cfg and p6-openai-summary.cfg add fx's own summary inside a turn: a
+# turn that sent an earlier turn's turn context captures the current one there,
+# so the next turn sends the same bytes. p6-mutant-summary-stale.cfg keeps the
+# earlier copy and saves none, as fx did, which MidSessionKeepsHistory catches.
+# p6-openai-effort-summary.cfg turns on both: fx's summary restarts the request's
+# effort at the running turn's (D106), and only the request right after a
+# summary that changed it may miss the stable prefix. The two mutants above run
+# again with both events on (p6-mutant-effort-follows-current-summary.cfg,
+# p6-mutant-summary-stale-effort.cfg), and p6-mutant-anchor-restarts-at-effort.cfg
+# restarts the effort at an effort turn too, which that exception must not hide.
+#
+# p6-attach.cfg and p6-openai-attach.cfg add a user turn that attaches a file from a
+# folder with its own AGENTS.md, as an ACP client does: its rules ride on that turn's
+# own message. p6-mutant-attach-in-instructions.cfg puts them in the instructions for
+# that turn, as fx did, which MidSessionKeepsHistory catches.
 #
 # The openai-*.cfg configs check the same designs under OpenAI GPT-5.6 and later
 # rules (Family = "openai"). openai-mutant-explicit-only.cfg is the agent request
@@ -84,9 +105,21 @@ MCPromptCache p6-mutant-remind-old-result PreviousFullyReused -deadlock
 MCPromptCache p6-resume - -deadlock
 MCPromptCache p6-openai-resume - -deadlock
 MCPromptCache p6-mutant-stale-in-instructions MidSessionKeepsHistory -deadlock
+MCPromptCache p6-attach - -deadlock
+MCPromptCache p6-openai-attach - -deadlock
+MCPromptCache p6-mutant-attach-in-instructions MidSessionKeepsHistory -deadlock
 MCPromptCache p6-overlay - -deadlock
 MCPromptCache p6-openai-overlay - -deadlock
 MCPromptCache p6-mutant-overlay-rebuilt MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-overlay-not-saved MidSessionKeepsHistory -deadlock
 MCPromptCache p6-mutant-skill-swapped MidSessionKeepsHistory -deadlock
+MCPromptCache p6-openai-effort - -deadlock
+MCPromptCache p6-mutant-effort-follows-current MidSessionKeepsHistory -deadlock
+MCPromptCache p6-summary - -deadlock
+MCPromptCache p6-openai-summary - -deadlock
+MCPromptCache p6-mutant-summary-stale MidSessionKeepsHistory -deadlock
+MCPromptCache p6-openai-effort-summary - -deadlock
+MCPromptCache p6-mutant-effort-follows-current-summary MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-summary-stale-effort MidSessionKeepsHistory -deadlock
+MCPromptCache p6-mutant-anchor-restarts-at-effort MidSessionKeepsHistory -deadlock
 EOT

@@ -3,6 +3,7 @@
 //! are intentionally outside this module's contract.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const display_width = @import("../shared/display_width.zig");
 const contracts = @import("contracts.zig");
@@ -10,10 +11,15 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const checkpoint_schema_revision: u16 = 3;
+/// The newest checkpoint revision this fx reads. `Grid.checkpointRevision`
+/// picks the one a checkpoint is written as.
+pub const checkpoint_schema_revision: u16 = checkpoint_escape_intermediate_revision;
 const checkpoint_legacy_revision: u16 = 1;
 /// The first revision that saves the cells a last-column character replaced.
 const checkpoint_last_column_revision: u16 = 3;
+/// The first revision that can save a parser inside an escape with
+/// intermediate bytes (`State.escape_intermediate`).
+const checkpoint_escape_intermediate_revision: u16 = 4;
 const checkpoint_magic = "FXTE";
 
 pub fn supportsCheckpointRevision(revision: u16) bool {
@@ -145,6 +151,9 @@ pub const Cell = struct {
     style: Style = .{},
 };
 
+/// Bytes every grid has fed, so tests can bound the work a frame does.
+pub var test_fed_bytes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
+
 pub const FeedStats = struct {
     max_row_touched: u16 = 0,
     scrolled: bool = false,
@@ -155,12 +164,15 @@ pub const FeedStats = struct {
     }
 };
 
+/// Checkpoints save the state as its integer, so a new state goes last.
 const State = enum {
     normal,
     escape,
     csi,
     osc,
     dcs,
+    /// After ESC and its intermediate bytes, such as ESC (, until the final byte.
+    escape_intermediate,
 };
 
 const SavedCursor = struct {
@@ -580,6 +592,7 @@ pub const Grid = struct {
     }
 
     fn feedBytes(self: *Grid, bytes: []const u8) !void {
+        if (builtin.is_test) test_fed_bytes += bytes.len;
         var remaining: []const u8 = bytes;
         while (remaining.len > 0) {
             if (!self.defer_sync_updates or !self.sync_active) {
@@ -675,6 +688,17 @@ pub const Grid = struct {
                 .escape => {
                     try self.dispatchEscape(b);
                     i += 1;
+                },
+                .escape_intermediate => {
+                    if (display_width.isEscapeIntermediate(b)) {
+                        i += 1;
+                        continue;
+                    }
+                    self.state = .normal;
+                    // A final byte ends the sequence, which has no effect here:
+                    // a charset designation such as ESC ( B is ignored. Any
+                    // other byte also ends it and is read again as input.
+                    if (display_width.isEscapeFinal(b)) i += 1;
                 },
                 .csi => {
                     if ((b == '?' or b == '>' or b == '<' or b == '=') and
@@ -816,7 +840,10 @@ pub const Grid = struct {
                 self.state = .normal;
             },
             '\\' => self.state = .normal,
-            else => self.state = .normal,
+            else => self.state = if (display_width.isEscapeIntermediate(byte))
+                .escape_intermediate
+            else
+                .normal,
         }
     }
 
@@ -1079,8 +1106,17 @@ pub const Grid = struct {
         self.cells[cell_idx].combining_suffix_id = @intCast(self.combining_suffix_pool.items.len);
     }
 
+    /// Whether the next byte starts a new sequence or character outside a
+    /// synchronized update, so the presentation state alone describes the
+    /// grid's parser.
     pub fn atControlSequenceBoundary(self: Grid) bool {
-        return self.state == .normal and !self.sync_active;
+        return self.appliesNextByteAtOnce() and !self.sync_active;
+    }
+
+    /// Whether the next byte starts a new sequence and is applied at once,
+    /// not held for the end of a synchronized update.
+    pub fn appliesNextByteAtOnce(self: Grid) bool {
+        return self.state == .normal and self.utf8_len == 0 and !(self.sync_active and self.defer_sync_updates);
     }
 
     pub fn restorePresentationBoundary(
@@ -1121,6 +1157,23 @@ pub const Grid = struct {
         }
         if (!presentation.eql(.{})) try out.writeAll("\x1b[0m");
         if (self.pending_wrap) try out.writeByte('\r');
+    }
+
+    /// Whether `self` and `other` show the same cells and hold the same
+    /// cursor, wrap state, and presentation.
+    pub fn sameVisibleState(self: Grid, other: Grid) bool {
+        if (self.rows != other.rows or self.cols != other.cols) return false;
+        if (self.cursor_row != other.cursor_row or self.cursor_col != other.cursor_col or
+            self.pending_wrap != other.pending_wrap or self.autowrap != other.autowrap or
+            !self.current_style.eql(other.current_style)) return false;
+        var row: u16 = 1;
+        while (row <= self.rows) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= self.cols) : (col += 1) {
+                if (!cellsEqual(self, self.cellAt(row, col).?, other, other.cellAt(row, col).?)) return false;
+            }
+        }
+        return true;
     }
 
     pub fn copyPresentationStateFrom(self: *Grid, source: Grid) !void {
@@ -1342,6 +1395,19 @@ pub const Grid = struct {
         if (self.cursor_row < self.rows) {
             self.cursor_row += 1;
         }
+    }
+
+    /// Moves the cursor and counts scrolls in `stats` as `count` calls of
+    /// `advanceRowOrScroll` would, but leaves every cell as it is: the rows
+    /// those scrolls would move and erase keep their old cells.
+    pub fn skipRowAdvances(self: *Grid, count: u16, stats: *FeedStats) void {
+        const last_row = if (self.cursor_row <= self.scroll_bottom) self.scroll_bottom else self.rows;
+        const moved = @min(count, last_row - self.cursor_row);
+        self.cursor_row += moved;
+        if (self.cursor_row != self.scroll_bottom or moved == count) return;
+        stats.scrolled = true;
+        stats.scroll_rows +|= count - moved;
+        stats.touchRow(self.scroll_bottom);
     }
 
     fn reverseIndex(self: *Grid) void {
@@ -2180,6 +2246,16 @@ pub const Grid = struct {
         return owned;
     }
 
+    /// The revision `checkpointPayload` writes, which the envelope must name:
+    /// the oldest one that holds this state. An fx from before revision four
+    /// cannot restore a revision four checkpoint, and without an exact raw
+    /// journal it loses the screen, so only a checkpoint taken inside an
+    /// escape with intermediate bytes uses it (R3.5).
+    pub fn checkpointRevision(self: Grid) u16 {
+        if (self.state == .escape_intermediate) return checkpoint_escape_intermediate_revision;
+        return checkpoint_last_column_revision;
+    }
+
     /// Serialize all bounded terminal state. The durable store owns cursor
     /// anchoring and wraps these opaque bytes in its checkpoint envelope.
     pub fn checkpointPayload(self: Grid, alloc: Allocator) ![]u8 {
@@ -2187,7 +2263,7 @@ pub const Grid = struct {
         var encoder = CheckpointEncoder.init(alloc);
         errdefer encoder.deinit();
         try encoder.bytes(checkpoint_magic);
-        try encoder.int(u16, checkpoint_schema_revision);
+        try encoder.int(u16, self.checkpointRevision());
         try encodeGridState(&encoder, self);
         return encoder.finish();
     }
@@ -2495,6 +2571,39 @@ pub const Grid = struct {
         };
     }
 
+    /// A deep copy of the whole grid, its parser and modes included, so the
+    /// copy reads the next bytes exactly as `self` would. `clone` copies
+    /// only the screen. The caller owns the copy.
+    pub fn duplicate(self: Grid, alloc: Allocator) !Grid {
+        var copy = self;
+        copy.alloc = alloc;
+        copy.feed_stats = null;
+        copy.feed_result = null;
+        copy.cells = &.{};
+        copy.tab_stops = &.{};
+        copy.sync_buffer = .empty;
+        copy.osc_buffer = .empty;
+        copy.dcs_buffer = .empty;
+        copy.hyperlink_pool = .empty;
+        copy.combining_suffix_pool = .empty;
+        copy.active_hyperlink_params = &.{};
+        copy.saved_normal_screen = null;
+        errdefer copy.deinit();
+
+        copy.cells = try alloc.dupe(Cell, self.cells);
+        copy.tab_stops = try alloc.dupe(bool, self.tab_stops);
+        try copy.sync_buffer.appendSlice(alloc, self.sync_buffer.items);
+        try copy.osc_buffer.appendSlice(alloc, self.osc_buffer.items);
+        try copy.dcs_buffer.appendSlice(alloc, self.dcs_buffer.items);
+        try copy.hyperlink_pool.ensureTotalCapacity(alloc, self.hyperlink_pool.items.len);
+        for (self.hyperlink_pool.items) |link| copy.hyperlink_pool.appendAssumeCapacity(try link.clone(alloc));
+        try copy.combining_suffix_pool.ensureTotalCapacity(alloc, self.combining_suffix_pool.items.len);
+        for (self.combining_suffix_pool.items) |suffix| copy.combining_suffix_pool.appendAssumeCapacity(try alloc.dupe(u8, suffix));
+        if (self.active_hyperlink_params.len > 0) copy.active_hyperlink_params = try alloc.dupe(u8, self.active_hyperlink_params);
+        if (self.saved_normal_screen) |saved| copy.saved_normal_screen = try saved.dupe(alloc);
+        return copy;
+    }
+
     /// Emits the ANSI diff between equal-sized grids. Wide-glyph continuation
     /// cells affect change detection but are not emitted independently.
     pub fn diffTo(prev: Grid, next: Grid, out: *std.Io.Writer) !void {
@@ -2550,6 +2659,7 @@ pub const Grid = struct {
             }
 
             var col: u16 = first;
+            var after_regional_indicator = false;
             while (col <= last) {
                 const cell = next.cells[next_base + col - 1];
                 if (cell.width == 0) {
@@ -2565,6 +2675,11 @@ pub const Grid = struct {
                     cur_hyperlink = cell.style.hyperlink_id;
                 }
                 if (cell.codepoint == '│') try out.print("\x1b[{d}G", .{col});
+                // Regional indicators written back to back join into one flag,
+                // so the second one moves the cursor onto its own cell first.
+                if (after_regional_indicator and isRegionalIndicator(cell.codepoint)) {
+                    try out.print("\x1b[{d}G", .{col});
+                }
                 const suffix = next.combiningSuffix(cell.combining_suffix_id);
                 const guard_margin_suffix = !prev.autowrap and
                     cell.width == 2 and
@@ -2578,6 +2693,7 @@ pub const Grid = struct {
                 // its second cell, so clear both first.
                 if (disputed_width and cell.width == 2) try out.writeAll("\x1b[2X");
                 try emitCodepoint(out, cell.codepoint);
+                after_regional_indicator = isRegionalIndicator(cell.codepoint);
                 if (suffix) |bytes| {
                     try out.writeAll(bytes);
                 }
@@ -2914,6 +3030,10 @@ fn decodeGridState(
         2 => .csi,
         3 => .osc,
         4 => .dcs,
+        5 => if (revision >= checkpoint_escape_intermediate_revision)
+            .escape_intermediate
+        else
+            return error.InvalidEngineCheckpoint,
         else => return error.InvalidEngineCheckpoint,
     };
     for (&grid.csi_params) |*param| param.* = try decoder.int(u16);
@@ -3366,6 +3486,10 @@ fn cellsEqual(a_grid: Grid, a: Cell, b_grid: Grid, b: Cell) bool {
     return std.mem.eql(u8, a_url, b_url) and std.mem.eql(u8, a_params, b_params);
 }
 
+fn isRegionalIndicator(codepoint: u21) bool {
+    return codepoint >= 0x1F1E6 and codepoint <= 0x1F1FF;
+}
+
 /// Whether a cell's combining suffix holds VS15 or VS16, which terminals
 /// size differently.
 fn hasVariationSelector(suffix: []const u8) bool {
@@ -3460,6 +3584,90 @@ fn emitSgrTransition(out: *std.Io.Writer, next: Style) !void {
 /// never take a color, so every grid, and every diff between grids, agrees on
 /// colorless cells.
 pub var colors_enabled: bool = true;
+
+/// Writes `bytes` with the color parameters of each SGR sequence left out.
+/// Raw transcript bytes reach the terminal without passing a grid when a frame
+/// appends or replays the document, so with `colors_enabled` off they go
+/// through here and carry no color either. Text and other sequences pass
+/// unchanged, and an SGR left with no parameter is dropped.
+pub fn writeWithoutColors(out: *std.Io.Writer, bytes: []const u8) !void {
+    var index: usize = 0;
+    while (std.mem.findScalarPos(u8, bytes, index, 0x1b)) |escape| {
+        try out.writeAll(bytes[index..escape]);
+        const params_end = sgrParamsEnd(bytes, escape) orelse {
+            try out.writeByte(0x1b);
+            index = escape + 1;
+            continue;
+        };
+        try writeSgrWithoutColors(out, bytes[escape + 2 .. params_end]);
+        index = params_end + 1;
+    }
+    try out.writeAll(bytes[index..]);
+}
+
+/// Where the `m` of an SGR sequence starting at `start` is, or null when the
+/// bytes there are not one.
+fn sgrParamsEnd(bytes: []const u8, start: usize) ?usize {
+    if (start + 1 >= bytes.len or bytes[start + 1] != '[') return null;
+    var index = start + 2;
+    while (index < bytes.len) : (index += 1) {
+        switch (bytes[index]) {
+            '0'...'9', ';', ':' => {},
+            'm' => return index,
+            else => return null,
+        }
+    }
+    return null;
+}
+
+fn writeSgrWithoutColors(out: *std.Io.Writer, params: []const u8) !void {
+    if (params.len == 0) return out.writeAll("\x1b[m");
+    var kept: usize = 0;
+    // Parameters that belong to the 38, 48, or 58 before them.
+    var color_operands: usize = 0;
+    var groups = std.mem.splitScalar(u8, params, ';');
+    while (groups.next()) |group| {
+        if (color_operands > 0) {
+            color_operands -= 1;
+            continue;
+        }
+        const head = group[0 .. std.mem.findScalar(u8, group, ':') orelse group.len];
+        const value = std.fmt.parseUnsigned(u16, head, 10) catch 0;
+        switch (value) {
+            30...37, 39, 40...47, 49, 59, 90...97, 100...107 => continue,
+            38, 48, 58 => {
+                // `38;5;N` and `38;2;R;G;B`; the colon form holds its own operands.
+                if (head.len == group.len) {
+                    const mode = groups.peek() orelse "";
+                    color_operands = if (std.mem.eql(u8, mode, "5")) 2 else if (std.mem.eql(u8, mode, "2")) 4 else 0;
+                }
+                continue;
+            },
+            else => {},
+        }
+        try out.writeAll(if (kept == 0) "\x1b[" else ";");
+        try out.writeAll(group);
+        kept += 1;
+    }
+    if (kept > 0) try out.writeByte('m');
+}
+
+test "with colors off, raw bytes keep their text and emphasis and lose every color" {
+    const cases = [_]struct { in: []const u8, out: []const u8 }{
+        .{ .in = "\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhi\x1b[K\x1b[0m\r\n", .out = "┃\x1b[0m \x1b[1mhi\x1b[K\x1b[0m\r\n" },
+        .{ .in = "\x1b[1;38;2;1;2;3;4mX", .out = "\x1b[1;4mX" },
+        .{ .in = "\x1b[48:2::9:9:9;3mY\x1b[m", .out = "\x1b[3mY\x1b[m" },
+        .{ .in = "\x1b[39;49;22m", .out = "\x1b[22m" },
+        .{ .in = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l", .out = "\x1b]8;;file:///x\x1b\\a\x1b[2J\x1b[?25l" },
+        .{ .in = "tail\x1b[38;5", .out = "tail\x1b[38;5" },
+    };
+    for (cases) |case| {
+        var out: std.Io.Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        try writeWithoutColors(&out.writer, case.in);
+        try testing.expectEqualStrings(case.out, out.written());
+    }
+}
 
 const ColorChannel = enum { fg, bg };
 
@@ -3737,6 +3945,65 @@ test "autowrap wraps past cols; ?7l disables wrap" {
 
     try g.feed("\x1b[3;1H\x1b[?7lXXXXXYY");
     try expectRow(g, 3, "XXXY");
+}
+
+test "skipped row advances move the cursor and count scrolls as line feeds do" {
+    const rows: u16 = 5;
+    for ([_][2]u16{ .{ 1, rows }, .{ 2, 4 } }) |region| {
+        var start_row: u16 = 1;
+        while (start_row <= rows) : (start_row += 1) {
+            var count: u16 = 0;
+            while (count <= 2 * rows + 1) : (count += 1) {
+                var fed = try Grid.init(testing.allocator, 4, rows);
+                defer fed.deinit();
+                fed.scroll_top = region[0];
+                fed.scroll_bottom = region[1];
+                fed.cursor_row = start_row;
+                var skipped = try fed.duplicate(testing.allocator);
+                defer skipped.deinit();
+
+                var fed_stats: FeedStats = .{};
+                var line_feeds: u16 = 0;
+                while (line_feeds < count) : (line_feeds += 1) try fed.feedWithStats("\n", &fed_stats);
+                var skipped_stats: FeedStats = .{};
+                skipped.skipRowAdvances(count, &skipped_stats);
+
+                try testing.expectEqual(fed.cursor_row, skipped.cursor_row);
+                try testing.expect(std.meta.eql(fed_stats, skipped_stats));
+            }
+        }
+    }
+}
+
+test "a duplicated grid reads the next bytes as the original does" {
+    var grid = try Grid.init(testing.allocator, 6, 3);
+    defer grid.deinit();
+    try grid.feed("\x1b]8;id=a;https://example.com\x1b\\li\x1b[2;3r\x1b[4h\x1b[?7l\x1b[48;5;236me\xcc\x81\x1b[?1049h");
+    // Stop inside a sequence, inside a character, and inside an OSC.
+    for ([_][]const u8{ "\x1b[3", "\xe7\x95", "\x1b]8;;https://exa" }) |cut| {
+        try grid.feed(cut);
+        var copy = try grid.duplicate(testing.allocator);
+        defer copy.deinit();
+        const rest = "1mmple.com\x1b\\\x8c ab\r\ncdefghij\x1b[?1049l\x1bM\x1b[K";
+        try grid.feed(rest);
+        try copy.feed(rest);
+        try testing.expect(grid.sameVisibleState(copy));
+        try testing.expectEqual(grid.scroll_top, copy.scroll_top);
+        try testing.expectEqual(grid.scroll_bottom, copy.scroll_bottom);
+        try testing.expectEqual(grid.insert_mode, copy.insert_mode);
+        try testing.expectEqual(grid.state, copy.state);
+    }
+}
+
+test "a character split across reads is not a control sequence boundary" {
+    var grid = try Grid.init(testing.allocator, 8, 1);
+    defer grid.deinit();
+    try grid.feed("ab\xe7\x95");
+    try testing.expect(!grid.atControlSequenceBoundary());
+    try testing.expect(!grid.appliesNextByteAtOnce());
+    try grid.feed("\x8c");
+    try testing.expect(grid.atControlSequenceBoundary());
+    try testing.expect(grid.appliesNextByteAtOnce());
 }
 
 test "horizontal tab clears pending wrap and uses the next absolute stop" {
@@ -4214,6 +4481,109 @@ test "partial CSI across feed boundaries" {
     try g.feed("\x1b[2;");
     try g.feed("3Hx");
     try expectRow(g, 2, "  x");
+}
+
+test "escapes with intermediate bytes, such as charset designations, print nothing" {
+    const cases = [_]struct { bytes: []const u8, row: []const u8 }{
+        // `tput sgr0` on xterm terminfo.
+        .{ .bytes = "A\x1b(B\x1b[mC", .row = "AC" },
+        // ncurses line drawing; the designation is ignored, not applied.
+        .{ .bytes = "\x1b(0lqqk\x1b(B end", .row = "lqqk end" },
+        .{ .bytes = "A\x1b F C", .row = "A C" },
+        .{ .bytes = "A\x1b$(BC", .row = "AC" },
+        .{ .bytes = "A\x1b#8C", .row = "AC" },
+    };
+    for (cases) |case| {
+        var g = try Grid.init(testing.allocator, 12, 1);
+        defer g.deinit();
+        try g.feed(case.bytes);
+        try expectRow(g, 1, case.row);
+        try testing.expect(g.atControlSequenceBoundary());
+    }
+}
+
+test "a charset designation gives the same state however the output is split into reads" {
+    const bytes = "A\x1b(B\x1b[31mC";
+    var whole = try Grid.init(testing.allocator, 8, 1);
+    defer whole.deinit();
+    try whole.feed(bytes);
+    try expectRow(whole, 1, "AC");
+    const expected = try whole.checkpointPayload(testing.allocator);
+    defer testing.allocator.free(expected);
+
+    for (1..bytes.len) |split| {
+        var parts = try Grid.init(testing.allocator, 8, 1);
+        defer parts.deinit();
+        try parts.feed(bytes[0..split]);
+        try parts.feed(bytes[split..]);
+        try expectRow(parts, 1, "AC");
+        const actual = try parts.checkpointPayload(testing.allocator);
+        defer testing.allocator.free(actual);
+        try testing.expectEqualSlices(u8, expected, actual);
+    }
+}
+
+test "a byte that ends no escape ends ESC ( and is read as input" {
+    var g = try Grid.init(testing.allocator, 8, 2);
+    defer g.deinit();
+    try g.feed("A\x1b(\nB\x1b(\x1b[31mC");
+    try expectRow(g, 1, "A");
+    try expectRow(g, 2, "BC");
+    try testing.expect(g.cellAt(2, 2).?.style.fg.eql(.{ .indexed = 1 }));
+}
+
+/// Whether fx before revision four accepts the payload's revision: one to
+/// three, as its `supportsCheckpointRevision` did.
+fn readableBeforeRevisionFour(payload: []const u8) bool {
+    const revision = std.mem.readInt(u16, payload[4..6], .little);
+    return revision >= 1 and revision <= 3;
+}
+
+test "a checkpoint outside ESC ( is revision three, which fx before revision four reads" {
+    const outputs = [_][]const u8{ "plain", "A\x1b(B", "\x1b", "\x1b[2;", "\x1b]8;;https://e", "\xe7\x95" };
+    for (outputs) |output| {
+        var live = try Grid.init(testing.allocator, 8, 1);
+        defer live.deinit();
+        try live.feed(output);
+        // fx before revision four decodes only the states up to `dcs`.
+        try testing.expect(@backingInt(live.state) <= @backingInt(State.dcs));
+        try testing.expectEqual(@as(u16, 3), live.checkpointRevision());
+        const payload = try live.checkpointPayload(testing.allocator);
+        defer testing.allocator.free(payload);
+        try testing.expect(readableBeforeRevisionFour(payload));
+
+        var restored = try Grid.restoreCheckpoint(testing.allocator, payload);
+        defer restored.deinit();
+        const repeated = try restored.checkpointPayload(testing.allocator);
+        defer testing.allocator.free(repeated);
+        try testing.expectEqualSlices(u8, payload, repeated);
+    }
+}
+
+test "a checkpoint inside ESC ( is revision four and restores the escape" {
+    var live = try Grid.init(testing.allocator, 8, 1);
+    defer live.deinit();
+    try live.feed("A\x1b(");
+    try testing.expectEqual(@as(u16, 4), live.checkpointRevision());
+    const payload = try live.checkpointPayload(testing.allocator);
+    defer testing.allocator.free(payload);
+    try testing.expect(!readableBeforeRevisionFour(payload));
+    var restored = try Grid.restoreCheckpoint(testing.allocator, payload);
+    defer restored.deinit();
+    try live.feed("BC");
+    try restored.feed("BC");
+    try expectRow(restored, 1, "AC");
+    const expected = try live.checkpointPayload(testing.allocator);
+    defer testing.allocator.free(expected);
+    const actual = try restored.checkpointPayload(testing.allocator);
+    defer testing.allocator.free(actual);
+    try testing.expectEqualSlices(u8, expected, actual);
+
+    // fx before revision four never saved this state.
+    const revision_three = try testing.allocator.dupe(u8, payload);
+    defer testing.allocator.free(revision_three);
+    std.mem.writeInt(u16, revision_three[4..6], 3, .little);
+    try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(testing.allocator, revision_three));
 }
 
 test "CAN and SUB cancel partial CSI and OSC parser state" {
@@ -4711,6 +5081,25 @@ test "diffTo emits \\x1b[0m at end when last style was non-default" {
     try Grid.diffTo(prev, next, &writer.writer);
     buf = writer.toArrayList();
     try testing.expect(std.mem.find(u8, buf.items, "\x1b[0m") != null);
+}
+
+test "diffBand keeps adjacent regional indicators in their own cells" {
+    // The flag at column 4 outlives the flag written over column 2, so both
+    // cells are set. Emitted back to back, the two would join into one flag.
+    var prev = try Grid.init(testing.allocator, 8, 1);
+    defer prev.deinit();
+    try prev.feed("\x1b[1;4H🇸\x1b[1;2H🇺");
+
+    var screen = try Grid.init(testing.allocator, 8, 1);
+    defer screen.deinit();
+    var diff: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer diff.deinit();
+    try Grid.diffBand(screen, prev, 1, 1, &diff.writer);
+    try testing.expect(std.mem.find(u8, diff.written(), "\x1b[4G🇸") != null);
+
+    try screen.feed(diff.written());
+    try testing.expectEqual(@as(u21, 0x1F1F8), screen.cellAt(1, 4).?.codepoint);
+    try testing.expect(screen.combiningSuffix(screen.cellAt(1, 2).?.combining_suffix_id) == null);
 }
 
 test "OSC 8 hyperlink round-trips through diffBand" {

@@ -19,6 +19,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const poll_once = @import("../shared/poll_once.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const capability_mod = @import("../tooling/mcp_call_capability.zig");
@@ -35,6 +36,9 @@ const gpa = std.heap.c_allocator;
 /// Connections served at once; more are closed unread.
 const max_connections = 64;
 const poll_ms = 100;
+/// The longest a wait on a wake pipe sleeps when no wake byte comes. A stop or
+/// a request's end always writes one, so this bounds only a wake that is lost.
+const wake_safety_poll_ms = 1000;
 /// How long a client may take to send its request line.
 const request_deadline_ms: i64 = 10_000;
 
@@ -47,6 +51,9 @@ pub const Registration = struct {
     hold: std.atomic.Value(u32) = .init(0),
     /// Requests whose work borrows `capability`. Guarded by the bridge mutex.
     in_use: u32 = 0,
+    /// The command sent a request that the bridge admitted. Guarded by the
+    /// bridge mutex.
+    called: bool = false,
     token_hex: [wire.token_hex_len]u8,
     variables: [2]command_runner.EnvironmentVariable = undefined,
 
@@ -85,6 +92,15 @@ const Bridge = struct {
     live: std.ArrayList(*Live) = .empty,
     next_owner: u32 = 1,
     connections: u32 = 0,
+    /// The pipe that ends the accept loop's wait: read end, then write end.
+    /// It lives as long as the listener, and `closeListenerLocked` closes it.
+    wake: ?[2]posix.fd_t = null,
+    /// Passes of the accept loop's wait in this run. A test waits for one.
+    accept_waits: u32 = 0,
+    /// Passes of a request-line wait in this run. A test waits for one.
+    request_polls: u32 = 0,
+    /// Where each request's memory comes from. A test counts it.
+    request_allocator: Allocator = gpa,
 };
 
 var bridge: Bridge = .{};
@@ -133,13 +149,14 @@ pub fn unregister(registration: *Registration) void {
         applyLocked(mcp_call.step(bridge.state, .stopped));
         bridge.phase = .stopping;
         bridge.stop.store(true, .release);
+        if (bridge.wake) |wake| writeWakeByte(wake[1]);
         accept_task = bridge.accept_task;
         bridge.accept_task = null;
     }
     bridge.mutex.unlock(io);
     gpa.destroy(registration);
     if (!last) return;
-    // The accept loop sees `stop` within a poll; after it ends nothing adds
+    // The wake byte ends the accept loop's wait at once; after it ends nothing adds
     // a connection. No owner is left, so the connections still open are
     // unadmitted ones; cancelling ends their wait for a request line.
     if (accept_task) |*task| task.await(io);
@@ -150,6 +167,15 @@ pub fn unregister(registration: *Registration) void {
     bridge.stop.store(false, .release);
     bridge.phase = .idle;
     bridge.changed.broadcast(io);
+}
+
+/// Whether the command of `registration` has sent a request that the
+/// bridge admitted. Valid until `unregister`.
+pub fn commandCalled(registration: *Registration) bool {
+    const io = io_mod.getIo();
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    return registration.called;
 }
 
 fn nextOwnerLocked() mcp_call.OwnerId {
@@ -178,13 +204,22 @@ fn startLocked(io: std.Io) !void {
     try std.Io.Dir.cwd().createDir(io, dir_path, .fromMode(0o700));
     errdefer std.Io.Dir.cwd().deleteDir(io, dir_path) catch {};
     const address = try std.Io.net.UnixAddress.init(socket_path);
+    // Ignored: listen may fail before the file exists, and the start already fails with its own error.
+    errdefer std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
     var listener = try address.listen(io, .{});
     errdefer listener.deinit(io);
+    // Errdefers run in reverse: the listener closes, then the socket file goes, then the directory, which needs to be empty.
+    // Close-on-exec, so the commands fx starts do not inherit the wake pipe.
+    const wake = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    errdefer closeWake(wake);
     bridge.listener = listener;
+    bridge.wake = wake;
+    bridge.accept_waits = 0;
+    bridge.request_polls = 0;
     bridge.stop.store(false, .release);
     bridge.accept_task = std.Io.concurrent(io, acceptLoop, .{}) catch |err| {
         bridge.listener = null;
-        std.Io.Dir.cwd().deleteFile(io, socket_path) catch {};
+        bridge.wake = null;
         return err;
     };
     bridge.dir_path = dir_path;
@@ -197,9 +232,27 @@ fn startLocked(io: std.Io) !void {
     debug_trace.logf("mcp-call", "bridge listening socket={s}", .{socket_path});
 }
 
+/// Writes the byte that ends a wait on a wake pipe. Each pipe gets one byte, so
+/// it never fills and the write does not block. A failed write leaves the wait
+/// to its safety poll, so it is only logged, with the errno name.
+fn writeWakeByte(write_end: posix.fd_t) void {
+    const byte = [1]u8{0};
+    const rc = std.c.write(write_end, &byte, 1);
+    if (rc == 1) return;
+    const reason = if (rc < 0) @tagName(std.posix.errno(rc)) else "short write";
+    debug_trace.logf("mcp-call", "bridge wake not written err={s}; the wait ends at its safety poll", .{reason});
+}
+
+fn closeWake(wake: [2]posix.fd_t) void {
+    _ = std.c.close(wake[0]);
+    _ = std.c.close(wake[1]);
+}
+
 fn closeListenerLocked(io: std.Io) void {
     if (bridge.listener) |*listener| listener.deinit(io);
     bridge.listener = null;
+    if (bridge.wake) |wake| closeWake(wake);
+    bridge.wake = null;
     if (bridge.socket_path) |path| {
         std.Io.Dir.cwd().deleteFile(io, path) catch |err| debug_trace.logf("mcp-call", "bridge socket not removed err={s}", .{@errorName(err)});
         gpa.free(path);
@@ -238,12 +291,24 @@ fn step(event: mcp_call.Event) mcp_call.Output {
 fn acceptLoop() void {
     const io = io_mod.getIo();
     const listener = &bridge.listener.?;
+    const wake_read = bridge.wake.?[0];
     while (!bridge.stop.load(.acquire)) {
-        var fds = [_]posix.pollfd{.{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&fds, poll_ms) catch |err| {
+        bridge.mutex.lockUncancelable(io);
+        bridge.accept_waits += 1;
+        bridge.changed.broadcast(io);
+        bridge.mutex.unlock(io);
+        var fds = [_]posix.pollfd{
+            .{ .fd = listener.socket.handle, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
+        };
+        const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
             debug_trace.logf("mcp-call", "bridge accept loop ended err={s}", .{@errorName(err)});
             return;
         };
+        if (fds[1].revents != 0) {
+            if (fds[0].revents != 0) debug_trace.logf("mcp-call", "bridge accept loop ends on stop; a connection that arrived with the stop is not accepted", .{});
+            return;
+        }
         if (ready == 0) continue;
         const stream = listener.accept(io) catch |err| {
             debug_trace.logf("mcp-call", "bridge accept failed err={s}", .{@errorName(err)});
@@ -258,7 +323,7 @@ fn acceptLoop() void {
             stream.close(io);
             continue;
         }
-        bridge.connection_tasks.concurrent(io, serve, .{stream}) catch |err| {
+        bridge.connection_tasks.concurrent(io, serve, .{ stream, wake_read }) catch |err| {
             debug_trace.logf("mcp-call", "bridge connection dropped: no task err={s}", .{@errorName(err)});
             finishConnection(io, stream);
             continue;
@@ -276,8 +341,9 @@ fn finishConnection(io: std.Io, stream: std.Io.net.Stream) void {
 const ReadError = error{ TooLarge, Silent, Closed, ReadFailed, OutOfMemory, Canceled };
 
 /// Reads one request line within the deadline, without its newline. Ends
-/// with `error.Canceled` when the bridge stops first.
-fn readRequestLine(arena: Allocator, fd: posix.socket_t) ReadError![]const u8 {
+/// with `error.Canceled` when the bridge stops first: the wake byte that
+/// `unregister` writes ends the wait at once.
+fn readRequestLine(arena: Allocator, fd: posix.socket_t, wake_read: posix.fd_t) ReadError![]const u8 {
     const io = io_mod.getIo();
     var line: std.ArrayList(u8) = .empty;
     const deadline = io_mod.milliTimestamp() + request_deadline_ms;
@@ -286,9 +352,18 @@ fn readRequestLine(arena: Allocator, fd: posix.socket_t) ReadError![]const u8 {
         try io.checkCancel();
         const remaining = deadline - io_mod.milliTimestamp();
         if (remaining <= 0) return error.Silent;
-        var fds = [_]posix.pollfd{.{ .fd = fd, .events = posix.POLL.IN, .revents = 0 }};
-        const ready = posix.poll(&fds, @intCast(@min(remaining, poll_ms))) catch return error.ReadFailed;
-        if (ready == 0) continue;
+        bridge.mutex.lockUncancelable(io);
+        bridge.request_polls += 1;
+        bridge.changed.broadcast(io);
+        bridge.mutex.unlock(io);
+        var fds = [_]posix.pollfd{
+            .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
+            .{ .fd = wake_read, .events = posix.POLL.IN, .revents = 0 },
+        };
+        const outcome = poll_once.pollOnce(&fds, @min(remaining, wake_safety_poll_ms)) catch return error.ReadFailed;
+        if (outcome == .interrupted) continue;
+        if (fds[1].revents != 0) return error.Canceled;
+        if (outcome == .timed_out or fds[0].revents == 0) continue;
         const rc = std.c.recv(fd, &chunk, chunk.len, 0);
         if (rc < 0) {
             if (posix.errno(rc) == .INTR or posix.errno(rc) == .AGAIN) continue;
@@ -319,8 +394,8 @@ fn writeReply(stream: std.Io.net.Stream, status: wire.Status, reason: ?wire.Reas
 
 fn refusalMessage(reason: wire.Reason) []const u8 {
     return switch (reason) {
-        .closed => "The fx session's shell call that started this command has ended. Run fx mcp call from a command in a new shell call.",
-        .unauthorized => "This command was not started by a running fx shell call, or that call has ended. Run fx mcp call from a command fx's shell tool runs, not from one left running in the background.",
+        .closed => "The fx session's shell call that started this command has ended. " ++ capability_mod.short_checks_advice,
+        .unauthorized => "This command was not started by a running fx shell call, or that call has ended. " ++ capability_mod.short_checks_advice,
         .unsupported_version => "This fx mcp call is from another fx version than the running session. Run the fx that started the session, or restart the session with this one.",
         .busy => "Too many fx mcp call requests are running in this session. Nothing ran; try again when one finishes.",
         .malformed => "The request was not an fx mcp call request. Send requests with the fx that started the session.",
@@ -332,13 +407,24 @@ fn refusalMessage(reason: wire.Reason) []const u8 {
 const Watch = struct {
     fd: posix.socket_t,
     id: mcp_call.RequestId,
+    /// The pipe that ends `run`: read end, then write end. `serve` closes it.
+    wake: [2]posix.fd_t,
     done: std.atomic.Value(bool) = .init(false),
+    /// Set once the watch has logged why it cannot watch its client: bytes sent after the request line, or a failed peek. Each watch logs one such line.
+    extra_logged: bool = false,
 
     fn run(self: *Watch) void {
         const io = io_mod.getIo();
         while (!self.done.load(.acquire)) {
-            var fds = [_]posix.pollfd{.{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 }};
-            const ready = posix.poll(&fds, poll_ms) catch return;
+            var fds = [_]posix.pollfd{
+                .{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 },
+            };
+            const ready = posix.poll(&fds, wake_safety_poll_ms) catch |err| {
+                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
+                return;
+            };
+            if (fds[1].revents != 0) return;
             if (ready == 0) continue;
             var probe: [1]u8 = undefined;
             const rc = std.c.recv(self.fd, &probe, 1, posix.MSG.PEEK | posix.MSG.DONTWAIT);
@@ -349,20 +435,35 @@ const Watch = struct {
                 bridge.mutex.unlock(io);
                 return;
             }
-            // The client sent more than its one line: not ours to read.
-            io_mod.sleep(poll_ms * std.time.ns_per_ms);
+            // The client sent more than its one line: not ours to read. Log it once,
+            // then wait on the wake byte alone, so the unread bytes do not spin this loop.
+            if (!self.extra_logged) {
+                self.extra_logged = true;
+                if (rc < 0) {
+                    debug_trace.logf("mcp-call", "request={d} disconnect watch could not peek the client err={s}; it checks again every 100 ms", .{ @backingInt(self.id), @tagName(posix.errno(rc)) });
+                } else {
+                    debug_trace.logf("mcp-call", "request={d} client sent bytes after its request line; the watch leaves them unread", .{@backingInt(self.id)});
+                }
+            }
+            var wake_only = [_]posix.pollfd{.{ .fd = self.wake[0], .events = posix.POLL.IN, .revents = 0 }};
+            _ = posix.poll(&wake_only, poll_ms) catch |err| {
+                debug_trace.logf("mcp-call", "request={d} disconnect watch ended: poll failed err={s}", .{ @backingInt(self.id), @errorName(err) });
+                return;
+            };
+            if (wake_only[0].revents != 0) return;
         }
     }
 };
 
-fn serve(stream: std.Io.net.Stream) void {
+// unregister awaits this task before closeListenerLocked closes wake_read.
+fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
     const io = io_mod.getIo();
     defer finishConnection(io, stream);
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    var arena_state = std.heap.ArenaAllocator.init(bridge.request_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const line = readRequestLine(arena, stream.socket.handle) catch |err| {
+    const line = readRequestLine(arena, stream.socket.handle, wake_read) catch |err| {
         debug_trace.logf("mcp-call", "bridge request not read err={s}", .{@errorName(err)});
         if (err == error.TooLarge) _ = writeReply(stream, .refused, .too_large, refusalMessage(.too_large));
         if (err == error.Silent) _ = writeReply(stream, .refused, .malformed, refusalMessage(.malformed));
@@ -404,6 +505,7 @@ fn serve(stream: std.Io.net.Stream) void {
     live = .{ .id = work.id };
     bridge.live.appendAssumeCapacity(&live);
     registration.in_use += 1;
+    registration.called = true;
     _ = registration.hold.fetchAdd(1, .acq_rel);
     bridge.mutex.unlock(io);
     defer {
@@ -420,14 +522,23 @@ fn serve(stream: std.Io.net.Stream) void {
         bridge.mutex.unlock(io);
     }
 
-    var watch: Watch = .{ .fd = stream.socket.handle, .id = work.id };
-    var watcher: ?std.Io.Future(void) = std.Io.concurrent(io, Watch.run, .{&watch}) catch |err| blk: {
-        debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch err={s}", .{ @backingInt(work.id), @errorName(err) });
-        break :blk null;
-    };
+    var watch: Watch = .{ .fd = stream.socket.handle, .id = work.id, .wake = undefined };
+    var watcher: ?std.Io.Future(void) = null;
+    if (std.Io.Threaded.pipe2(.{ .CLOEXEC = true })) |wake| {
+        watch.wake = wake;
+        watcher = std.Io.concurrent(io, Watch.run, .{&watch}) catch |err| blk: {
+            debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch err={s}", .{ @backingInt(work.id), @errorName(err) });
+            closeWake(wake);
+            break :blk null;
+        };
+    } else |err| {
+        debug_trace.logf("mcp-call", "request={d} runs without a disconnect watch: no wake pipe err={s}", .{ @backingInt(work.id), @errorName(err) });
+    }
     defer if (watcher) |*task| {
         watch.done.store(true, .release);
+        writeWakeByte(watch.wake[1]);
         task.await(io);
+        closeWake(watch.wake);
     };
 
     const request_id = arena.print("fx-mcp-call-{d}", .{@backingInt(work.id)}) catch "fx-mcp-call";
@@ -446,11 +557,13 @@ fn serve(stream: std.Io.net.Stream) void {
     const decided = step(.{ .authorized = .{ .id = work.id, .decision = if (authorization == .allow) .allow else .deny } });
     bridge.mutex.unlock(io);
 
+    var kept: ?KeptOutcome = null;
+    defer if (kept) |outcome| outcome.deinit();
     var reply: ?struct { status: wire.Status, bytes: []const u8 } = null;
     for (decided.effects()) |effect| switch (effect) {
         .call => {
-            const outcome = runOperation(arena, registration.capability, request_id, request.operation, authorization.allow, &live.cancel) catch |err|
-                capability_mod.CallOutcome{ .status = .failed, .bytes = arena.print("The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
+            kept = runKeepingOutcome(registration.capability, request_id, request.operation, authorization.allow, &live.cancel);
+            const outcome = kept.?;
             bridge.mutex.lockUncancelable(io);
             const finished = step(.{ .call_finished = .{ .id = work.id, .outcome = switch (outcome.status) {
                 .ok => .ok,
@@ -478,6 +591,42 @@ fn serve(stream: std.Io.net.Stream) void {
     bridge.mutex.unlock(io);
 }
 
+/// An admitted request's outcome, kept after the work that made it is freed.
+const KeptOutcome = struct {
+    status: capability_mod.CallStatus,
+    bytes: []const u8,
+    /// Whether `bytes` is `bridge.request_allocator`'s, rather than a fixed message.
+    owned: bool,
+
+    fn deinit(self: KeptOutcome) void {
+        if (self.owned) bridge.request_allocator.free(self.bytes);
+    }
+};
+
+/// Runs an admitted request's work in an arena of its own, and keeps one
+/// copy of its outcome's bytes. The arena goes before the reply is written,
+/// so a reply that waits for a slow client holds the result and nothing else
+/// of the call (test "a reply that waits for its client holds one copy of
+/// its result, and nothing else of the call").
+fn runKeepingOutcome(
+    capability: capability_mod.Capability,
+    request_id: []const u8,
+    operation: wire.Operation,
+    allowed: @FieldType(capability_mod.Authorization, "allow"),
+    cancel: *std.atomic.Value(bool),
+) KeptOutcome {
+    var work_state = std.heap.ArenaAllocator.init(bridge.request_allocator);
+    defer work_state.deinit();
+    const work = work_state.allocator();
+    const outcome = runOperation(work, capability, request_id, operation, allowed, cancel) catch |err|
+        capability_mod.CallOutcome{ .status = .failed, .bytes = work.print("The MCP call failed: {s}", .{@errorName(err)}) catch "The MCP call failed." };
+    const bytes = bridge.request_allocator.dupe(u8, outcome.bytes) catch {
+        debug_trace.logf("mcp-call", "request={s} dropped=result bytes={d} reason=no memory to keep it for the reply", .{ request_id, outcome.bytes.len });
+        return .{ .status = .failed, .bytes = "fx could not keep the result: out of memory.", .owned = false };
+    };
+    return .{ .status = outcome.status, .bytes = bytes, .owned = true };
+}
+
 /// Runs an admitted request's work: its MCP call, or its lookup.
 fn runOperation(
     arena: Allocator,
@@ -500,6 +649,10 @@ const FakeTool = struct {
     gate: std.atomic.Value(bool) = .init(false),
     authorizing: std.atomic.Value(bool) = .init(false),
     calls: std.atomic.Value(u32) = .init(0),
+    /// When above zero, a call answers with this many bytes, after it asks
+    /// its arena for `work_bytes` more, as a real call's copies do.
+    result_bytes: usize = 0,
+    work_bytes: usize = 0,
 
     fn capability(self: *FakeTool) capability_mod.Capability {
         return .{ .context = @ptrCast(self), .authorize_fn = authorize, .call_fn = run, .lookup_fn = lookup };
@@ -525,6 +678,12 @@ const FakeTool = struct {
         _ = .{ request_id, allowed, cancel };
         const self: *FakeTool = @ptrCast(@alignCast(raw));
         _ = self.calls.fetchAdd(1, .acq_rel);
+        if (self.result_bytes > 0) {
+            @memset(try arena.alloc(u8, self.work_bytes), 'w');
+            const result = try arena.alloc(u8, self.result_bytes);
+            @memset(result, 'r');
+            return .{ .status = .ok, .bytes = result };
+        }
         return .{ .status = .ok, .bytes = try arena.print("{s} {s}\n", .{ tool, arguments_json }) };
     }
 };
@@ -560,6 +719,89 @@ test "a shell call's command reaches its MCP tool, and a forged token reaches no
     try std.testing.expectEqual(wire.Status.refused, forged.header.status);
     try std.testing.expectEqual(wire.Reason.unauthorized, forged.header.reason.?);
     try std.testing.expectEqual(@as(u32, 1), tool.calls.load(.acquire));
+}
+
+/// The bytes an allocator holds now, counted from every thread that uses it.
+const HeldBytes = struct {
+    child: Allocator,
+    held: std.atomic.Value(usize) = .init(0),
+
+    fn allocator(self: *HeldBytes) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
+
+    fn grew(self: *HeldBytes, from: usize, to: usize) void {
+        if (to >= from) _ = self.held.fetchAdd(to - from, .acq_rel) else _ = self.held.fetchSub(from - to, .acq_rel);
+    }
+
+    fn alloc(context: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        self.grew(0, len);
+        return memory;
+    }
+
+    fn resize(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        self.grew(memory.len, new_len);
+        return true;
+    }
+
+    fn remap(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        self.grew(memory.len, new_len);
+        return moved;
+    }
+
+    fn free(context: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *HeldBytes = @ptrCast(@alignCast(context));
+        self.child.rawFree(memory, alignment, ret_addr);
+        self.grew(memory.len, 0);
+    }
+};
+
+test "a reply that waits for its client holds one copy of its result, and nothing else of the call" {
+    if (!supported) return error.SkipZigTest;
+    const result_bytes = 1024 * 1024;
+    var counted: HeldBytes = .{ .child = std.heap.c_allocator };
+    bridge.request_allocator = counted.allocator();
+    defer bridge.request_allocator = gpa;
+    var tool: FakeTool = .{ .result_bytes = result_bytes, .work_bytes = 8 * result_bytes };
+    const registration = try register(tool.capability());
+    defer unregister(registration);
+    const variables = registration.environment();
+    const token = wire.parseToken(variables[1].value).?;
+
+    const io = std.testing.io;
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const stream = try address.connect(io);
+    defer stream.close(io);
+    var write_buffer: [1024]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try wire.writeRequest(&writer.interface, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    try writer.interface.flush();
+    // The client reads the header and then stops: the reply now waits on it.
+    var read_buffer: [wire.max_header_bytes]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const header_line = (try reader.interface.takeDelimiter('\n')).?;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const header = try wire.parseHeader(arena_state.allocator(), header_line);
+    try std.testing.expectEqual(wire.Status.ok, header.status);
+    const held = counted.held.load(.acquire);
+    // The reply's one copy, and the request's own few bytes.
+    const request_bytes = 64 * 1024;
+    if (held > result_bytes + request_bytes) {
+        std.debug.print("a waiting reply holds {d} bytes, over {d}\n", .{ held, result_bytes + request_bytes });
+        return error.TestHeldTooMuch;
+    }
+    const bytes = try reader.interface.readAllocAll(arena_state.allocator(), @intCast(header.bytes));
+    try std.testing.expectEqual(@as(usize, result_bytes), bytes.len);
+    try std.testing.expect(std.mem.allEqual(u8, bytes, 'r'));
 }
 
 test "a denied call does not run" {
@@ -617,6 +859,50 @@ test "a lookup answers without a permission check, and a forged token gets none"
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
 }
 
+test "a registration records once its command has called the bridge" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{};
+    const registration = try register(tool.capability());
+    defer unregister(registration);
+    const variables = registration.environment();
+    try std.testing.expect(!commandCalled(registration));
+    const reply = try client.call(arena, std.testing.io, variables[0].value, wire.parseToken(variables[1].value).?, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    try std.testing.expectEqual(wire.Status.ok, reply.header.status);
+    try std.testing.expect(commandCalled(registration));
+}
+
+test "a call after its shell call returned says why and how to check a slow job" {
+    if (!supported) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{};
+    const first = try register(tool.capability());
+    const second = try register(tool.capability());
+    defer unregister(second);
+    const socket_path = try arena.dupe(u8, first.environment()[0].value);
+    const token = wire.parseToken(first.environment()[1].value).?;
+    unregister(first);
+    const reply = try client.call(arena, std.testing.io, socket_path, token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } });
+    try std.testing.expectEqual(wire.Status.refused, reply.header.status);
+    try std.testing.expectEqual(wire.Reason.unauthorized, reply.header.reason.?);
+    try std.testing.expect(std.mem.find(u8, reply.bytes, "that call has ended") != null);
+    try std.testing.expect(std.mem.find(u8, reply.bytes, capability_mod.short_checks_advice) != null);
+}
+
+test "both refusals for an ended shell call give the short checks advice" {
+    const reasons = [_]wire.Reason{ .closed, .unauthorized };
+    var checked: usize = 0;
+    for (reasons) |reason| {
+        try std.testing.expect(std.mem.find(u8, refusalMessage(reason), capability_mod.short_checks_advice) != null);
+        checked += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), checked);
+}
+
 test "a command that leaves while its call waits for permission runs nothing, and holds the yield meanwhile" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
@@ -656,6 +942,40 @@ test "the bridge removes its socket after the last shell call" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().access(io, socket_path, .{}));
 }
 
+/// Waits until a counter on the bridge has moved past zero, or fails after five
+/// seconds. A timed wait on the bridge's condition, not a sleep.
+fn waitForCount(io: std.Io, count: *const u32) !void {
+    const deadline = io_mod.milliTimestamp() + 5_000;
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    while (count.* == 0) {
+        const remaining = deadline - io_mod.milliTimestamp();
+        if (remaining <= 0) return error.TestTimedOut;
+        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
+    }
+}
+
+test "the bridge ends its accept loop when it stops, not at the loop's safety poll" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var tool: FakeTool = .{};
+    const registration = try register(tool.capability());
+    // The stop below must be the one that would sit out a full safety poll,
+    // so wait until the accept loop has begun its wait.
+    waitForCount(io, &bridge.accept_waits) catch |err| {
+        unregister(registration);
+        return err;
+    };
+    const started = io_mod.milliTimestamp();
+    unregister(registration);
+    // Without the wake byte this stop waits out wake_safety_poll_ms (1000 ms),
+    // so the bound is half of it.
+    try std.testing.expect(io_mod.milliTimestamp() - started < 500);
+}
+
 test "the bridge stops at once, and ends a silent client's connection with it" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
@@ -664,20 +984,51 @@ test "the bridge stops at once, and ends a silent client's connection with it" {
     const address = try std.Io.net.UnixAddress.init(registration.environment()[0].value);
     const stream = try address.connect(io);
     defer stream.close(io);
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (true) {
-        bridge.mutex.lockUncancelable(io);
-        const open = bridge.connections;
-        bridge.mutex.unlock(io);
-        if (open == 1) break;
-        if (io_mod.milliTimestamp() > deadline) return error.TestTimedOut;
-        io_mod.sleep(10 * std.time.ns_per_ms);
-    }
+    // The stop must find the connection inside its request-line wait, so wait
+    // until the connection has begun one.
+    waitForCount(io, &bridge.request_polls) catch |err| {
+        unregister(registration);
+        return err;
+    };
     const started = io_mod.milliTimestamp();
     unregister(registration);
-    // The connection's wait for a request line ended with the bridge, well
-    // before its own deadline.
-    try std.testing.expect(io_mod.milliTimestamp() - started < request_deadline_ms / 2);
+    // Without the wake byte this stop waits for the request poll's safety timeout (wake_safety_poll_ms).
+    try std.testing.expect(io_mod.milliTimestamp() - started < 500);
     try std.testing.expectEqual(@as(u32, 0), bridge.connections);
     try std.testing.expectEqual(@as(u32, 0), tool.calls.load(.acquire));
+}
+
+test "a client that stays connected after its lookup does not hold the bridge's stop" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool: FakeTool = .{};
+    const registration = try register(tool.capability());
+    var stopped = false;
+    errdefer if (!stopped) unregister(registration);
+    const variables = registration.environment();
+    const address = try std.Io.net.UnixAddress.init(variables[0].value);
+    const stream = try address.connect(io);
+    defer stream.close(io);
+    var write_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    try wire.writeRequest(&writer.interface, wire.parseToken(variables[1].value).?, .{ .help = "mcp_linear_list_issues" });
+    try writer.interface.flush();
+    // Read the whole reply and keep the socket open: the request's watch must end
+    // without the client leaving.
+    var read_buffer: [wire.max_header_bytes]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const line = (try reader.interface.takeDelimiter('\n')) orelse return error.TestUnexpectedResult;
+    const header = try wire.parseHeader(arena, line);
+    try std.testing.expectEqual(wire.Status.ok, header.status);
+    _ = try reader.interface.readAllocAll(arena, @intCast(header.bytes));
+    const started = io_mod.milliTimestamp();
+    stopped = true;
+    unregister(registration);
+    // unregister waits for this request's watch to end, which needs the watch's
+    // wake byte. Without it the watch would wait out wake_safety_poll_ms (1000 ms).
+    try std.testing.expect(io_mod.milliTimestamp() - started < 500);
+    try std.testing.expectEqual(@as(u32, 0), bridge.connections);
 }
