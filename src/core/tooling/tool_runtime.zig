@@ -1055,13 +1055,23 @@ const McpCallBridgeState = struct {
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
         return .{
             .context = @ptrCast(self),
-            .agent = self.runtime.lifecycle_scope.subagent_id orelse 0,
+            .agent = bridgeAgent(self.runtime.lifecycle_scope),
             .authorize_fn = authorizeBridgeCall,
             .call_fn = runBridgeCall,
             .lookup_fn = lookupBridge,
         };
     }
 };
+
+/// The agent a bridge capability names: empty for the main agent, else the
+/// subagent's child session id, which stays the same on each of its turns,
+/// while `subagent_id` is new each turn. A subagent's scope always names its
+/// child (`agent_adapter.zig`, `app_agent_runtime.zig` `lifecycleContext`);
+/// one that does not is still never the main agent.
+fn bridgeAgent(scope: hooks.Scope) []const u8 {
+    if (scope.kind != .subagent) return "";
+    return scope.session_id orelse "subagent";
+}
 
 /// Checks a bridge call as the agent's own call of an MCP tool it never
 /// selected: the tool must resolve for this agent, and the call then meets
@@ -1537,6 +1547,29 @@ test "a bridge call asks for the result as the server sent it, not the model's v
     const outcome = try callBridgeTool(runtime.context(), arena, "call-1", "mcp_fs_read", "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expectEqual(@as(?tool_mcp_runtime.ResultView, .as_sent), seen);
+}
+
+test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
+    var runtime = TestRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    const workspace = runtime.workspace_root;
+    var first_turn = McpCallBridgeState{ .runtime = runtime.context() };
+    first_turn.runtime.lifecycle_scope = .{ .kind = .subagent, .workspace_root = workspace, .session_id = "child-a", .subagent_id = 1 };
+    var later_turn = first_turn;
+    later_turn.runtime.lifecycle_scope.subagent_id = 2;
+    var other = first_turn;
+    other.runtime.lifecycle_scope.session_id = "child-b";
+    var parent = McpCallBridgeState{ .runtime = runtime.context() };
+    parent.runtime.lifecycle_scope = .{ .kind = .ask, .workspace_root = workspace, .session_id = "parent" };
+
+    try std.testing.expectEqualStrings(first_turn.capability().agent, later_turn.capability().agent);
+    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, other.capability().agent));
+    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, parent.capability().agent));
+    try std.testing.expectEqualStrings("", parent.capability().agent);
+    // A subagent scope without its child id is still not the main agent.
+    var unnamed = first_turn;
+    unnamed.runtime.lifecycle_scope.session_id = null;
+    try std.testing.expect(!std.mem.eql(u8, unnamed.capability().agent, parent.capability().agent));
 }
 
 /// The bridge's messages carry the tool name a command typed. They go to the
