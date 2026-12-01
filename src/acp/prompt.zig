@@ -5621,17 +5621,13 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending
     }
 }
 
-fn brokenPipeForTest(_: ?*anyopaque, _: []const u8) anyerror!void {
-    return error.BrokenPipe;
-}
-
 test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = jsonrpc.Writer.initCallback(null, brokenPipeForTest);
+    state.writer = jsonrpc.Writer.initCallback(null, failEveryFrame);
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
