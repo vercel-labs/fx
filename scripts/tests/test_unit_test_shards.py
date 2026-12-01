@@ -39,6 +39,17 @@ def unit_cache_keys(workflow: str) -> list[str]:
     return keys
 
 
+def unsaved_unit_cache_keys(folder: pathlib.Path, saved: set[str]) -> list[tuple[str, str]]:
+    """Each workflow in `folder`, `*.yml` or `*.yaml`, with a literal unit cache
+    key that main does not save, as (file name, key)."""
+    return [
+        (workflow.name, key)
+        for workflow in workflow_files(folder)
+        for key in unit_cache_keys(workflow.read_text(encoding="utf-8"))
+        if key not in saved
+    ]
+
+
 def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[int]:
     name = shards.test_name_prefix(namespace) + "a description"
     return [i for i, filters in enumerate(filters_by_shard) if any(f in name for f in filters)]
@@ -355,16 +366,24 @@ class UnitTestShardTests(unittest.TestCase):
         ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", without_yaml_comments(ci)).group(1))
         saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
-        for workflow in workflow_files(REPO_ROOT / ".github" / "workflows"):
-            for key in unit_cache_keys(workflow.read_text(encoding="utf-8")):
-                with self.subTest(workflow=workflow.name, key=key):
-                    self.assertIn(key, saved)
+        self.assertEqual([], unsaved_unit_cache_keys(REPO_ROOT / ".github" / "workflows", saved))
         # Quotes or a trailing comment must not hide a key.
         for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
             with self.subTest(written=written):
                 self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
         self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
+
+    def test_a_yaml_workflow_is_checked_for_unit_cache_keys_too(self) -> None:
+        # GitHub runs .yaml workflows as well, so the key check reads them.
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "old.yaml").write_text("        with:\n          cache-key: ci-unit-ReleaseSafe\n", encoding="utf-8")
+            (root / "good.yml").write_text("        with:\n          cache-key: ci-unit-ReleaseSafe-0\n", encoding="utf-8")
+            self.assertEqual(
+                [("old.yaml", "ci-unit-ReleaseSafe")],
+                unsaved_unit_cache_keys(root, {"ci-unit-ReleaseSafe-0"}),
+            )
 
     def test_bad_arguments_are_a_usage_error(self) -> None:
         for args in (["filters", "0", "0"], ["filters", "abc", "3"], ["filters", "3", "3"], ["filters", "-1", "3"], ["check", "0"], ["check", "x"]):
