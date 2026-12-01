@@ -654,6 +654,15 @@ describe("fx doctor MCP", () => {
     }
   }, TIMEOUT);
 
+  test("a project .mcp.json nested 100,000 levels deep fails as invalid JSON does, with no crash", async () => {
+    const deep = makeRoot();
+    writeFileSync(join(deep.workspace, ".mcp.json"), "[".repeat(100_000) + "]".repeat(100_000));
+    const result = await doctor(deep, env(deep, { ...acceptingGateway(), AI_GATEWAY_API_KEY: "doctor-key" }));
+    expect(result.stderr).not.toContain("panic");
+    expect(result.stdout).toContain("  ✗ mcp_config .mcp.json server 'unknown' was skipped: invalid_json.\n               fix: fix .mcp.json, then run fx doctor again\n");
+    expect(result.code).toBe(1);
+  });
+
   test("a project .mcp.json that skips servers fails with a fix, as ~/.fx/mcp.json does", async () => {
     const unreadable = makeRoot();
     writeFileSync(join(unreadable.workspace, ".mcp.json"), "{not json\n");
