@@ -1,7 +1,7 @@
 {
   "libfx": {
-    "packed": 4106000,
-    "unpacked": 11382729
+    "packed": 4203000,
+    "unpacked": 11763000
   },
   "fx-core.wasm": {
     "bytes": 2297744
