@@ -394,8 +394,8 @@ describe("fx mod add", () => {
         writeFile(f.home, "fake-ssh.sh", [
           "#!/bin/sh",
           "sleep 61 >/dev/null 2>&1 &",
-          `echo $! > "${childPidFile}.part" && mv "${childPidFile}.part" "${childPidFile}"`,
-          `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+          `echo $! > "${childPidFile}.$$.part" && mv "${childPidFile}.$$.part" "${childPidFile}"`,
+          `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
           "exec sleep 62",
           "",
         ].join("\n"), true);

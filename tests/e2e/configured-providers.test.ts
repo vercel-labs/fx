@@ -2380,7 +2380,7 @@ describe("custom connection command auth", () => {
       const pidFile = join(f.home, "helper.pid");
       const helper = installCommandHelper(f.home, "ignores-signals.sh", [
         "trap '' TERM HUP INT",
-        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
         "while true; do sleep 1; done",
       ].join("\n"));
       connection(f).auth = { type: "command", command: [helper] };
@@ -2433,8 +2433,8 @@ describe("custom connection command auth", () => {
       // helper's process group, then waits.
       const helper = installCommandHelper(f.home, "starts-child.sh", [
         "sleep 61 &",
-        `echo $! > "${childPidFile}.part" && mv "${childPidFile}.part" "${childPidFile}"`,
-        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        `echo $! > "${childPidFile}.$$.part" && mv "${childPidFile}.$$.part" "${childPidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
         "exec sleep 60",
       ].join("\n"));
       connection(f).auth = { type: "command", command: [helper] };
@@ -2545,8 +2545,8 @@ function helperPidFiles(home: string): HelperPids {
 function installChildStartingHelper(home: string, pids: HelperPids): string {
   return installCommandHelper(home, "starts-child.sh", [
     "sleep 61 &",
-    `echo $! > "${pids.childFile}.part" && mv "${pids.childFile}.part" "${pids.childFile}"`,
-    `echo $$ > "${pids.helperFile}.part" && mv "${pids.helperFile}.part" "${pids.helperFile}"`,
+    `echo $! > "${pids.childFile}.$$.part" && mv "${pids.childFile}.$$.part" "${pids.childFile}"`,
+    `echo $$ > "${pids.helperFile}.$$.part" && mv "${pids.helperFile}.$$.part" "${pids.helperFile}"`,
     "exec sleep 60",
   ].join("\n"));
 }

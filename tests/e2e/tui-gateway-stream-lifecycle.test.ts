@@ -1151,8 +1151,8 @@ write_atomic() {
   name="$1"
   value="$2"
   target="$artifact_dir/$name"
-  printf '%s\\n' "$value" > "$target.tmp"
-  /bin/mv "$target.tmp" "$target"
+  printf '%s\\n' "$value" > "$target.$$.tmp"
+  /bin/mv "$target.$$.tmp" "$target"
 }
 
 write_atomic "wrapper.pid" "$$"

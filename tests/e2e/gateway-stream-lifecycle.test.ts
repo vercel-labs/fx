@@ -8861,7 +8861,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const command = [
       'trap "" TERM',
       // Written whole, so the poll below never reads an empty file.
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.tmp`)} && mv ${JSON.stringify(`${pidPath}.tmp`)} ${JSON.stringify(pidPath)}`,
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.$$.tmp`)} && mv ${JSON.stringify(`${pidPath}.$$.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>
