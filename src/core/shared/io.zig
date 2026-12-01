@@ -944,12 +944,31 @@ fn getenvFromLibc(key: []const u8) ?[]const u8 {
     return std.mem.sliceTo(value_z, 0);
 }
 
-var test_after_reader_init: if (builtin.is_test) ?*const fn (*std.Io.File.Reader) void else void =
+pub var test_after_reader_init: if (builtin.is_test) ?*const fn (*std.Io.File.Reader) void else void =
     if (builtin.is_test) null else {};
 
+/// Bytes that `readFileToEnd` asks for in one step, which is also the size of
+/// its file reader's buffer.
+const read_chunk_bytes: usize = 8192;
+
+/// Reads all of `file` into memory, owned by `alloc`. A file of `max_bytes` or
+/// more bytes is `error.StreamTooLong`.
 pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: usize) ![]u8 {
+    var reader_err: ?anyerror = null;
+    return readFileToEndWithReaderErr(alloc, file, max_bytes, &reader_err);
+}
+
+/// `readFileToEnd`, and on `error.ReadFailed` it stores the file reader's own
+/// error in `reader_err`. A failed read reports only `ReadFailed`, so a caller
+/// that tells a revoked terminal from a read error needs the stored one.
+pub fn readFileToEndWithReaderErr(
+    alloc: std.mem.Allocator,
+    file: *std.Io.File,
+    max_bytes: usize,
+    reader_err: *?anyerror,
+) ![]u8 {
     const zio = getIo();
-    var read_buf: [8192]u8 = undefined;
+    var read_buf: [read_chunk_bytes]u8 = undefined;
     var r = file.reader(zio, &read_buf);
     if (comptime builtin.is_test) {
         if (test_after_reader_init) |hook| hook(&r);
@@ -957,19 +976,22 @@ pub fn readFileToEnd(alloc: std.mem.Allocator, file: *std.Io.File, max_bytes: us
     // A file of exactly `max_bytes` is too long. The loop reads with
     // `readSliceShort`, not `appendRemaining`: that one sends through
     // `Writer.Allocating.sendFile`, which keeps one `stat` size and overflows
-    // `size - pos` when the file grows during the read. The positional reader
-    // still reads a seekable file from offset 0.
+    // `size - pos` when the file grows during the read. A short step means the
+    // stream ended, so the loop stops there.
     var content: std.ArrayList(u8) = .empty;
     defer content.deinit(alloc);
     while (true) {
         const remaining = max_bytes - content.items.len;
         if (remaining == 0) return error.StreamTooLong;
-        const grow_by = @min(remaining, 8192);
+        const grow_by = @min(remaining, read_chunk_bytes);
         try content.ensureUnusedCapacity(alloc, grow_by);
         const dest = content.unusedCapacitySlice()[0..grow_by];
-        const n = try r.interface.readSliceShort(dest);
-        if (n == 0) break;
+        const n = r.interface.readSliceShort(dest) catch |err| {
+            reader_err.* = r.err;
+            return err;
+        };
         content.items.len += n;
+        if (n < grow_by) break;
     }
     return content.toOwnedSlice(alloc);
 }
@@ -2679,6 +2701,80 @@ test "FXC-2317: readFileToEnd reads a Linux /proc file whose reported size is 0"
     const data = try readFileToEnd(alloc, &file, 1 << 20);
     defer alloc.free(data);
     try std.testing.expect(std.mem.startsWith(u8, data, "Name:"));
+}
+
+test "FXC-2444: readFileToEnd reads files of 8191, 8192 and 8193 bytes whole" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const cases = [_]struct { name: []const u8, size: usize }{
+        .{ .name = "block-minus-one.bin", .size = 8191 },
+        .{ .name = "block.bin", .size = 8192 },
+        .{ .name = "block-plus-one.bin", .size = 8193 },
+    };
+    for (cases) |case| {
+        const bytes = try alloc.alloc(u8, case.size);
+        defer alloc.free(bytes);
+        for (bytes, 0..) |*byte, i| byte.* = @intCast(i % 251);
+        try writeTempFile(tmp.dir, case.name, bytes);
+        const data = try readTempFile(alloc, tmp.dir, case.name, 1 << 20);
+        defer alloc.free(data);
+        try std.testing.expectEqualSlices(u8, bytes, data);
+    }
+}
+
+test "FXC-2444: readFileToEnd reads a file of about three blocks" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes = try alloc.alloc(u8, 3 * 8192 + 17);
+    defer alloc.free(bytes);
+    for (bytes, 0..) |*byte, i| byte.* = @intCast(i % 251);
+    try writeTempFile(tmp.dir, "three-blocks.bin", bytes);
+    const data = try readTempFile(alloc, tmp.dir, "three-blocks.bin", 1 << 20);
+    defer alloc.free(data);
+    try std.testing.expectEqualSlices(u8, bytes, data);
+}
+
+test "FXC-2444: readFileToEnd returns an empty file under a positive cap" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTempFile(tmp.dir, "empty.txt", "");
+    const data = try readTempFile(alloc, tmp.dir, "empty.txt", 64);
+    defer alloc.free(data);
+    try std.testing.expectEqual(@as(usize, 0), data.len);
+}
+
+test "FXC-2444: readFileToEnd reads an unseekable pipe after its write end closes" {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(pipe[0]);
+    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    const payload: [9000]u8 = @splat('p');
+    try write_end.writeStreamingAll(getIo(), &payload);
+    _ = std.c.close(pipe[1]);
+
+    const data = try readFileToEnd(std.testing.allocator, &read_end, 1 << 20);
+    defer std.testing.allocator.free(data);
+    try std.testing.expectEqualSlices(u8, &payload, data);
+}
+
+test "FXC-2444: readFileToEnd makes no second reservation after a short read" {
+    const testing_allocator = @import("testing_allocator.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bytes: [8000]u8 = @splat('d');
+    try writeTempFile(tmp.dir, "near-chunk.bin", &bytes);
+    var file = try tmp.dir.openFile(getIo(), "near-chunk.bin", .{});
+    defer file.close(getIo());
+    var counting: testing_allocator.Counting = .{};
+    const data = try readFileToEnd(counting.allocator(), &file, 64 * 1024);
+    defer counting.allocator().free(data);
+    try std.testing.expectEqualSlices(u8, &bytes, data);
+    // One reservation for the first step is about 1.5 chunks. A second
+    // reservation after the short read would push the total past two chunks.
+    try std.testing.expect(counting.requested_bytes < 2 * 8192);
 }
 
 /// Holds each standard stream the parent left closed open on /dev/null,

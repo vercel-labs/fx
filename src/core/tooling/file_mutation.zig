@@ -1537,16 +1537,17 @@ fn verifyAndReadPreimage(
         return .{ .semantic_failure = identity_changed_message };
     }
 
-    var read_buf: [8192]u8 = undefined;
-    var reader = file.reader(zio, &read_buf);
-    const content = reader.interface.allocRemaining(
+    var reader_err: ?anyerror = null;
+    const content = io_mod.readFileToEndWithReaderErr(
         alloc,
-        .limited(max_content_bytes + 1),
+        &file,
+        max_content_bytes + 1,
+        &reader_err,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .semantic_failure = file_too_large_message },
         error.ReadFailed => {
-            const root = reader.err orelse return error.Unexpected;
+            const root = reader_err orelse return error.Unexpected;
             if (operationalError(root)) |operational| return operational;
             return .{ .semantic_failure = "file mutation preparation failed: unable to read the approved preimage" };
         },
@@ -2326,6 +2327,48 @@ test "prepare retains full review separately from the bounded approval preview" 
     try std.testing.expectEqual(@as(usize, 30), viewport.total_rows);
     try std.testing.expectEqualStrings("line 25", viewport.lines[0].text);
     try std.testing.expectEqualStrings("line 30", viewport.lines[5].text);
+}
+
+test "FXC-2444: prepare reads a preimage that grows during the read without panicking" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const initial: [100]u8 = @splat('a');
+    try createFile(&tmp, "grow.txt", &initial);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try workspaceRoot(arena, tmp);
+    const call: types.ToolCall = .{
+        .id = "grow-preimage",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "grow.txt", "new\n"),
+    };
+    const policy = try evaluatePolicy(arena, root, call);
+
+    const GrowAfterSize = struct {
+        const appended: [200]u8 = @splat('b');
+        var dir: std.Io.Dir = undefined;
+        var fired = false;
+
+        fn run(r: *std.Io.File.Reader) void {
+            if (fired) return;
+            fired = true;
+            _ = r.getSize() catch {};
+            var file = dir.openFile(io_mod.getIo(), "grow.txt", .{ .mode = .write_only }) catch return;
+            defer file.close(io_mod.getIo());
+            const end = file.length(io_mod.getIo()) catch return;
+            file.writePositionalAll(io_mod.getIo(), &appended, end) catch return;
+        }
+    };
+    GrowAfterSize.dir = tmp.dir;
+    GrowAfterSize.fired = false;
+    io_mod.test_after_reader_init = &GrowAfterSize.run;
+    defer io_mod.test_after_reader_init = null;
+
+    const prepared = try expectPrepared(arena, call, policy);
+    const present = prepared.preimage.present;
+    try std.testing.expectEqual(@as(usize, initial.len + GrowAfterSize.appended.len), present.content.len);
+    try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
 }
 
 test "prepare derives an existing write from the exact reviewed preimage" {

@@ -8617,9 +8617,7 @@ const GapTrace = struct {
 
     /// Reads the first 64 KiB, which holds every line a test of this scope
     /// writes. The host appends to the file while a test polls it, so this
-    /// reads from offset 0 into a fixed buffer. `readFileToEnd` sizes the file
-    /// first, and a file that grows during the read makes `std.Io.Writer`'s
-    /// `sendFile` subtract past that size and panic.
+    /// reads from offset 0 into a fixed buffer.
     fn has(self: *const GapTrace, needle: []const u8) bool {
         var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{}) catch return false;
         defer file.close(io_mod.getIo());
