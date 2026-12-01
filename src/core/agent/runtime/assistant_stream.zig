@@ -1122,7 +1122,7 @@ pub fn finishLengthLimitedToolCallCompletion(
     return rendered;
 }
 
-pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) ![]u8 {
+pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) Allocator.Error![]u8 {
     const base = sanitizeAssistantText(raw_text);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -1146,7 +1146,9 @@ pub fn normalizeAssistantTextForDisplay(alloc: Allocator, raw_text: []const u8) 
         pending_stars = 0;
 
         if (byte == '`') continue;
-        try out.writer.writeByte(byte);
+        out.writer.writeByte(byte) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
     }
 
     const rendered = std.mem.trimEnd(u8, out.written(), " \t\r\n");
@@ -2693,6 +2695,20 @@ test "normalizeAssistantTextForDisplay removes leading blanks markdown emphasis 
     defer alloc.free(normalized);
 
     try std.testing.expectEqualStrings("Hello world", normalized);
+}
+
+test "FXC-2434: normalizeAssistantTextForDisplay returns OutOfMemory on allocation failure" {
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const normalized = normalizeAssistantTextForDisplay(alloc, "\n\n\t **`Hello`** *world*  \n") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(normalized);
+            try std.testing.expectEqualStrings("Hello world", normalized);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }
 
 test {

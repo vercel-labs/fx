@@ -3195,19 +3195,11 @@ test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never Wri
 test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
-    const actual = if (@typeInfo(@TypeOf(result)) == .error_union)
-        result
-    else
-        @as(std.mem.Allocator.Error!hooks_engine.Value, result);
-    try std.testing.expectError(error.OutOfMemory, actual);
+    try std.testing.expectError(error.OutOfMemory, result);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const invalid_raw = toolResponseValue(arena_state.allocator(), "plain text");
-    const invalid = if (@typeInfo(@TypeOf(invalid_raw)) == .error_union)
-        try invalid_raw
-    else
-        invalid_raw;
+    const invalid = try toolResponseValue(arena_state.allocator(), "plain text");
     switch (invalid) {
         .string => |s| try std.testing.expectEqualStrings("plain text", s),
         else => return error.TestUnexpectedResult,
