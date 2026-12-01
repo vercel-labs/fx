@@ -469,7 +469,7 @@ Options:
   --auto                         Automatically review unresolved permission requests
   --full-access                  Disable fx permission checks
   --yolo                         Alias for --full-access
-  --provider <name>              Override the model provider for this request (gateway, codex, grok, google, or a configured name)
+  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name)
   --model <id>                   Override the model for this request
   --effort <level>               Override the reasoning effort for this request
   --fast                         Enable Fast mode for this request when the model supports it
@@ -4329,7 +4329,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|codex|grok|google] [--api-key]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],
@@ -9139,7 +9139,7 @@ describe("cli: completion", () => {
     [["fx", "sessions", ""], "ls convert"],
     [["fx", "mcp", "add", "--g"], "--global"],
     [["fx", "usage", "--period", ""], "today 7d month"],
-    [["fx", "login", ""], "vercel codex grok google"],
+    [["fx", "login", ""], "vercel google codex grok"],
     [["fx", "completion", ""], "bash zsh fish"],
     [["fx", "-r", ""], "last"],
   ];
