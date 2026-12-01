@@ -347,6 +347,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // Gemini on Google's and Vertex's OpenAI-compatible endpoints counts its
+  // thinking in total_tokens but not in completion_tokens: the reply stands,
+  // and the uncounted tokens are output.
+  test("a usage total above prompt and completion keeps the reply and counts the rest as output", async () => {
+    const f = fixture(body => chatStream([
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "thought reply" }, finish_reason: null }] },
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model: body.model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 5 } },
+    ]));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.final_output).toBe("thought reply");
+      expect(parsed.usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
+
   // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
   // call that says something, and late content in a trailer still fail the turn.
   const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
