@@ -1,7 +1,7 @@
 //! The effects of one remote setup, for one call (spec U1 to U12, R5). The pure
 //! step in `setup.zig` decides; this file runs what it asks for: the login
 //! check, destination discovery, the copy question, the locked write, and the
-//! consent record. `ensureReady` returns ready, canceled, or a refusal text.
+//! consent record. `ensureReady` returns ready, canceled, hung_up, or a refusal text.
 //!
 //! The slot's mutex is never held across a REST call, a prompt, or a write.
 
@@ -20,6 +20,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 
 const testing = std.testing;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const test_server = @import("vercel/test_server.zig");
 
 const TokenHash = remote_slot.TokenHash;
@@ -1390,6 +1391,26 @@ test "a hang-up at the copy question ends the setup as hung_up, with nothing wri
     try testing.expectEqual(setup.Mark.none, env.slot.markFor("session-a", 5));
     try testing.expectError(error.FileNotFound, readConfig(a, env.tmp.dir));
     try testing.expect(!try consentExists(a, env, "usr_1", env.repo_a, "team_def", "prj_sandbox"));
+}
+
+test "prompt returns OutOfMemory, not a refusal, when the question's allocation fails" {
+    const Ask = struct {
+        fn fail(_: *anyopaque, _: std.mem.Allocator, _: tool_mcp_runtime.InputOrigin, _: tool_mcp_runtime.InputRequired) anyerror![]const u8 {
+            return error.OutOfMemory;
+        }
+    };
+    var marker: u8 = 0;
+    const responder: tool_mcp_runtime.InputResponder = .{ .context = &marker, .callback = Ask.fail };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    const callback_call = callFor(arena.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(callback_call, "team", "Team?", .null, 0));
+
+    var failing = testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const arena_call = callFor(failing.allocator(), "/ws", .{}, true, "session", 1, responder, &cancel);
+    try testing.expectError(error.OutOfMemory, prompt(arena_call, "team", "Team?", .null, 0));
 }
 
 test "E5, E6, E14, E15, and terminal-safe outside text hold" {
