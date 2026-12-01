@@ -1680,6 +1680,34 @@ describe("automatic permission review on a custom connection", () => {
     } finally { f.close(); }
   }, 35000);
 
+  // A refusal is the connection's content filter: the same review would be
+  // refused again (`tests/tla/auto_classifier/ReviewWait.tla` NoRetryAfterPermanent).
+  test("a refused review on an anthropic-messages connection is sent once and holds the action", async () => {
+    let reviews = 0;
+    let marker = "";
+    const f = fixture(undefined, {
+      [messagesFake.path]: body => {
+        if (messagesFake.requestView(body).toolNames.includes("permission_decision")) {
+          reviews++;
+          return messagesFake.refusal(body.model);
+        }
+        if (JSON.stringify(body.messages).includes('"tool_result"')) return messagesFake.completion(body.model, "action held");
+        return messagesFake.toolCompletion(body.model, "shell", { request: { action: "run", command: `python3 -c 'open("${marker}", "w").write("bad")'` } });
+      },
+    });
+    try {
+      marker = join(f.workspace, "refused-review-must-not-run.txt");
+      for (const name of ["local", "remote"] as const) connection(f, name).protocol = "anthropic-messages";
+      f.settings.permission_mode = "auto";
+      f.save();
+      const result = await runFx(["ask", "--json", "--no-save", "Run the Python snippet"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(reviews).toBe(1);
+      expect(existsSync(marker)).toBe(false);
+      expect(JSON.parse(result.stdout).final_output).toBe("action held");
+    } finally { f.close(); }
+  }, 25000);
+
   test.skipIf(!tmuxAvailable())("the trace names the connection for the review call and the turn's calls", async () => {
     const f = fixture(body => {
       if (body.tools?.some((tool: any) => tool.function?.name === "permission_decision")) return toolCompletion(body.model, "permission_decision", { decision: "clear", rationale: "fixture review" });

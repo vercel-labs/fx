@@ -49,6 +49,9 @@ pub const FileApprovalScreenRowKind = union(enum) {
     divider,
     header,
     question,
+    /// Why fx asks, such as a safety review that gave no decision. The screen
+    /// has this row only when the request carries an explanation.
+    reason,
     choice: u8,
     hint,
 };
@@ -95,6 +98,14 @@ pub fn composeFileApprovalScreenRow(
                 alloc,
                 request,
                 projectFileApprovalHeader(request, width),
+                width,
+            ),
+            .complete = true,
+        },
+        .reason => .{
+            .text = try composeFileApprovalReasonRow(
+                alloc,
+                if (amendment) |projection| projection.request.explanation else null,
                 width,
             ),
             .complete = true,
@@ -1335,6 +1346,27 @@ fn file_approval_hint_variants_for(
         &file_approval_hint_variants
     else
         &file_approval_navigation_hint_variants;
+}
+
+fn composeFileApprovalReasonRow(
+    alloc: Allocator,
+    explanation: ?[]const u8,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const text = explanation orelse return row;
+    var remaining: usize = width;
+    try appendSpacesWithinWidth(
+        alloc,
+        &row,
+        file_approval_left_inset,
+        &remaining,
+    );
+    try row.appendSlice(alloc, ui_render.dim_style);
+    _ = try appendTerminalSafeClipped(alloc, &row, text, remaining);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 fn composeFileApprovalHintRowWithText(
