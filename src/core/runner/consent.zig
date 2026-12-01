@@ -314,3 +314,7 @@ test "a consent record parses or is refused on fuzzed bytes, and what parses wri
         }) ++ @import("fuzz_corpus").vercel_consent_record.*),
     });
 }
+
+test "every saved input of the vercel_consent_record fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_consent_record);
+}
