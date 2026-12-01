@@ -388,6 +388,7 @@ pub const Tracker = struct {
             else => return false,
         };
         const own = Effects.ownPid();
+        const exited_before = self.exitedCount();
         var changed = true;
         while (changed) {
             changed = false;
@@ -397,8 +398,18 @@ pub const Tracker = struct {
             }
         }
         self.last_macos_lineage_scan_ms = io_mod.awakeMilliTimestamp();
-        self.macos_exited_unscanned = false;
+        // The list covers every exit marked before it, so a completed scan clears
+        // the flag. An exit this loop marked came after the list, so the flag stays for the next scan.
+        if (self.exitedCount() == exited_before) self.macos_exited_unscanned = false;
         return true;
+    }
+
+    fn exitedCount(self: *const Tracker) usize {
+        var count: usize = 0;
+        for (self.processes.items) |process| {
+            if (process.exited) count += 1;
+        }
+        return count;
     }
 
     pub fn signalAll(self: *Tracker, signal: std.posix.SIG) usize {
@@ -990,27 +1001,38 @@ pub const Tracker = struct {
         }
         if (!any_exited) return;
 
-        const old_len = self.processes.items.len;
-        if (self.macos_exited_unscanned) {
-            if (!self.macosLineageScanDue(now_ms)) return;
-            const scanned = LineageScan.run(self) catch return;
-            if (!scanned) return;
-            self.last_macos_lineage_scan_ms = now_ms;
-            self.macos_exited_unscanned = false;
-        }
-
-        var write_index: usize = 0;
-        for (self.processes.items[0..old_len]) |process| {
-            if (!process.exited) {
+        if (!self.macos_exited_unscanned) {
+            var write_index: usize = 0;
+            for (self.processes.items) |process| {
+                if (process.exited) continue;
                 self.processes.items[write_index] = process;
                 write_index += 1;
             }
+            self.processes.items.len = write_index;
+            return;
         }
-        for (self.processes.items[old_len..]) |process| {
+
+        if (!self.macosLineageScanDue(now_ms)) return;
+        const exited_before = self.alloc.alloc(bool, self.processes.items.len) catch return;
+        defer self.alloc.free(exited_before);
+        for (self.processes.items, exited_before) |process, *was_exited| was_exited.* = process.exited;
+        const scanned = LineageScan.run(self) catch return;
+        if (!scanned) return;
+        self.last_macos_lineage_scan_ms = now_ms;
+
+        // Only entries exited before the scan are dropped: its list covered them.
+        // An entry the scan marked stays, and sets the flag so the next prune scans first.
+        var marked = false;
+        var write_index: usize = 0;
+        for (self.processes.items, 0..) |process, index| {
+            const was_exited = index < exited_before.len and exited_before[index];
+            if (process.exited and !was_exited) marked = true;
+            if (was_exited) continue;
             self.processes.items[write_index] = process;
             write_index += 1;
         }
         self.processes.items.len = write_index;
+        self.macos_exited_unscanned = marked;
     }
 
     fn compactTrackedProcesses(
@@ -5056,5 +5078,163 @@ test "FXC-2437: a shared pid keeps its exited tombstone until a scan, and a kill
     try std.testing.expectEqual(@as(usize, 1), tracker.processes.items.len);
     try std.testing.expect(!tracker.processes.items[0].exited);
     try std.testing.expect(tracker.processes.items[0].identity.eql(real.identity));
+    try std.testing.expect(!tracker.macos_exited_unscanned);
+}
+
+test "FXC-2510: a refresh that marks an exit keeps the flag, so the next prune scans before dropping the exited parent" {
+    const alloc = std.testing.allocator;
+    const live_pid = std.c.getpid();
+    const live_real = try captureSnapshot(alloc, live_pid);
+
+    const FakeEffects = struct {
+        var list_calls: usize = 0;
+        var reused_pid: std.posix.pid_t = 0;
+        var reused_id: Identity = undefined;
+
+        fn lineageScanSupported() bool {
+            return true;
+        }
+
+        fn ownPid() std.posix.pid_t {
+            return reused_pid + 1;
+        }
+
+        fn list(list_alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) (Allocator.Error || error{ProcessTreeInspectionFailed})!void {
+            list_calls += 1;
+            try out.append(list_alloc, reused_pid);
+            if (list_calls >= 2) try out.append(list_alloc, 92);
+        }
+
+        fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
+            if (pid == reused_pid) {
+                return .{
+                    .identity = reused_id,
+                    .parent_pid = 1,
+                    .parent_unique_id = 42,
+                    .started_at_us = 300,
+                };
+            }
+            if (pid == 92) {
+                return .{
+                    .identity = .{ .macos_unique_id = 92 },
+                    .parent_pid = 1,
+                    .parent_unique_id = 42,
+                    .started_at_us = 301,
+                };
+            }
+            return error.ProcessNotFound;
+        }
+    };
+    const FakeScan = struct {
+        fn run(tracker: *Tracker) !bool {
+            return tracker.refreshLineageProcessesWith(FakeEffects);
+        }
+    };
+
+    FakeEffects.list_calls = 0;
+    FakeEffects.reused_pid = live_pid;
+    FakeEffects.reused_id = live_real.identity;
+
+    var tracker = Tracker{ .alloc = alloc };
+    defer tracker.deinit();
+    try tracker.processes.append(alloc, .{
+        .pid = live_pid,
+        .identity = .{ .macos_unique_id = 42 },
+    });
+
+    // The refresh lists the pid before the grandchild 92 is visible, and the pid is reused in that same scan.
+    try std.testing.expect(try tracker.refreshLineageProcessesWith(FakeEffects));
+    try std.testing.expectEqual(@as(usize, 1), FakeEffects.list_calls);
+    try std.testing.expect(tracker.processes.items[0].exited);
+    try std.testing.expect(tracker.macos_exited_unscanned);
+
+    const due_now = (tracker.last_macos_lineage_scan_ms orelse 0) + Tracker.macos_lineage_prune_interval_ms;
+    tracker.pruneMacOSExitedAt(due_now, FakeScan);
+    try std.testing.expectEqual(@as(usize, 2), FakeEffects.list_calls);
+    try std.testing.expect(tracker.containsMacOSUniqueId(92));
+    try std.testing.expect(!tracker.containsMacOSUniqueId(42));
+    try std.testing.expect(!tracker.macos_exited_unscanned);
+}
+
+test "FXC-2510: a reuse during a prune's lineage scan keeps the exited entry until a later scan adopts its child" {
+    const alloc = std.testing.allocator;
+    const live_pid = std.c.getpid();
+    const live_real = try captureSnapshot(alloc, live_pid);
+
+    const FakeEffects = struct {
+        var list_calls: usize = 0;
+        var live_capture_calls: usize = 0;
+        var reused_pid: std.posix.pid_t = 0;
+        var reused_id: Identity = undefined;
+
+        fn lineageScanSupported() bool {
+            return true;
+        }
+
+        fn ownPid() std.posix.pid_t {
+            return reused_pid + 1;
+        }
+
+        fn list(list_alloc: Allocator, out: *std.ArrayList(std.posix.pid_t)) (Allocator.Error || error{ProcessTreeInspectionFailed})!void {
+            list_calls += 1;
+            try out.append(list_alloc, reused_pid);
+            if (list_calls >= 2) try out.append(list_alloc, 92);
+        }
+
+        fn capture(_: Allocator, pid: std.posix.pid_t) !ProcessSnapshot {
+            if (pid == reused_pid) {
+                live_capture_calls += 1;
+                return .{
+                    .identity = if (live_capture_calls == 1) .{ .macos_unique_id = 42 } else reused_id,
+                    .parent_pid = 1,
+                    .parent_unique_id = 41,
+                    .started_at_us = 300,
+                };
+            }
+            if (pid == 92) {
+                return .{
+                    .identity = .{ .macos_unique_id = 92 },
+                    .parent_pid = 1,
+                    .parent_unique_id = 42,
+                    .started_at_us = 301,
+                };
+            }
+            return error.ProcessNotFound;
+        }
+    };
+    const TwoPassScan = struct {
+        fn run(t: *Tracker) !bool {
+            return t.refreshLineageProcessesWith(FakeEffects);
+        }
+    };
+
+    FakeEffects.list_calls = 0;
+    FakeEffects.live_capture_calls = 0;
+    FakeEffects.reused_pid = live_pid;
+    FakeEffects.reused_id = live_real.identity;
+
+    var tracker = Tracker{ .alloc = alloc };
+    defer tracker.deinit();
+    try tracker.processes.append(alloc, .{
+        .pid = 90,
+        .identity = .{ .macos_unique_id = 41 },
+        .exited = true,
+    });
+    tracker.macos_exited_unscanned = true;
+    tracker.last_macos_lineage_scan_ms = 1_000;
+
+    // The first prune's scan adopts pid 42 and then sees its pid reused, so 42 becomes exited during the scan.
+    const first_now = 1_000 + Tracker.macos_lineage_prune_interval_ms;
+    tracker.pruneMacOSExitedAt(first_now, TwoPassScan);
+    try std.testing.expectEqual(@as(usize, 1), FakeEffects.list_calls);
+    try std.testing.expect(tracker.containsMacOSUniqueId(42));
+    try std.testing.expect(tracker.macos_exited_unscanned);
+
+    // The second prune scans again, adopts grandchild 92 through 42, and only then drops 42.
+    const second_now = first_now + Tracker.macos_lineage_prune_interval_ms;
+    tracker.pruneMacOSExitedAt(second_now, TwoPassScan);
+    try std.testing.expectEqual(@as(usize, 2), FakeEffects.list_calls);
+    try std.testing.expect(tracker.containsMacOSUniqueId(92));
+    try std.testing.expect(!tracker.containsMacOSUniqueId(42));
     try std.testing.expect(!tracker.macos_exited_unscanned);
 }
