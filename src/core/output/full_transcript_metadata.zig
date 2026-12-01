@@ -151,10 +151,10 @@ pub fn stepModelCalls(records: []const types.ModelCallRecord, step: usize) StepC
 /// The try a saved failed turn call's request was sent again as: a failed
 /// turn call with a later turn call in its step was sent again, as the try
 /// after the turn calls of the step up to it. Null for every other record.
-pub fn savedNextTry(records: []const types.ModelCallRecord, index: usize) ?u16 {
+pub fn savedNextTry(records: []const types.ModelCallRecord, index: usize) ?u32 {
     const record = records[index];
     if (record.outcome != .failed or record.purpose != .turn) return null;
-    var tries: u16 = 0;
+    var tries: u32 = 0;
     for (records[0 .. index + 1]) |earlier| {
         if (earlier.purpose == .turn and earlier.after_tool_step_count == record.after_tool_step_count) tries +|= 1;
     }
@@ -297,7 +297,7 @@ test "a saved failed call with a later call in its step was sent again as the ne
         // The turn's last call failed, and nothing sent it again.
         call(2, .failed, .turn),
     };
-    const expected = [_]?u16{ 2, 3, null, 2, null, null, null };
+    const expected = [_]?u32{ 2, 3, null, 2, null, null, null };
     for (expected, 0..) |next_try, index| {
         try std.testing.expectEqual(next_try, savedNextTry(&records, index));
     }

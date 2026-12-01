@@ -1728,10 +1728,10 @@ pub const ModelCallRecord = struct {
     /// failure is final or waits for the user. fx learns it after the record
     /// is saved, and the session log never rewrites a record, so a saved one
     /// leaves it null (`full_transcript_metadata.savedNextTry`).
-    next_try: ?u16 = null,
+    next_try: ?u32 = null,
     /// For a completed call that came after failed tries of its request: the
     /// try that worked.
-    recovered_on_try: ?u16 = null,
+    recovered_on_try: ?u32 = null,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,

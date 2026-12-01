@@ -5352,15 +5352,25 @@ const FailedCall = struct {
     /// Marks the failed call with the try fx makes on its own next, if any,
     /// and shows it unless `held` still keeps it.
     fn settle(self: *FailedCall, next_try: ?u16) void {
+        const marked: ?u32 = if (next_try) |try_number| try_number else null;
         if (self.in_held) if (self.held.*) |*held| {
-            held.next_try = next_try;
+            held.next_try = marked;
         };
         if (self.waiting) |record| {
             var shown = record;
-            shown.next_try = next_try;
+            shown.next_try = marked;
             publishHeldModelCall(self.deps, shown);
         }
         self.* = .{ .deps = self.deps, .held = self.held };
+    }
+
+    /// At the step's end, shows what is still waiting: the failed call,
+    /// then `held`. The step loop's one defer calls it; every exit of that
+    /// long loop copies a defer, so it stays a single call.
+    noinline fn finishStep(self: *FailedCall) void {
+        self.settle(null);
+        if (self.held.*) |held| publishHeldModelCall(self.deps, held);
+        self.held.* = null;
     }
 
     fn hook(self: *FailedCall) runtime_request_recovery.FailureNoted {
@@ -9452,9 +9462,8 @@ fn processQueuedPromptLoop(
         // A call whose attempt showed text, shown once the step accepts the
         // attempt or a retry has given that text back (`noteSettledCall`).
         var held_live_call: ?types.ModelCallRecord = null;
-        defer if (held_live_call) |held| publishHeldModelCall(deps, held);
         var failed_call: FailedCall = .{ .deps = deps, .held = &held_live_call };
-        defer failed_call.settle(null);
+        defer failed_call.finishStep();
         // The current failure's HTTP error notice is already on screen.
         var http_failure_notice_shown = false;
         // The next send reads the stored credential again, after a sign-in.
