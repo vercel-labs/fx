@@ -9257,9 +9257,8 @@ test "settled resize with rows-only change resets terminal scrollback" {
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[3J") != null);
 }
 
-/// Every sent prompt on the screen keeps the rail's column and the last
-/// column on the terminal background, fills the columns between them, and
-/// draws no character in the last column.
+/// Every sent prompt on the screen keeps the rail's column on the terminal
+/// background and fills every column from the next one to the screen's last.
 fn expectFilledPromptRows(h: *Harness) !void {
     const fill: vt_emulator.Color = .{ .indexed = 236 };
     var row: u16 = 1;
@@ -9271,18 +9270,12 @@ fn expectFilledPromptRows(h: *Harness) !void {
         if (h.vt.cellAt(row, 3).?.codepoint == ' ' and h.vt.cellAt(row, 2).?.style.bg.eql(fill) and h.vt.cellAt(row, 2).?.codepoint == ' ') continue;
         found = true;
         var col: u16 = 2;
-        while (col < h.vt.cols) : (col += 1) {
+        while (col <= h.vt.cols) : (col += 1) {
             const cell = h.vt.cellAt(row, col).?;
             if (cell.style.bg.eql(fill)) continue;
             std.debug.print("row {d} col {d} bg={any} cp={u}\n", .{ row, col, cell.style.bg, cell.codepoint });
             return error.TestExpectedFill;
         }
-        const gap = h.vt.cellAt(row, h.vt.cols).?;
-        if (gap.codepoint != ' ') {
-            std.debug.print("gap row {d} cp={u} bg={any}\n", .{ row, gap.codepoint, gap.style.bg });
-            return error.TestExpectedEmptyGap;
-        }
-        try std.testing.expect(gap.style.bg.eql(.default));
     }
     try std.testing.expect(found);
 }
@@ -9301,7 +9294,7 @@ test "a filled prompt keeps every character on the fill after a narrower and a w
     _ = try h.shell.writeUserPromptCard(
         alloc,
         &h.metrics,
-        .{ .text = @constCast("the fill ends with the same gap as the left one"), .images = &.{} },
+        .{ .text = @constCast("the fill reaches the last column at every width"), .images = &.{} },
         false,
         &.{},
     );
