@@ -1586,6 +1586,17 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             try out.appendSlice(arena, text[copied..value_start]);
             try out.appendSlice(arena, "[redacted]");
             copied = value_start + span.value_len;
+            // A shell value goes on after its closing quote, as `KEY='a'b`
+            // is `ab`, so secret bytes right after that quote are masked too.
+            if (isQuotedValue(text, next, span) and copied + 1 < text.len and
+                text[copied] == text[value_start - 1] and inSecretRun(text[copied + 1]))
+            {
+                var run_end = copied + 1;
+                while (run_end < text.len and inSecretRun(text[run_end])) run_end += 1;
+                try out.append(arena, text[copied]);
+                try out.appendSlice(arena, "[redacted]");
+                copied = run_end;
+            }
             i = copied;
             // The secret's own line, so a split tail after it is masked too.
             line_start = next;
@@ -1803,6 +1814,17 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok\\nAPI_KEY='[redacted]\\nTOKEN='[redacted]'\"}",
         try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}"),
+    );
+    // An escaped backslash before an `n` is no break, so the quoted value
+    // ends at the next quote; the shell reads the bytes after that quote as
+    // part of the same value.
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted]' KP\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEA1Q\\\\nTOKEN='FAKEA2Q' KP\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted]' KP\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEF1Q\\\\\\\\\\\\nTOKEN='FAKEF2Q' KP\"}"),
     );
     // An escaped backslash before an `n` in a URL's password is no break.
     try std.testing.expectEqualStrings(
