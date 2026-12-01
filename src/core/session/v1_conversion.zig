@@ -1680,9 +1680,9 @@ test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs o
     var saw_non_oom = false;
     var fail_index: usize = 0;
     while (fail_index < 512) : (fail_index += 1) {
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        // The failing allocator wraps the leak-checking one directly, so a leak
+        // in kindProblem on any path fails the test.
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
         var problem: Problem = .{};
         try std.testing.expectError(
             error.InvalidSessionFormat,
