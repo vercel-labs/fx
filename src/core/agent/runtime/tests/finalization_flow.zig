@@ -1434,8 +1434,8 @@ test "a cancel during PreCompact hooks keeps the reply text an attempt wrote bef
         // so the command names no file that changes after it was trusted.
         const marker = try std.Io.Dir.path.join(alloc, &.{ user_fixture.workspace, "started" });
         defer alloc.free(marker);
-        try user_fixture.env.put("FX_TEST_HOOK_MARKER", marker);
-        const hooks_json = try startEventHooksJson(alloc, "PreCompact", "[ -e \"$FX_TEST_HOOK_MARKER\" ] && exit 0; touch \"$FX_TEST_HOOK_MARKER\"; sleep 20");
+        try user_fixture.env.put("HOOK_MARKER_PATH", marker);
+        const hooks_json = try startEventHooksJson(alloc, "PreCompact", "[ -e \"$HOOK_MARKER_PATH\" ] && exit 0; touch \"$HOOK_MARKER_PATH\"; sleep 20");
         defer alloc.free(hooks_json);
         var runtime = try user_fixture.startRuntime(alloc, hooks_json);
         defer runtime.deinit();
