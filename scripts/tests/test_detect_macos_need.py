@@ -119,12 +119,26 @@ def _job_if(body: str, job: str) -> str | None:
     index = found[0]
     value = lines[index][len("    if:") :].strip()
     if value[:1] in (">", "|"):
+        # The block's lines sit deeper than the `if:` key. An indentation
+        # indicator, such as `>1`, sets their indent; without one, the first
+        # line sets it. A line between the key and that indent raises.
+        header = re.sub(r"\s+#.*$", "", value)
+        block = re.fullmatch(r"[>|](?:([1-9])[-+]?|[-+]([1-9])?)?", header)
+        if block is None:
+            raise AssertionError(f"{job} if: block header is not valid: {value!r}")
+        indicator = block.group(1) or block.group(2)
+        content_indent = 4 + int(indicator) if indicator else None
         parts: list[str] = []
         for line in lines[index + 1 :]:
             if not line.strip():
                 continue
-            if not line.startswith("      "):
+            indent = len(line) - len(line.lstrip(" "))
+            if indent <= 4:
                 break
+            if content_indent is None:
+                content_indent = indent
+            if indent < content_indent:
+                raise AssertionError(f"{job} if: block line sits above its block's indent: {line!r}")
             parts.append(line.strip())
         return " ".join(parts)
     continued: list[str] = []
@@ -149,14 +163,23 @@ def _label_workflow_jobs(text: str, name: str) -> dict[str, str]:
     """`workflow_jobs`, after a check that every line at 2-space indent in
     `jobs:` is a plain `  id:` header and no line sits at 1 or 3 spaces. An
     anchored, aliased, quoted, or flow-mapping job would join the job above it
-    or drop out, so it raises."""
+    or drop out, so it raises. Every 4-space key in a job is a plain word too,
+    so a quoted or spaced `needs` or `if` cannot hide from the check."""
     for line in top_level_block(text, "jobs").splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         indent = len(line) - len(line.lstrip(" "))
         if indent in (1, 3) or (indent == 2 and not re.fullmatch(r"  [A-Za-z0-9_-]+:[ \t]*(?:#.*)?", line)):
             raise AssertionError(f"{name}: job header is not a plain id: {line!r}")
-    return workflow_jobs(text)
+    jobs = workflow_jobs(text)
+    for job_id, body in jobs.items():
+        for line in body.splitlines():
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            if indent == 4 and not re.match(r"    [A-Za-z_][A-Za-z0-9_-]*:(?:[ \t]|$)", line):
+                raise AssertionError(f"{name} {job_id}: job key is not a plain word: {line!r}")
+    return jobs
 
 
 def _label_event_cases(label: str) -> dict[str, dict[str, object]]:
@@ -477,7 +500,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "pr_number": None,
             "ref": "refs/heads/fazxes/example",
             "run_id": "9006",
-            "head_repo": "vercel-labs/fx",
+            "head_repo": None,
             "repository": "vercel-labs/fx",
         },
         {
@@ -488,7 +511,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "pr_number": None,
             "ref": "refs/heads/gh-readonly-queue/main/pr-42-abc123",
             "run_id": "9009",
-            "head_repo": "vercel-labs/fx",
+            "head_repo": None,
             "repository": "vercel-labs/fx",
         },
     )
@@ -1161,6 +1184,42 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         without_mods = {name: text for name, text in texts.items() if name != "tla-mods.yml"}
         _, problems = self._label_guard_problems(without_mods)
         self.assertEqual(["tla-mods.yml is in LABEL_WORKFLOW_LABELS but has no label trigger"], problems)
+
+    def test_f2_label_guard_reads_explicit_indent_block_ifs(self) -> None:
+        # FXC-2587: with an indentation indicator, a block if: may hold a line
+        # less deep than its first one, and that line is part of the value.
+        for header in (">1", ">-1", ">1-", "|1", "|-1", "|1-"):
+            body = (
+                f"    if: {header}\n"
+                "      github.event.pull_request.state == 'open'\n"
+                "     || github.event.action == 'labeled'\n"
+                "    runs-on: x\n"
+            )
+            with self.subTest(header=header):
+                self.assertEqual(
+                    "github.event.pull_request.state == 'open' || github.event.action == 'labeled'",
+                    _job_if(body, "j"),
+                )
+                text = "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n" + body
+                _, problems = self._problems_with("tla-mods.yml", text)
+                self.assertEqual(["tla-mods.yml model: labeled on a closed PR must not run"], problems)
+        for bad in (
+            "    if: >\n      a\n     || b\n",
+            "    if: >x\n      a\n",
+            "    if: |0\n      a\n",
+            "    if: >12\n      a\n",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                _job_if(bad, "j")
+
+    def test_f2_label_guard_refuses_a_job_key_it_cannot_read(self) -> None:
+        # FXC-2587: a quoted or spaced key, such as "needs" or "if", would hide
+        # the setting from the check, so every 4-space key in a job is a plain word.
+        guarded = "    if: github.event_name != 'pull_request' || github.event.pull_request.state == 'open'\n"
+        for key in ('"needs": [setup]', "'needs': [setup]", "needs : [setup]", "\"if\": github.event_name == 'push'", "{runs-on: x}"):
+            text = "on:\n  pull_request:\n    types: [labeled]\njobs:\n  model:\n" + guarded + f"    {key}\n"
+            with self.subTest(key=key), self.assertRaises(AssertionError):
+                self._problems_with("tla-mods.yml", text)
 
     def test_g_eval_gha_value_discards_dead_branch_always_in_parens_and_args(self) -> None:
         opened = self.CASES[0]
