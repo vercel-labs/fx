@@ -1275,7 +1275,7 @@ pub fn Runtime(comptime App: type) type {
                     // The list sets the draft aside itself, so the draft a
                     // Ctrl+P or a card's model picker holds goes back to the
                     // composer first, and a card's picker drops its target.
-                    _ = exitModelPickerShortcutIfActive(app);
+                    _ = exitModelPickerShortcutIfActive(app, screen_agent, "agent_list_opened");
                     try app.openAgentsMenu();
                 }
                 return .done;
@@ -2032,11 +2032,13 @@ pub fn Runtime(comptime App: type) type {
         /// sets the draft aside. This covers a Ctrl+P flow, including
         /// its inline stages, and a card's "Change model", whose card comes
         /// back once the query is gone (`settleModelChoiceTarget`).
-        fn exitModelPickerShortcutIfActive(app: *App) bool {
+        fn exitModelPickerShortcutIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
             if (app.input_runtime.model_picker_draft != null) {
-                _ = closeModelMenu(app, true);
-                restoreModelPickerDraft(app);
+                // The catalog's query, or an effort or fast stage's, is traced
+                // once, and the draft comes back.
+                _ = app_commands.Handlers(App).closeQueryMenus(app, agent, reason);
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
             } else if (app.input_runtime.card_model_picker_draft != null) {
                 debug_trace.logf("input", "card model picker closed and its query cleared reason=ctrl_key query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
                 // Cleared before the draft comes back: a draft that itself
@@ -2099,7 +2101,7 @@ pub fn Runtime(comptime App: type) type {
         fn handleSemanticCtrlC(app: *App, agent: *AppAgent) !void {
             // A Ctrl+C that closes a menu is not the first of an exit pair,
             // and it ends one armed before the menu opened, as `/usage`'s does.
-            if (exitModelPickerShortcutIfActive(app) or
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_c") or
                 exitEffortMenuIfActive(app, "ctrl_c") or
                 exitComposerMenuIfActive(app, agent, "ctrl_c"))
             {
@@ -2193,7 +2195,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn handleSemanticCtrlD(app: *App, agent: *AppAgent, max_input_len: usize) !void {
-            if (exitModelPickerShortcutIfActive(app)) return;
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_d")) return;
             if (exitEffortMenuIfActive(app, "ctrl_d")) return;
             if (app.input_runtime.edit_state.input.items.len == 0 and
                 exitComposerMenuIfActive(app, agent, "ctrl_d")) return;
@@ -2658,18 +2660,6 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        fn cancelMcpHostMenu(app: *App) !bool {
-            if (comptime !@hasDecl(App, "mcpHostMenuKey")) return false;
-            if (!mcpHostMenuActive(app)) return false;
-            // Back a screen; closing the list clears its filter too.
-            try app.mcpHostMenuKey(.escape);
-            if (!mcpHostMenuActive(app)) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
-        }
-
         /// Whether the menu asks Remove or Reject on the choice's row, where
         /// ← and → choose between yes and no.
         fn mcpHostMenuAsksOnRow(app: *App) bool {
@@ -2773,28 +2763,6 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn closeSettingsMenu(app: *App, clear_query: bool) bool {
-            if (!app.input_runtime.settings_menu.active) return false;
-            app.input_runtime.settings_menu.close();
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
-        }
-
-        fn closeModelMenu(app: *App, clear_query: bool) bool {
-            if (comptime !@hasField(App, "model_cache")) return false;
-            if (!app.model_cache.menu.active) return false;
-            app.model_cache.closeMenu();
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            restoreModelPickerDraft(app);
-            return true;
-        }
-
         /// Opens the model picker on the cached catalog and revalidates it in
         /// the background, so models released mid-session appear once it lands.
         fn openModelMenu(app: *App) !void {
@@ -2804,8 +2772,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn openModelBrowseCatalog(app: *App) !void {
             if (comptime !@hasField(App, "model_cache")) return;
-            if (comptime @hasField(App, "skills")) app.skills.closeMenu();
+            // `/effort` names `/model` as what closed it; the other footer
+            // menus close as for any typed command's menu.
             _ = cancelEffortMenu(app, "model_menu_opened");
+            app_commands.Handlers(App).closeFooterMenus(app);
             try openModelMenu(app);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -2817,9 +2787,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_cache")) return;
             // A second Ctrl+P backs out of the shortcut's flow
             // from the catalog or its inline effort and fast stages.
-            if (exitModelPickerShortcutIfActive(app)) return;
+            if (exitModelPickerShortcutIfActive(app, agent, "ctrl_p")) return;
             if (modelMenuActive(app)) {
-                _ = closeModelMenu(app, true);
+                _ = app_commands.Handlers(App).closeQueryMenus(app, agent, "ctrl_p");
                 app.shell.render_requests.request(.footer);
                 return;
             }
@@ -3839,7 +3809,7 @@ pub fn Runtime(comptime App: type) type {
                     _ = disarmEscapeInterrupt(app, "approval_prompt");
                     return;
                 }
-                if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app, "esc") or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
+                if (try cancelMenuOnEscape(app, agent)) {
                     _ = disarmEscapeClear(app);
                     _ = disarmEscapeInterrupt(app, "menu");
                     app.shell.render_requests.request(.footer);
@@ -3893,7 +3863,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = disarmEscapeClear(app);
                 return;
             }
-            if (cancelCompactCommandMenu(app) or (try cancelMcpHostMenu(app)) or cancelUsageMenu(app, "esc") or cancelSettingsMenu(app) or cancelHelpMenu(app) or cancelModelMenu(app) or cancelSkillsMenu(app) or cancelSessionMenu(app, agent) or cancelForkMenu(app, agent) or cancelEffortMenu(app, "escape")) {
+            if (try cancelMenuOnEscape(app, agent)) {
                 _ = disarmEscapeClear(app);
                 app.shell.render_requests.request(.footer);
                 return;
@@ -3941,20 +3911,6 @@ pub fn Runtime(comptime App: type) type {
             return app.shell.worker_status_state().waitsForSignIn();
         }
 
-        fn cancelSkillsMenu(app: *App) bool {
-            if (comptime !@hasField(App, "skills")) return false;
-            if (!app.skills.menuVisible()) return false;
-            const mention = app.skills.menu.origin.isMention();
-            const clear_query = !mention;
-            app.skills.closeMenu();
-            if (mention) app.input_runtime.picker.dismissInlinePicker(.skill);
-            if (clear_query) {
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-            }
-            return true;
-        }
-
         fn cancelCompactCommandMenu(app: *App) bool {
             if (app.input_runtime.statusline_menu.active) {
                 app.input_runtime.statusline_menu.close();
@@ -3981,33 +3937,50 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        fn cancelHelpMenu(app: *App) bool {
-            return app.input_runtime.closeHelpMenu(app.alloc, "cancel");
+        /// Esc closes the menu on top. Every menu that searches with the
+        /// composer closes through `closeQueryMenus`, which traces it once
+        /// and closes a `/model` list open inside `/settings` too. An MCP
+        /// server's screen goes back to the list, and a session row that
+        /// opens drops its open while the picker stays.
+        fn cancelMenuOnEscape(app: *App, agent: *AppAgent) !bool {
+            if (cancelCompactCommandMenu(app)) return true;
+            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
+                if (mcpHostMenuActive(app) and !mcpHostMenuOnList(app)) {
+                    try app.mcpHostMenuKey(.escape);
+                    return true;
+                }
+            }
+            if (cancelUsageMenu(app, "esc")) return true;
+            if (cancelHelpMenu(app)) return true;
+            if (comptime agents.hasAgentField(App, "session_persistence")) {
+                if (sessionPickerOpening(agent) and app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
+            }
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, "escape")) {
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, "escape");
+                return true;
+            }
+            if (dismissSkillMention(app)) return true;
+            if (cancelForkMenu(app, agent)) return true;
+            return cancelEffortMenu(app, "escape");
         }
 
-        fn cancelSettingsMenu(app: *App) bool {
-            return closeSettingsMenu(app, true);
+        fn mcpHostMenuOnList(app: *App) bool {
+            if (comptime !@hasField(App, "mcp") or !@hasDecl(@TypeOf(app.mcp), "hostMenuOnList")) return true;
+            return app.mcp.hostMenuOnList();
         }
 
-        fn cancelModelMenu(app: *App) bool {
-            return closeModelMenu(app, true);
-        }
-
-        fn cancelSessionMenu(app: *App, agent: *AppAgent) bool {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return false;
-            if (!agent.session_persistence.session_picker.active) return false;
-            // Esc while a row opens drops that open; the picker stays.
-            if (app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
-            closeSessionMenu(app, agent);
+        /// A `$` or pasted skill mention list closes and keeps its text,
+        /// which is part of the draft.
+        fn dismissSkillMention(app: *App) bool {
+            if (comptime !@hasField(App, "skills")) return false;
+            if (!app.skills.menuVisible() or !app.skills.menu.origin.isMention()) return false;
+            app.skills.closeMenu();
+            app.input_runtime.picker.dismissInlinePicker(.skill);
             return true;
         }
 
-        /// Closes the session picker and drops the open its row runs, as two
-        /// Esc presses do, and clears its query (`closeQueryMenus`).
-        fn closeSessionMenu(app: *App, agent: *AppAgent) void {
-            if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            if (!agent.session_persistence.session_picker.active) return;
-            _ = app_commands.Handlers(App).closeQueryMenus(app, agent, "cancel");
+        fn cancelHelpMenu(app: *App) bool {
+            return app.input_runtime.closeHelpMenu(app.alloc, "escape");
         }
 
         fn cancelForkMenu(app: *App, agent: *AppAgent) bool {

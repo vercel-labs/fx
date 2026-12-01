@@ -12973,7 +12973,7 @@ test "a typed query menu's query never becomes the draft when another surface re
     // part of the draft, so the draft keeps it. Every other menu searches
     // with the composer, so its query, pasted blocks included, is cleared.
     const Menu = enum { settings, command_skills, model, mcp, session_picker, dollar_skills, pasted_skills };
-    const Opener = enum { card_model_picker, agent_list, skills_command, help_command };
+    const Opener = enum { card_model_picker, agent_list, skills_command, help_command, resume_command, fork_command };
     for (std.enums.values(Menu)) |menu| {
         for (std.enums.values(Opener)) |opener| {
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -13023,6 +13023,13 @@ test "a typed query menu's query never becomes the draft when another surface re
                     try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
                     try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
                 },
+                .resume_command, .fork_command => {
+                    // `/fork` has no saved session here, so it shows a notice
+                    // after the other menus closed.
+                    try app.handleCommand(if (opener == .resume_command) "/resume" else "/fork");
+                    try std.testing.expectEqualStrings(if (kept) query else "", app.input_runtime.edit_state.input.items);
+                    try std.testing.expectEqual(@as(usize, if (kept) 1 else 0), app.input_runtime.entities.pasted_blocks.items.len);
+                },
                 .help_command => {
                     // Help sets a draft aside and gives it back when it closes.
                     try app.handleCommand("/help");
@@ -13035,7 +13042,7 @@ test "a typed query menu's query never becomes the draft when another surface re
                 },
             }
             try std.testing.expect(!app.mcp.hostMenuActive());
-            try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expectEqual(opener == .resume_command, app.main_agent.session_persistence.session_picker.active);
             try std.testing.expect(!app.input_runtime.settings_menu.active);
             try std.testing.expect(!app.model_cache.menu.active);
             if (opener == .skills_command) {
@@ -13048,7 +13055,7 @@ test "a typed query menu's query never becomes the draft when another surface re
     }
 }
 
-test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, with its own reason" {
+test "Ctrl+C, Ctrl+D or Esc that closes a query menu or help traces the close once, with its own reason" {
     const alloc = std.testing.allocator;
     // `settings_with_model` is `/settings` with its `/model` list open.
     const Menu = enum { help, settings, settings_with_model, model, mcp, command_skills, session_picker };
@@ -13057,6 +13064,7 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
     const keys = [_]Key{
         .{ .bytes = "\x03", .reason = "ctrl_c", .query = "so" },
         .{ .bytes = "\x04", .reason = "ctrl_d", .query = "" },
+        .{ .bytes = "\x1b[27u", .reason = "escape", .query = "so" },
     };
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -13129,6 +13137,60 @@ test "Ctrl+C or Ctrl+D that closes a query menu or help traces the close once, w
             };
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
         }
+    }
+}
+
+test "a Ctrl+P catalog or a typed /model closed by its key traces its query once" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const Case = struct { bytes: []const u8, reason: []const u8, shortcut: bool };
+    const cases = [_]Case{
+        .{ .bytes = "\x03", .reason = "ctrl_c", .shortcut = true },
+        .{ .bytes = "\x10", .reason = "ctrl_p", .shortcut = true },
+        .{ .bytes = "\x10", .reason = "ctrl_p", .shortcut = false },
+    };
+    for (cases, 0..) |case, index| {
+        const trace_path = try alloc.print("{s}/model-{d}.log", .{ root, index });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        if (case.shortcut) {
+            // Ctrl+P set the person's draft aside, and "gp" is the catalog's query.
+            try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+            app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+        }
+        app.model_cache.menu.active = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "gp");
+
+        try sendTerminalBytes(&app, case.bytes);
+        debug_trace.shutdown();
+
+        try std.testing.expect(!app.model_cache.menu.active);
+        try std.testing.expectEqualStrings(if (case.shortcut) "keep my draft" else "", app.input_runtime.edit_state.input.items);
+        var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+        defer trace_file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16384);
+        defer alloc.free(trace);
+        const line = try alloc.print("menu closed and its query cleared reason={s} menu=model query_bytes=2", .{case.reason});
+        defer alloc.free(line);
+        std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line)) catch |err| {
+            std.debug.print("case={d} trace:\n{s}\n", .{ index, trace });
+            return err;
+        };
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "model picker closed and its query cleared"));
     }
 }
 
