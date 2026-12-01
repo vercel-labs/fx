@@ -153,7 +153,10 @@ fn liveSessionWaitTimeout(wait: LiveSessionWait, processing: bool, now_ms: u64) 
 
 /// Whether a frame painted the transcript entry `entry_id`. Entries paint in
 /// order, so a painted row of it or of any later entry means it was painted.
+/// The open reply's rows carry `tail_entry_id`, the largest id, wherever the
+/// reply stands, so they say nothing about order and are skipped.
 fn savedNoticePainted(rows: anytype, entry_id: u32) bool {
+    const tail_entry_id = @import("../../ui/transcript/store.zig").tail_entry_id;
     for (rows) |row| {
         const painted_id: ?u32 = switch (row.source) {
             .entry => |entry| entry.entry_id,
@@ -161,7 +164,7 @@ fn savedNoticePainted(rows: anytype, entry_id: u32) bool {
             else => null,
         };
         if (painted_id) |id| {
-            if (id >= entry_id) return true;
+            if (id != tail_entry_id and id >= entry_id) return true;
         }
     }
     return false;
@@ -184,6 +187,15 @@ test "a save-failure notice counts as painted only when its row or a later one w
         .{ .row = 1, .source = .{ .folded_command_output = .{ .entry_id = 9, .stream = .stdout } } },
     };
     try std.testing.expect(savedNoticePainted(&later_only, 7));
+    // While a reply still reveals, the painted rows are its open rows, which
+    // carry the tail id. They do not show that the notice was painted.
+    const open_reply = earlier ++ [_]RowProvenance{
+        .{ .row = 3, .source = .{ .entry = .{
+            .entry_id = @import("../../ui/transcript/store.zig").tail_entry_id,
+            .entry_class = .assistant_turn,
+        } } },
+    };
+    try std.testing.expect(!savedNoticePainted(&open_reply, 7));
 }
 
 fn decideLiveSessionTransition(
