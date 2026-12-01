@@ -839,6 +839,15 @@ pub fn preparedSlashMenuLayout(
     );
 }
 
+/// Rows that show slash completions, as the footer draws them: the menu
+/// frame for commands and skills, which gives a row to `↓ N more` when the
+/// list overflows, or the plain list for argument completions.
+pub fn slashCompletionVisibleRows(prefix: []const u8, result_count: usize, terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
+    if (command_specs.argCompletionAnchor(prefix) != 0) return activeListPickerReservedRows(terminal_rows, input_extra, banner_rows);
+    const layout = slashMenuLayoutForCounts(result_count, result_count, 0, 0, terminal_rows, input_extra, banner_rows) orelse return 0;
+    return layout.selectable_rows;
+}
+
 fn slashMenuLayoutForCounts(
     command_count: usize,
     result_count: usize,
