@@ -53,6 +53,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
+import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
@@ -16891,3 +16892,177 @@ test("fx ask ends a turn that a failed request ends as failed, not open", async 
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT);
+
+const GEMINI_KEY = "AIza-fake-gemini-key-for-tui-resume";
+const GEMINI_MODEL = "gemini-3.8-flash";
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+  "base64",
+);
+
+/// A Gemini server for a fx run on its own key, which is off AI Gateway.
+/// While `refusing.on`, every request but the model list gets the 401 Google
+/// sends for a key it does not accept. `bodies` keeps each request's body.
+function geminiServer(refusing: { on: boolean }) {
+  const bodies: string[] = [];
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    async fetch(request) {
+      if (request.method === "GET" && new URL(request.url).pathname.includes("/models")) {
+        return Response.json({
+          models: [{ name: `models/${GEMINI_MODEL}`, displayName: "Gemini 3.8 Flash", supportedGenerationMethods: ["generateContent"], thinking: true }],
+        });
+      }
+      bodies.push(await request.text());
+      if (refusing.on) {
+        return Response.json(
+          { error: { code: 401, message: "API key not valid. Please pass a valid API key.", status: "UNAUTHENTICATED" } },
+          { status: 401 },
+        );
+      }
+      return textReply(GEMINI_MODEL, "int_fresh", "FRESH_ANSWER");
+    },
+  });
+  return { server, bodies, baseUrl: `http://127.0.0.1:${server.port}` };
+}
+
+function writeGeminiSettings(home: string, workspaceCapture: boolean): void {
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({
+      sandbox: "none",
+      permission_mode: "auto",
+      permission: {},
+      provider: "google",
+      model: `google/${GEMINI_MODEL}`,
+      ...(workspaceCapture ? { experimental: { workspace_capture: true } } : {}),
+    }),
+  );
+}
+
+function geminiEnv(home: string, baseUrl: string): Record<string, string | undefined> {
+  return fxChildEnv({
+    HOME: home,
+    GEMINI_API_KEY: GEMINI_KEY,
+    FX_TEST_GEMINI_BASE_URL: baseUrl,
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_E2E_DISABLE_DOTENV: "1",
+    NO_COLOR: "1",
+  });
+}
+
+async function launchGeminiFx(root: string, home: string, workspace: string, baseUrl: string, args: string, name: string) {
+  const stderrPath = join(root, `${name}-stderr.log`);
+  writeFileSync(stderrPath, "");
+  const session = await TmuxSession.create({
+    cmd: `${shellQuote(FX_BIN)} ${args}`.trim(),
+    cwd: workspace,
+    env: geminiEnv(home, baseUrl),
+    stderrPath,
+    width: 100,
+    height: 32,
+  });
+  await session.waitForComposer(TIMEOUT);
+  return { session, stderrPath };
+}
+
+test.skipIf(!tmuxAvailable())(
+  "fx ask ends a turn with an image it could not send as failed, and plain fx shows no interrupted hint",
+  async () => {
+    const fixture = resumeFixture("fx-ask-image-refused-");
+    const copy = resumeFixture("fx-ask-image-copy-");
+    const refusing = { on: true };
+    const gemini = geminiServer(refusing);
+    const sessions: TmuxSession[] = [];
+    try {
+      writeGeminiSettings(fixture.home, false);
+      const image = join(fixture.workspace, "tiny.png");
+      writeFileSync(image, TINY_PNG);
+      const result = await runFx(["ask", "--image", image, "Describe this image"], {
+        cwd: fixture.workspace,
+        env: geminiEnv(fixture.home, gemini.baseUrl),
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Unable to verify image support");
+      expect(unfinishedRootTurns(fixture.home)).toEqual([]);
+      const ends = logLines(fixture.home, onlySessionId(fixture.home))
+        .filter((line) => line.kind === "turn_interrupted")
+        .map((line) => line.reason);
+      expect(ends).toEqual(["failed"]);
+
+      cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
+      refusing.on = false;
+      const plain = await launchGeminiFx(copy.root, copy.home, fixture.workspace, gemini.baseUrl, "", "plain");
+      sessions.push(plain.session);
+      await plain.session.sendText("Say hello");
+      await plain.session.waitForText("FRESH_ANSWER", TIMEOUT);
+      expect(await plain.session.captureFullScrollback()).not.toContain("Interrupted turn");
+      expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const session of sessions) await session.kill();
+      gemini.server.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+      rmSync(copy.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a clean exit after a refused Gemini key with workspace capture leaves no interrupted turn, and fx -c sends nothing again",
+  async () => {
+    const fixture = resumeFixture("fx-gemini-refused-");
+    const copy = resumeFixture("fx-gemini-refused-copy-");
+    const refusing = { on: true };
+    const gemini = geminiServer(refusing);
+    const sessions: TmuxSession[] = [];
+    try {
+      writeGeminiSettings(fixture.home, true);
+      writeFileSync(join(fixture.workspace, "README.md"), "hello\n");
+      for (const args of [["init", "-q"], ["config", "user.name", "Example"], ["config", "user.email", "example@example.com"], ["add", "README.md"], ["commit", "-q", "-m", "init"]]) {
+        execFileSync("git", args, { cwd: fixture.workspace });
+      }
+
+      const first = await launchGeminiFx(fixture.root, fixture.home, fixture.workspace, gemini.baseUrl, "", "first");
+      sessions.push(first.session);
+      await first.session.sendText("Start the failing turn");
+      await first.session.waitForPane((pane) => pane.includes("401") && turnSettled(pane), TIMEOUT);
+      await first.session.sendText("/exit");
+      await first.session.waitForSessionEnd(TIMEOUT);
+      expect(readFileSync(first.stderrPath, "utf8")).toBe("");
+      expect(unfinishedRootTurns(fixture.home)).toEqual([]);
+
+      cpSync(join(fixture.home, ".fx"), join(copy.home, ".fx"), { recursive: true, force: true });
+      refusing.on = false;
+      const plain = await launchGeminiFx(copy.root, copy.home, fixture.workspace, gemini.baseUrl, "", "plain");
+      sessions.push(plain.session);
+      await plain.session.sendText("Say hello");
+      await plain.session.waitForText("FRESH_ANSWER", TIMEOUT);
+      expect(await plain.session.captureFullScrollback()).not.toContain("Interrupted turn");
+      expect(readFileSync(plain.stderrPath, "utf8")).toBe("");
+
+      // fx -c sends nothing on its own: a resend would go out at launch,
+      // before the message typed after it.
+      const before = gemini.bodies.length;
+      const continued = await launchGeminiFx(fixture.root, fixture.home, fixture.workspace, gemini.baseUrl, "-c", "continued");
+      sessions.push(continued.session);
+      await continued.session.sendText("Say hello again");
+      await continued.session.waitForText("FRESH_ANSWER", TIMEOUT);
+      const sent = gemini.bodies.slice(before).filter((body) => !body.includes("Generate a short title"));
+      expect(sent.length).toBeGreaterThan(0);
+      expect(sent.filter((body) => !body.includes("Say hello again"))).toEqual([]);
+      expect(readFileSync(continued.stderrPath, "utf8")).toBe("");
+    } finally {
+      for (const session of sessions) await session.kill();
+      gemini.server.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+      rmSync(copy.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
