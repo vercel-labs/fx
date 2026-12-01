@@ -1234,7 +1234,10 @@ pub const Runtime = struct {
             if (!cancel_tried and (hung_up or cancelled)) {
                 cancel_tried = true;
                 // When stopping, the owner ends the request itself.
-                cancel_sent = if (r.post(&cancel_req)) |_| true else |_| false;
+                cancel_sent = if (r.post(&cancel_req)) |_| true else |err| blk: {
+                    if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ req.kind.starts() orelse "none", dropReason(err) });
+                    break :blk false;
+                };
             }
         }
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
@@ -1306,7 +1309,7 @@ pub const Runtime = struct {
             break :blk null;
         };
         r.post(reply) catch |err| {
-            debug_trace.logf("mcp", "MCP answer dropped server={s} reason={s}", .{ pending.name, dropReason(err) });
+            debug_trace.logf("mcp", "MCP answer not queued server={s} reason={s}", .{ pending.name, dropReason(err) });
             r.finish(reply, .ok);
         };
         if (hung_up) return error.TerminalHungUp;
@@ -1421,6 +1424,11 @@ pub const Runtime = struct {
             defer taken.deinit(r.gpa);
             for (taken.items) |req| {
                 if (stopping) {
+                    if (req.owned) switch (req.kind) {
+                        .answer => |a| debug_trace.logf("mcp", "MCP request dropped kind=answer server={s} reason=stopped", .{a.pending.name}),
+                        .finish_login => |f| debug_trace.logf("mcp", "MCP request dropped kind=finish_login server={s} reason=stopped", .{f.server}),
+                        else => {},
+                    };
                     r.finish(req, .{ .failed = error.Stopped });
                     continue;
                 }
@@ -1512,8 +1520,14 @@ pub const Runtime = struct {
             },
             .login => |l| try r.startLogin(req, l.server, l.open_browser),
             .finish_login => |f| {
-                const i = r.engineServer(f.server) orelse return r.finish(req, .{ .failed = error.UnknownServer });
-                const l = r.loginFor(i) orelse return r.finish(req, .{ .failed = error.NotSigningIn });
+                const i = r.engineServer(f.server) orelse {
+                    if (req.owned) debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason=unknown server", .{f.server});
+                    return r.finish(req, .{ .failed = error.UnknownServer });
+                };
+                const l = r.loginFor(i) orelse {
+                    if (req.owned) debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason=not signing in", .{f.server});
+                    return r.finish(req, .{ .failed = error.NotSigningIn });
+                };
                 const url = req.owned_url orelse try r.gpa.dupe(u8, f.url);
                 req.owned_url = null;
                 if (l.callback) |old| r.gpa.free(old);
@@ -4930,7 +4944,7 @@ test "a hang-up whose answer cannot be queued for lack of memory still reports t
     try debug_trace.configureForTest(testing.allocator, trace_path);
 
     // No owner runs here: askWaiting uses only the mutex, the allocator, and, when it posts, the queue.
-    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 0 });
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
     r.io = testing.io;
@@ -4979,7 +4993,7 @@ test "answer text out of memory: the server still gets a decline and the trace n
 
     // Allocation 0 is the scratch arena's, 1 the reply, 2 the answer copy. A failing allocator stays failed,
     // so the queue gets its room before the call and the post allocates nothing.
-    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 2 });
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 2 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
     r.io = testing.io;
@@ -5024,7 +5038,7 @@ test "answer post out of memory: the request finishes and the trace names the dr
     defer debug_trace.resetForTest();
 
     // Allocation 1 is the reply, 2 the answer copy, 3 the queue's first room: the post fails there.
-    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = 3 });
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 3 });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
     r.io = testing.io;
@@ -5046,7 +5060,7 @@ test "answer post out of memory: the request finishes and the trace names the dr
 
     const trace = try readTrace(trace_path);
     defer testing.allocator.free(trace);
-    try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer not queued server=fake reason=out of memory") != null);
     try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
 }
 
@@ -5057,7 +5071,7 @@ test "answer post stopped: the request finishes and the trace names the drop" {
     defer testing.allocator.free(trace_path);
     defer debug_trace.resetForTest();
 
-    var failing: testing.FailingAllocator = .init(testing.allocator, .{});
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{});
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
     r.io = testing.io;
@@ -5079,7 +5093,7 @@ test "answer post stopped: the request finishes and the trace names the drop" {
 
     const trace = try readTrace(trace_path);
     defer testing.allocator.free(trace);
-    try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer not queued server=fake reason=stopped") != null);
     try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
 }
 
@@ -5106,7 +5120,7 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
     try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
     try writer.interface.flush();
 
-    var failing: testing.FailingAllocator = .init(testing.allocator, .{ .fail_index = fail_index });
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
     var r: Runtime = undefined;
     r.gpa = failing.allocator();
     r.io = testing.io;
@@ -5128,14 +5142,15 @@ fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
 }
 
 test "sign-in callback create out of memory: the trace names the drop, and nothing leaks" {
-    const trace = try awaitDroppedCallback(2, false);
+    const trace = try awaitDroppedCallback(4, false);
     defer testing.allocator.free(trace);
     try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
 }
 
 test "sign-in callback post out of memory: the trace names the drop, and nothing leaks" {
-    // Allocations 0 and 1 are the callback's target and URL, 2 the request, 3 the queue's first room.
-    const trace = try awaitDroppedCallback(3, false);
+    // Allocations 0 to 3 are the listener's accept and the URL's growth (`no_resize` counts each growth),
+    // 4 the request, 5 the queue's first room.
+    const trace = try awaitDroppedCallback(5, false);
     defer testing.allocator.free(trace);
     try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
 }
@@ -5144,6 +5159,172 @@ test "sign-in callback post stopped: the trace names the drop, and nothing leaks
     const trace = try awaitDroppedCallback(std.math.maxInt(usize), true);
     defer testing.allocator.free(trace);
     try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=stopped") != null);
+}
+
+test "cancel not sent out of memory: the trace names the drop, and the call still ends" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // The queue has room for the call, so the cancel is the first allocation that fails.
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = false;
+    r.active = .init(0);
+    r.queue = .empty;
+    try r.queue.ensureTotalCapacityPrecise(testing.allocator, 1);
+    defer r.queue.deinit(testing.allocator);
+    var user: u8 = 0;
+    const Refuse = struct {
+        fn allow(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) bool {
+            return false;
+        }
+        fn log(_: *anyopaque, _: []const u8, _: []const u8) void {}
+    };
+    try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
+    defer r.engine.deinit();
+    // No owner runs here, so the progress callback ends the wait once the cancel has been tried.
+    const Finish = struct {
+        req: *Request,
+        fn note(context: *anyopaque, _: mcp_contract.Progress) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.req.done.set(testing.io);
+        }
+    };
+    var finish: Finish = undefined;
+    var req: Request = .{
+        .kind = .{ .call = .{ .server = "fake", .tool = "echo", .arguments = "{\"secret\":\"CALL-ARG-11\"}" } },
+        .alloc = testing.allocator,
+        .progress = .{ .context = &finish, .callback = Finish.note },
+        .note = .{ .progress = 0 },
+    };
+    finish = .{ .req = &req };
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try r.submit(&req, &cancel);
+    try testing.expectEqual(@as(usize, 1), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP cancel not sent server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "CALL-ARG-11") == null);
+}
+
+/// A runtime that is stopping, with an empty queue, for a test that queues requests and drains them.
+fn stoppingRuntime(r: *Runtime) void {
+    r.gpa = testing.allocator;
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.holding = false;
+    r.queue = .empty;
+}
+
+test "stopping drops a queued answer: the trace names the drop, and the answer text stays out" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var r: Runtime = undefined;
+    stoppingRuntime(&r);
+    defer r.queue.deinit(testing.allocator);
+    const reply = try testing.allocator.create(Request);
+    reply.* = .{
+        .kind = .{ .answer = .{
+            .pending = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } },
+            .json = try testing.allocator.dupe(u8, "ANSWER-TEXT-9"),
+        } },
+        .alloc = testing.allocator,
+        .owned = true,
+    };
+    try r.queue.append(testing.allocator, reply);
+    try testing.expect(r.drain());
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP request dropped kind=answer server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-9") == null);
+}
+
+test "stopping drops a queued sign-in callback: the trace names the drop, and the callback stays out" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    const url = "https://as.example/callback?code=CB-SECRET-12&state=s12";
+    var r: Runtime = undefined;
+    stoppingRuntime(&r);
+    defer r.queue.deinit(testing.allocator);
+    const reply = try testing.allocator.create(Request);
+    reply.* = .{
+        .kind = .{ .finish_login = .{ .server = "fake", .url = url } },
+        .alloc = testing.allocator,
+        .owned = true,
+        .owned_url = try testing.allocator.dupe(u8, url),
+    };
+    try r.queue.append(testing.allocator, reply);
+    try testing.expect(r.drain());
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP request dropped kind=finish_login server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "CB-SECRET-12") == null);
+    try testing.expect(std.mem.find(u8, trace, url) == null);
+}
+
+/// Hands the owner a sign-in callback for `server` with no sign-in running, and returns the trace
+/// text, which the caller frees. It fails the test when the trace shows the callback's URL or code.
+fn finishLoginWithoutSignIn(server: []const u8) ![]u8 {
+    const url = "https://as.example/callback?code=CB-SECRET-13&state=s13";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const req = try testing.allocator.create(Request);
+    req.* = .{
+        .kind = .{ .finish_login = .{ .server = server, .url = url } },
+        .alloc = testing.allocator,
+        .owned = true,
+        .owned_url = try testing.allocator.dupe(u8, url),
+    };
+    try r.handle(req);
+
+    const trace = try readTrace(trace_path);
+    errdefer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, url) == null);
+    try testing.expect(std.mem.find(u8, trace, "CB-SECRET-13") == null);
+    return trace;
+}
+
+test "sign-in callback for an unknown server: the trace names the drop, and the callback stays out" {
+    const trace = try finishLoginWithoutSignIn("missing");
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=missing reason=unknown server") != null);
+}
+
+test "sign-in callback with no sign-in running: the trace names the drop, and the callback stays out" {
+    const trace = try finishLoginWithoutSignIn("fake");
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=not signing in") != null);
 }
 
 test "saved credentials load on the owner thread, and statuses wait for them" {
