@@ -39,6 +39,10 @@ test("a file with .symtab and no .debug_str is refused", () => {
   assertRefuses(run(".symtab\0", "no-debug-str.node"), "has no .debug_str section");
 });
 
+test("a longer section name that starts with .debug_str is not .debug_str", () => {
+  assertRefuses(run(".symtab\0.debug_str_offsets\0", "debug-str-offsets.node"), "has no .debug_str section");
+});
+
 test("a file with .debug_str and no .symtab is refused", () => {
   assertRefuses(run(".debug_str\0", "no-symtab.node"), "has no .symtab section");
 });

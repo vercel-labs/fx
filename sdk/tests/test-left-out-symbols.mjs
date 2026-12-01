@@ -43,13 +43,15 @@ if (paths.length === 0) {
 }
 
 // Without .debug_str, a function LLVM inlined into a caller has no name left
-// to find, so a file that lacks either section is refused, not passed.
+// to find, so a file that lacks either section is refused, not passed. ELF
+// ends each section name with a NUL byte, so .debug_str_offsets is not a
+// match for .debug_str.
 const sections = [".symtab", ".debug_str"];
 
 let failed = false;
 for (const path of paths) {
   const bytes = readFileSync(path);
-  const missing = sections.filter((section) => !bytes.includes(Buffer.from(section)));
+  const missing = sections.filter((section) => !bytes.includes(Buffer.from(`${section}\0`)));
   if (missing.length > 0) {
     for (const section of missing) {
       console.error(`FAIL ${path} has no ${section} section (build with -Dlibfx-symbols=true)`);
