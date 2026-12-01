@@ -8,7 +8,7 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
+const command_specs = @import("command_specs.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const OptionDoc = command_specs.OptionDoc;
@@ -295,6 +295,13 @@ pub const Nearest = struct {
     }
 };
 
+/// The known key closest to `name` within two edits, if any.
+pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
+    var nearest: Nearest = .{ .word = name };
+    for (known) |candidate| nearest.offer(candidate);
+    return nearest.best;
+}
+
 test "Nearest keeps the first closest candidate within its edit limit" {
     var nearest: Nearest = .{ .word = "modle" };
     for ([_][]const u8{ "mode", "model", "modules", "theme" }) |candidate| nearest.offer(candidate);
@@ -309,6 +316,12 @@ test "Nearest keeps the first closest candidate within its edit limit" {
     try std.testing.expect(strict.best == null);
     strict.offer("fix");
     try std.testing.expectEqualStrings("fix", strict.best.?);
+}
+
+test "closest names the known word within two edits and nothing past them" {
+    try std.testing.expectEqualStrings("fast_mode", closest("fast_mdoe", &.{ "effort", "fast_mode" }).?);
+    try std.testing.expect(closest("colour", &.{"theme"}) == null);
+    try std.testing.expectEqualStrings("mode", closest("modle", &.{ "mode", "model" }).?);
 }
 
 test "the flag parser keeps its laws on fuzzed command lines" {

@@ -12,7 +12,7 @@
 const std = @import("std");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const cli_config = @import("cli_config.zig");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 
 const Allocator = std.mem.Allocator;

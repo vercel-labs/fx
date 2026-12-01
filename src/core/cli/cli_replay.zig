@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");

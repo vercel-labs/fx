@@ -30,10 +30,9 @@ const Host = @import("host.zig").Host;
 
 const Allocator = std.mem.Allocator;
 const Writer = std.Io.Writer;
-const cli_flags = @import("../cli/cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
-const settings_messages = @import("../cli/settings_messages.zig");
 const OptionDoc = command_specs.OptionDoc;
 const Status = runtime_mod.Status;
 pub const Notify = runtime_mod.Notify;
@@ -103,7 +102,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         if (std.mem.eql(u8, old, "resource") or std.mem.eql(u8, old, "prompt"))
             return moved(arena, "{s} {s} is gone: fx doesn't support MCP resources and prompts yet.", .{ p, old });
         const command = surface.progWithArticle();
-        if (settings_messages.closest(old, &verb_names)) |near|
+        if (cli_flags.closest(old, &verb_names)) |near|
             return usage(arena, null, "'{f}' isn't {s} command; did you mean {s}?", .{ text_utils.terminalSafe(old), command, near });
         return usage(arena, null, "'{f}' isn't {s} command.", .{ text_utils.terminalSafe(old), command });
     };

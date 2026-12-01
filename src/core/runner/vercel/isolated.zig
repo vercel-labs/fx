@@ -4,7 +4,7 @@
 //! `runner_main.zig` runs them in order. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
-const cli_flags = @import("../../cli/cli_flags.zig");
+const cli_flags = @import("../../slash_commands/cli_flags.zig");
 const flags = @import("../flags.zig");
 const OptionDoc = @import("../../slash_commands/command_specs.zig").OptionDoc;
 const io_mod = @import("../../shared/io.zig");

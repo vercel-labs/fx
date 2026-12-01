@@ -3,7 +3,7 @@
 
 const std = @import("std");
 const builtin_commands = @import("../../builtins/commands.zig");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const startup_state = @import("../config/startup_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
@@ -887,7 +887,7 @@ fn savedProvider(entries: []const settings_entries.Entry) model_provider.Provide
 }
 
 fn unknownSetting(key: settings_keys.UnknownKey, file: []const u8) output_contracts.ConfigUnknownSetting {
-    return .{ .key = key, .file = file, .suggestion = settings_messages.closest(key.name, key.known) };
+    return .{ .key = key, .file = file, .suggestion = cli_flags.closest(key.name, key.known) };
 }
 
 /// Why a settings file couldn't be loaded, in words, as in
