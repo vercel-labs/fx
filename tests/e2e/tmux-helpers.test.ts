@@ -484,10 +484,7 @@ function savedCapturePhases(home: string): string[] {
   return savedSessionIds(home).flatMap((id) => {
     const log = join(storeRoot(home), id, "log.jsonl");
     if (!existsSync(log)) return [];
-    return readFileSync(log, "utf8")
-      .split("\n")
-      .slice(0, -1)
-      .map((line) => JSON.parse(line))
+    return parseCompleteJsonlLines<any>(readFileSync(log, "utf8"))
       .filter((line) => line.kind === "item" && line.type === "workspace_capture")
       .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data).phase);
   });
@@ -1221,6 +1218,8 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
   expect(parseCompleteJsonlLines('{"seq":1,"kind":"meta"}\r\n{"seq":2,"kind":"it')).toEqual([
     { seq: 1, kind: "meta" },
   ]);
+  expect(parseCompleteJsonlLines("\n\n\r\n")).toEqual([]);
+  expect(parseCompleteJsonlLines<{ seq: number }>('{"seq":1}\r\n\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
   expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
   expect(parseCompleteJsonlLines('\n{"seq":1,"kind":"meta"}\n\n{"seq":2,"kind":"item"}\n')).toEqual([
     { seq: 1, kind: "meta" },
