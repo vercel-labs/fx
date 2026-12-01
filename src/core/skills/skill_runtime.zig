@@ -2357,7 +2357,7 @@ fn optionalStringEqual(left: ?[]const u8, right: ?[]const u8) bool {
 
 /// Whether the skills menu offers `filter`: `All` always, any other source
 /// only when it has at least one skill.
-pub fn skillMenuSourceFilterAvailable(items: []const Skill, filter: SkillMenuSourceFilter) bool {
+fn skillMenuSourceFilterAvailable(items: []const Skill, filter: SkillMenuSourceFilter) bool {
     if (filter == .all) return true;
     for (items) |skill| {
         if (skillMenuFilterForSource(skill.source) == filter) return true;
