@@ -4680,6 +4680,24 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the session
             try std.testing.expectEqual(error.OutOfMemory, err);
         }
     }
+
+    // FXC-2586: without a live catalog the replay reads the recorded
+    // identity, and its out-of-memory errors fail the replay too.
+    fail_index = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
 }
 
 test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
