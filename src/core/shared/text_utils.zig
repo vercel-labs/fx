@@ -1567,7 +1567,7 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
     while (i < text.len) {
         const break_len = lineBreakLen(text, i);
         if (break_len == 0) {
-            i = nextScanIndex(text, i);
+            i += 1;
             continue;
         }
         const next = indentEnd(text, i + break_len);
@@ -1661,15 +1661,6 @@ fn indentEnd(text: []const u8, at: usize) usize {
     return end;
 }
 
-/// The index after the byte at `at` for a scan for line breaks: a backslash
-/// and the byte after it are one JSON escape, so the `n` after an escaped
-/// backslash starts no break, but a backslash before a real line break is one
-/// byte.
-fn nextScanIndex(text: []const u8, at: usize) usize {
-    if (text[at] == '\\' and at + 1 < text.len and text[at + 1] != '\n' and text[at + 1] != '\r') return at + 2;
-    return at + 1;
-}
-
 /// Whether the transcript line that starts at `at` in `text` starts a secret
 /// of its own, as `lineSecretSpan` finds one. Transcript text breaks only at
 /// real line feeds, where every secret ends, so it is read to its end.
@@ -1699,20 +1690,21 @@ fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?Secre
 /// The secret `lineSecretSpan` finds at the start of the tool payload line at
 /// `at` in `text`. It reads the line up to its end, so an unquoted value does
 /// not run past a JSON-escaped break into the next line's `Bearer` or key.
-/// A quoted value that reaches the line's end is read on to its quote, so a
-/// value that holds a break is masked whole, but only up to a later line that
-/// starts a secret of its own, whose opening quote that quote can be. Such a
-/// value runs at most to the next quote of its kind, so each byte is read
+/// Two secrets can hold a break and are read on past the line's end: a URL's
+/// credentials, to their `@`, and a quoted value that reaches the line's end,
+/// to its quote, but only up to a later line that starts a secret of its own,
+/// whose opening quote that quote can be. A URL's credentials end at the next
+/// `/` and a quoted value at the next quote of its kind, so each byte is read
 /// about twice.
 fn payloadLineSecretSpan(text: []const u8, at: usize, starts: usize) ?SecretSpan {
     const end = lineEnd(text, at);
-    const span = lineSecretSpan(text, at, end, starts) orelse return null;
+    const span = lineSecretSpan(text, at, end, starts) orelse return matchesBasicAuthUrl(text[at..], 0);
     if (at + span.prefix_end + span.value_len < end or !isQuotedValue(text, at, span)) return span;
     var whole = lineSecretSpan(text, at, text.len, starts) orelse return span;
     if (!isQuotedValue(text, at, whole)) return span;
     const value_start = at + whole.prefix_end;
     var scan = end;
-    while (scan < value_start + whole.value_len) : (scan = nextScanIndex(text, scan)) {
+    while (scan < value_start + whole.value_len) : (scan += 1) {
         const break_len = lineBreakLen(text, scan);
         if (break_len == 0) continue;
         const next = indentEnd(text, scan + break_len);
@@ -1732,12 +1724,11 @@ fn isQuotedValue(text: []const u8, at: usize, span: SecretSpan) bool {
 }
 
 /// Where the tool payload line that holds `at` in `text` ends: at the next
-/// line break, as `lineBreakLen` reads one with JSON escapes read whole, or
-/// at the end of `text`.
+/// line break, as `lineBreakLen` reads one, or at the end of `text`.
 fn lineEnd(text: []const u8, at: usize) usize {
     var end = at;
-    while (end < text.len and lineBreakLen(text, end) == 0) end = nextScanIndex(text, end);
-    return @min(end, text.len);
+    while (end < text.len and lineBreakLen(text, end) == 0) end += 1;
+    return end;
 }
 
 test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" {
@@ -1815,18 +1806,27 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
         "{\"command\":\"echo ok\\nAPI_KEY='[redacted]\\nTOKEN='[redacted]'\"}",
         try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}"),
     );
-    // An escaped backslash before an `n` is no break, so the quoted value
-    // ends at the next quote; the shell reads the bytes after that quote as
-    // part of the same value.
+    // The shell reads the bytes right after a closing quote as part of the
+    // same value.
     try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted]' KP\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEA1Q\\\\nTOKEN='FAKEA2Q' KP\"}"),
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted] KP\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEJ1Q'FAKEJ2Q KP\"}"),
     );
-    try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted]' KP\"}",
-        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEF1Q\\\\\\\\\\\\nTOKEN='FAKEF2Q' KP\"}"),
-    );
-    // An escaped backslash before an `n` in a URL's password is no break.
+    // An escaped backslash before an `n` reads as a break too, so a second
+    // quoted value after it is its own secret, at a line's start or not.
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nAPI_KEY='FAKEA1Q\\\\nTOKEN='FAKEA2Q' KP\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='FAKEF1Q\\\\\\\\\\\\nTOKEN='FAKEF2Q' KP\"}",
+        "{\"command\":\"API_KEY='FAKES1Q\\\\nTOKEN='FAKES2Q' KP\"}",
+        "{\"command\":\"export API_KEY='FAKET1Q\\\\nTOKEN='FAKET2Q' KP\"}",
+        "{\"command\":\"echo ok; API_KEY='FAKEK1Q\\\\nTOKEN='FAKEK2Q' KP\"}",
+        "{\"command\":\"echo ok && API_KEY='FAKEU1Q\\\\nTOKEN='FAKEU2Q' ./run\"}",
+    }) |input| {
+        const out = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        for ([_][]const u8{ "1Q", "2Q" }) |marker| try std.testing.expect(std.mem.find(u8, out, marker) == null);
+        try std.testing.expect(std.mem.find(u8, out, "KP") != null or std.mem.find(u8, out, "./run") != null);
+    }
+    // A URL's credentials read on to their `@` over what reads as a break.
     try std.testing.expectEqualStrings(
         "{\"command\":\"echo ok # [redacted]\\nhttps://[redacted]@example.com\"}",
         try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}")),
