@@ -101,31 +101,33 @@ def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bo
             left = boolean(left, "||") | boolean(right, "||")
         return left
 
+    # GitHub's order, loosest first: ||, &&, == and !=, then !, which binds
+    # tighter than ==.
     def both() -> bool | str:
-        left = negation()
+        left = comparison()
         while peek() == "&&":
             take()
-            right = negation()
+            right = comparison()
             left = boolean(left, "&&") & boolean(right, "&&")
         return left
 
-    def negation() -> bool | str:
-        if peek() == "!":
-            take()
-            return not boolean(negation(), "!")
-        return comparison()
-
     def comparison() -> bool | str:
-        left = operand()
+        left = negation()
         if peek() not in ("==", "!="):
             return left
         operator = take()
-        right = operand()
+        right = negation()
         if type(left) is not type(right):
             raise refuse("compares a boolean with a string")
         if peek() in ("==", "!="):
             raise refuse("chains comparisons")
         return (left == right) == (operator == "==")
+
+    def negation() -> bool | str:
+        if peek() == "!":
+            take()
+            return not boolean(negation(), "!")
+        return operand()
 
     def operand() -> bool | str:
         token = take()
@@ -225,6 +227,8 @@ class MergeGroupTests(unittest.TestCase):
             "a boolean compared with a string": "${{ inputs.dev_gate == 'false' }}",
             "a chained comparison": "${{ 'a' == 'b' == false }}",
             "adjacent strings": "${{ 'a' 'b' == 'ab' }}",
+            # ! binds tighter than ==, so this is (!'push') == 'pull_request'.
+            "! before a comparison of strings": "${{ !github.event_name == 'pull_request' }}",
         }
         for name, value in refused.items():
             with self.subTest(name):
