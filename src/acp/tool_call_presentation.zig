@@ -244,6 +244,22 @@ test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
     try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file, null));
+
+    // An unregistered tool with no MCP identity takes the second title site.
+    var failing_unregistered = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
+
+    // With an MCP identity, the title comes from the identity and nothing allocates.
+    var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var server_name = "fake".*;
+    var tool_name = "echo".*;
+    const identified = try describeToolCall(builtin_tools.registry, failing_identified.allocator(), unregistered, .{
+        .server = &server_name,
+        .tool = &tool_name,
+    });
+    try std.testing.expectEqualStrings("echo", identified.title);
+    try std.testing.expectEqualStrings("fake", identified.meta.mcp.?.server);
 }
 
 test "toolUpdateContentText clips long output and guards unsafe bytes" {

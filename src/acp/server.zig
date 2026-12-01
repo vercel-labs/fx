@@ -22,10 +22,10 @@ const acp_types = @import("types.zig");
 const sessions = @import("sessions.zig");
 const prompt_handler = @import("prompt.zig");
 const prompt_test_controls = @import("prompt_test_controls.zig");
-const app_lifecycle = @import("../core/app/app_lifecycle.zig");
-const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
-const app_agent_runtime = @import("../core/app/app_agent_runtime.zig");
+const startup_state = @import("../core/config/startup_state.zig");
+const skill_loading = @import("../core/skills/skill_loading.zig");
 const settings_catalog = @import("../core/config/settings_catalog.zig");
+const setting_change = @import("../core/config/setting_change.zig");
 const compactor = @import("../core/compactor/compactor.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const builtin_tools = @import("../builtins/tools.zig");
@@ -37,7 +37,7 @@ const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
-const token_pass_check = @import("../core/app/token_pass_check.zig");
+const token_pass_check = @import("../core/gateway/token_pass_check.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const model_capabilities = @import("../core/config/model_capabilities.zig");
 const hooks = @import("../core/hooks/hooks.zig");
@@ -929,7 +929,7 @@ fn closeActiveSession(state: *ServerState) !void {
 /// `closeActiveSession`.
 pub fn stopSubagentsForSwitch(state: *ServerState) void {
     const active = if (state.active_session) |*session| session else return;
-    if (state.subagent_host) |host| host.closeTree();
+    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |host| host.closeTree();
     disableSubagentHost(state);
     dropQueuedMail(state, active.session_id, .all, "session_switch");
 }
@@ -3424,7 +3424,7 @@ fn applyTokenPassStartModel(state: *ServerState) void {
 }
 
 const FakeAwakeClock = @import("../core/shared/awake_clock_testing.zig").FakeAwakeClock;
-const HeldCredits = @import("../core/app/credits_lookup_testing.zig").HeldCredits;
+const HeldCredits = @import("../core/gateway/credits_lookup_testing.zig").HeldCredits;
 
 /// A server signed in with an AI Gateway key whose team has no saved Token
 /// Pass answer, on the built-in default model and, unless `clock` is
@@ -3796,9 +3796,9 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
 }
 
-fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_lifecycle.StartupState {
+fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !startup_state.StartupState {
     if (state.cfg.minimalKernel()) {
-        var startup = try app_lifecycle.loadLibfxStartupState(
+        var startup = try startup_state.loadLibfxStartupState(
             alloc,
             state.cfg.workspace_root_override orelse "/",
             state.cfg.model_override orelse state.cfg.default_model,
@@ -3812,7 +3812,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_
     }
     if (state.cfg.home_override) |home_dir| {
         if (state.cfg.workspace_root_override) |workspace_root| {
-            var startup = try app_lifecycle.loadEmbeddedStartupState(
+            var startup = try startup_state.loadEmbeddedStartupState(
                 alloc,
                 home_dir,
                 workspace_root,
@@ -3824,7 +3824,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_
             return startup;
         }
     }
-    return app_lifecycle.loadStartupStateForRun(
+    return startup_state.loadStartupStateForRun(
         alloc,
         state.cfg.gateway_provider.oauth_transport,
         state.cfg.secret_store,
@@ -3836,7 +3836,7 @@ fn loadConfiguredStartupState(state: *const ServerState, alloc: Allocator) !app_
     );
 }
 
-fn configureUltrafastStartup(state: *ServerState, startup: *const app_lifecycle.StartupState) void {
+fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.StartupState) void {
     state.configured_ultrafast_mode = startup.configured_ultrafast_mode;
     state.process_ultrafast_override = state.cfg.ultrafast_override orelse startup.ultrafast_process_override;
     state.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
@@ -3880,7 +3880,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         }
     }
     if (!state.cfg.minimalKernel()) {
-        try app_lifecycle.applyWorkspaceLaunch(
+        try startup_state.applyWorkspaceLaunch(
             &startup,
             alloc,
             state.cfg.additional_directories,
@@ -4027,7 +4027,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel()) {
-            var loaded_skills = try app_runtime_setup.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
+            var loaded_skills = try skill_loading.loadSkills(alloc, state.workspace_root, builtin_skills.root_policy);
             errdefer loaded_skills.deinit(alloc);
             skill_runtime.traceDiagnostics("acp_startup", loaded_skills.diagnostics);
             try state.skills.replaceLoadedWithMods(alloc, loaded_skills.dir, loaded_skills.skills, loaded_skills.diagnostics, loaded_skills.mod_pins);
@@ -5524,9 +5524,9 @@ const SettingHookFields = struct {
 };
 
 /// The ConfigChange fields of a Fast or Ultrafast change, the same ones the TUI sends: the
-/// `onOffSettingChange` of app_agent_runtime, with the setting's enum name as the key.
+/// `setting_change.onOffSettingChange`, with the setting's enum name as the key.
 fn speedHookFields(setting: settings_catalog.SettingId, enabled: bool) SettingHookFields {
-    const change = app_agent_runtime.onOffSettingChange(setting, enabled);
+    const change = setting_change.onOffSettingChange(setting, enabled);
     return .{
         .source = change.source,
         .key = @tagName(change.setting),
@@ -5730,7 +5730,7 @@ pub const StartingMode = struct {
 pub fn loadStartingMode(state: *ServerState, alloc: Allocator) StartingMode {
     if (comptime !host_target.is_wasm) {
         if (!state.cfg.minimalKernel() and state.workspace_root.len > 0) {
-            if (app_lifecycle.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
+            if (startup_state.loadSavedPermissionMode(alloc, state.cfg.home_override, state.workspace_root)) |saved| {
                 state.permission_mode = saved;
             } else |err| {
                 debug_trace.logf("acp", "permission_mode_reload_failed kept={s} err={s}", .{

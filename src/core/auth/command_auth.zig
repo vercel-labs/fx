@@ -658,6 +658,10 @@ test "two concurrent token calls run helper once and both receive t1" {
 
     var w1: Worker = .{ .conn = conn, .cancel = &cancel };
     var w2: Worker = .{ .conn = conn, .cancel = &cancel };
+    // Registered before the threads start, so a failed check below still
+    // frees each lease a worker got.
+    defer if (w1.lease) |*lease| lease.deinit(std.testing.allocator);
+    defer if (w2.lease) |*lease| lease.deinit(std.testing.allocator);
     {
         // Both threads are joined when this block ends, on every path, so no
         // assertion reads a result a thread has not finished writing.
@@ -669,10 +673,8 @@ test "two concurrent token calls run helper once and both receive t1" {
 
     try std.testing.expectEqual(@as(?TokenError, null), w1.err);
     try std.testing.expectEqual(@as(?TokenError, null), w2.err);
-    var l1 = w1.lease.?;
-    defer l1.deinit(std.testing.allocator);
-    var l2 = w2.lease.?;
-    defer l2.deinit(std.testing.allocator);
+    const l1 = w1.lease.?;
+    const l2 = w2.lease.?;
     try std.testing.expectEqualStrings("t1", l1.token);
     try std.testing.expectEqualStrings("t1", l2.token);
     try std.testing.expectEqual(@as(command_token.Gen, 1), l1.gen);
@@ -847,6 +849,10 @@ test "cancelling one of two waiters returns Cancelled to it while second receive
     const cancel2 = std.atomic.Value(bool).init(false);
     var w1: Worker = .{ .conn = conn, .cancel = &cancel1 };
     var w2: Worker = .{ .conn = conn, .cancel = &cancel2 };
+    // Registered before the threads start, so a failed check below still
+    // frees each lease a worker got.
+    defer if (w1.lease) |*lease| lease.deinit(std.testing.allocator);
+    defer if (w2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_seen: u16 = 0;
     var cancel_start: i64 = 0;
     {
@@ -873,9 +879,7 @@ test "cancelling one of two waiters returns Cancelled to it while second receive
     try std.testing.expect(w1.finished_ms - cancel_start < 2_000);
     try std.testing.expectEqual(@as(?TokenError, error.Cancelled), w1.err);
     try std.testing.expectEqual(@as(?TokenError, null), w2.err);
-    var l2 = w2.lease.?;
-    defer l2.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("shared-ok", l2.token);
+    try std.testing.expectEqualStrings("shared-ok", w2.lease.?.token);
 }
 
 test "expired deadline returns error.Timeout within two seconds" {
@@ -1012,6 +1016,9 @@ test "a waiter woken after another request's refusal runs the helper again inste
     };
 
     var r2: Worker = .{ .conn = conn };
+    // Registered before the thread starts, so a failed check below still
+    // frees the lease the worker got.
+    defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
@@ -1048,8 +1055,7 @@ test "a waiter woken after another request's refusal runs the helper again inste
     }
     try std.testing.expectEqual(@as(u16, 2), waiters_before_wake);
     try std.testing.expectEqual(@as(?TokenError, null), r2.err);
-    var lease = r2.lease.?;
-    defer lease.deinit(std.testing.allocator);
+    const lease = r2.lease.?;
     try std.testing.expectEqualStrings("t1", lease.token);
     try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
     try expectCounter(tmp.dir, "1");
@@ -1146,6 +1152,9 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     };
 
     var r2: Worker = .{ .conn = conn };
+    // Registered before the thread starts, so a failed check below still
+    // frees the lease the worker got.
+    defer if (r2.lease) |*lease| lease.deinit(std.testing.allocator);
     var waiters_before_wake: u16 = 0;
     {
         const thread = try std.Thread.spawn(.{}, Worker.run, .{&r2});
@@ -1181,8 +1190,7 @@ test "a woken waiter re-plans instead of taking a token marked expired" {
     }
     try std.testing.expectEqual(@as(u16, 2), waiters_before_wake);
     try std.testing.expectEqual(@as(?TokenError, null), r2.err);
-    var lease = r2.lease.?;
-    defer lease.deinit(std.testing.allocator);
+    const lease = r2.lease.?;
     try std.testing.expectEqualStrings("t1", lease.token);
     try std.testing.expectEqual(@as(command_token.Gen, 2), lease.gen);
 }

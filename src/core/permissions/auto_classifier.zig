@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -9,6 +10,8 @@ const io_mod = @import("../shared/io.zig");
 const json_decode = @import("../shared/json_decode.zig");
 const permissions = @import("permissions.zig");
 const review_record = @import("review_record.zig");
+const review_retry = @import("review_retry.zig");
+const stream_provider = @import("../agent/stream_provider.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -319,6 +322,9 @@ pub const PermissionRequestVerdict = union(enum) {
     allow,
     /// The reason fx gives the model.
     deny: []const u8,
+    /// A hook that changed since it was trusted did not run, so it did not deny the request: fx stops the
+    /// request. The reason fx gives the model.
+    stopped: []const u8,
 };
 
 /// Asks the user's hooks about one permission prompt before a person sees it.
@@ -343,6 +349,9 @@ pub const ReviewTurnContext = struct {
     hook_permission: HookPermission = .none,
     /// The user's PermissionRequest hooks for this call, or null when none can run.
     permission_request_hook: ?PermissionRequestHook = null,
+    /// Where the review shows that it waits to try again, or null when no
+    /// one sees it.
+    wait_status: ?WaitStatus = null,
     credential: types.CredentialLease = .{ .direct = .{} },
     /// Canonical root-user context for contextual security review. Assistant,
     /// tool, repository, attachment, and permission-feedback text never become
@@ -370,25 +379,63 @@ pub const ReviewRequest = struct {
     stored_reads: ?*const StoredReads = null,
 };
 
-/// The sends one review made, in order: each send's result and how long it
-/// took. A review and its confirming second review share one log.
+/// Where a review that waits to try again shows it, such as the TUI's
+/// status line. fx calls it on the thread that runs the review.
+pub const WaitStatus = struct {
+    context: *anyopaque,
+    /// Shows `text` while the review waits for try `try_number`.
+    show_fn: *const fn (context: *anyopaque, text: []const u8, try_number: usize) void,
+    /// Removes the text when the review ends.
+    clear_fn: *const fn (context: *anyopaque) void,
+};
+
+/// Why one review send failed (`review_retry.zig`).
+pub const TransportFailure = review_retry.Failure;
+
+/// The sends one review made, in order: each send's result, how long it
+/// took, and what failed. A review and its confirming second review share
+/// one log.
 pub const AttemptLog = struct {
-    pub const capacity: usize = 6;
+    /// Two minutes of tries can send more than this, so the last slot always
+    /// holds the newest send, and `omitted` counts the sends it replaced.
+    pub const capacity: usize = 16;
     pub const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
-    pub const Attempt = struct { result: AttemptLog.Result, elapsed_ms: u32 };
+    pub const Attempt = struct {
+        result: AttemptLog.Result,
+        elapsed_ms: u32,
+        /// For a failed send, its error or condition (`TransportFailure`).
+        /// Static text.
+        error_name: []const u8 = "",
+        http_status: u16 = 0,
+    };
 
     items: [capacity]Attempt = undefined,
     len: u8 = 0,
+    omitted: u16 = 0,
 
-    /// Adds one send that took `elapsed_ms`. Sends past `capacity` are not kept.
-    fn addElapsed(self: *AttemptLog, result: AttemptLog.Result, elapsed_ms: u32) void {
-        if (self.len >= capacity) return;
-        self.items[self.len] = .{ .result = result, .elapsed_ms = elapsed_ms };
-        self.len += 1;
+    fn add(self: *AttemptLog, attempt: Attempt) void {
+        if (self.len < capacity) {
+            self.items[self.len] = attempt;
+            self.len += 1;
+            return;
+        }
+        self.items[capacity - 1] = attempt;
+        self.omitted +|= 1;
     }
 
     pub fn slice(self: *const AttemptLog) []const Attempt {
         return self.items[0..self.len];
+    }
+
+    /// The newest send, or null before the first.
+    pub fn last(self: *const AttemptLog) ?Attempt {
+        if (self.len == 0) return null;
+        return self.items[self.len - 1];
+    }
+
+    /// Every send, kept or not.
+    pub fn sends(self: *const AttemptLog) usize {
+        return @as(usize, self.len) + self.omitted;
     }
 };
 
@@ -408,14 +455,19 @@ const SendReport = struct {
     payload: []const u8,
 
     /// Records one finished send that started at `started_ms`. `answer` is the
-    /// reviewer's answer when the send completed, and empty otherwise. With no
-    /// attempt log and recording off, this returns before it reads the clock
-    /// or allocates.
-    fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8) void {
+    /// reviewer's answer when the send completed, and empty otherwise;
+    /// `failure` says what failed when it did not. With no attempt log and
+    /// recording off, this returns before it reads the clock or allocates.
+    fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
         const recording = review_record.enabled();
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
-        if (self.log) |log| log.addElapsed(result, elapsed_ms);
+        if (self.log) |log| log.add(.{
+            .result = result,
+            .elapsed_ms = elapsed_ms,
+            .error_name = if (failure) |value| value.error_name else "",
+            .http_status = if (failure) |value| value.http_status else 0,
+        });
         if (!recording) return;
         review_record.append(.{
             .target_call_id = self.target_call_id,
@@ -453,10 +505,112 @@ pub const OwnedCompletion = struct {
 
 pub const TransportOutcome = union(enum) {
     completion: OwnedCompletion,
-    transient_failure,
-    permanent_failure,
-    timed_out,
+    /// The send failed; a temporary failure is sent again
+    /// (`review_retry.Retry`).
+    failed: TransportFailure,
     cancelled,
+
+    /// How a send that ended on `err` ends, for every reviewer transport.
+    /// fx's own paths spell a cancel `Cancelled` and the proxy tunnel spells
+    /// it `Canceled`; either, or a cancel flag set by then, is a cancel and
+    /// never a failure that the person is asked about
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` is
+    /// `gateway_client.networkFailureCause(err)`.
+    pub fn ofSendError(err: anyerror, cancelled: bool, network: ?stream_provider.NetworkFailureCause) TransportOutcome {
+        if (cancelled or err == error.Cancelled or err == error.Canceled) return .cancelled;
+        return .{ .failed = TransportFailure.ofError(err, network) };
+    }
+};
+
+test "a send that ends on either spelling of cancel, or after Esc, is a cancel" {
+    try std.testing.expect(TransportOutcome.ofSendError(error.Cancelled, false, null) == .cancelled);
+    try std.testing.expect(TransportOutcome.ofSendError(error.Canceled, false, null) == .cancelled);
+    try std.testing.expect(TransportOutcome.ofSendError(error.ProxyAuthenticationRequired, true, null) == .cancelled);
+    try std.testing.expectEqual(TransportFailure.Kind.rejected, TransportOutcome.ofSendError(error.ProxyAuthenticationRequired, false, null).failed.kind);
+    try std.testing.expectEqual(TransportFailure.Kind.offline, TransportOutcome.ofSendError(error.ConnectionSetupTimedOut, false, .connectivity_lost).failed.kind);
+}
+
+/// The attempt log's result for a failed send.
+fn failedResult(failure: TransportFailure) AttemptLog.Result {
+    if (failure.kind == .timed_out) return .timed_out;
+    return if (failure.temporary()) .transient_failure else .permanent_failure;
+}
+
+/// Why a review whose last send failed this way has no decision.
+fn failedReason(failure: TransportFailure) InvalidReason {
+    if (failure.kind == .timed_out) return .transport_timed_out;
+    return if (failure.temporary()) .transport_transient else .transport_permanent;
+}
+
+/// How often a wait between tries asks whether to send again, and how often
+/// it checks for Esc.
+const retry_tick_ms: u64 = 100;
+const retry_cancel_poll_ms: u64 = 25;
+/// Tests wait on this virtual boot clock, so a 30-second wait takes no real
+/// time.
+var test_retry_now_ms = std.atomic.Value(u64).init(1_000_000);
+
+fn retryNowMs() u64 {
+    if (comptime builtin.is_test) return test_retry_now_ms.load(.seq_cst);
+    const ns = std.Io.Clock.Timestamp.now(io_mod.getIo(), .boot).raw.toNanoseconds();
+    return if (ns <= 0) 0 else @intCast(@divTrunc(ns, std.time.ns_per_ms));
+}
+
+fn retrySleepMs(ms: u64) void {
+    if (comptime builtin.is_test) {
+        _ = test_retry_now_ms.fetchAdd(ms, .seq_cst);
+        return;
+    }
+    // A review waits here between tries, at most `retry_cancel_poll_ms` at a
+    // time, so Esc and the retry budget still end the wait (RULES.md R2.3). A
+    // sleep that fails only ends early: the caller reads the clock and the
+    // cancel flag again.
+    io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
+}
+
+/// One review's retries and its wait line, shared by its first and
+/// confirming sends, so one budget covers the whole review.
+const Retries = struct {
+    plan: review_retry.Retry,
+    status: ?WaitStatus,
+    shown: bool = false,
+
+    fn init(status: ?WaitStatus) Retries {
+        return .{
+            .plan = .{ .budget_ms = review_retry.budgetFromValue(io_mod.getenv("FX_TEST_REVIEW_RETRY_BUDGET_MS")) },
+            .status = status,
+        };
+    }
+
+    /// Waits until the plan sends try `try_number`, and shows that it waits.
+    /// Esc, through `cancel_flag`, ends the wait and the review
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` EscEnds).
+    fn wait(self: *Retries, cancel_flag: *std.atomic.Value(bool), try_number: usize) error{Cancelled}!void {
+        if (self.status) |status| {
+            var buf: [review_retry.max_status_bytes]u8 = undefined;
+            status.show_fn(status.context, review_retry.statusText(&buf, try_number), try_number);
+            self.shown = true;
+        }
+        var next_tick_ms = retryNowMs() +| retry_tick_ms;
+        while (true) {
+            if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+            const now_ms = retryNowMs();
+            if (now_ms < next_tick_ms) {
+                retrySleepMs(@min(retry_cancel_poll_ms, next_tick_ms - now_ms));
+                continue;
+            }
+            next_tick_ms = now_ms +| retry_tick_ms;
+            if (self.plan.due(now_ms)) return;
+        }
+    }
+
+    /// Removes the wait line, once the review ends.
+    fn clear(self: *Retries) void {
+        if (!self.shown) return;
+        self.shown = false;
+        const status = self.status orelse return;
+        status.clear_fn(status.context);
+    }
 };
 
 pub const Transport = struct {
@@ -730,9 +884,11 @@ pub const Reviewer = struct {
             .request = request,
             .trusted_root_context = trusted_root_context,
         };
-        const decision = try self.decide(alloc, prompt, deadline, .checked);
+        var retries = Retries.init(review_turn.wait_status);
+        defer retries.clear();
+        const decision = try self.decide(alloc, prompt, deadline, .checked, &retries);
         if (!self.require_caution_proof or decision != .valid or decision.valid.decision != .caution) return decision;
-        return self.confirmCaution(alloc, decision, prompt);
+        return self.confirmCaution(alloc, decision, prompt, &retries);
     }
 
     /// One composed review request and the evidence its proof check reads.
@@ -769,19 +925,20 @@ pub const Reviewer = struct {
         };
     }
 
-    /// Sends `prompt` and returns its decision, retrying one transport
-    /// failure and one malformed completion.
+    /// Sends `prompt` and returns its decision. A temporary transport failure
+    /// is sent again as `retries` plans, and one malformed completion is
+    /// asked again.
     fn decide(
         self: Reviewer,
         alloc: std.mem.Allocator,
         prompt: ReviewPrompt,
         deadline: std.Io.Clock.Timestamp,
         quotes: CautionQuotes,
+        retries: *Retries,
     ) !ParseOutcome {
         const review_turn = prompt.request.review_turn;
         const cancel_flag = prompt.cancel_flag;
         var recovery_available = true;
-        var transport_retry_available = true;
         var attempt: usize = 1;
         // Each read round rebuilds the payload, so `report.payload` follows it.
         var report: SendReport = .{
@@ -809,7 +966,7 @@ pub const Reviewer = struct {
             checkBudget(send_deadline, cancel_flag) catch |err| return constructionFailure(err);
             debug_trace.logf(
                 "permission",
-                "event=auto_review_send attempt={d} max_attempts=3 target_call_id={s}",
+                "event=auto_review_send attempt={d} target_call_id={s}",
                 .{ attempt, review_turn.target_call_id },
             );
             const send_started_ms = io_mod.milliTimestamp();
@@ -830,51 +987,46 @@ pub const Reviewer = struct {
                 if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled } });
                 break :failed switch (err) {
                     error.OutOfMemory, error.Cancelled => return err,
+                    // A transport that cannot say how its send failed: the
+                    // same send is not expected to pass.
                     else => {
-                        report.finish(attempt, .call_failed, send_started_ms, "");
-                        if (!transport_retry_available) return .{ .invalid = .transport_call_failed };
-                        transport_retry_available = false;
-                        attempt += 1;
-                        send_deadline = reviewAttemptDeadline(self.timeout_ms);
-                        debug_trace.logf(
-                            "permission",
-                            "event=auto_review_transport_retry reason=call_failed target_call_id={s}",
-                            .{review_turn.target_call_id},
-                        );
-                        continue;
+                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) });
+                        return .{ .invalid = .transport_call_failed };
                     },
                 };
             };
             if (observed) |call| call.emit(.{ .model_end = switch (transport_outcome) {
                 .completion => |owned| .{ .id = call.id, .completion = owned.completion, .cancelled = cancel_flag.load(.seq_cst) },
-                else => .{ .id = call.id, .error_name = @tagName(transport_outcome), .cancelled = transport_outcome == .cancelled },
+                .failed => |failure| .{ .id = call.id, .error_name = if (failure.error_name.len > 0) failure.error_name else @tagName(failure.kind) },
+                .cancelled => .{ .id = call.id, .error_name = "cancelled", .cancelled = true },
             } });
             switch (transport_outcome) {
                 .cancelled => {
-                    report.finish(attempt, .cancelled, send_started_ms, "");
+                    report.finish(attempt, .cancelled, send_started_ms, "", null);
                     return error.Cancelled;
                 },
-                .timed_out, .transient_failure => {
-                    report.finish(attempt, if (transport_outcome == .timed_out) .timed_out else .transient_failure, send_started_ms, "");
-                    // One retry with a fresh deadline; permanent failures and
-                    // cancellation are never retried.
-                    const reason: InvalidReason = if (transport_outcome == .timed_out)
-                        .transport_timed_out
-                    else
-                        .transport_transient;
-                    if (!transport_retry_available) return .{ .invalid = reason };
-                    transport_retry_available = false;
+                .failed => |failure| {
+                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure);
+                    // Only a temporary failure is sent again, with a fresh
+                    // deadline, until the review's budget ends
+                    // (`tests/tla/auto_classifier/ReviewWait.tla`
+                    // NoRetryAfterPermanent, RetriesBounded).
+                    if (retries.plan.failed(failure, retryNowMs()) == .stop) {
+                        debug_trace.logf(
+                            "permission",
+                            "event=auto_review_transport_stop kind={s} error={s} http_status={d} sends={d} target_call_id={s}",
+                            .{ @tagName(failure.kind), failure.error_name, failure.http_status, attempt, review_turn.target_call_id },
+                        );
+                        return .{ .invalid = failedReason(failure) };
+                    }
                     attempt += 1;
-                    send_deadline = reviewAttemptDeadline(self.timeout_ms);
                     debug_trace.logf(
                         "permission",
-                        "event=auto_review_transport_retry reason={s} target_call_id={s}",
-                        .{ @tagName(reason), review_turn.target_call_id },
+                        "event=auto_review_transport_retry kind={s} error={s} http_status={d} next_try={d} target_call_id={s}",
+                        .{ @tagName(failure.kind), failure.error_name, failure.http_status, attempt, review_turn.target_call_id },
                     );
-                },
-                .permanent_failure => {
-                    report.finish(attempt, .permanent_failure, send_started_ms, "");
-                    return .{ .invalid = .transport_permanent };
+                    try retries.wait(cancel_flag, attempt);
+                    send_deadline = reviewAttemptDeadline(self.timeout_ms);
                 },
                 .completion => |*owned| {
                     defer owned.deinit(alloc);
@@ -884,7 +1036,7 @@ pub const Reviewer = struct {
                     // one), and an offer needs reads left, so there are at most max_stored_reads.
                     // Any other reply, including a read call, goes to parseCompletion.
                     if (offer == .read_only and isReadRound(owned.completion)) {
-                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion));
+                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null);
                         try reads.answer(rounds, owned.completion, &follow_up);
                         // Read on while stored answers are unread and time is left; then decide alone.
                         const remaining_ms = max_review_with_reads_ms - (io_mod.milliTimestamp() - started_ms);
@@ -911,7 +1063,7 @@ pub const Reviewer = struct {
                         continue;
                     }
                     const parsed = try parseCompletion(alloc, owned.completion);
-                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion));
+                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null);
                     if (!recovery_available or parsed != .invalid or !parsed.invalid.is_malformed_completion()) {
                         const decided = switch (quotes) {
                             .checked => try self.requireCautionProof(alloc, parsed, owned.completion, request, prompt.trusted_root_context),
@@ -942,12 +1094,13 @@ pub const Reviewer = struct {
         alloc: std.mem.Allocator,
         caution: ParseOutcome,
         prompt: ReviewPrompt,
+        retries: *Retries,
     ) !ParseOutcome {
         var held = caution;
         errdefer held.deinit(alloc);
         const target_call_id = prompt.request.review_turn.target_call_id;
         debug_trace.logf("permission", "event=auto_review_confirm_start target_call_id={s}", .{target_call_id});
-        var second = try self.decide(alloc, prompt, reviewAttemptDeadline(self.timeout_ms), .unchecked);
+        var second = try self.decide(alloc, prompt, reviewAttemptDeadline(self.timeout_ms), .unchecked, retries);
         defer second.deinit(alloc);
         const result: []const u8 = switch (second) {
             .valid => |valid| @tagName(valid.decision),
@@ -3637,7 +3790,7 @@ test "a proven caution holds only when a second review confirms it" {
                 .caution => self.first,
                 .clear => "{\"decision\":\"clear\"}",
                 .unproven => "{\"decision\":\"caution\",\"rationale\":\"Deletes a directory tree.\"}",
-                .unavailable => return .permanent_failure,
+                .unavailable => return .{ .failed = TransportFailure.ofHttpStatus(400, null) },
             };
             self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = arguments_json }};
             return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
@@ -4766,7 +4919,7 @@ test "a review logs each send so /trace can show a retried timeout" {
         fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.sends += 1;
-            if (self.sends == 1) return .timed_out;
+            if (self.sends == 1) return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } };
             self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
             return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
         }
@@ -4787,6 +4940,121 @@ test "a review logs each send so /trace can show a retried timeout" {
     try std.testing.expectEqual(@as(usize, 2), log.slice().len);
     try std.testing.expectEqual(AttemptLog.Result.timed_out, log.slice()[0].result);
     try std.testing.expectEqual(AttemptLog.Result.answered, log.slice()[1].result);
+}
+
+/// A transport that fails each send with the next of `failures`, then
+/// clears, and a wait line that records what the review showed.
+const RetryFixture = struct {
+    failures: []const TransportFailure,
+    sends: usize = 0,
+    /// Set while the review waits before this send, to stand for Esc.
+    cancel_before_send: ?usize = null,
+    cancel: std.atomic.Value(bool) = .init(false),
+    calls: [1]types.ToolCall = undefined,
+    shown: [8]usize = undefined,
+    shown_len: usize = 0,
+    last_text: [review_retry.max_status_bytes]u8 = undefined,
+    last_text_len: usize = 0,
+    cleared: usize = 0,
+
+    fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, _: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
+        const self: *RetryFixture = @ptrCast(@alignCast(raw));
+        self.sends += 1;
+        if (self.sends <= self.failures.len) return .{ .failed = self.failures[self.sends - 1] };
+        self.calls = .{.{ .id = "review", .name = tool_name, .arguments_json = "{\"decision\":\"clear\"}" }};
+        return .{ .completion = .{ .completion = .{ .tool_calls = &self.calls } } };
+    }
+
+    fn show(raw: *anyopaque, text: []const u8, try_number: usize) void {
+        const self: *RetryFixture = @ptrCast(@alignCast(raw));
+        if (self.shown_len < self.shown.len) self.shown[self.shown_len] = try_number;
+        self.shown_len += 1;
+        @memcpy(self.last_text[0..text.len], text);
+        self.last_text_len = text.len;
+        if (self.cancel_before_send) |number| if (number == try_number) self.cancel.store(true, .seq_cst);
+    }
+
+    fn clear(raw: *anyopaque) void {
+        const self: *RetryFixture = @ptrCast(@alignCast(raw));
+        self.cleared += 1;
+    }
+
+    fn review(self: *RetryFixture, log: *AttemptLog) !ParseOutcome {
+        const reviewer = Reviewer.withTransport(.{
+            .context = self,
+            .send_fn = send,
+            .build_fn = buildTestReviewPayload,
+        }, &self.cancel, 1000);
+        var request = ProofFixture.request;
+        request.attempt_log = log;
+        request.review_turn.wait_status = .{ .context = self, .show_fn = show, .clear_fn = clear };
+        return reviewer.review(std.testing.allocator, request);
+    }
+};
+
+test "a review that cannot reach its reviewer waits, shows the try it waits for, and sends again" {
+    const failures = [_]TransportFailure{
+        TransportFailure.ofError(error.ConnectionSetupTimedOut, .connectivity_lost),
+        TransportFailure.ofHttpStatus(503, null),
+    };
+    var fixture = RetryFixture{ .failures = &failures };
+    var log: AttemptLog = .{};
+    var outcome = try fixture.review(&log);
+    defer outcome.deinit(std.testing.allocator);
+    try std.testing.expect(outcome == .valid);
+    try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
+    try std.testing.expectEqual(@as(usize, 3), fixture.sends);
+    try std.testing.expectEqual(@as(usize, 2), fixture.shown_len);
+    try std.testing.expectEqualSlices(usize, &.{ 2, 3 }, fixture.shown[0..2]);
+    try std.testing.expectEqualStrings("Waiting for safety review · retrying (try 3)", fixture.last_text[0..fixture.last_text_len]);
+    try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
+    // /trace names what failed on each send.
+    const sends = log.slice();
+    try std.testing.expectEqual(@as(usize, 3), sends.len);
+    try std.testing.expectEqual(AttemptLog.Result.transient_failure, sends[0].result);
+    try std.testing.expectEqualStrings("ConnectionSetupTimedOut", sends[0].error_name);
+    try std.testing.expectEqual(@as(u16, 503), sends[1].http_status);
+    try std.testing.expectEqual(AttemptLog.Result.answered, sends[2].result);
+}
+
+test "Esc while a review waits to try again ends the review" {
+    const failures = [_]TransportFailure{TransportFailure.ofError(error.NetworkUnreachable, .connectivity_lost)};
+    var fixture = RetryFixture{ .failures = &failures, .cancel_before_send = 2 };
+    var log: AttemptLog = .{};
+    try std.testing.expectError(error.Cancelled, fixture.review(&log));
+    try std.testing.expectEqual(@as(usize, 1), fixture.sends);
+    try std.testing.expectEqual(@as(usize, 1), fixture.cleared);
+}
+
+test "a sign-in, refused, or content-filter failure is not sent again" {
+    const cases = [_]struct { failure: TransportFailure, reason: InvalidReason }{
+        .{ .failure = TransportFailure.ofHttpStatus(401, null), .reason = .transport_permanent },
+        .{ .failure = TransportFailure.ofHttpStatus(400, null), .reason = .transport_permanent },
+        .{ .failure = .{ .kind = .content_filter, .error_name = "content_filter" }, .reason = .transport_permanent },
+    };
+    for (cases) |case| {
+        const failures = [_]TransportFailure{case.failure};
+        var fixture = RetryFixture{ .failures = &failures };
+        var log: AttemptLog = .{};
+        var outcome = try fixture.review(&log);
+        defer outcome.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.reason, outcome.invalid);
+        try std.testing.expectEqual(@as(usize, 1), fixture.sends);
+        try std.testing.expectEqual(@as(usize, 0), fixture.shown_len);
+        try std.testing.expectEqual(AttemptLog.Result.permanent_failure, log.slice()[0].result);
+        try std.testing.expectEqual(case.failure.http_status, log.slice()[0].http_status);
+        try std.testing.expectEqualStrings(case.failure.error_name, log.slice()[0].error_name);
+    }
+}
+
+test "the attempt log keeps the newest send in its last slot" {
+    var log: AttemptLog = .{};
+    for (0..AttemptLog.capacity + 3) |index| log.add(.{ .result = .transient_failure, .elapsed_ms = @intCast(index) });
+    try std.testing.expectEqual(AttemptLog.capacity, log.slice().len);
+    try std.testing.expectEqual(@as(u16, 3), log.omitted);
+    try std.testing.expectEqual(AttemptLog.capacity + 3, log.sends());
+    try std.testing.expectEqual(@as(u32, AttemptLog.capacity + 2), log.last().?.elapsed_ms);
+    try std.testing.expectEqual(@as(u32, AttemptLog.capacity - 2), log.slice()[AttemptLog.capacity - 2].elapsed_ms);
 }
 
 test "review sends are labeled by quote mode and answers come from the completion" {
@@ -4981,13 +5249,13 @@ test "review response recovery is bounded and releases every completion" {
         fn send(raw: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8, deadline: std.Io.Clock.Timestamp, _: *std.atomic.Value(bool)) !TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.sends += 1;
-            try std.testing.expect(self.sends <= 3);
+            try std.testing.expect(self.sends <= 26);
             switch (self.mode) {
-                .transport => return .transient_failure,
-                .transport_timeout => return .timed_out,
-                .permanent => return .permanent_failure,
-                .transport_recover => if (self.sends == 1) return .transient_failure,
-                .transport_then_invalid => if (self.sends == 1) return .timed_out,
+                .transport => return .{ .failed = .{ .kind = .offline, .error_name = "NetworkUnreachable" } },
+                .transport_timeout => return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } },
+                .permanent => return .{ .failed = TransportFailure.ofHttpStatus(400, null) },
+                .transport_recover => if (self.sends == 1) return .{ .failed = TransportFailure.ofHttpStatus(503, null) },
+                .transport_then_invalid => if (self.sends == 1) return .{ .failed = .{ .kind = .timed_out, .error_name = "Timeout" } },
                 .transport_throws => if (self.sends == 1) return error.ConnectionResetByPeer,
                 .transport_throws_twice => return error.ConnectionResetByPeer,
                 else => {},
@@ -5042,7 +5310,7 @@ test "review response recovery is bounded and releases every completion" {
                 var outcome = try reviewer.review(std.testing.allocator, observed_request);
                 defer outcome.deinit(std.testing.allocator);
                 switch (mode) {
-                    .recover_clear, .transport_recover, .transport_then_invalid, .transport_throws => {
+                    .recover_clear, .transport_recover, .transport_then_invalid => {
                         try std.testing.expect(outcome == .valid);
                         try std.testing.expectEqual(Decision.clear, outcome.valid.decision);
                     },
@@ -5053,21 +5321,26 @@ test "review response recovery is bounded and releases every completion" {
                     .invalid_twice => try std.testing.expectEqual(InvalidReason.completion_text, outcome.invalid),
                     .transport => try std.testing.expectEqual(InvalidReason.transport_transient, outcome.invalid),
                     .transport_timeout => try std.testing.expectEqual(InvalidReason.transport_timed_out, outcome.invalid),
-                    .transport_throws_twice => try std.testing.expectEqual(InvalidReason.transport_call_failed, outcome.invalid),
+                    .transport_throws, .transport_throws_twice => try std.testing.expectEqual(InvalidReason.transport_call_failed, outcome.invalid),
                     .permanent => try std.testing.expectEqual(InvalidReason.transport_permanent, outcome.invalid),
                     .expired => try std.testing.expectEqual(InvalidReason.construction_timed_out, outcome.invalid),
                     .cancel_between, .cancel_second => unreachable,
                 }
             }
-            // A proven caution adds one confirmation review.
+            // A proven caution adds one confirmation review. Offline sends
+            // wait 1, 2, then 5 seconds, so 26 fit in two minutes; jittered
+            // timeout waits fit 8 or 9.
             const expected_sends: usize = switch (mode) {
-                .cancel_between, .expired, .permanent => 1,
+                .cancel_between, .expired, .permanent, .transport_throws, .transport_throws_twice => 1,
                 .transport_then_invalid, .recover_caution => 3,
+                .transport => 26,
+                .transport_timeout => fixture.sends,
                 else => 2,
             };
+            if (mode == .transport_timeout) try std.testing.expect(fixture.sends == 8 or fixture.sends == 9);
             const expected_released: usize = switch (mode) {
-                .transport, .transport_timeout, .transport_throws_twice, .permanent => 0,
-                .transport_recover, .transport_throws => 1,
+                .transport, .transport_timeout, .transport_throws, .transport_throws_twice, .permanent => 0,
+                .transport_recover => 1,
                 .transport_then_invalid => 2,
                 else => expected_sends,
             };
@@ -5581,7 +5854,7 @@ test "automatic review rejects oversized contextual root evidence without sendin
         ) anyerror!TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
-            return .permanent_failure;
+            return .{ .failed = TransportFailure.ofHttpStatus(400, null) };
         }
     };
 
@@ -5773,7 +6046,7 @@ test "automatic review ignores legacy authority completeness" {
         ) anyerror!TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
-            return .permanent_failure;
+            return .{ .failed = TransportFailure.ofHttpStatus(400, null) };
         }
     };
 
@@ -5874,7 +6147,7 @@ test "expired review budget fails closed before transport" {
         ) anyerror!TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.calls += 1;
-            return .permanent_failure;
+            return .{ .failed = TransportFailure.ofHttpStatus(400, null) };
         }
     };
 

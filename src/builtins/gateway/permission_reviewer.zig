@@ -166,8 +166,8 @@ fn sendGatewayReview(
     );
     if (cancel_flag.load(.seq_cst)) return .cancelled;
     if ((config.api_key == null and config.credential_source != .host_managed) or config.chat_url.len == 0) {
-        debug_trace.logf("permission", "event=auto_review_transport result=permanent_failure reason=missing_gateway_config", .{});
-        return .permanent_failure;
+        debug_trace.logf("permission", "event=auto_review_transport result=failed kind=sign_in reason=missing_gateway_config", .{});
+        return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_gateway_config" } };
     }
 
     var delivery = gateway_client.DeliveryCertainty.init();
@@ -191,33 +191,22 @@ fn sendGatewayReview(
         return .cancelled;
     }
     if (stream.status != .ok) {
-        const outcome = mapHttpStatus(stream.status);
+        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result={s} http_status={d}",
-            .{ @tagName(std.meta.activeTag(outcome)), @backingInt(stream.status) },
+            "event=auto_review_transport result=failed kind={s} http_status={d}",
+            .{ @tagName(failure.kind), failure.http_status },
         );
-        return outcome;
+        return .{ .failed = failure };
     }
-    if (stream.completion.finish_reason) |reason| switch (reason) {
-        .provider_error => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_transport result=transient_failure reason=provider_error",
-                .{},
-            );
-            return .transient_failure;
-        },
-        .content_filter => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_transport result=permanent_failure reason=content_filter",
-                .{},
-            );
-            return .permanent_failure;
-        },
-        .stop, .length, .tool_calls, .other => {},
-    };
+    if (permission_auto_classifier.TransportFailure.ofFinishReason(stream.completion.finish_reason)) |failure| {
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_transport result=failed kind={s} reason={s}",
+            .{ @tagName(failure.kind), failure.error_name },
+        );
+        return .{ .failed = failure };
+    }
     debug_trace.logf(
         "permission",
         "event=auto_review_transport result=completion finish_reason={s} tool_calls={d} content_bytes={d}",
@@ -243,29 +232,17 @@ fn mapTransportError(
     cancel_flag: *std.atomic.Value(bool),
 ) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const outcome: permission_auto_classifier.TransportOutcome =
-        if (err == error.Cancelled or cancel_flag.load(.seq_cst))
-            .cancelled
-        else if (err == error.Timeout)
-            .timed_out
-        else if (gateway_client.isRetryableGatewayError(err))
-            .transient_failure
-        else
-            .permanent_failure;
+    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+    const failure = switch (outcome) {
+        .failed => |failure| failure,
+        else => return outcome,
+    };
     debug_trace.logf(
         "permission",
-        "event=auto_review_transport result={s} reason=transport_error error={s}",
-        .{ @tagName(std.meta.activeTag(outcome)), @errorName(err) },
+        "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
+        .{ @tagName(failure.kind), @errorName(err) },
     );
-    return outcome;
-}
-
-fn mapHttpStatus(status: std.http.Status) permission_auto_classifier.TransportOutcome {
-    const code: u16 = @backingInt(status);
-    if (code == 408 or code == 425 or code == 429 or code >= 500) {
-        return .transient_failure;
-    }
-    return .permanent_failure;
+    return .{ .failed = failure };
 }
 
 fn streamGatewayReviewer(
@@ -305,8 +282,13 @@ const FakeOutcome = enum {
     ambiguous_error,
     timeout,
     cancelled,
+    /// A cancel that the proxy tunnel hands on, spelled `Canceled`.
+    proxy_canceled,
     transient_http,
     permanent_http,
+    /// No connection opened in time: the path to the gateway is down.
+    offline_error,
+    unauthorized_http,
 };
 
 const FakeStream = struct {
@@ -354,8 +336,11 @@ const FakeStream = struct {
             },
             .timeout => error.Timeout,
             .cancelled => error.Cancelled,
+            .proxy_canceled => error.Canceled,
             .transient_http => .{ .status = @fromBackingInt(@intCast(429)) },
             .permanent_http => .{ .status = @fromBackingInt(@intCast(400)) },
+            .offline_error => error.ConnectionSetupTimedOut,
+            .unauthorized_http => .{ .status = @fromBackingInt(@intCast(401)) },
         };
     }
 };
@@ -574,7 +559,7 @@ test "gateway automatic reviewer transport is single-attempt" {
     try std.testing.expect(fake.saw_required_tool_payload);
 }
 
-test "permission reviewer retries one transport failure with a fresh deadline" {
+test "permission reviewer sends again after a lost connection with a fresh deadline" {
     var fake = FakeStream{ .outcomes = &.{ .transient_error, .malformed } };
     const config = testConfig(&fake, null);
     const outcome = try reviewGatewayConfig(config, std.testing.allocator, testRequest(), reviewer_model);
@@ -583,7 +568,7 @@ test "permission reviewer retries one transport failure with a fresh deadline" {
         std.meta.Tag(permission_auto_classifier.ParseOutcome).invalid,
         std.meta.activeTag(outcome),
     );
-    // One transport retry, then one malformed-completion retry.
+    // One send after the lost connection, then one malformed-completion retry.
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expect(fake.saw_single_attempt_only);
     try std.testing.expect(fake.deadlines[0] != null);
@@ -624,6 +609,7 @@ test "gateway automatic reviewer distinguishes transient and permanent HTTP fail
 test "gateway transport preserves cancellation timeout transient and permanent outcomes" {
     var fake = FakeStream{ .outcomes = &.{
         .cancelled,
+        .proxy_canceled,
         .timeout,
         .transient_error,
         .permanent_error,
@@ -639,13 +625,8 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .clock = .awake,
         .raw = .fromMilliseconds(100),
     });
-    const expected = [_]std.meta.Tag(permission_auto_classifier.TransportOutcome){
-        .cancelled,
-        .timed_out,
-        .transient_failure,
-        .permanent_failure,
-    };
-    for (expected) |expected_tag| {
+    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected };
+    for (expected) |expected_kind| {
         const outcome = try sendGatewayReview(
             @ptrCast(&config),
             std.testing.allocator,
@@ -654,7 +635,11 @@ test "gateway transport preserves cancellation timeout transient and permanent o
             deadline,
             &cancel_flag,
         );
-        try std.testing.expectEqual(expected_tag, std.meta.activeTag(outcome));
+        if (expected_kind) |kind| {
+            try std.testing.expectEqual(kind, outcome.failed.kind);
+        } else {
+            try std.testing.expect(outcome == .cancelled);
+        }
     }
     try std.testing.expectEqual(expected.len, fake.calls);
 }
@@ -671,8 +656,9 @@ test "gateway automatic reviewer distinguishes timeout permanent failure and can
         permission_auto_classifier.InvalidReason.transport_timed_out,
         timed_out.invalid,
     );
-    // The timeout is retried once before the review is declared unavailable.
-    try std.testing.expectEqual(@as(usize, 2), timeout_fake.calls);
+    // Timeouts are sent again on the jittered backoff until two minutes
+    // pass: 8 or 9 sends.
+    try std.testing.expect(timeout_fake.calls == 8 or timeout_fake.calls == 9);
 
     var permanent_fake = FakeStream{ .outcomes = &.{ .permanent_error, .valid } };
     const permanent_config = testConfig(&permanent_fake, null);
@@ -703,4 +689,22 @@ test "gateway automatic reviewer distinguishes timeout permanent failure and can
         reviewGatewayConfig(pre_cancelled_config, std.testing.allocator, testRequest(), reviewer_model),
     );
     try std.testing.expectEqual(@as(usize, 0), pre_cancelled_fake.calls);
+}
+
+test "gateway reviewer sends again when no connection opens, and never after a sign-in failure" {
+    var offline_fake = FakeStream{ .outcomes = &.{ .offline_error, .valid } };
+    var offline = try reviewGatewayConfig(testConfig(&offline_fake, null), std.testing.allocator, testRequest(), reviewer_model);
+    defer offline.deinit(std.testing.allocator);
+    try std.testing.expect(offline == .valid);
+    try std.testing.expectEqual(permission_auto_classifier.Decision.clear, offline.valid.decision);
+    try std.testing.expectEqual(@as(usize, 2), offline_fake.calls);
+
+    var unauthorized_fake = FakeStream{ .outcomes = &.{ .unauthorized_http, .valid } };
+    var log: permission_auto_classifier.AttemptLog = .{};
+    var request = testRequest();
+    request.attempt_log = &log;
+    const unauthorized = try reviewGatewayConfig(testConfig(&unauthorized_fake, null), std.testing.allocator, request, reviewer_model);
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, unauthorized.invalid);
+    try std.testing.expectEqual(@as(usize, 1), unauthorized_fake.calls);
+    try std.testing.expectEqual(@as(u16, 401), log.last().?.http_status);
 }

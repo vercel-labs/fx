@@ -1,5 +1,6 @@
 {
   "targets": [
+    {"name": "monitor_record", "module": "fx", "test": "a monitor record reads on fuzzed bytes and what it saves reads back", "iterations": 1000000},
     {"name": "kept_sign_outs", "module": "fx", "test": "a kept sign-out record parses or is refused on fuzzed bytes, and what parses writes back the same", "iterations": 400000},
     {"name": "gemini_interactions_stream", "module": "fx", "test": "gemini interactions consume_stream parses or refuses fuzzed SSE bytes cleanly", "iterations": 400000},
     {"name": "gemini_errors_classify", "module": "fx", "test": "gemini errors classify returns for fuzzed status, body, and header bytes", "iterations": 400000},
@@ -33,11 +34,13 @@
     {"name": "image_route", "module": "fx", "test": "the core keeps the model's laws on arbitrary event sequences", "iterations": 5000000},
     {"name": "clipboard_read", "module": "fx", "test": "clipboard reads keep one read at a time on fuzzed step sequences", "iterations": 50000},
     {"name": "earlier_image_notes", "module": "fx", "test": "earlier images withheld from a request always leave a note", "iterations": 100000},
+    {"name": "subagent_image_names", "module": "fx", "test": "image placeholders in a message to a subagent keep their laws on fuzzed text", "iterations": 200000},
     {"name": "attached_selection", "module": "fx", "test": "attached files and carried-in omissions keep the selection bounded and inside the workspace", "iterations": 300000},
     {"name": "mcp_elicitation", "module": "fx", "test": "elicitation request and response parsers stay bounded under fuzzed bytes", "iterations": 1500000},
     {"name": "mcp_argument_repair", "module": "fx", "test": "MCP argument repair keeps its laws on fuzzed schemas and arguments", "iterations": 200000},
     {"name": "mcp_invalid_params_cause", "module": "fx", "test": "an invalid-params cause keeps its laws on fuzzed messages", "iterations": 20000},
     {"name": "mcp_model_view", "module": "fx", "test": "the model's view of a tool result stays within its cap and drops only text copies, and equal values have equal structure marks, on fuzzed text", "iterations": 20000},
+    {"name": "mcp_command_data", "module": "fx", "test": "a command's data is the data of the envelope that holds every content item, within its cap, on fuzzed answers", "iterations": 20000},
     {"name": "mcp_search_page", "module": "fx", "test": "MCP search pages agree with the schemas they load under fuzzed tools and limits", "iterations": 50000},
     {"name": "session_optional_fields", "module": "fx", "test": "durable session optional fields handle fuzzed ownership paths", "iterations": 3000000},
     {"name": "session_work_provenance", "module": "fx", "test": "per-turn work provenance parser handles fuzzed ownership paths", "iterations": 2100000},
@@ -47,8 +50,10 @@
     {"name": "stable_tool_result_stamps", "module": "fx", "test": "rebuilt tool results keep the times their messages carry", "iterations": 50000},
     {"name": "session_log_scan", "module": "session_manager", "test": "scanning never panics on arbitrary bytes", "iterations": 5000000},
     {"name": "session_schema_header", "module": "session_manager", "test": "header parsing never panics on arbitrary bytes", "iterations": 5000000},
+    {"name": "session_fields_agree", "module": "session_manager", "test": "the Fields fast path gives the strict parse's fields for every object that parse accepts", "iterations": 1000000},
     {"name": "session_child_copy", "module": "session_manager", "test": "a child copy of a child log with arbitrary bytes after its lines never panics and copies whole lines (D97)", "iterations": 20000},
     {"name": "session_lock_pid", "module": "session_manager", "test": "lock pid parsing never panics on arbitrary bytes", "iterations": 5000000},
+    {"name": "index_record", "module": "session_manager", "test": "an index record decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "subagent_call_label", "module": "fx", "test": "a subagent's call label stays bounded, one line, and terminal-safe on fuzzed bytes", "iterations": 20000},
     {"name": "display_width", "module": "fx", "test": "fuzz display unit boundaries", "iterations": 620000},
     {"name": "effort_update_refusal", "module": "fx", "test": "an effort update refusal is read or refused on fuzzed Gateway error bodies", "iterations": 400000},
@@ -166,6 +171,10 @@
     {"name": "mod_json", "module": "fx", "test": "mod.json decodes or is refused on fuzzed bytes", "iterations": 1000000},
     {"name": "mod_source_record", "module": "fx", "test": "a source record decodes or is refused on fuzzed bytes, and its fields obey their limits", "iterations": 1000000},
     {"name": "terminal_clipboard_reply", "module": "fx", "test": "the clipboard reader stays bounded and gives one outcome per request on fuzzed terminal input", "iterations": 700000},
-    {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000}
+    {"name": "response_language_expectation", "module": "fx", "test": "response language expectation stays conservative on fuzzed prompts", "iterations": 100000},
+    {"name": "cert_der_check", "module": "fx", "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes", "iterations": 1000000},
+    {"name": "proxy_url", "module": "fx", "test": "a proxy URL parses into a route or is refused on fuzzed bytes", "iterations": 1000000},
+    {"name": "proxy_no_proxy", "module": "fx", "test": "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes", "iterations": 1000000},
+    {"name": "proxy_connect_reply", "module": "fx", "test": "a CONNECT reply head is read to its blank line or refused on fuzzed bytes", "iterations": 1000000}
   ]
 }

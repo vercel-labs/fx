@@ -5,6 +5,7 @@ const token_estimate = @import("../../shared/token_estimate.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const diagnostics = @import("../../workspace/diagnostics.zig");
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_tool_contracts = @import("tool_contracts.zig");
 const network_metrics = @import("../../workspace/network_metrics.zig");
@@ -270,28 +271,40 @@ pub fn traceStepLimitReached(trace: StepLimitTrace) void {
     );
 }
 
-pub fn formatCompletedToolNamesCompact(alloc: Allocator, names: []const []u8) ![]u8 {
+pub fn formatCompletedToolNamesCompact(alloc: Allocator, names: []const []u8) Allocator.Error![]u8 {
     if (names.len == 0) return alloc.dupe(u8, "none");
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for (names, 0..) |name, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(name);
-    }
+    writeCompletedToolNames(&out.writer, names) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
 }
 
-pub fn formatHistoryTurnKinds(alloc: Allocator, history: []const HistoryTurn) ![]const u8 {
+fn writeCompletedToolNames(writer: *std.Io.Writer, names: []const []u8) std.Io.Writer.Error!void {
+    for (names, 0..) |name, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll(name);
+    }
+}
+
+pub fn formatHistoryTurnKinds(alloc: Allocator, history: []const HistoryTurn) Allocator.Error![]const u8 {
     if (history.len == 0) return alloc.dupe(u8, "none");
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for (history, 0..) |turn, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(historyTurnKindName(turn));
-    }
+    writeHistoryTurnKinds(&out.writer, history) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
+}
+
+fn writeHistoryTurnKinds(writer: *std.Io.Writer, history: []const HistoryTurn) std.Io.Writer.Error!void {
+    for (history, 0..) |turn, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll(historyTurnKindName(turn));
+    }
 }
 
 fn historyTurnKindName(turn: HistoryTurn) []const u8 {
@@ -302,16 +315,22 @@ fn historyTurnKindName(turn: HistoryTurn) []const u8 {
     };
 }
 
-pub fn formatMessageRoles(alloc: Allocator, messages: []const ChatMessage) ![]const u8 {
+pub fn formatMessageRoles(alloc: Allocator, messages: []const ChatMessage) Allocator.Error![]const u8 {
     if (messages.len == 0) return alloc.dupe(u8, "none");
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    for (messages, 0..) |chat_message, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try out.writer.writeAll(@tagName(chat_message.role));
-    }
+    writeMessageRoles(&out.writer, messages) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
+}
+
+fn writeMessageRoles(writer: *std.Io.Writer, messages: []const ChatMessage) std.Io.Writer.Error!void {
+    for (messages, 0..) |chat_message, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll(@tagName(chat_message.role));
+    }
 }
 
 pub fn traceReturnedToolCalls(arena: Allocator, ctx: TraceContext, tool_calls: []const ToolCall) !void {
@@ -524,4 +543,52 @@ test "turn token progress discards a definitely unsent request" {
         .input_tokens = 2,
         .input_exact = false,
     }, accumulator.tokenProgress());
+}
+
+test "FXC-2434: formatCompletedToolNamesCompact returns OutOfMemory on allocation failure" {
+    const names = [_][]u8{ @constCast("read_file"), @constCast("shell") };
+    const Sweep = struct {
+        fn run(alloc: Allocator, items: []const []u8) !void {
+            const text = formatCompletedToolNamesCompact(alloc, items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings("read_file,shell", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{names[0..]});
+}
+
+test "FXC-2434: formatHistoryTurnKinds returns OutOfMemory on allocation failure" {
+    const turns = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast("earlier work"), .removed_turn_count = 1, .compaction_count = 1 } },
+        .{ .compacted_summary = .{ .summary = @constCast("later work"), .removed_turn_count = 2, .compaction_count = 2 } },
+    };
+    const Sweep = struct {
+        fn run(alloc: Allocator, items: []const HistoryTurn) !void {
+            const text = formatHistoryTurnKinds(alloc, items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(@constCast(text));
+            try std.testing.expectEqualStrings("compacted_summary,compacted_summary", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{turns[0..]});
+}
+
+test "FXC-2434: formatMessageRoles returns OutOfMemory on allocation failure" {
+    const messages = [_]ChatMessage{ .{ .role = .user }, .{ .role = .assistant } };
+    const Sweep = struct {
+        fn run(alloc: Allocator, items: []const ChatMessage) !void {
+            const text = formatMessageRoles(alloc, items) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(@constCast(text));
+            try std.testing.expectEqualStrings("user,assistant", text);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{messages[0..]});
 }

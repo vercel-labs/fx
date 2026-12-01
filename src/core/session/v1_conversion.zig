@@ -144,8 +144,12 @@ pub fn kindProblem(store: *session_store.Store, alloc: Allocator, id: []const u8
         .too_large => {},
         .bytes => |bytes| {
             defer alloc.free(bytes);
-            if (!(std.json.validate(alloc, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(alloc, bytes) catch false) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
+            // Running out of memory says nothing about the JSON, so it is
+            // reported as such, not as a malformed file.
+            const valid = std.json.validate(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (!valid) return problem.set("session.json is not valid JSON", .{});
+            const conversation = isConversationMetadata(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (conversation) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
         },
     }
     return problem.set("session.json can't be read in any format this fx knows ({s})", .{@errorName(err)});
@@ -570,7 +574,7 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
     const bytes = (try readFileIfPresent(a, &subagent, "children.json", child_state.max_state_bytes + 1)) orelse return null;
     return child_state.parseRegistry(alloc, bytes, root_id) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("subagent/children.json {s}", .{describe(a, bytes, err)}),
+        else => return problem.set("subagent/children.json {s}", .{try describe(a, bytes, err)}),
     };
 }
 
@@ -781,7 +785,9 @@ pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, 
         // A legacy snapshot: v1's older reader reads it whole.
         .too_large => try readOlderFormat(a, store, locked, &member, problem),
         .bytes => |bytes| {
-            if (!(std.json.validate(a, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
+            // validate frees its scanner before it returns, so it uses gpa, not
+            // the member arena that keeps what the member holds.
+            if (!(try std.json.validate(gpa, bytes))) return problem.set("session.json is not valid JSON", .{});
             if (try isConversationMetadata(a, bytes)) {
                 try readConversation(a, locked, bytes, &member, problem, rules);
             } else try readOlderFormat(a, store, locked, &member, problem);
@@ -849,7 +855,7 @@ fn isConversationMetadata(a: Allocator, bytes: []const u8) Allocator.Error!bool 
 fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem, rules: Rules) !void {
     const metadata = session_codec.decodeSessionMetadata(a, metadata_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("session.json {s}", .{describe(a, metadata_bytes, err)}),
+        else => return problem.set("session.json {s}", .{try describe(a, metadata_bytes, err)}),
     };
     const value = metadata.value;
     if (!std.mem.eql(u8, value.id, locked.id)) return problem.set("session.json names another session", .{});
@@ -967,7 +973,7 @@ const FrameReader = struct {
             error.OutOfMemory => return err,
             error.InvalidConversationFrame => return reader.problem.set("events.jsonl line {d} {s}", .{
                 reader.line,
-                if (std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n")) catch false) "is not a valid event" else "is not valid JSON",
+                if (try std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n"))) "is not a valid event" else "is not valid JSON",
             }),
         };
         if (envelope.seq != reader.last_seq + 1) return reader.problem.set("events.jsonl line {d} is out of order", .{reader.line});
@@ -1469,8 +1475,8 @@ fn readFileIfPresent(a: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, m
 }
 
 /// The reason a file failed to decode, for `Problem`.
-fn describe(a: Allocator, bytes: []const u8, err: anyerror) []const u8 {
-    if (!(std.json.validate(a, bytes) catch false)) return "is not valid JSON";
+fn describe(a: Allocator, bytes: []const u8, err: anyerror) Allocator.Error![]const u8 {
+    if (!try std.json.validate(a, bytes)) return "is not valid JSON";
     return @errorName(err);
 }
 
@@ -1598,6 +1604,211 @@ test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory 
         ),
     );
     try std.testing.expect(meta_failing.has_induced_failure);
+}
+
+test "FXC-2450: readMember returns OutOfMemory when validating session.json runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oommember1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oommember1/session.json", .{});
+        defer file.close(io);
+        // Unclosed nesting: validate's bit stack grows several times on gpa.
+        const prefix = "{\"pad\":";
+        const depth = 60_000;
+        var session: [prefix.len + depth]u8 = undefined;
+        @memcpy(session[0..prefix.len], prefix);
+        @memset(session[prefix.len..], '[');
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    const opened = (try openMemberDir(&store, "v1oommember1")).?;
+    var locked = (try lockOpened(alloc, &store, "v1oommember1", opened, io_mod.milliTimestamp(), 0)).?;
+    defer releaseLocked(alloc, &locked);
+
+    var problem: Problem = .{};
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = readMember(failing.allocator(), &store, &locked, &problem, .required);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("session.json is not valid JSON", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oomkind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomkind1/session.json", .{});
+        defer file.close(io);
+        // Closed nesting: valid JSON that no format reads, and validate's bit
+        // stack allocates on the way down.
+        const depth = 64;
+        var session: [9 + 2 * depth]u8 = undefined;
+        @memcpy(session[0..7], "{\"pad\":");
+        @memset(session[7 .. 7 + depth], '[');
+        session[7 + depth] = '1';
+        @memset(session[8 + depth .. 8 + 2 * depth], ']');
+        session[8 + 2 * depth] = '}';
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        // The failing allocator wraps the leak-checking one directly, so a leak
+        // in kindProblem on any path fails the test.
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var problem: Problem = .{};
+        try std.testing.expectError(
+            error.InvalidSessionFormat,
+            kindProblem(&store, failing.allocator(), "v1oomkind1", error.InvalidSessionFormat, &problem),
+        );
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("session.json can't be read in any format this fx knows (InvalidSessionFormat)", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expect(std.mem.find(u8, problem.text(), "not valid JSON") == null);
+        try std.testing.expect(std.mem.find(u8, problem.text(), "OutOfMemory") != null);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Deep nesting makes std.json.validate allocate its bitstack. The line
+    // never closes, so it is not valid JSON.
+    const line = "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1";
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe1",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not valid JSON", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Closed nesting of 64 arrays: valid JSON with no event fields, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var line: [9 + 2 * depth]u8 = undefined;
+    @memcpy(line[0..7], "{\"pad\":");
+    @memset(line[7 .. 7 + depth], '[');
+    line[7 + depth] = '1';
+    @memset(line[8 + depth .. 8 + 2 * depth], ']');
+    line[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe2",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(&line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not a valid event", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2575: describe returns OutOfMemory when the JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    // Closed nesting of 64 arrays: valid JSON, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var bytes: [9 + 2 * depth]u8 = undefined;
+    @memcpy(bytes[0..7], "{\"pad\":");
+    @memset(bytes[7 .. 7 + depth], '[');
+    bytes[7 + depth] = '1';
+    @memset(bytes[8 + depth .. 8 + 2 * depth], ']');
+    bytes[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const res: anyerror![]const u8 = describe(failing.allocator(), &bytes, error.InvalidSessionFormat);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("InvalidSessionFormat", try res);
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
 }
 
 /// Fails only the allocation at `target`, so a later allocation cannot hide

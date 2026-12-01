@@ -1029,6 +1029,10 @@ test "FXC-2261: doctor group probe retries PermissionDenied and settles on Proce
     try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
 }
 
+test "FXC-2431: doctor group probe reports an unexpected kill error instead of settling" {
+    try std.testing.expectError(error.Unexpected, groupProbeSettled(error.Unexpected));
+}
+
 test "a child still running at the deadline is killed with its group and its waiter joined" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1046,19 +1050,64 @@ test "a child still running at the deadline is killed with its group and its wai
     try std.testing.expect(probe.term.? == .signal);
     // Nothing is left in the child's group, once the system reaps the
     // grandchild it killed.
+    const settle_max_polls = 200;
+    const settle_poll_ms = 5;
     var left = true;
-    for (0..200) |_| {
+    for (0..settle_max_polls) |_| {
         std.posix.kill(-probe.pid, @fromBackingInt(@intCast(0))) catch |err| {
             if (try groupProbeSettled(err)) {
                 left = false;
                 break;
             }
-            io_mod.sleep(5 * std.time.ns_per_ms);
+            io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
             continue;
         };
-        io_mod.sleep(5 * std.time.ns_per_ms);
+        io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
     }
     try std.testing.expect(!left);
+}
+
+/// Starts `probe` and returns the pid its script writes to `name` in `dir`. On an error, such as a pid that is
+/// not positive, it first stops the probe with what it started and joins its waiter, so a failed test leaves no
+/// check running and no waiter reading the test's stack.
+fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Group, dir: std.Io.Dir, name: []const u8) !std.posix.pid_t {
+    probe.spawn(waiters, null);
+    errdefer _ = wait(io_mod.milliTimestamp(), null, &.{probe}, waiters, null);
+    for (0..2_000) |_| {
+        if (dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(32))) |text| {
+            defer alloc.free(text);
+            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+                if (pid <= 0) return error.PidNotPositive;
+                return pid;
+            } else |_| {}
+        } else |_| {}
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    return error.PidNotWritten;
+}
+
+test "a check whose pid file holds a pid that is not positive is stopped and its waiter joined before the test fails" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const cases = [_]struct { bad: []const u8, name: []const u8 }{ .{ .bad = "0", .name = "zero.pid" }, .{ .bad = "-1", .name = "minus.pid" } };
+    for (cases) |case| {
+        const pid_file = try std.Io.Dir.path.join(alloc, &.{ dir, case.name });
+        defer alloc.free(pid_file);
+        var waiters: std.Io.Group = .init;
+        var reader: ChildStatusReader = undefined;
+        reader.init();
+        // It writes the bad pid, then holds its stdout open in the probe's own group.
+        const probe = try ProcessProbe.create(alloc, "bad", &.{ "/bin/sh", "-c", "printf %s \"$1\" > \"$0\"; exec sleep 20", pid_file, case.bad }, &reader);
+        const started = io_mod.milliTimestamp();
+        try std.testing.expectError(error.PidNotPositive, spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, case.name));
+        try std.testing.expect(io_mod.milliTimestamp() - started < reap_grace_ms + 1_000);
+        try std.testing.expect(probe.done.load(.acquire));
+        try std.testing.expect(probe.term.? == .signal);
+    }
 }
 
 test "a waiter blocked by a process that left the group is cancelled after the grace and still reaps" {
@@ -1076,15 +1125,8 @@ test "a waiter blocked by a process that left the group is cancelled after the g
     var reader: ChildStatusReader = undefined;
     reader.init();
     const probe = try ProcessProbe.create(alloc, "escaped", &.{ "/bin/sh", "-c", script, pid_file }, &reader);
-    probe.spawn(&waiters, null);
     // The pid file is written after setsid, so the group kill then misses it.
-    const escaped: std.posix.pid_t = for (0..2_000) |_| {
-        if (tmp.dir.readFileAlloc(io_mod.getIo(), "escaped.pid", alloc, .limited(32))) |text| {
-            defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
-        } else |_| {}
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    } else return error.EscapedProcessDidNotStart;
+    const escaped = try spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, "escaped.pid");
     defer std.posix.kill(escaped, .KILL) catch {};
     const started = io_mod.milliTimestamp();
     try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
@@ -1399,15 +1441,9 @@ test "a check killed at the deadline takes with it what it started in a group of
     var reader: ChildStatusReader = undefined;
     reader.init();
     const probe = try ProcessProbe.create(alloc, "server", &.{ "/bin/sh", "-c", script, pid_file }, &reader);
-    probe.spawn(&waiters, null);
-    const server: std.posix.pid_t = for (0..2_000) |_| {
-        if (tmp.dir.readFileAlloc(io_mod.getIo(), "server.pid", alloc, .limited(32))) |text| {
-            defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
-        } else |_| {}
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    } else return error.ServerDidNotStart;
-    defer std.posix.kill(server, .KILL) catch {};
+    const server = try spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, "server.pid");
+    var server_alive = true;
+    defer if (server_alive) std.posix.kill(server, .KILL) catch {};
     const started = io_mod.milliTimestamp();
     try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
     // The pipe closed with the server, so no waiter needed the grace.
@@ -1416,6 +1452,7 @@ test "a check killed at the deadline takes with it what it started in a group of
     var gone = false;
     for (0..200) |_| {
         if (!try process_tree.processIsAlive(alloc, server)) {
+            server_alive = false;
             gone = true;
             break;
         }

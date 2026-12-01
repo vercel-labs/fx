@@ -20,7 +20,7 @@ import {
   unsignedFunctionCallError,
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
-import { startFakeGateway, TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { startFakeGateway, TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
 if (process.env.FX_REQUIRE_TMUX === "1" && !HAS_TMUX) {
@@ -519,7 +519,7 @@ tmuxTest(
     cleanups.push(() => google.stop());
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -542,8 +542,6 @@ tmuxTest(
     await session.sendText("/provider");
     const providerList = await session.waitForPane((pane) => /^\s*google\s*$/m.test(pane), TIMEOUT);
     expect(providerList).not.toContain("Gemini API key");
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
 
@@ -594,8 +592,6 @@ tmuxTest(
       (pane) => pane.includes("google · Google AI Ultra plan · current"),
       TIMEOUT,
     );
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     const afterPane = await session.waitForPane(
@@ -813,7 +809,7 @@ tmuxTest(
     expect((await login.closePromise).code).toBe(0);
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -899,7 +895,7 @@ tmuxTest(
     expect((await login.closePromise).code).toBe(0);
 
     const session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: home,
         AI_GATEWAY_API_KEY: "test-gateway-key",
@@ -1151,7 +1147,7 @@ for (const scenario of accountErrorCases) {
         const stderrPath = join(fxHome, `stderr-${label}.log`);
         writeFileSync(stderrPath, "");
         const session = await TmuxSession.create({
-          cmd: args ? `${FX_BIN} ${args}` : FX_BIN,
+          cmd: args ? `${shellQuote(FX_BIN)} ${args}` : shellQuote(FX_BIN),
           env: {
             HOME: fxHome,
             AI_GATEWAY_API_KEY: "test-gateway-key",

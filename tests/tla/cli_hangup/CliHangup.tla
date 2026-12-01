@@ -3,7 +3,7 @@
 (* CLI command terminal hang-up vs real I/O error classification.          *)
 (*                                                                         *)
 (* Models CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`,    *)
-(* `fx teams`) across:                                                     *)
+(* `fx teams`, `fx mcp login`, `fx slack install`) across:                 *)
 (*   - `design-a`: classify at every read/write boundary via shared        *)
 (*     `terminalGone`, propagate `TerminalHungUp` through subcommand       *)
 (*     catch blocks, and exit quietly with 129 (`128 + SIGHUP`) at         *)

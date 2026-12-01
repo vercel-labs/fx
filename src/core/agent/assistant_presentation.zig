@@ -284,7 +284,6 @@ pub const MarkdownProcessor = struct {
         };
         errdefer copy.deinit(alloc);
         try copy.line_buf.appendSlice(alloc, self.line_buf.items);
-        try copy.safe_line.appendSlice(alloc, self.safe_line.items);
         try copy.pending_top_level_line.appendSlice(alloc, self.pending_top_level_line.items);
         try copy.pipe_buf.appendSlice(alloc, self.pipe_buf.items);
         try copy.code_buf.appendSlice(alloc, self.code_buf.items);
@@ -959,12 +958,17 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result
         }
         return;
     }
+    // Escaping keeps spaces, tabs, and pipes, and every escape starts with a
+    // backslash, so a raw line that does not start with a pipe is no header
+    // either. Prose, most of a reply, stops here without a copy.
+    if (!startsWithPipe(preview.line_buf.items)) return;
     // The held line is raw model text. It goes into the table as committed
     // text does: terminal-safe first, so no escape sequence reaches a cell (R4.6).
     preview.safe_line.clearRetainingCapacity();
     try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
     const open = preview.safe_line.items;
-    if (!startsWithPipe(open) or bp.isSeparatorLine(open)) return;
+    std.debug.assert(startsWithPipe(open));
+    if (bp.isSeparatorLine(open)) return;
     const columns = tableColumnCount(open);
     if (!try wouldFormTable(alloc, preview, columns)) return;
     try preview.pipe_buf.appendSlice(alloc, open);
@@ -1136,6 +1140,26 @@ test "a preview counts link ids in its own counter and never writes the shared o
     try std.testing.expect(std.mem.find(u8, preview.items, "id=fx-4242;https://example.com") != null);
     try std.testing.expectEqual(@as(u32, 4242), processor_link_id);
     try std.testing.expectEqual(shared_before, link_id_counter);
+}
+
+test "a streamed preview starts with no copy of the escaped-line scratch buffer" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    // A committed line leaves its escaped copy in `safe_line`.
+    try processor.push(alloc, "plain prose line\nnext ", &committed);
+    try std.testing.expect(processor.safe_line.capacity > 0);
+
+    var link_id: u32 = 1;
+    var copy = try processor.cloneForPreview(alloc, &link_id);
+    defer copy.deinit(alloc);
+    // Each use clears the buffer before it writes, so a preview needs none
+    // of it, and copying it would cost every preview an allocation.
+    try std.testing.expectEqual(@as(usize, 0), copy.safe_line.items.len);
+    try std.testing.expectEqual(@as(usize, 0), copy.safe_line.capacity);
+    try std.testing.expectEqualStrings(processor.line_buf.items, copy.line_buf.items);
 }
 
 test "markdown link drops its title and unwraps angle destinations" {
@@ -5187,10 +5211,33 @@ test "footnote definitions stay held and preview with their body" {
     try expectNoRawMarks(plain);
 }
 
+test "a held line and its terminal-safe copy agree on a leading pipe, whatever bytes lead" {
+    const alloc = std.testing.allocator;
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    const leads = [_][]const u8{ "", " ", "\t", " \t", "\r", "\x1b[31m", "\x1b]0;t\x07", "\xc2\x9b", "\xff", "\xef\xbb\xbf", "\xc2\xa0", "\xe2\x80\x8b" };
+    for (leads) |lead| {
+        for (0..256) |byte| {
+            raw.clearRetainingCapacity();
+            try raw.appendSlice(alloc, lead);
+            try raw.append(alloc, @intCast(byte));
+            try raw.appendSlice(alloc, "| a | b");
+            safe.clearRetainingCapacity();
+            try text_utils.appendTerminalSafeText(alloc, &safe, raw.items);
+            try std.testing.expectEqual(startsWithPipe(raw.items), startsWithPipe(safe.items));
+        }
+    }
+}
+
+// No lone "\r": a held header split before its "\n" still previews an
+// escaped carriage return that the commit drops (FXC-2391).
 const fuzz_preview_pieces = [_][]const u8{
-    "**",        "*",     "~~",   "`",      "[",   "](", ")",       "|",
-    "| --- |\n", "\n",    " ",    "- ",     "1. ", "> ", "# ",      "[^a]: ",
-    "[^a]",      "```\n", "word", "\u{e9}", "\\",  "_",  "| a |\n",
+    "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
+    "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
+    "[^a]",                               "```\n", "word",     "\u{e9}", "\\",  "_",  "| a |\n", "\x1b[31m",
+    "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
 };
 
 fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
