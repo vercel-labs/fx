@@ -257,12 +257,13 @@ The `TLA+ transcript window model` job takes about 4 minutes and runs its checks
 - `src/ui/transcript/transcript_window*`
 - The model in `tests/tla/transcript_window/` or its drivers in `tests/tla/drivers/transcript_window/`
 - The driver code those drivers share: `tests/tla/drivers/lib/` and `tests/tla/drivers/graph.mjs`
+- The helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/e2e/saved-sessions.ts`, and `tests/evals/eval-helpers.ts`
 
 The `TLA+ subagent and session-write models` job takes a few minutes and runs its checks when the change touches:
 
 - `src/core/subagent/`, `src/core/session/`, `src/core/agent/worker_runtime.zig`, or `src/core/agent/runtime/parallel_execution.zig`
 - The models in `tests/tla/subagent/`, the session-write and live sessions models in `tests/tla/session/`, or their drivers in `tests/tla/drivers/subagent/`, `tests/tla/drivers/session/write.test.ts`, and `tests/tla/drivers/session/live.test.ts`
-- The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/fixtures/mcp-modern-http.ts`
+- The shared code in `tests/tla/lib/` and `tests/tla/drivers/lib/`, or the helpers those drivers load: `tests/e2e/tmux-helpers.ts`, `tests/e2e/saved-sessions.ts`, `tests/evals/eval-helpers.ts`, and `tests/e2e/fixtures/mcp-modern-http.ts`
 
 The `TLA+ shell quiet notice model` job takes about 2 minutes and runs its checks when the change touches:
 
