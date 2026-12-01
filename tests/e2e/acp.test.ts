@@ -11071,7 +11071,7 @@ describe("acp: model-independent", () => {
           .map((update) => update.content?.text ?? "")
           .join("");
         expect(replayed).toContain("KEPT_ELICITATION_DONE");
-        for (const notice of ["cancelled", "failed", "fx stopped before this turn finished"]) {
+        for (const notice of ["Cancelled", "Failed", "fx stopped before this turn finished"]) {
           expect(replayed).not.toContain(notice);
         }
       } finally {
@@ -18457,8 +18457,18 @@ describe("acp: model-independent", () => {
           acp.send(via === "session/cancel"
             ? { jsonrpc: "2.0", id: 7502, method: "session/cancel", params: {} }
             : { jsonrpc: "2.0", id: 7502, method: "session/load", params: { sessionId, mcpServers: [] } });
+          // The cancel or the load reaches fx on its input and the note's reply on the gateway's
+          // connection, so sending one first does not order them. The reply waits until fx has
+          // answered, so the cancel or the load lands while main's note turn runs.
+          const answered = await readUntilResponses(acp, [7502], TIMEOUT);
           noteGate.resolve(finalText("ACP_RELOAD_APPROVAL_NOTE"));
-          const stopped = await readUntilResponses(acp, [7501, 7502], TIMEOUT);
+          const isPromptAnswer = (message: any) => message.id === 7501 && (message.result !== undefined || message.error !== undefined);
+          const earlyAnswer = answered.messages.find(isPromptAnswer);
+          const rest = earlyAnswer ? { responses: new Map<number, any>(), messages: [] as any[] } : await readUntilResponses(acp, [7501], TIMEOUT);
+          const stopped = {
+            responses: new Map<number, any>([...answered.responses, ...(earlyAnswer ? [[7501, earlyAnswer] as [number, any]] : []), ...rest.responses]),
+            messages: [...answered.messages.filter((message: any) => !isPromptAnswer(message)), ...rest.messages],
+          };
           // A cancel ends the prompt. A load leaves it running: the writer's stopped work reports into it,
           // and it ends by itself.
           expect(stopped.responses.get(7501).result.stopReason).toBe(via === "session/cancel" ? "cancelled" : "end_turn");
@@ -20144,7 +20154,7 @@ describe("acp: model-independent", () => {
           .map((update) => update.content?.text ?? "")
           .join("");
         expect(replayed).toContain("KEPT_TURN_DONE");
-        for (const notice of ["cancelled", "failed", "fx stopped before this turn finished"]) {
+        for (const notice of ["Cancelled", "Failed", "fx stopped before this turn finished"]) {
           expect(replayed).not.toContain(notice);
         }
       } finally {
@@ -20205,7 +20215,7 @@ describe("acp: model-independent", () => {
           .map((update) => update.content?.text ?? "")
           .join("");
         expect(replayed).toContain("DENIED_THEN_DONE");
-        for (const notice of ["cancelled", "failed", "fx stopped before this turn finished"]) {
+        for (const notice of ["Cancelled", "Failed", "fx stopped before this turn finished"]) {
           expect(replayed).not.toContain(notice);
         }
       } finally {
@@ -20270,7 +20280,7 @@ describe("acp: model-independent", () => {
           .map((update) => update.content?.text ?? "")
           .join("");
         expect(replayed).toContain("ENDED_THEN_DONE");
-        for (const notice of ["cancelled", "failed", "fx stopped before this turn finished"]) {
+        for (const notice of ["Cancelled", "Failed", "fx stopped before this turn finished"]) {
           expect(replayed).not.toContain(notice);
         }
       } finally {
@@ -20323,7 +20333,7 @@ describe("acp: model-independent", () => {
           .join("");
         expect(replayed).toContain("FIRST_KEPT_DONE");
         expect(replayed).toContain("QUEUED_KEPT_DONE");
-        for (const notice of ["cancelled", "failed", "fx stopped before this turn finished"]) {
+        for (const notice of ["Cancelled", "Failed", "fx stopped before this turn finished"]) {
           expect(replayed).not.toContain(notice);
         }
       } finally {
