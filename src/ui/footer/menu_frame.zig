@@ -214,7 +214,7 @@ fn fitColumns(spec: Spec, available: usize) ColumnFit {
     for (0..spec.item_count) |item| {
         for (0..columns) |column| {
             const cell = spec.cell(spec.ctx, item, column, &buf);
-            fit.widths[column] = @max(fit.widths[column], display_width.visibleWidth(cell));
+            fit.widths[column] = @max(fit.widths[column], row_text.terminalSafeSingleLineWidth(cell));
         }
     }
     if (columns <= 1) {
@@ -237,16 +237,30 @@ fn fitColumns(spec: Spec, available: usize) ColumnFit {
     return fit;
 }
 
+/// A column that is empty for every item takes no room and no gap.
 fn neededWidth(fit: ColumnFit) usize {
     var total: usize = 0;
-    for (fit.widths[0..fit.columns]) |column_width| total += column_width;
-    return total + fit.gap * (fit.columns -| 1);
+    var drawn: usize = 0;
+    for (fit.widths[0..fit.columns]) |column_width| {
+        if (column_width == 0) continue;
+        total += column_width;
+        drawn += 1;
+    }
+    return total + fit.gap * (drawn -| 1);
+}
+
+fn lastDrawnColumn(fit: ColumnFit) ?usize {
+    var column = fit.columns;
+    while (column > 0) {
+        column -= 1;
+        if (fit.widths[column] > 0) return column;
+    }
+    return null;
 }
 
 fn appendItem(alloc: Allocator, row: *std.ArrayList(u8), spec: Spec, fit: ColumnFit, item: usize, width: u16) !void {
     const budget = contentWidth(width);
     const indent = rowIndent(budget);
-    const columns = fit.columns;
 
     const style = if (item == @min(spec.selected, spec.item_count - 1))
         ui_render.selected_completion_style
@@ -255,19 +269,25 @@ fn appendItem(alloc: Allocator, row: *std.ArrayList(u8), spec: Spec, fit: Column
     try row.appendSlice(alloc, style);
     try row.appendNTimes(alloc, ' ', indent);
 
+    const last = lastDrawnColumn(fit) orelse {
+        try row.appendSlice(alloc, ui_render.reset_style);
+        return;
+    };
     var buffers: [max_columns][cell_buffer_len]u8 = undefined;
     var column_start = indent;
-    for (0..columns) |column| {
-        const cell = spec.cell(spec.ctx, item, column, &buffers[column]);
-        const last = column + 1 == columns;
-        const used = display_width.visibleWidthIgnoringAnsi(row.items);
-        const cell_budget = if (last) budget -| used else @min(fit.widths[column], budget -| used);
-        if (cell_budget == 0) break;
-        try row_text.appendTerminalSafeSingleLine(alloc, row, cell, cell_budget);
-        if (last) break;
-        column_start += fit.widths[column] + fit.gap;
+    for (0..last + 1) |column| {
+        if (fit.widths[column] == 0) continue;
         if (column_start >= budget) break;
-        try row_text.appendSpacesToColumn(alloc, row, column_start);
+        const cell = spec.cell(spec.ctx, item, column, &buffers[column]);
+        if (cell.len > 0) {
+            try row_text.appendSpacesToColumn(alloc, row, column_start);
+            // Earlier cells clip to their column, so the row ends at
+            // `column_start` here. The last column takes the rest of the row.
+            const room = budget - column_start;
+            const cell_budget = if (column == last) room else @min(fit.widths[column], room);
+            try row_text.appendTerminalSafeSingleLine(alloc, row, cell, cell_budget);
+        }
+        column_start += fit.widths[column] + fit.gap;
     }
     try row.appendSlice(alloc, ui_render.reset_style);
 }
@@ -435,6 +455,45 @@ test "menu frame drops the last column before the flex column gets unreadable" {
     try std.testing.expect(display_width.visibleWidth(plain) <= 47);
     // Wide enough for all three columns, the last one stays.
     try expectPlainRow(spec, 3, 120, 6, "  /model                   choose what model and reasoning effort to use      Model");
+}
+
+test "menu frame keeps the later columns when a middle column is empty for every item" {
+    const rows = [_][]const []const u8{&.{ "nodesc", "", "global .fx" }};
+    const menu: TestMenu = .{ .rows = &rows };
+    var spec = menu.spec(3, 4);
+    spec.flex_column = 1;
+    try expectPlainRow(spec, 2, 100, 6, "  nodesc      global .fx");
+}
+
+test "menu frame sizes a column by the text it draws, not the raw bytes" {
+    const rows = [_][]const []const u8{
+        &.{ "multiline", "line one\nline two", "global .fx" },
+        &.{ "tabbed", "a\tb  \x1b[31mred", "global .fx" },
+    };
+    const menu: TestMenu = .{ .rows = &rows };
+    var spec = menu.spec(3, 4);
+    spec.flex_column = 1;
+    try expectPlainRow(spec, 2, 100, 6, "  multiline      line one line two      global .fx");
+    try expectPlainRow(spec, 3, 100, 6, "  tabbed         a b \\x1b[31mred        global .fx");
+}
+
+test "menu frame rows fit tiny widths and budgets" {
+    const alloc = std.testing.allocator;
+    const rows = [_][]const []const u8{
+        &.{ "日本語-skill", "", "global .fx" },
+        &.{ "/help", "show slash commands", "general" },
+    };
+    const menu: TestMenu = .{ .rows = &rows };
+    var spec = menu.spec(3, 4);
+    spec.flex_column = 1;
+    try std.testing.expectEqual(@as(u16, 0), layout(spec, 0).row_count);
+    for ([_]u16{ 0, 1, 2, 3, 5, 12 }) |width| {
+        for (0..6) |index| {
+            const plain = try plainRow(alloc, spec, @intCast(index), width, 6);
+            defer alloc.free(plain);
+            try std.testing.expect(display_width.visibleWidth(plain) <= @as(usize, width) -| 1);
+        }
+    }
 }
 
 test "menu frame drops the header before the list on a tiny budget" {
