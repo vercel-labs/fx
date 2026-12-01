@@ -27,7 +27,7 @@ import {
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
 import { parseCompleteJsonlLines } from "./saved-sessions";
-import { savedSessionIds, storeRoot } from "./saved-sessions";
+import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
   FAKE_GATEWAY_MODEL,
@@ -1221,6 +1221,31 @@ test("FXC-2117: parseCompleteJsonlLines ignores a half-written trailing JSONL li
     { seq: 1, kind: "meta" },
   ]);
   expect(parseCompleteJsonlLines('{"seq":1')).toEqual([]);
+  expect(parseCompleteJsonlLines('\n{"seq":1,"kind":"meta"}\n\n{"seq":2,"kind":"item"}\n')).toEqual([
+    { seq: 1, kind: "meta" },
+    { seq: 2, kind: "item" },
+  ]);
+});
+
+test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
+  const home = mkdtempSync(join(tmpdir(), "fx-root-session-ids-"));
+  try {
+    const logs: Record<string, string> = {
+      "s-root": '{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-child": '{"seq":1,"kind":"session_created","role":"child"}\n',
+      "s-empty": "",
+      "s-half-written": '{"seq":1,"kind":"session_c',
+      "s-leading-blank": '\n{"seq":1,"kind":"session_created","role":"root"}\n',
+      "s-root-torn-tail": '{"seq":1,"kind":"session_created","role":"root"}\n{"seq":2,"kind":"it',
+    };
+    for (const [id, text] of Object.entries(logs)) {
+      mkdirSync(join(storeRoot(home), id), { recursive: true });
+      writeFileSync(join(storeRoot(home), id, "log.jsonl"), text);
+    }
+    expect(rootSessionIds(home).sort()).toEqual(["s-leading-blank", "s-root", "s-root-torn-tail"]);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
 });
 
 test("FXC-2279: turnSettled keeps without_effort_updates and cause_text live rows unsettled across 200/80/60/40/32 cols and blink forms while settling terminal rows", () => {

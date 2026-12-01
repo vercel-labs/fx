@@ -12,6 +12,7 @@
 
 const std = @import("std");
 const manifest = @import("manifest.zig");
+const io_mod = @import("../shared/io.zig");
 pub const pins = @import("pins.zig");
 
 pub const default_lock_deadline_ms: u64 = 2_000;
@@ -419,19 +420,62 @@ pub fn readRecord(alloc: std.mem.Allocator, store: Store, name: []const u8) !?[]
     };
     defer record_file.close(io);
 
-    return try readBoundedRecord(alloc, io, &record_file);
+    return try readBoundedRecord(alloc, &record_file);
 }
 
-fn readBoundedRecord(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File) ![]u8 {
-    var read_buf: [8192]u8 = undefined;
-    var r = file.reader(io, &read_buf);
-    var content: std.ArrayList(u8) = .empty;
-    defer content.deinit(alloc);
-    r.interface.appendRemaining(alloc, &content, .limited(max_record_bytes + 1)) catch |err| switch (err) {
+fn openWrittenTestFile(dir: std.Io.Dir, name: []const u8, bytes: []const u8) !std.Io.File {
+    var written = try dir.createFile(std.testing.io, name, .{});
+    try written.writeStreamingAll(std.testing.io, bytes);
+    written.close(std.testing.io);
+    return dir.openFile(std.testing.io, name, .{});
+}
+
+test "FXC-2444: readBoundedRecord reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
+    defer file.close(std.testing.io);
+    const bytes = try readBoundedRecord(std.testing.allocator, &file);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
+}
+
+test "FXC-2444: readBoundedRecord accepts exactly max_record_bytes and rejects one more" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exact = try std.testing.allocator.alloc(u8, max_record_bytes);
+    defer std.testing.allocator.free(exact);
+    @memset(exact, 'r');
+    var exact_file = try openWrittenTestFile(tmp.dir, "exact.json", exact);
+    defer exact_file.close(std.testing.io);
+    const bytes = try readBoundedRecord(std.testing.allocator, &exact_file);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqual(max_record_bytes, bytes.len);
+
+    const over = try std.testing.allocator.alloc(u8, max_record_bytes + 1);
+    defer std.testing.allocator.free(over);
+    @memset(over, 'r');
+    var over_file = try openWrittenTestFile(tmp.dir, "over.json", over);
+    defer over_file.close(std.testing.io);
+    try std.testing.expectError(
+        error.RecordTooLarge,
+        readBoundedRecord(std.testing.allocator, &over_file),
+    );
+}
+
+test "FXC-2444: readBoundedManifest reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, "/proc/self/status", .{});
+    defer file.close(std.testing.io);
+    const bytes = try readBoundedManifest(std.testing.allocator, &file);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expect(std.mem.startsWith(u8, bytes, "Name:"));
+}
+
+fn readBoundedRecord(alloc: std.mem.Allocator, file: *std.Io.File) ![]u8 {
+    return io_mod.readFileToEnd(alloc, file, max_record_bytes + 1) catch |err| switch (err) {
         error.StreamTooLong => return error.RecordTooLarge,
         else => return err,
     };
-    return content.toOwnedSlice(alloc);
 }
 
 pub fn load(alloc: std.mem.Allocator, store: Store, name: []const u8) !Loaded {
@@ -837,7 +881,7 @@ fn copyAndValidateSource(
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
 
-    const bytes = readBoundedManifest(scratch, io, &mf_file) catch |err| switch (err) {
+    const bytes = readBoundedManifest(scratch, &mf_file) catch |err| switch (err) {
         error.StreamTooLong => return .bad_manifest,
         else => return err,
     };
@@ -1257,7 +1301,7 @@ pub fn readManifestFromDir(
     const mf_stat = mf_file.stat(io) catch return .{ .problem = .unreadable_manifest };
     if (mf_stat.kind != .file) return .{ .problem = .not_regular_file };
 
-    const bytes = readBoundedManifest(arena, io, &mf_file) catch |err| switch (err) {
+    const bytes = readBoundedManifest(arena, &mf_file) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .problem = .too_large },
         else => return .{ .problem = .unreadable_manifest },
@@ -1317,13 +1361,8 @@ fn inspectLinkedMod(
     } };
 }
 
-fn readBoundedManifest(alloc: std.mem.Allocator, io: std.Io, file: *std.Io.File) ![]u8 {
-    var read_buf: [8192]u8 = undefined;
-    var r = file.reader(io, &read_buf);
-    var content: std.ArrayList(u8) = .empty;
-    defer content.deinit(alloc);
-    try r.interface.appendRemaining(alloc, &content, .limited(manifest.max_bytes + 1));
-    return content.toOwnedSlice(alloc);
+fn readBoundedManifest(alloc: std.mem.Allocator, file: *std.Io.File) ![]u8 {
+    return io_mod.readFileToEnd(alloc, file, manifest.max_bytes + 1);
 }
 
 fn entryKindNoFollow(dir: std.Io.Dir, io: std.Io, name: []const u8) !?std.Io.File.Kind {

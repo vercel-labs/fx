@@ -15,8 +15,9 @@ folder="src/core/compactor"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
+outside_imports="$(zig_imports -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig")"
 reaching_in="$({
-  zig_imports -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" | grep -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' || true
+  saved_imports "$outside_imports" | grep -E '@import\("[^"]*compactor/[a-z_]+\.zig"\)' || true
 } | grep -v 'compactor/compactor\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/compactor.zig may be imported from outside the compactor:\n%s\n' "$folder" "$reaching_in" >&2
@@ -25,13 +26,14 @@ fi
 
 allowed='^\.\./(shared/(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)|config/(model_capabilities|model_provider))\.zig$'
 reaching_out=""
+inside_imports="$(zig_imports -- "$folder")"
 while IFS= read -r line; do
   target="${line#*@import(\"}"
   target="${target%\")}"
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(zig_imports -- "$folder" | grep -E '@import\("\.\./[^"]+"\)$' || true)
+done < <(saved_imports "$inside_imports" | grep -E '@import\("\.\./[^"]+"\)$' || true)
 if [[ -n "$reaching_out" ]]; then
   printf 'The compactor may import only shared basics; hand anything else in through its API:\n%s' "$reaching_out" >&2
   exit 1

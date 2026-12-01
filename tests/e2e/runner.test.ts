@@ -14,6 +14,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { type FakeVercelLogEntry, tarEntries } from "./fixtures/fake-vercel-api";
 import {
@@ -249,7 +250,7 @@ async function tuiShellSchema(runnerOn: boolean): Promise<ShellSchema> {
   const gateway = startFakeGateway([fakeGatewayFinalText("Schema checked.\n"), fakeGatewayFinalText("Schema checked.\n")]);
   gateways.push(gateway);
   const session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: gatewayEnv(home, gateway),
     width: 112,
@@ -1913,7 +1914,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
           const session = await TmuxSession.create({
-            cmd: `${FX_BIN} ask --permission-mode full-access "Run it."`,
+            cmd: `${shellQuote(FX_BIN)} ask --permission-mode full-access "Run it."`,
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env },
@@ -1946,7 +1947,7 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -1985,13 +1986,13 @@ describe("login changes, first use, the model's view and include (V1, R5, AC-5, 
           }
           if (body.includes("config-set-call")) return fakeGatewayFinalText("Team set to fx-second-team.\n");
           return fakeGatewayToolCall("config-set-call", "shell", {
-            command: `${FX_BIN} config set sandbox_team ${fakeSecondTeam.slug}`,
+            command: `${shellQuote(FX_BIN)} config set sandbox_team ${fakeSecondTeam.slug}`,
           });
         },
         async (fixture) => {
           rmSync(join(fixture.home, ".fx", "sandbox"), { recursive: true, force: true });
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -2024,7 +2025,7 @@ describe("remote setup in a terminal (AC-25)", () => {
         shellCall({ command: "printf 'tui%s\\n' ok-42", runner: "remote" }),
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: `${FX_BIN} ask --permission-mode full-access "Run it."`,
+            cmd: `${shellQuote(FX_BIN)} ask --permission-mode full-access "Run it."`,
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env },
@@ -2051,7 +2052,6 @@ describe("remote setup in a terminal (AC-25)", () => {
   }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("AC-25: width 120 keeps the copy Reason line and the remote command output intact without garbling", async () => {
-    const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         [
@@ -2115,7 +2115,6 @@ describe("remote setup in a terminal (AC-25)", () => {
   }, TIMEOUT * 3);
 
   test.skipIf(!tmuxAvailable())("AC-25: width 80 keeps the copy Reason line and the remote command output intact without garbling", async () => {
-    const shellQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
     await withSetup({ teams: [teamWithSandbox(fakeTeam)] }, async (setup) => {
       await withSandboxFixture(
         [
@@ -2189,7 +2188,7 @@ describe("remote setup in a terminal (AC-25)", () => {
         ],
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: `${FX_BIN} ask --no-save --permission-mode full-access "Run two commands."`,
+            cmd: `${shellQuote(FX_BIN)} ask --no-save --permission-mode full-access "Run two commands."`,
             cwd: fixture.workspace,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...setup.env },
           });
@@ -3772,7 +3771,7 @@ describe("the notice of a shell run reaches the person in the TUI and in plain f
       shellCall({ command: "uname -s", runner: "remote" }),
       async (fixture) => {
         const session = await TmuxSession.create({
-          cmd: FX_BIN,
+          cmd: shellQuote(FX_BIN),
           cwd: fixture.workspace,
           width: 200,
           env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -3849,7 +3848,7 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
         ],
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env, FX_PERMISSION_MODE: "full-access" },
@@ -3886,7 +3885,7 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
         ],
         async (fixture) => {
           const session = await TmuxSession.create({
-            cmd: FX_BIN,
+            cmd: shellQuote(FX_BIN),
             cwd: fixture.workspace,
             width: 200,
             env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env, FX_PERMISSION_MODE: "full-access" },

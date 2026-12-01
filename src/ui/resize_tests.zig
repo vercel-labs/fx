@@ -7062,6 +7062,190 @@ test "a footer surface closed after transcript growth leaves the composer on the
     }
 }
 
+/// The presentation states the committed anchor keeps.
+fn keptPresentationStates(h: *Harness) usize {
+    return switch (h.shell.transcript_commit_state) {
+        .stable => |anchor| @as(usize, @intFromBool(anchor.flow_boundaries.replay != null)) +
+            @intFromBool(anchor.flow_boundaries.start != null) +
+            @intFromBool(anchor.flow_boundaries.end != null),
+        .invalid, .recovering => 0,
+    };
+}
+
+const FooterCloseBytes = struct {
+    close: []u8,
+    append: []u8,
+    states_before_close: usize,
+    states_after_close: usize,
+
+    fn deinit(self: FooterCloseBytes, alloc: Allocator) void {
+        alloc.free(self.close);
+        alloc.free(self.append);
+    }
+};
+
+/// Grows the transcript under an open slash picker, closes the picker, which
+/// resets the terminal, then appends one more line. With `drop_states`, the
+/// anchor's presentation states are freed just before the close, as the
+/// reset itself used to free them.
+fn driveFooterCloseReset(h: *Harness, drop_states: bool) !FooterCloseBytes {
+    const alloc = h.alloc;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.shell.writeTranscript(
+        alloc,
+        &h.metrics,
+        "line 01\nline 02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\n" ++
+            "line 09\nline 10\nline 11\nline 12\nline 13\nline 14\nline 15\n",
+        true,
+    );
+    try renderTestFooter(h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try input.edit_state.input.appendSlice(alloc, "/");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try h.shell.writeTranscript(
+        alloc,
+        &h.metrics,
+        "line 16\nline 17\nline 18\nline 19\nline 20\nline 21\nline 22\nline 23\nline 24\n",
+        true,
+    );
+    h.frame_redraw = true;
+    try renderTestFooter(h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    if (drop_states) switch (h.shell.transcript_commit_state) {
+        .stable => |*anchor| anchor.flow_boundaries.deinit(alloc),
+        .invalid, .recovering => {},
+    };
+    const states_before_close = keptPresentationStates(h);
+    const close_offset = try h.file.length(io_mod.getIo());
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    h.frame_redraw = true;
+    try renderTestFooter(h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    const close = try readEmittedSince(h, close_offset);
+    errdefer alloc.free(close);
+    const states_after_close = keptPresentationStates(h);
+
+    const append_offset = try h.file.length(io_mod.getIo());
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 25\n", true);
+    h.frame_redraw = true;
+    try renderTestFooter(h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    return .{
+        .close = close,
+        .append = try readEmittedSince(h, append_offset),
+        .states_before_close = states_before_close,
+        .states_after_close = states_after_close,
+    };
+}
+
+test "a footer close reset keeps the presentation states whose bytes are unchanged" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+
+    const bytes = try driveFooterCloseReset(&h, false);
+    defer bytes.deinit(alloc);
+    // The close still resets the terminal (`\x1b[3J`), and the next append
+    // still has a state to resume from instead of feeding the whole flow.
+    try std.testing.expect(std.mem.find(u8, bytes.close, "\x1b[3J") != null);
+    try std.testing.expect(bytes.states_before_close > 0);
+    try std.testing.expectEqual(bytes.states_before_close, bytes.states_after_close);
+    // The commit after the reset freed the flow the reset set aside.
+    try std.testing.expect(h.shell.reset_kept_flow == null);
+}
+
+test "a footer close reset paints the same with and without kept presentation states" {
+    const alloc = std.testing.allocator;
+    var kept = try Harness.init(alloc, 100, 20, 4);
+    defer kept.deinit();
+    var dropped = try Harness.init(alloc, 100, 20, 4);
+    defer dropped.deinit();
+
+    const kept_bytes = try driveFooterCloseReset(&kept, false);
+    defer kept_bytes.deinit(alloc);
+    const dropped_bytes = try driveFooterCloseReset(&dropped, true);
+    defer dropped_bytes.deinit(alloc);
+
+    // The reset on close is the same one, byte for byte, and so is the
+    // append after it: a kept state only saves feeding the flow again.
+    try std.testing.expect(std.mem.find(u8, kept_bytes.close, "\x1b[3J") != null);
+    try std.testing.expectEqualStrings(dropped_bytes.close, kept_bytes.close);
+    try std.testing.expectEqualStrings(dropped_bytes.append, kept_bytes.append);
+    var kept_row: std.ArrayList(u8) = .empty;
+    defer kept_row.deinit(alloc);
+    var dropped_row: std.ArrayList(u8) = .empty;
+    defer dropped_row.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= kept.vt.rows) : (row += 1) {
+        kept_row.clearRetainingCapacity();
+        dropped_row.clearRetainingCapacity();
+        try kept.vt.rowText(row, &kept_row);
+        try dropped.vt.rowText(row, &dropped_row);
+        try std.testing.expectEqualStrings(dropped_row.items, kept_row.items);
+    }
+    try expectRowPrefix(&kept, kept.shell.committed_frame_layout.footer_area.top - 1, "line 25");
+}
+
+test "a footer close reset of a long transcript feeds its replay through the checking grids once" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 20, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+
+    try h.shell.initViewport(&h.metrics, 1);
+    var transcript: std.ArrayList(u8) = .empty;
+    defer transcript.deinit(alloc);
+    for (0..200) |index| try transcript.print(alloc, "line {d:0>3} \x1b[1mbold\x1b[0m text\n", .{index});
+    try h.shell.writeTranscript(alloc, &h.metrics, transcript.items, true);
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    try input.edit_state.input.appendSlice(alloc, "/");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+    try h.shell.writeTranscript(alloc, &h.metrics, "line 200 last\n", true);
+    h.frame_redraw = true;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    try h.flush();
+
+    const close_offset = try h.file.length(io_mod.getIo());
+    try std.testing.expect(input.deletionState(null).delete(alloc, .character_left, .clear));
+    h.frame_redraw = true;
+    const fed_before = vt_emulator.test_fed_bytes;
+    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
+    const fed = vt_emulator.test_fed_bytes - fed_before;
+    try h.flush();
+    const close_bytes = try readEmittedSince(&h, close_offset);
+    defer alloc.free(close_bytes);
+
+    // The close resets the terminal and replays all 201 lines, as before.
+    try std.testing.expect(std.mem.find(u8, close_bytes, "\x1b[3J") != null);
+    try std.testing.expect(std.mem.find(u8, close_bytes, "line 000") != null);
+    try expectRowPrefix(&h, h.shell.committed_frame_layout.footer_area.top - 1, "line 200 last");
+    // Only the replay document itself is fed whole; the grids that check the
+    // frame skip the rows it scrolls off a screen with no scrollback.
+    if (fed >= 2 * close_bytes.len) {
+        std.debug.print("close frame fed {d} bytes for a {d}-byte frame\n", .{ fed, close_bytes.len });
+        return error.TestUnexpectedResult;
+    }
+}
+
 test "a slash picker replaced by a smaller footer surface writes no scrollback clear" {
     const alloc = std.testing.allocator;
     var h = try Harness.init(alloc, 100, 20, 4);

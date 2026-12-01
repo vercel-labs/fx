@@ -265,12 +265,15 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
 _ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
 
 
-# A double-quoted string on one line, which a comment marker may sit inside,
-# or a Zig `//` line comment.
-_ZIG_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|//[^\n]*')
-# A double-quoted string, or a YAML or shell `#` comment, which starts after a
-# space or at a line's start.
-_YAML_COMMENT = re.compile(r'("(?:[^"\\\n]|\\.)*")|(?<!\S)#[^\n]*')
+# A string on one line, which a comment marker may sit inside, or a Zig `//`
+# line comment. An unclosed string runs to the line's end: a closed-only
+# pattern would retry from each quote inside it, which is quadratic.
+_DOUBLE_QUOTED = r'"(?:[^"\\\n]|\\.?)*(?:"|$)'
+_ZIG_CHAR_LITERAL = r"'(?:[^'\\\n]|\\.?)*(?:'|$)"
+_YAML_SINGLE_QUOTED = r"'(?:[^'\n]|'')*'"
+_ZIG_COMMENT = re.compile(rf"({_ZIG_CHAR_LITERAL}|{_DOUBLE_QUOTED})|//[^\n]*", re.M)
+# A YAML or shell `#` comment starts after a space or at a line's start.
+_YAML_COMMENT = re.compile(rf"({_YAML_SINGLE_QUOTED}|{_DOUBLE_QUOTED})|(?<!\S)#[^\n]*", re.M)
 
 
 def _without_comments(text: str, comment: re.Pattern[str]) -> str:
@@ -278,12 +281,12 @@ def _without_comments(text: str, comment: re.Pattern[str]) -> str:
     return comment.sub(lambda match: match.group(1) or "", text)
 
 
-def _has_snippet(normalized_build: str, snippet: str) -> bool:
-    """Whether `snippet`, with its spaces collapsed, is a whole statement of the
-    normalized build text. A longer name that ends with it, such as
-    `session_manager_test_step.dependOn(...)`, does not count."""
+def _has_snippet(text: str, snippet: str) -> bool:
+    """Whether `snippet`, with its spaces collapsed, starts at a word boundary in
+    `text`. A longer name that ends with it, such as
+    `session_manager_test_step.dependOn(...)` or `mystep="test"`, does not count."""
     pattern = r"(?<![A-Za-z0-9_])" + re.escape(" ".join(snippet.split()))
-    return re.search(pattern, normalized_build) is not None
+    return re.search(pattern, text) is not None
 
 
 def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
@@ -327,9 +330,9 @@ def outside_problems(
     found: list[str] = []
 
     if (
-        'if [ "$UNIT_SHARD" = 0 ]; then' not in ci_text
-        or 'step="test"' not in ci_text
-        or 'zig build "$step"' not in ci_text
+        not _has_snippet(ci_text, 'if [ "$UNIT_SHARD" = 0 ]; then')
+        or not _has_snippet(ci_text, 'step="test"')
+        or not _has_snippet(ci_text, 'zig build "$step"')
     ):
         found.append(".github/workflows/ci.yml does not run `zig build test` on shard 0")
         return found

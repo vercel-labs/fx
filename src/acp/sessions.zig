@@ -1164,14 +1164,14 @@ fn reloadActiveSession(
     const active = &state.active_session.?;
     const session_id = active.session_id;
     server.cancelAndReapActivePrompt(state);
-    if (state.subagent_host) |subagents| {
+    if (state.cfg.allowsNativeTools()) if (state.subagent_host) |subagents| {
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
         }
-    }
+    };
     const previous_host = active.mcp_host;
-    const subagents_working = if (state.subagent_host) |subagents| !subagents.quiet() else false;
+    const subagents_working = state.cfg.allowsNativeTools() and if (state.subagent_host) |subagents| !subagents.quiet() else false;
     const in_place = state.cfg.allowsAcpMcp() and subagents_working and previous_host != null;
     if (in_place) {
         debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});

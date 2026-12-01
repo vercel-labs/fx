@@ -9,6 +9,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
+const builtin_tools_built = build_options.builtin_tools;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -4961,7 +4962,10 @@ fn persistRecoveryCheckpointWithAction(
     const projected = try finalization.persistedExecution(arena, execution);
     const user: types.UserTurn = .{ .text = @constCast(job.prompt), .images = job.images, .work_id = job.work_id, .author = job.author, .input_id = job.input_id };
     // Every completed piece reaches the session before the next request.
-    if (deps.append_turn_piece) |append| try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
+    if (deps.append_turn_piece) |append| {
+        try append(deps.ctx, .{ .user = user, .execution = projected, .saved_execution = finalization.savedExecution(execution), .recovery_record = record });
+        if (deps.session_log_turns) finalization.turn_saved = true;
+    }
     const effect = deps.recovery_checkpoint orelse return;
     try effect.set(deps.ctx, .{
         .turn_id = job.turn_id,
@@ -5108,7 +5112,7 @@ fn yieldTurn(
 /// goes ahead or is cancelled. A host with no hold, such as libfx or
 /// ACP, stops the turn at once. No WebAssembly host restarts itself, so
 /// those builds leave the hold and its cancel out
-/// (`sdk/tests/package-size-budgets.json`).
+/// (`sdk/tests/package-size-ceilings.json`).
 inline fn holdForRestart(deps: *const AgentRuntimeDeps) AgentRuntimeDeps.RestartHoldEnd {
     if (comptime host_target.is_wasm) return .stop;
     const hold = deps.hold_for_restart orelse return .stop;
@@ -6701,6 +6705,31 @@ fn restorePromptAfterTerminalFailure(
     }
 }
 
+/// Whether a turn that a failure ends with nothing else to save ends in the
+/// log as failed, with the user's message: some of it reached the log, and
+/// left open, a later launch would call it interrupted and send it again
+/// (`tests/tla/recovery/Resume.tla` EndFail). A request fx closed for a
+/// closed window keeps its turn open with a clean record for the next
+/// launch to resume (Close).
+fn endsSavedTurnAsFailed(finalization: *const TurnFinalizationGuard, request_closed: bool) bool {
+    return finalization.state == .open and finalization.turn_saved and !request_closed;
+}
+
+/// Whether a failed write, or one another fx now owns, is why the turn
+/// ended, so another write to end it cannot land either.
+fn sessionWriteFailure(err: anyerror) bool {
+    return switch (err) {
+        error.OutOfMemory,
+        error.CheckpointWriteFailed,
+        error.SessionPersistenceUncertain,
+        error.SessionWriterChanged,
+        error.SessionWriterParked,
+        error.SessionCommitFailed,
+        => true,
+        else => false,
+    };
+}
+
 // A cancelled or stall-stopped turn's durable checkpoint dies with it;
 // otherwise the next resume would auto-continue a turn that already stopped and
 // re-spend attempts on it. `why` names the stop in the trace. No-ops when no
@@ -7159,7 +7188,9 @@ fn toolboxMenu(
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
         finalization.toolbox_noted = execution.toolbox_noted;
     }
-    if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
+    // The toolbox tool is one of fx's own tools, so a build without them,
+    // such as libfx, never advertises it and lists no menu.
+    if (!builtin_tools_built or !toolbox.isAdvertised(config.advertised_tool_names)) return null;
     try agent.restoreToolboxMenu(arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
@@ -7827,7 +7858,7 @@ fn processQueuedPromptInner(
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
-            _ = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
+            const committed = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
                 deps,
                 finalization,
                 arena,
@@ -7841,6 +7872,23 @@ fn processQueuedPromptInner(
                 if (deps.compaction_failure) |out| out.* = null;
                 return secondary_err;
             };
+            if (!committed and !sessionWriteFailure(err) and
+                endsSavedTurnAsFailed(finalization, finalization.request_closed))
+            {
+                // The turn's own error is what the caller reports; a save
+                // that fails here leaves the turn as it was, as before.
+                runtime_interruption.persistFailedTurnOnce(
+                    deps,
+                    finalization,
+                    job,
+                    &interrupted_persisted,
+                    finish_trace.ctx,
+                    within_turn_suffix.items,
+                    &stop_state.terminal_materializing,
+                ) catch |persist_err| {
+                    debug_trace.eventf("agent", "failed_turn_left_open", finish_trace.ctx, "err={s} persist_err={s}", .{ @errorName(err), @errorName(persist_err) });
+                };
+            }
         }
         return err;
     };
@@ -9442,6 +9490,9 @@ fn processQueuedPromptLoop(
         // reports `failed` first.
         defer request_recovery.deinit();
         errdefer request_recovery.endWithError();
+        // The caller ends a turn this step's error leaves; it reads here
+        // whether fx closed the request for a closed window.
+        errdefer finalization.request_closed = request_recovery.isClosed();
         const resumed = recovery_resume;
         recovery_resume = null;
         if (try request_recovery.start(route_fast_mode, resumed) == null) {
@@ -9716,9 +9767,12 @@ fn processQueuedPromptLoop(
             // once (`tests/tla/configured_provider/ConfiguredRequest.tla`
             // IgnoredEffortNoticed, NoticeOncePerSession). A catalog that
             // failed cannot say what it lists, so its drop stays quiet
-            // (`deps.zig` model_catalog_failure).
+            // (`deps.zig` model_catalog_failure), and so does one still
+            // loading that has not listed the model, as for fast mode
+            // (`model_capabilities.fastAvailability`).
+            const catalog_settled = !request_capabilities.catalog_loading or request_capabilities.catalog_listed;
             const effort_catalog_known = job.provider == .configured or
-                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null);
+                (config.provider_capabilities.declares_effort_levels and deps.model_catalog_failure != null and request_catalog_failure == null and catalog_settled);
             if (effort_catalog_known and !step_effort.isDefault() and provider_opts.reasoning == null and !ignored_effort_notified) {
                 ignored_effort_notified = true;
                 if (deps.push_session_notice) |push| {
@@ -9962,7 +10016,9 @@ fn processQueuedPromptLoop(
                     defer summary_model.deinit();
                     var compaction_failure: ?compaction_activity.ErrorProvenance = null;
                     const pre_compact = user_hooks.preCompact(arena, "auto");
-                    if (pre_compact.blocked_notice) |notice| {
+                    // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does.
+                    const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
+                    if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
                         };
@@ -9970,14 +10026,14 @@ fn processQueuedPromptLoop(
                             try reportBlockedRefold(deps, arena, model);
                             return error.CompactionBlockedByHook;
                         }
-                    }
+                    };
                     const compaction_started_ms = io_mod.milliTimestamp();
                     // A blocked compaction takes the path a null result takes: no summary, then the turn goes on, or fails when the overflow needed it.
                     // The turn's arena keeps the result; the summary works in
                     // the allocator under it, which frees as the summary goes,
                     // so a compaction does not hold its working memory until
                     // the turn ends.
-                    const compaction_result: anyerror!?compactor.Result = if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
+                    const compaction_result: anyerror!?compactor.Result = if (cancelled_in_hooks) @as(anyerror!?compactor.Result, error.Cancelled) else if (pre_compact.blocked_notice != null) @as(?compactor.Result, null) else compactContext(arena, std.heap.c_allocator, deps, .{
                         .activity_origin = if (overflow_pending) .provider_overflow else .automatic,
                         .failure_provenance = &compaction_failure,
                         .before_summary = source.hook(),
@@ -11533,11 +11589,9 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
-            // No resend can fix a failure the account must fix, so its turn
-            // ends on disk as failed, with the user's message. Left open, a
-            // later launch would call it interrupted and send it again
-            // (`tests/tla/recovery/Resume.tla` EndFail).
-            if (failure.needs_account_change) {
+            // A turn that a needed account change ends is saved as failed on every host, as before; a host with
+            // a session log also saves any other failure of a turn already on disk.
+            if (failure.needs_account_change or endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
                 try runtime_interruption.persistFailedTurnOnce(
                     deps,
                     finalization,

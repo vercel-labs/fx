@@ -1184,12 +1184,12 @@ fn validateTargetEntry(
         return .changed;
     }
 
-    var file = parent.openFile(zio, name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .path_only = true,
-        .resolve_beneath = true,
-    }) catch |err| return if (pathStateChanged(err)) .changed else .io_failure;
+    // The helper never waits on a FIFO, and it reports a directory or other non-regular file as
+    // DurablePathUnsafe, which is a change here, as before.
+    var file = io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => .changed,
+        else => if (pathStateChanged(err)) .changed else .io_failure,
+    };
     defer file.close(zio);
     const stat = file.stat(zio) catch return .io_failure;
     if (stat.kind != .file) return .changed;
@@ -1207,12 +1207,7 @@ fn observedFileIdentity(
     parent: std.Io.Dir,
     name: []const u8,
 ) ?file_mutation_contract.FileIdentity {
-    var file = parent.openFile(io_mod.getIo(), name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .path_only = true,
-        .resolve_beneath = true,
-    }) catch return null;
+    var file = io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow) catch return null;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return null;
     if (stat.kind != .file or stat.nlink != 1) return null;
@@ -1537,16 +1532,17 @@ fn verifyAndReadPreimage(
         return .{ .semantic_failure = identity_changed_message };
     }
 
-    var read_buf: [8192]u8 = undefined;
-    var reader = file.reader(zio, &read_buf);
-    const content = reader.interface.allocRemaining(
+    var reader_err: ?anyerror = null;
+    const content = io_mod.readFileToEndWithReaderErr(
         alloc,
-        .limited(max_content_bytes + 1),
+        &file,
+        max_content_bytes + 1,
+        &reader_err,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return .{ .semantic_failure = file_too_large_message },
         error.ReadFailed => {
-            const root = reader.err orelse return error.Unexpected;
+            const root = reader_err orelse return error.Unexpected;
             if (operationalError(root)) |operational| return operational;
             return .{ .semantic_failure = "file mutation preparation failed: unable to read the approved preimage" };
         },
@@ -2328,6 +2324,48 @@ test "prepare retains full review separately from the bounded approval preview" 
     try std.testing.expectEqualStrings("line 30", viewport.lines[5].text);
 }
 
+test "FXC-2444: prepare reads a preimage that grows during the read without panicking" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const initial: [100]u8 = @splat('a');
+    try createFile(&tmp, "grow.txt", &initial);
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try workspaceRoot(arena, tmp);
+    const call: types.ToolCall = .{
+        .id = "grow-preimage",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "grow.txt", "new\n"),
+    };
+    const policy = try evaluatePolicy(arena, root, call);
+
+    const GrowAfterSize = struct {
+        const appended: [200]u8 = @splat('b');
+        var dir: std.Io.Dir = undefined;
+        var fired = false;
+
+        fn run(r: *std.Io.File.Reader) void {
+            if (fired) return;
+            fired = true;
+            _ = r.getSize() catch {};
+            var file = dir.openFile(io_mod.getIo(), "grow.txt", .{ .mode = .write_only }) catch return;
+            defer file.close(io_mod.getIo());
+            const end = file.length(io_mod.getIo()) catch return;
+            file.writePositionalAll(io_mod.getIo(), &appended, end) catch return;
+        }
+    };
+    GrowAfterSize.dir = tmp.dir;
+    GrowAfterSize.fired = false;
+    io_mod.test_after_reader_init = &GrowAfterSize.run;
+    defer io_mod.test_after_reader_init = null;
+
+    const prepared = try expectPrepared(arena, call, policy);
+    const present = prepared.preimage.present;
+    try std.testing.expectEqual(@as(usize, initial.len + GrowAfterSize.appended.len), present.content.len);
+    try std.testing.expectEqualSlices(u8, &initial, present.content[0..initial.len]);
+}
+
 test "prepare derives an existing write from the exact reviewed preimage" {
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -2928,7 +2966,8 @@ test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat f
             } }) catch |err| switch (err) {
                 error.Timeout => {
                     released.store(true, .seq_cst);
-                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+                    // NONBLOCK: with no reader waiting, the open fails with ENXIO instead of blocking. Nothing to release.
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
                     if (fd >= 0) _ = std.c.close(fd);
                 },
                 else => {},
@@ -2951,6 +2990,97 @@ test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat f
         try expectSemanticFailure(arena, call, policy),
     );
     try std.testing.expect(!released_by_helper.load(.seq_cst));
+}
+
+/// Opens a FIFO for writing once a bound has passed, so a test that reads it
+/// cannot hang. The writer opens without waiting, so it succeeds only when a
+/// reader is already blocked on the FIFO. `fired` reports that the code under
+/// test did not return within the bound.
+const FifoWriterGuard = struct {
+    const bound_ms = 2000;
+
+    done: std.Io.Event = .unset,
+    fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    thread: std.Thread = undefined,
+
+    fn start(self: *FifoWriterGuard, fifo: [*:0]const u8) !void {
+        self.thread = try std.Thread.spawn(.{}, run, .{ self, fifo });
+    }
+
+    fn finish(self: *FifoWriterGuard) void {
+        self.done.set(io_mod.getIo());
+        self.thread.join();
+    }
+
+    fn run(self: *FifoWriterGuard, fifo: [*:0]const u8) void {
+        self.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromMilliseconds(bound_ms),
+        } }) catch |err| switch (err) {
+            error.Timeout => {
+                self.fired.store(true, .seq_cst);
+                const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
+                if (fd >= 0) _ = std.c.close(fd);
+            },
+            else => {},
+        };
+    }
+};
+
+/// Replaces the file `name` in `tmp` with a FIFO. Returns its absolute path,
+/// owned by `alloc`.
+fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
+    try tmp.dir.deleteFile(io_mod.getIo(), name);
+    const root = try workspaceRoot(alloc, tmp.*);
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, name });
+    defer alloc.free(path);
+    const path_z = try alloc.allocSentinel(u8, path.len, 0);
+    errdefer alloc.free(path_z);
+    @memcpy(path_z, path);
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    if (fifo_c.mkfifo(path_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    return path_z;
+}
+
+test "FXC-2428: validateTargetEntry refuses a target swapped for a FIFO without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "target.txt", .data = "same\n" });
+    const identity = observedFileIdentity(tmp.dir, "target.txt") orelse return error.TestUnexpectedResult;
+
+    const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
+    defer alloc.free(fifo_z);
+    var guard: FifoWriterGuard = .{};
+    try guard.start(fifo_z.ptr);
+    defer guard.finish();
+
+    try std.testing.expectEqual(
+        TargetEntryValidation.changed,
+        validateTargetEntry(tmp.dir, "target.txt", identity),
+    );
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+}
+
+test "FXC-2428: observedFileIdentity reads a target swapped for a FIFO as absent without hanging" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "target.txt", .data = "same\n" });
+
+    const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
+    defer alloc.free(fifo_z);
+    var guard: FifoWriterGuard = .{};
+    try guard.start(fifo_z.ptr);
+    defer guard.finish();
+
+    try std.testing.expect(observedFileIdentity(tmp.dir, "target.txt") == null);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
 }
 
 test "prepare rejects a corrupted permission target proof" {

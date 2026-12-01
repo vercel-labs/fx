@@ -272,7 +272,8 @@ fn jsonResult(
         if (name == .pre_tool_use) {
             if (inner.get("updatedInput")) |field| {
                 if (field != .object) return invalidOutput("updatedInput must be an object");
-                if (nestsBeyond(field, updated_input_max_depth)) return invalidOutput("updatedInput nests too deeply");
+                // writeJson stringifies at most stringify_max_depth levels, so a larger caller limit cannot allow more.
+                if (nestsBeyond(field, @min(updated_input_max_depth, stringify_max_depth))) return invalidOutput("updatedInput nests too deeply");
                 a.updated_input = try writeJson(arena, field);
             }
             if (inner.get("additionalContext")) |field| {
@@ -959,6 +960,22 @@ test "a hook's updated input for a carried tool use stays within the stringify l
     // 255 arrays make 256 levels, one past what a carried call takes.
     const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
     const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 255, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
+    try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
+    try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
+}
+
+test "a hook's updated input stays within the stringify limit when a caller passes a larger limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // The object is one level, so 255 arrays in it make 256 levels, the most Stringify takes, and 256 arrays make 257.
+    const at_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 255)});
+    const kept = try answerOf(try readOutput(arena, .pre_tool_use, .proceed, 300, .{ .code = 0, .stdout = at_limit, .stderr = "" }));
+    try std.testing.expect(kept.updated_input != null);
+
+    const past_limit = try arena.print("{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}", .{try nestedArraysText(arena, 256)});
+    const refused = try failureOf(try readOutput(arena, .pre_tool_use, .proceed, 300, .{ .code = 0, .stdout = past_limit, .stderr = "" }));
     try std.testing.expectEqual(answer.FailureKind.invalid_output, refused.kind);
     try std.testing.expectEqualStrings("updatedInput nests too deeply", refused.detail);
 }

@@ -846,7 +846,8 @@ test "2090_U2: prepared no-op target replaced with FIFO returns stale without ha
             } }) catch |err| switch (err) {
                 error.Timeout => {
                     released.store(true, .seq_cst);
-                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY }, @as(c_uint, 0));
+                    // NONBLOCK: with no reader waiting, the open fails with ENXIO instead of blocking. Nothing to release.
+                    const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
                     if (fd >= 0) _ = std.c.close(fd);
                 },
                 else => {},

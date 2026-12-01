@@ -9,7 +9,7 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 
@@ -1692,7 +1692,7 @@ describe("automatic permission review on a custom connection", () => {
       f.settings.permission_mode = "auto";
       connection(f).reviewer_model = "review-model";
       f.save();
-      tui = await TmuxSession.create({ cmd: FX_BIN, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      tui = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
       await tui.waitForComposer(30000);
       await tui.sendText("Run the Python snippet");
       await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
@@ -1907,6 +1907,16 @@ function damageRsaModulusLength(caPath: string, damagedPath: string): string {
   return damagedPath;
 }
 
+/** Writes the CA at `caPath` to `shortPath` with the high byte of its outer SEQUENCE length set to zero, so the length is shorter than its contents; every other byte is unchanged. */
+function shortenCaOuterLength(caPath: string, shortPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  if (der[0] !== 0x30 || der[1] !== 0x82) throw new Error("the CA has no two-byte outer SEQUENCE length");
+  der[2] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(shortPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return shortPath;
+}
+
 /** Writes a PEM file of bad certificate blocks into `dir` and returns its path. */
 function writeBadPem(dir: string, text: string): string {
   const path = join(dir, "bad.pem");
@@ -1958,6 +1968,7 @@ describe("custom connection behind a private CA", () => {
     ["holds a certificate block of one byte", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
     ["holds a good certificate and then a one-byte block", (dir: string) => writeBadPem(dir, readFileSync(join(dir, "ca.pem"), "utf8") + "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
     ["holds a short DER certificate", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMAUwAwIBAQ==\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate whose outer length is too short", (dir: string) => shortenCaOuterLength(join(dir, "ca.pem"), join(dir, "short-outer.pem"))],
   ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
     const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
     const pki = makePrivateCa(dir);
@@ -2369,7 +2380,7 @@ describe("custom connection command auth", () => {
       const pidFile = join(f.home, "helper.pid");
       const helper = installCommandHelper(f.home, "ignores-signals.sh", [
         "trap '' TERM HUP INT",
-        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
         "while true; do sleep 1; done",
       ].join("\n"));
       connection(f).auth = { type: "command", command: [helper] };
@@ -2422,8 +2433,8 @@ describe("custom connection command auth", () => {
       // helper's process group, then waits.
       const helper = installCommandHelper(f.home, "starts-child.sh", [
         "sleep 61 &",
-        `echo $! > "${childPidFile}.part" && mv "${childPidFile}.part" "${childPidFile}"`,
-        `echo $$ > "${pidFile}.part" && mv "${pidFile}.part" "${pidFile}"`,
+        `echo $! > "${childPidFile}.$$.part" && mv "${childPidFile}.$$.part" "${childPidFile}"`,
+        `echo $$ > "${pidFile}.$$.part" && mv "${pidFile}.$$.part" "${pidFile}"`,
         "exec sleep 60",
       ].join("\n"));
       connection(f).auth = { type: "command", command: [helper] };
@@ -2534,8 +2545,8 @@ function helperPidFiles(home: string): HelperPids {
 function installChildStartingHelper(home: string, pids: HelperPids): string {
   return installCommandHelper(home, "starts-child.sh", [
     "sleep 61 &",
-    `echo $! > "${pids.childFile}.part" && mv "${pids.childFile}.part" "${pids.childFile}"`,
-    `echo $$ > "${pids.helperFile}.part" && mv "${pids.helperFile}.part" "${pids.helperFile}"`,
+    `echo $! > "${pids.childFile}.$$.part" && mv "${pids.childFile}.$$.part" "${pids.childFile}"`,
+    `echo $$ > "${pids.helperFile}.$$.part" && mv "${pids.helperFile}.$$.part" "${pids.helperFile}"`,
     "exec sleep 60",
   ].join("\n"));
 }

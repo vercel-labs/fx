@@ -285,6 +285,27 @@ describe("fx hook", () => {
     expect(message.split("The events are:")[1] ?? "").not.toContain("TurnEnd");
   });
 
+  test("test refuses an --input nested past the stringify limit, and accepts 256 levels", async () => {
+    const root = createRoot();
+
+    // The value nests 257 levels, past the 256 fx can stringify, so the whole input nests 258.
+    const tooDeep = `{"tool_input":${"[".repeat(257)}${"]".repeat(257)}}`;
+    const refused = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--input", tooDeep]);
+    expect(refused.code).toBe(2);
+    expect(refused.stdout + refused.stderr).toContain("fx hook test: --input nests too deeply");
+
+    const refusedJson = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--input", tooDeep, "--json"]);
+    expect(refusedJson.code).toBe(2);
+    expect(JSON.parse(refusedJson.stdout)).toMatchObject({ kind: "hook_test", code: "HookInputTooDeep" });
+    expect(refusedJson.stdout).toContain("--input nests too deeply");
+
+    // The whole input is one object, so 255 arrays inside it nest 256 levels, which fx accepts.
+    const atLimit = `{"tool_input":${"[".repeat(255)}${"]".repeat(255)}}`;
+    const accepted = await hook(root, ["hook", "test", "PreToolUse", "--match", "shell", "--input", atLimit, "--json"]);
+    expect(accepted.code).toBe(0);
+    expect(JSON.parse(accepted.stdout)).toMatchObject({ kind: "hook_test", event: "PreToolUse" });
+  });
+
   test("log shows the runs, and --limit keeps only the newest", async () => {
     const root = createRoot();
     for (let run = 0; run < 2; run++) {
