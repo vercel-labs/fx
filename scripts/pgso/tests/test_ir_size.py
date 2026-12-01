@@ -1475,6 +1475,50 @@ class CompactErrorNameTests(LlvmCase):
         self.assertEqual(75, self.exit_code(source))
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
+    def test_constant_gep_phi_from_ipsccp_is_compacted(self) -> None:
+        source = self.assemble(
+            "const_gep_phi",
+            ERROR_NAMES
+            + """
+            define i32 @pick(i1 %is_const, i64 %e) {
+            entry:
+              br i1 %is_const, label %const_arm, label %dyn_arm
+            const_arm:
+              br label %join
+            dyn_arm:
+              %dyn = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e
+              %dyn_len_at = getelementptr inbounds nuw i8, ptr %dyn, i64 8
+              br label %join
+            join:
+              %name_at = phi ptr [ getelementptr inbounds nuw (i8, ptr @__zig_error_name_table, i64 32), %const_arm ], [ %dyn, %dyn_arm ]
+              %len_at = phi ptr [ getelementptr inbounds nuw (i8, ptr @__zig_error_name_table, i64 40), %const_arm ], [ %dyn_len_at, %dyn_arm ]
+              %name = load ptr, ptr %name_at, align 8
+              %len = load i64, ptr %len_at, align 8
+              %ch = load i8, ptr %name, align 1
+              %ch32 = zext i8 %ch to i32
+              %len32 = trunc i64 %len to i32
+              %sum = add i32 %ch32, %len32
+              ret i32 %sum
+            }
+
+            define i32 @main() {
+              %a = call i32 @pick(i1 true, i64 0)
+              %b = call i32 @pick(i1 false, i64 1)
+              %sum = add i32 %a, %b
+              ret i32 %sum
+            }
+            """,
+        )
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["spilled_reads"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        # const arm index 2 -> "BarBaz" ('B'=66 + len 6 = 72); dyn arm index 1 -> "Foo" ('F'=70 + len 3 = 73) => 145
+        self.assertEqual(145, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
     def test_unrecognized_uses_leave_the_table_in_place(self) -> None:
         cases = {
             "escaping": (
@@ -1575,6 +1619,19 @@ class CompactErrorNameTests(LlvmCase):
                 "  ret void\n}\n",
                 "error name table used other than by indexing it",
             ),
+            "const_gep": (
+                "define ptr @use() {\n"
+                "  %name = load ptr, ptr getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 4), align 8\n"
+                "  ret ptr %name\n}\n",
+                "error name table used other than by indexing it",
+            ),
+            "const_gep_global": (
+                "@escaped = internal constant ptr getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 16)\n"
+                "define ptr @use() {\n"
+                "  %p = load ptr, ptr @escaped, align 8\n"
+                "  ret ptr %p\n}\n",
+                "error name table used other than by indexing it",
+            ),
             "narrow": (
                 "define ptr @use(i32 %e) {\n"
                 "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i32 %e\n"
@@ -1587,7 +1644,16 @@ class CompactErrorNameTests(LlvmCase):
             with self.subTest(name):
                 result, output = self.run_pass("compact-error-names", self.assemble(name, ERROR_NAMES + use))
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn(f'"skipped": "{reason}"', result.stdout)
+                summary = json.loads(result.stdout)
+                self.assertEqual(reason, summary.get("skipped"))
+                if name == "stored":
+                    self.assertEqual("use", summary.get("function"))
+                    self.assertEqual("store", summary.get("user_kind"))
+                elif name == "const_gep":
+                    self.assertEqual("use", summary.get("function"))
+                    self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
+                elif name == "const_gep_global":
+                    self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
                 ir = self.text(output)
                 self.assertIn("@__zig_error_name_table = internal", ir)
                 self.assertNotIn("pgso.error_name", ir)

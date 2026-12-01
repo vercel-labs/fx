@@ -117,7 +117,7 @@ extern const __ehdr_start: u8;
 /// ASLR-independent offsets (`pc - base`). Null outside native executables.
 fn imageBase() ?usize {
     if (comptime builtin.output_mode != .Exe) return null;
-    return switch (comptime builtin.object_format) {
+    return switch (comptime builtin.target.ofmt) {
         .macho => @intFromPtr(&std.c._mh_execute_header),
         .elf => @intFromPtr(&__ehdr_start),
         else => null,

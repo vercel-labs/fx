@@ -16,7 +16,7 @@ pub const version = "0.0.18";
 /// release builds use static messages with `pc_offset` in the crash record.
 pub const panic = if (builtin.is_test)
     std.debug.FullPanic(std.debug.defaultPanic)
-else if (builtin.mode == .debug)
+else if (builtin.optimize == .debug)
     std.debug.FullPanic(crash_panic.handle)
 else
     crash_panic.SimplePanic(crash_panic.handle);

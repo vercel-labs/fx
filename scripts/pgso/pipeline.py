@@ -19,7 +19,7 @@ from scripts.pgso.model import (
     sha256_file,
     size_gate,
 )
-from scripts.pgso.runner import hermetic_environment, run_checked
+from scripts.pgso.runner import emit_progress, hermetic_environment, run_checked
 from scripts.pgso.toolchain import DEFAULT_TARGET, Toolchain
 
 
@@ -638,10 +638,12 @@ def _check_size_pass_not_skipped(
     pass_name: str,
     stdout: str,
     *,
+    selector: str,
     allowed_reasons: Sequence[str] = (),
 ) -> None:
-    """Fail loudly when a whole-module size pass skips for an unexpected reason
-    instead of silently shipping the uncompacted data."""
+    """Fail loudly for the shipped `fx` artifact when a whole-module size pass
+    skips unexpectedly; for non-`fx` artifacts (unit tests, benchmarks), warn
+    and continue while keeping the skip in the pass summary log."""
     try:
         summary = json.loads(stdout)
     except json.JSONDecodeError as error:
@@ -651,9 +653,15 @@ def _check_size_pass_not_skipped(
     skipped = summary.get("skipped")
     if skipped is None or skipped in allowed_reasons:
         return
-    location = summary.get("function")
-    suffix = f" (in {location})" if location else ""
-    raise PgsoError(f"{pass_name} skipped: {skipped}{suffix}")
+    details = []
+    if summary.get("function"):
+        details.append(f"in {summary['function']}")
+    if summary.get("user_kind"):
+        details.append(f"user={summary['user_kind']}")
+    suffix = f" ({', '.join(details)})" if details else ""
+    if selector == "fx":
+        raise PgsoError(f"{pass_name} skipped: {skipped}{suffix}")
+    emit_progress(f"warning: {selector}: {pass_name} skipped: {skipped}{suffix}")
 
 
 def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
@@ -709,6 +717,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     _check_size_pass_not_skipped(
         "zero-fill-globals",
         zero_fill_result.stdout,
+        selector=paths.selector,
         allowed_reasons=() if paths.selector == "fx" else ("no main",),
     )
     overlaid.unlink()
@@ -724,6 +733,7 @@ def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None
     _check_size_pass_not_skipped(
         "compact-error-names",
         compact_result.stdout,
+        selector=paths.selector,
         allowed_reasons=("no error name table",),
     )
     zero_filled.unlink()

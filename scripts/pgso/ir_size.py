@@ -260,6 +260,7 @@ class Llvm:
         self.GetValueName2 = f("LLVMGetValueName2", C.c_char_p, P, C.POINTER(C.c_size_t))
         self.GetOperand = f("LLVMGetOperand", P, P, C.c_uint)
         self.ConstZExt = f("LLVMConstIntGetZExtValue", C.c_ulonglong, P)
+        self.ConstSExt = f("LLVMConstIntGetSExtValue", C.c_longlong, P)
         self.Int8Ty = f("LLVMInt8TypeInContext", P, P)
         self.Int64Ty = f("LLVMInt64TypeInContext", P, P)
         self.ConstInt = f("LLVMConstInt", P, P, C.c_ulonglong, C.c_int)
@@ -1239,6 +1240,167 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     return fn, fn_type
 
 
+def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
+    """The first function name reachable from `value` through its users."""
+    if llvm.IsAInstruction(value):
+        return llvm.name(llvm.BlockParent(llvm.InstParent(value)))
+    if depth >= 4:
+        return None
+    for user in _users(llvm, value):
+        found = _enclosing_function_name(llvm, user, depth + 1)
+        if found:
+            return found
+    return None
+
+
+def _describe_table_user(llvm: Llvm, user) -> tuple[str | None, str]:
+    """Describes an unrecognized user of `__zig_error_name_table` as
+    `(function_name_or_none, user_kind)` for skip diagnostics."""
+    if llvm.IsAInstruction(user):
+        fn_name = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+        if llvm.IsACallInst(user) or llvm.IsAInvoke(user) or llvm.IsACallBr(user):
+            kind = "call"
+        elif llvm.IsAStoreInst(user):
+            kind = "store"
+        elif llvm.IsALoadInst(user):
+            kind = "load"
+        elif llvm.IsAGEPInst(user):
+            kind = "gep"
+        elif llvm.IsAPHINode(user):
+            kind = "phi"
+        elif llvm.IsASelectInst(user):
+            kind = "select"
+        elif llvm.IsAICmpInst(user):
+            kind = "icmp"
+        else:
+            kind = f"instruction(opcode={llvm.InstOpcode(user)})"
+        return fn_name or None, kind
+    if llvm.IsAConstantExpr(user):
+        opcode = llvm.ConstOpcode(user)
+        op_name = "gep" if opcode == GET_ELEMENT_PTR else CASTS.get(opcode, f"opcode={opcode}")
+        return _enclosing_function_name(llvm, user), f"constant_expr({op_name})"
+    if llvm.IsAGlobalValue(user):
+        name = llvm.name(user)
+        return None, f"global({name})" if name else "global"
+    if llvm.IsConstant(user):
+        return _enclosing_function_name(llvm, user), "constant"
+    return None, "value"
+
+
+def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int, int] | None:
+    """When `ce` is a ConstantExpr GEP into `table` at a valid entry (`rem=0`)
+    or length-field (`rem=8`) byte offset, returns `(entry_index, rem)`."""
+    if not llvm.IsAConstantExpr(ce) or llvm.ConstOpcode(ce) != GET_ELEMENT_PTR:
+        return None
+    n = llvm.NumOperands(ce)
+    if n < 2 or llvm.GetOperand(ce, 0) != table:
+        return None
+    if n == 2:
+        idx_val = llvm.GetOperand(ce, 1)
+        if not llvm.IsAConstantInt(idx_val):
+            return None
+        byte_offset = llvm.ConstSExt(idx_val) * llvm.ABISize(td, llvm.GEPSourceType(ce))
+    elif n in (3, 4):
+        idx0, idx1 = llvm.GetOperand(ce, 1), llvm.GetOperand(ce, 2)
+        if not llvm.IsAConstantInt(idx0) or not llvm.IsAConstantInt(idx1):
+            return None
+        if llvm.ConstSExt(idx0) != 0:
+            return None
+        src_ty = llvm.GEPSourceType(ce)
+        if llvm.TypeKind(src_ty) != ARRAY:
+            return None
+        elem_ty = llvm.ElementType(src_ty)
+        if llvm.ABISize(td, elem_ty) != 16:
+            return None
+        byte_offset = llvm.ConstSExt(idx1) * 16
+        if n == 4:
+            idx2 = llvm.GetOperand(ce, 3)
+            if not llvm.IsAConstantInt(idx2) or llvm.TypeKind(elem_ty) != STRUCT:
+                return None
+            field = llvm.ConstSExt(idx2)
+            if field not in (0, 1):
+                return None
+            byte_offset += llvm.OffsetOfElement(td, elem_ty, field)
+    else:
+        return None
+    if byte_offset < 0:
+        return None
+    entry_index, rem = divmod(byte_offset, 16)
+    if rem not in (0, 8) or entry_index >= count:
+        return None
+    return entry_index, rem
+
+
+def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> None:
+    """Rewrites valid instruction-only ConstantExpr GEPs into `table` (such as
+    constant error indices folded by `ipsccp`) into real GEP instructions so
+    the standard `compact-error-names` proof and rewrite handle them."""
+    builder = llvm.CreateBuilder(ctx)
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    entry_ty = llvm.ArrayType2(i8, 16)
+    gep_cache: dict[tuple[int, int], int] = {}
+    field_cache: dict[tuple[int, int], int] = {}
+
+    def get_gep(before, entry_index: int):
+        key = (before, entry_index)
+        gep = gep_cache.get(key)
+        if gep is not None:
+            return gep
+        llvm.PositionBefore(builder, before)
+        placeholder = llvm.BuildFreeze(builder, table, b"")
+        gep = llvm.BuildGEP2(builder, entry_ty, placeholder, (P * 1)(llvm.ConstInt(i64, entry_index, 0)), 1, b"")
+        llvm.SetOperand(gep, 0, table)
+        llvm.Erase(placeholder)
+        gep_cache[key] = gep
+        return gep
+
+    def get_value(before, entry_index: int, rem: int):
+        gep = get_gep(before, entry_index)
+        if rem == 0:
+            return gep
+        key = (before, entry_index)
+        field = field_cache.get(key)
+        if field is not None:
+            return field
+        llvm.PositionBefore(builder, before)
+        field = llvm.BuildGEP2(builder, i8, gep, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
+        field_cache[key] = field
+        return field
+
+    for user in _users(llvm, table):
+        parsed = _const_gep_entry_offset(llvm, td, user, table, count)
+        if parsed is None:
+            continue
+        ce_users = _users(llvm, user)
+        if not ce_users or not all(llvm.IsAInstruction(u) for u in ce_users):
+            continue
+        # Ensure every PHI incoming predecessor has a valid non-catchswitch terminator.
+        valid = True
+        for u in ce_users:
+            if llvm.IsAPHINode(u):
+                for k in range(llvm.CountIncoming(u)):
+                    if llvm.IncomingValue(u, k) == user:
+                        pred = llvm.IncomingBlock(u, k)
+                        if not pred or not llvm.BlockTerminator(pred):
+                            valid = False
+                            break
+            if not valid:
+                break
+        if not valid:
+            continue
+        entry_index, rem = parsed
+        for u in ce_users:
+            if llvm.IsAPHINode(u):
+                for k in range(llvm.CountIncoming(u)):
+                    if llvm.IncomingValue(u, k) == user:
+                        term = llvm.BlockTerminator(llvm.IncomingBlock(u, k))
+                        llvm.SetOperand(u, k, get_value(term, entry_index, rem))
+            else:
+                for k in range(llvm.NumOperands(u)):
+                    if llvm.GetOperand(u, k) == user:
+                        llvm.SetOperand(u, k, get_value(u, entry_index, rem))
+
+
 def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     """Reads error names through one function over a compact table.
 
@@ -1259,13 +1421,24 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         if not table:
             raise _Skip("no error name table")
         names = _error_names(llvm, td, table)
+        _materialize_table_const_geps(llvm, ctx, td, table, len(names))
         plans, phis = [], {}
         for user in _users(llvm, table):
+            if llvm.IsAConstantExpr(user) and not _users(llvm, user):
+                continue
             if not llvm.IsAGEPInst(user) or llvm.NumOperands(user) != 2 or llvm.GetOperand(user, 0) != table:
+                fn_name, user_kind = _describe_table_user(llvm, user)
+                if fn_name:
+                    summary["function"] = fn_name
+                summary["user_kind"] = user_kind
                 raise _Skip("error name table used other than by indexing it")
             index = llvm.GetOperand(user, 1)
             index_type = llvm.TypeOf(index)
             if llvm.ABISize(td, llvm.GEPSourceType(user)) != 16 or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
+                fn_name, user_kind = _describe_table_user(llvm, user)
+                if fn_name:
+                    summary["function"] = fn_name
+                summary["user_kind"] = user_kind
                 raise _Skip("unexpected error name index")
             try:
                 reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
@@ -1286,7 +1459,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
     except _Skip as reason:
-        llvm.save(mod, output)
+        output.write_bytes(source.read_bytes())
         summary["skipped"] = str(reason)
         return summary
 
