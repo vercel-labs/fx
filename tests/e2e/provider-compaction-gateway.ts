@@ -141,8 +141,10 @@ function signedReasoning(family: Family | null, label: string, text: string): ob
 }
 
 /** A reply: a shell call that echoes, or the turn's final answer. `hold`
- * never answers; `overflow` refuses the request for its size. */
-export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refuses_updates" };
+ * never answers; `overflow` refuses the request for its size; `length`
+ * spends its output limit reasoning, with nothing to run or show, and reports
+ * `inputTokens` as the request's size. */
+export type StepReply = { kind: "tool"; text?: string } | { kind: "final"; text: string } | { kind: "hold" } | { kind: "overflow" } | { kind: "refuses_updates" } | { kind: "length"; inputTokens: number };
 
 /** The 400 the AI Gateway returns when the model's own provider fails and
  * a fallback that takes no effort update messages refuses the request. */
@@ -305,6 +307,12 @@ export function startProviderGateway(options: ProviderGatewayOptions) {
     if (answer.kind === "refuses_updates") return updateRefusal(model);
     if (answer.kind === "overflow") {
       return Response.json({ error: { type: "invalid_request_error", code: "context_length_exceeded", message: "The request exceeds the context window." } }, { status: 400 });
+    }
+    if (answer.kind === "length") {
+      return fakeGatewaySse([
+        ...signedReasoning(null, `cut${request.index}`, "Still thinking."),
+        { type: "finish", finishReason: { unified: "length", raw: "max_output_tokens" }, usage: { inputTokens: { total: answer.inputTokens }, outputTokens: { total: 8192 } } },
+      ]);
     }
     const label = `s${request.index}`;
     if (binds) request.signatures.push(`SIG_${label}`);

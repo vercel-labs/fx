@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 
@@ -19,7 +20,7 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch |err| switch (err) {
+    var parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, args_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be valid JSON") },
     };
@@ -313,11 +314,11 @@ test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM"
         }
     };
     var fail_once = FailOnce{ .backing = alloc };
-    const decoded = decode(.{ .allocator = fail_once.allocator() }, "{\"query\":\"zig\"}");
+    const decoded = decode(.{ .allocator = alloc, .scratch_allocator = fail_once.allocator() }, "{\"query\":\"zig\"}");
     if (decoded) |res| {
         switch (res) {
-            .failure => |body| fail_once.allocator().free(body),
-            .input => |input| input.deinit(fail_once.allocator()),
+            .failure => |body| alloc.free(body),
+            .input => |input| input.deinit(alloc),
         }
         return error.TestUnexpectedResult;
     } else |err| {
@@ -335,4 +336,18 @@ test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM"
             return error.TestUnexpectedResult;
         },
     }
+}
+
+test "web_search decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const lines = text_utils.repeat("a line\\n", 4096);
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, "{\"query\":\"" ++ lines ++ "\"}")) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(@as(usize, 4096), std.mem.count(u8, input.query, "a line\n"));
+    // The turn keeps the input's copy. The parse, another copy, went back
+    // when decode returned.
+    try std.testing.expect(turn.requested_bytes < input.query.len + 4096);
 }

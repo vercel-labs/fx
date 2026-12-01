@@ -169,7 +169,7 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
             // Provider error bodies are third-party text: mask secrets and
             // neutralize control bytes before the detail reaches /trace.
             const detail = failure.detail orelse "";
-            const masked = text_utils.maskSecrets(alloc, detail) catch return error.OutOfMemory;
+            const masked = try text_utils.maskSecrets(alloc, detail);
             // `maskSecrets` returns `detail` itself when it masks nothing, and
             // `streamed` frees that.
             defer if (masked.ptr != detail.ptr) alloc.free(masked);
@@ -328,8 +328,9 @@ pub const CompactorCaller = struct {
         };
     }
 
-    /// Every route's stream says which of its replies bind their reasoning:
-    /// fx's own summary over it keeps none of them raw.
+    /// Every route's stream says which replies bind their reasoning, for any
+    /// model whose replies a session on it may hold: fx's own summary over it
+    /// keeps none of them raw.
     fn bindsReasoning(context: *anyopaque, model: []const u8) bool {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         return self.stream_provider.bindsReasoning(model);

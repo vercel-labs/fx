@@ -33,6 +33,8 @@
 #   runner-setup-mutation-stale-wake              RemoteNeedsReady
 #   runner-setup-mutation-no-pin                  RemoteNeedsReady
 #   runner-setup-mutation-lost-wakeup             EventuallyEnds
+#   runner-setup-mutation-hangup-prompts-again    NoPromptAfterHangUp
+#   runner-setup-witness-hangup                   claims no call ends hung_up; must be violated
 #   runner-setup-witness-run, runner-setup-witness-reuse and
 #   runner-setup-witness-new-turn claim that a remote run cannot happen, that a
 #   run cannot use another call's yes, and that no question opens in a later
@@ -92,6 +94,8 @@ RunnerSetup runner-setup-mutation-lost-wakeup temporal
 RunnerSetup runner-setup-witness-run NoRemoteRun
 RunnerSetup runner-setup-witness-reuse NoConsentReuse
 RunnerSetup runner-setup-witness-new-turn NoQuestionAfterEarlierDecline
+RunnerSetup runner-setup-witness-hangup NoHangUpOutcome
+RunnerSetup runner-setup-mutation-hangup-prompts-again NoPromptAfterHangUp
 RemoteRun remote-run -
 RemoteRun remote-run-mutation-resend-unknown NoDoubleSend
 RemoteRun remote-run-mutation-unknown-as-125 ExitTruth

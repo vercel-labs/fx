@@ -76,6 +76,35 @@ fn lastUpdate(history: []const types.HistoryTurn, listed: []const types.Reasonin
     return update;
 }
 
+/// What `history` saved for its requests to send: the anchor, when it names
+/// an effort, and the number of saved updates after the newest checkpoint.
+pub const SavedState = struct {
+    anchor: ?types.ReasoningEffort,
+    updates: usize,
+};
+
+/// Null when `history` saved neither an anchor nor an update. Reads summaries
+/// into `arena`.
+pub fn savedState(arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?SavedState {
+    const anchor = try sessionAnchor(arena, history);
+    const named = if (anchor != null and !anchor.?.isDefault()) anchor else null;
+    var updates: usize = 0;
+    for (history, 0..) |turn, index| {
+        if (session.isSupersededResume(history, index)) continue;
+        const saved = switch (turn) {
+            .compacted_summary => {
+                updates = 0;
+                continue;
+            },
+            .assistant => |entry| entry.execution.effort_update,
+            .interrupted => |entry| entry.execution.effort_update,
+        };
+        if (saved != null) updates += 1;
+    }
+    if (named == null and updates == 0) return null;
+    return .{ .anchor = named, .updates = updates };
+}
+
 fn blockAnchor(arena: Allocator, summary: []const u8) Allocator.Error!?types.ReasoningEffort {
     const block = (try compactor.providerBlock(arena, summary)) orelse return null;
     const label = block.reasoning_anchor orelse return null;
@@ -177,6 +206,22 @@ test "(d) after an older block without an anchor, or fx's own summary, the ancho
     try expectDecision("low", null, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), summaryTurn("Turn 1\nIn between: none"), turnSent(effort("low"), null) }, effort("low"));
     // Only updates after fx's summary count, and the turn that follows it alone is the anchor.
     try expectDecision("medium", null, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), summaryTurn("Turn 1\nIn between: none") }, effort("medium"));
+}
+
+test "the saved effort state is the named anchor and the updates after the newest checkpoint" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const state = (try savedState(arena, &.{ turnSent(effort("high"), null), turnSent(effort("low"), effort("low")), turnSent(.auto, effort("medium")) })).?;
+    try std.testing.expectEqualStrings("high", state.anchor.?.label());
+    try std.testing.expectEqual(@as(usize, 2), state.updates);
+    // A session that ran only at the default saved nothing to send.
+    try std.testing.expect(try savedState(arena, &.{ turnSent(.auto, null), turnSent(.auto, null) }) == null);
+    try std.testing.expect(try savedState(arena, &.{}) == null);
+    // Updates before fx's summary are gone with the turns it replaced.
+    const after_summary = (try savedState(arena, &.{ turnSent(.auto, null), turnSent(effort("low"), effort("low")), summaryTurn("Turn 1\nIn between: none"), turnSent(.auto, effort("medium")) })).?;
+    try std.testing.expect(after_summary.anchor == null);
+    try std.testing.expectEqual(@as(usize, 1), after_summary.updates);
 }
 
 test "a saved update the model does not list counts as not sent" {

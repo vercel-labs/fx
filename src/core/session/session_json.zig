@@ -1060,7 +1060,10 @@ fn parseConversationLanguage(raw: []const u8) !session.ConversationLanguage {
 
 /// Parses only the workspace_root field; caller owns a returned string and frees with allocator.free.
 pub fn parseWorkspaceRoot(alloc: Allocator, json_text: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch return error.InvalidSessionFormat;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
     defer parsed.deinit();
     const root = try requireObject(parsed.value);
     return try optionalStringDup(alloc, root.get("workspace_root"));
@@ -2137,6 +2140,16 @@ test "legacy exact and summary readers preserve resource exhaustion" {
             &source,
         ),
     );
+}
+
+test "FXC-2254: parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        parseWorkspaceRoot(failing.allocator(), "{\"workspace_root\":\"/tmp/w\"}"),
+    );
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectError(error.InvalidSessionFormat, parseWorkspaceRoot(std.testing.allocator, "{bad"));
 }
 
 test {

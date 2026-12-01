@@ -103,7 +103,7 @@ function setup() {
 
 async function openPicker(fixture: ReturnType<typeof setup>): Promise<TmuxSession> {
   const active = await TmuxSession.create({
-    cmd: `${FX_BIN} -r`,
+    cmd: `"${FX_BIN}" -r`,
     cwd: fixture.workspace,
     env: fixture.env,
     stderrPath: fixture.stderrPath,
@@ -442,7 +442,7 @@ test.skipIf(!tmuxAvailable())(
         FX_TRACE_SCOPES: "frame_commit,session,theme",
       });
       active = await TmuxSession.create({
-        cmd: `${FX_BIN} --instances 2`,
+        cmd: `"${FX_BIN}" --instances 2`,
         cwd: fixture.workspace,
         env: fixture.env,
         stderrPath: fixture.stderrPath,
@@ -659,7 +659,7 @@ test.skipIf(!tmuxAvailable())(
       symlinkSync("/etc/hosts", join(terminal, name));
       const tapePath = join(fixture.root, "resume.fxtape");
       active = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${fixture.v1Ids[1]}`,
+        cmd: `"${FX_BIN}" --resume ${fixture.v1Ids[1]}`,
         cwd: fixture.workspace,
         env: { ...fixture.env, FX_TEST_SESSION_OPEN_HELD: undefined, FX_TEST_SESSION_OPEN_RELEASE: undefined, FX_RECORD: tapePath },
         stderrPath: fixture.stderrPath,

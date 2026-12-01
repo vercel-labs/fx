@@ -51,7 +51,8 @@ pub fn bracketedAuthorityIsBad(url: []const u8) bool {
 /// Whether `url` holds a space or an ASCII control character: a byte up to 0x20, or 0x7f. `std.Uri.parse` keeps them,
 /// and `std.http` writes a path into the request line as it is, so a CR or LF there starts a header of the URL's own.
 /// No URL the engine reads holds one: `classify`, `discovery.parseUrl` and `io/http.zig` `parseUrl` refuse it, and
-/// `classify` refuses it because `discovery.parseUrl` does (the `mcp_elicitation_url` fuzz target).
+/// `classify` refuses it because `discovery.parseUrl` does (the `mcp_elicitation_url` fuzz target). Core's copy is in
+/// `core/shared/url_authority.zig`; `core/mcp_host/wire_tests.zig` checks that the two agree.
 pub fn hasSpaceOrControl(url: []const u8) bool {
     for (url) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return true;

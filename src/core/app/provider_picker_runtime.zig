@@ -706,7 +706,7 @@ fn providerAnnotation(
     if (!is_current) return "";
     if (id == .google) {
         return if (active_source == .google_subscription)
-            "Google AI Pro or Ultra plan · current"
+            "Google AI Ultra plan · current"
         else
             "Gemini API key · current";
     }
@@ -890,20 +890,20 @@ test "google provider and method columns show approved labels and active state" 
     const methods_inactive = columnFor(&app, .method, "");
     try std.testing.expectEqual(@as(usize, 2), methods_inactive.count);
     try std.testing.expectEqualStrings("plan", methods_inactive.labels[0]);
-    try std.testing.expectEqualStrings("Sign in with Google (AI Pro or Ultra)", methods_inactive.annotations[0]);
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", methods_inactive.annotations[0]);
     try std.testing.expectEqualStrings("api-key", methods_inactive.labels[1]);
     try std.testing.expectEqualStrings("Gemini API key", methods_inactive.annotations[1]);
 
     app.auth.available = auth_runtime.SourceSet.initOne(.google_subscription);
-    app.auth.google_plan_label = "Google AI Pro or Ultra plan · dev@example.com";
-    app.auth.google_plan_current_label = "Google AI Pro or Ultra plan · dev@example.com · current";
+    app.auth.google_plan_label = "Google AI Ultra plan · dev@example.com";
+    app.auth.google_plan_current_label = "Google AI Ultra plan · dev@example.com · current";
     try app.provider_selection.replaceSelection(.google, "gemini-4-hydrogen");
     app.auth.source = .google_subscription;
     const plan_active = columnFor(&app, .provider, "goo");
-    try std.testing.expectEqualStrings("Google AI Pro or Ultra plan · current", plan_active.annotations[0]);
+    try std.testing.expectEqualStrings("Google AI Ultra plan · current", plan_active.annotations[0]);
 
     const methods_plan_active = columnFor(&app, .method, "");
-    try std.testing.expectEqualStrings("Google AI Pro or Ultra plan · dev@example.com · current", methods_plan_active.annotations[0]);
+    try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com · current", methods_plan_active.annotations[0]);
     try std.testing.expectEqualStrings("Gemini API key", methods_plan_active.annotations[1]);
 
     app.auth.source = .gemini_api_key;
@@ -911,7 +911,7 @@ test "google provider and method columns show approved labels and active state" 
     try std.testing.expectEqualStrings("Gemini API key · current", active.annotations[0]);
 
     const methods_active = columnFor(&app, .method, "");
-    try std.testing.expectEqualStrings("Google AI Pro or Ultra plan · dev@example.com", methods_active.annotations[0]);
+    try std.testing.expectEqualStrings("Google AI Ultra plan · dev@example.com", methods_active.annotations[0]);
     try std.testing.expectEqualStrings("Gemini API key · current", methods_active.annotations[1]);
 
     const method_query = picker_state.ProviderPickerQuery{

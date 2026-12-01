@@ -425,16 +425,13 @@ def report(
     return "opened an issue"
 
 
-def run_debug_check(
+def _run_debug_check(
     target_name: str,
     iterations: int,
-    *,
-    runner: Runner | None = None,
 ) -> int:
     target = find_target(load_targets(), target_name)
-    active_runner = run_process if runner is None else runner
     status, outcome = check_debug_fuzz(
-        target, REPO_ROOT, iterations=iterations, runner=active_runner
+        target, REPO_ROOT, iterations=iterations, runner=run_process
     )
     if outcome.output:
         sys.stdout.write(outcome.output)
@@ -477,7 +474,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"targets={json.dumps(names)}")
             return 0
         if args.command == "check":
-            return run_debug_check(args.target, args.iterations)
+            return _run_debug_check(args.target, args.iterations)
         if args.command == "run":
             target = find_target(load_targets(), args.target)
             result = fuzz_target(
