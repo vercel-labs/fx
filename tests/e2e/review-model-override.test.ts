@@ -240,6 +240,55 @@ describe("review model override", () => {
   );
 
   test(
+    "a proxy that rejects its credentials (407) ends the Jev review at once, without a retry",
+    async () => {
+      const root = createIsolatedRoot();
+      // An HTTPS_PROXY that answers every CONNECT with 407.
+      const connects: string[] = [];
+      const proxy = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data(socket, data) {
+            connects.push(Buffer.from(data).toString("latin1").split("\r\n")[0]);
+            socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          },
+        },
+      });
+      jevServers.push({ stop: () => proxy.stop(true) });
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Understood, leaving it unexecuted."),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
+        {
+          cwd: root.workspace,
+          env: overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: "e2e-typesafe-key",
+            // Not loopback, so the review goes through the proxy; the fake
+            // gateway is loopback and stays direct.
+            TYPESAFE_BASE_URL: "https://jev.invalid/v1/systemone",
+            HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
+            https_proxy: undefined,
+            ALL_PROXY: undefined,
+            all_proxy: undefined,
+            NO_PROXY: undefined,
+            no_proxy: undefined,
+          }),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(connects).toEqual(["CONNECT jev.invalid:443 HTTP/1.1"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "review_model in settings.json selects the Jev reviewer without the env var",
     async () => {
       const root = createIsolatedRoot({ review_model: JEV_MODEL_ID });
