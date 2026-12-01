@@ -1,9 +1,10 @@
-"""Fail CI when libfx's import closure reaches the terminal app.
+"""Fail CI when libfx's import closure reaches the terminal app or the CLI.
 
 libfx builds fx-core.wasm and the Node addon from src/wasm_core_main.zig and
 src/napi_core_main.zig. Neither may import src/ui/, which draws fx's terminal
-screen, or src/core/app/, which runs the terminal app, even through other
-files: libfx has no terminal, and a host draws its own screen.
+screen, src/core/app/, which runs the terminal app, or src/core/cli/, which
+reads fx's command line and runs its commands, even through other files:
+libfx has no terminal and no command line, and a host draws its own screen.
 
 The check follows every @import of a .zig path from those two files, the way
 the source reads: an import inside a test block or a comptime branch counts
@@ -25,7 +26,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
-BANNED = ("src/ui/", "src/core/app/")
+BANNED = ("src/ui/", "src/core/app/", "src/core/cli/")
 
 # zig fmt may split the call over lines, with a comma after the path.
 IMPORT = re.compile(r'@import\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
@@ -130,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
     if not found:
         return 0
     print(
-        f"libfx ({', '.join(ROOTS)}) may not import {' or '.join(BANNED)}, even through other files:",
+        f"libfx ({', '.join(ROOTS)}) may not import {', '.join(BANNED)}, even through other files:",
         file=sys.stderr,
     )
     for crossing in found:
