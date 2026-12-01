@@ -7679,6 +7679,9 @@ fn processQueuedPromptInner(
             const images = try arena.dupe(types.ImageAttachment, job.images);
             try save(deps.ctx, arena, images);
             job.images = images;
+            // The tools' catalog names the same saved files, so a message to
+            // a subagent can name the image the note names.
+            job.authorized_image_catalog = try image_attachments.withSavedFiles(arena, job.authorized_image_catalog, images);
         }
     }
     // Every save of the turn carries the effort it asked for and the update

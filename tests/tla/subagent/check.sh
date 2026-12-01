@@ -183,6 +183,30 @@
 #                 answered                                           deadlock
 #
 # No trace driver runs fx along it yet.
+#
+# The QuestionRoute configs:
+#
+# QuestionRoute models where a subagent's question goes (ask_user_question in
+# src/tools/agent/ask_user_question.zig, posted as the child's own message by
+# messageParent in tool_host.zig): to its parent, never the user. The parent
+# answers with a message back, relays it to its own parent, or, as main, asks
+# the user in its own box, with a nested child, a parent busy in a long tool,
+# Esc on the box, a stopped turn, a closed child, and a full mailbox.
+# question-route.cfg and question-route-deep.cfg are the design and must pass.
+# question-route-today.cfg is fx before it: the child's question opens a box
+# on the user's screen. Each question-route-mutation-*.cfg plants one defect,
+# and the rule it names must catch it:
+#
+#   route-to-main     a grandchild's question goes to main            QuestionsGoUp
+#   wrong-child       an answer goes to another open child             AnswersReachAsker
+#   silent-drop       a question fx cannot post is not read back       NoSilentLoss
+#   no-cap            a question is posted past the mailbox bound      MailboxBounded
+#   mail-after-close  a closed child keeps its mail                    ClosedHoldsNothing
+#   idle-only         mail reaches only an idle parent, so a busy one
+#                     never reads the question                        temporal
+#
+# QuestionRouteTrace.tla checks runs of the built fx against it;
+# tests/tla/drivers/subagent/question-route.test.ts runs them.
 
 set -eu
 
@@ -263,6 +287,15 @@ ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
+QuestionRoute question-route -
+QuestionRoute question-route-deep -
+QuestionRoute question-route-today NoChildAsksUser
+QuestionRoute question-route-mutation-route-to-main QuestionsGoUp
+QuestionRoute question-route-mutation-wrong-child AnswersReachAsker
+QuestionRoute question-route-mutation-silent-drop NoSilentLoss
+QuestionRoute question-route-mutation-no-cap MailboxBounded
+QuestionRoute question-route-mutation-mail-after-close ClosedHoldsNothing
+QuestionRoute question-route-mutation-idle-only temporal
 # The TuiParentApproval configs:
 # The trial (step 3b) and a must break: the trial breaks NoStaleLent (a lent
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).

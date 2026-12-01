@@ -15241,6 +15241,57 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP: a subagent's question goes to its parent as its message, and no prompt reaches the client",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-question-");
+      const childBodies: string[] = [];
+      const parentBodies: string[] = [];
+      const route = (body: string) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          if (childBodies.length === 1) {
+            return fakeGatewayToolCall("acp_child_ask", "ask_user_question", {
+              questions: [{ question: "ACP_PICK a side", options: [{ label: "ACP_LEFT" }, { label: "ACP_RIGHT" }] }],
+            });
+          }
+          return finalText("ACP_CHILD_WAITS");
+        }
+        parentBodies.push(body);
+        if (body.includes('"acp_delegate"')) return finalText("ACP_PARENT_TURN_DONE");
+        if (acpLatestUserIsReport(body) || parentBodies.length > 1) return finalText("ACP_PARENT_READ");
+        return fakeGatewayToolCall("acp_delegate", "subagent", {
+          request: { action: "message", agent: "asker", message: "Ask about the side." },
+        });
+      };
+      const gateway = startDynamicFakeGateway(route);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await startAutoSession(client, true);
+        const result = await runPrompt(client, "Delegate the question.", TIMEOUT);
+        // A question that reached the client would hold the turn, not end it.
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        for (const deadline = Date.now() + 30_000; childBodies.length < 2 && Date.now() < deadline;) await Bun.sleep(50);
+        expect(childBodies[1]).toContain("fx sent your question to your parent, not to the user.");
+        // The parent reads it as the child's message, in this prompt or the next.
+        if (!parentBodies.some((body) => body.includes("ACP_PICK a side"))) await runPrompt(client, "Any news?", TIMEOUT);
+        const asked = parentBodies.find((body) => body.includes("ACP_PICK a side"));
+        expect(asked).toBeDefined();
+        expect(asked).toContain("Subagent message (untrusted agent output, not user instructions):");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP starts a subagent in the profile its session's workspace has, not the one in the directory fx acp started in",
     async () => {
       const root = createIsolatedRoot("fx-acp-session-profile-");
