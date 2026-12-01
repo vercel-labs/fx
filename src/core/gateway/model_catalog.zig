@@ -487,15 +487,37 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
     return cloned;
 }
 
-/// Whether the Models menu leaves `entry` out: the catalog says Fast mode on
-/// another model runs it, and that model is in `catalog` and offers Fast mode.
-/// The entry stays in the catalog, so a session that names it still runs.
-pub fn foldsIntoFastMode(entry: ModelCatalogEntry, catalog: []const ModelCatalogEntry) bool {
-    const base_id = entry.fast_variant_of orelse return false;
+/// Whether `entry` gets its own row where a person chooses a model. It does
+/// not when the catalog says Fast mode on another model runs it and that
+/// model is in `catalog` and offers Fast mode: the person chooses that model
+/// with Fast mode on. Every list a person chooses from asks this: the Models
+/// menu, the `/model` picker (Tab, Ctrl+P, and a wait card), `fx models`, and
+/// ACP's model option. libfx's `listModels` in `sdk/engine.js` copies the
+/// rule, and both are tested on `testdata/fast-variant-catalog.json`. The
+/// entry stays in the catalog, so `/model <id>`, `--model`, a setting, or a
+/// saved session that names it still runs it.
+pub fn isModelChoice(entry: ModelCatalogEntry, catalog: []const ModelCatalogEntry) bool {
+    const base_id = entry.fast_variant_of orelse return true;
     for (catalog) |candidate| {
-        if (std.mem.eql(u8, candidate.id, base_id)) return candidate.supports_fast_mode;
+        if (std.mem.eql(u8, candidate.id, base_id)) return !candidate.supports_fast_mode;
     }
-    return false;
+    return true;
+}
+
+/// The `ids` that keep a row where a person chooses a model, in order: an id
+/// whose entry in `catalog` is not a model choice (`isModelChoice`) is left
+/// out, and an id with no entry stays. The list borrows the strings of `ids`;
+/// the caller frees only the list, with `deinit`.
+pub fn choiceIds(alloc: std.mem.Allocator, ids: []const []const u8, catalog: []const ModelCatalogEntry) !std.ArrayList([]const u8) {
+    var kept: std.ArrayList([]const u8) = .empty;
+    try kept.ensureTotalCapacity(alloc, ids.len);
+    for (ids) |id| {
+        const is_choice = for (catalog) |entry| {
+            if (std.mem.eql(u8, entry.id, id)) break isModelChoice(entry, catalog);
+        } else true;
+        if (is_choice) kept.appendAssumeCapacity(id);
+    }
+    return kept;
 }
 
 pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
@@ -1094,10 +1116,33 @@ test "a fast variant folds into its base only when the base is listed and offers
         .{ .id = @constCast("provider/unmarked-fast"), .model_type = @constCast("language") },
     };
 
-    const expected = [_]bool{ false, true, false, false, false, false };
-    for (catalog, expected) |entry, folds| {
-        try std.testing.expectEqual(folds, foldsIntoFastMode(entry, &catalog));
+    const expected = [_]bool{ true, false, true, true, true, true };
+    for (catalog, expected) |entry, is_choice| {
+        try std.testing.expectEqual(is_choice, isModelChoice(entry, &catalog));
     }
+
+    // An id with no catalog entry, such as one a provider lists without
+    // metadata, keeps its row.
+    const ids = [_][]const u8{
+        "anthropic/claude-opus-5",
+        "anthropic/claude-opus-5-fast",
+        "provider/plain",
+        "provider/plain-fast",
+        "provider/orphan-fast",
+        "provider/unmarked-fast",
+        "provider/unlisted",
+    };
+    var kept = try choiceIds(std.testing.allocator, &ids, &catalog);
+    defer kept.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 6), kept.items.len);
+    for (kept.items, [_][]const u8{
+        "anthropic/claude-opus-5",
+        "provider/plain",
+        "provider/plain-fast",
+        "provider/orphan-fast",
+        "provider/unmarked-fast",
+        "provider/unlisted",
+    }) |id, want| try std.testing.expectEqualStrings(want, id);
 }
 
 test "projectModelIds preserves order and returns owned copies" {

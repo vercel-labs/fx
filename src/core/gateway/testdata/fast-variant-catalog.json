@@ -1,0 +1,37 @@
+{
+  "object": "list",
+  "data": [
+    { "id": "anthropic/claude-opus-5", "type": "language", "tags": ["tool-use"], "fast_options": [{ "type": "toggle" }] },
+    { "id": "anthropic/claude-opus-5-fast", "type": "language", "tags": ["tool-use"], "fast_variant_of": "anthropic/claude-opus-5" },
+    { "id": "provider/priced", "type": "language", "pricing": { "fast": { "input": "2", "output": "4" } } },
+    { "id": "provider/priced-fast", "type": "language", "fast_variant_of": "provider/priced" },
+    { "id": "openai/gpt-6", "type": "language", "owned_by": "OpenAI", "pricing": { "service_tiers": { "priority": { "input": "2", "output": "4" } } } },
+    { "id": "openai/gpt-6-fast", "type": "language", "owned_by": "openai", "fast_variant_of": "openai/gpt-6" },
+    { "id": "provider/tiered", "type": "language", "owned_by": "provider", "pricing": { "service_tiers": { "priority": { "input": "2", "output": "4" } } } },
+    { "id": "provider/tiered-fast", "type": "language", "fast_variant_of": "provider/tiered" },
+    { "id": "provider/plain", "type": "language", "tags": ["tool-use", "fast"] },
+    { "id": "provider/plain-fast", "type": "language", "fast_variant_of": "provider/plain" },
+    { "id": "provider/orphan-fast", "type": "language", "fast_variant_of": "provider/orphan" },
+    { "id": "provider/self-fast", "type": "language", "fast_variant_of": "provider/self-fast" },
+    { "id": "provider/blank-fast", "type": "language", "fast_variant_of": "" },
+    { "id": "provider/typed-fast", "type": "language", "fast_variant_of": ["anthropic/claude-opus-5"] },
+    { "id": "provider/unmarked-fast", "type": "language" },
+    { "id": "image/base", "type": "image", "fast_options": [{ "type": "toggle" }] },
+    { "id": "image/base-fast", "type": "language", "fast_variant_of": "image/base" }
+  ],
+  "fx_test_choices": [
+    "anthropic/claude-opus-5",
+    "image/base-fast",
+    "openai/gpt-6",
+    "provider/blank-fast",
+    "provider/orphan-fast",
+    "provider/plain",
+    "provider/plain-fast",
+    "provider/priced",
+    "provider/self-fast",
+    "provider/tiered",
+    "provider/tiered-fast",
+    "provider/typed-fast",
+    "provider/unmarked-fast"
+  ]
+}
