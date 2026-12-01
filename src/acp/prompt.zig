@@ -3001,10 +3001,10 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
             appendJournalToolIntent
         else
             null,
-        // ACP leaves a refused turn out of the history, and the host that holds
-        // the turn ends it: a libfx journal in `endJournalTurn`, native `fx acp`'s
-        // v2 log in `dropRefusedV2Turn` (`tests/tla/acp/AcpStopReasons.tla`
-        // dropped_failure).
+        // ACP leaves a refused or failed turn out of the history, and the host
+        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
         .session_log_turns = false,
         .record_usage = if (session.v2 != null) recordUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.state, session),
@@ -4381,24 +4381,41 @@ fn dropRefusedV2Turn(state: *server.ServerState, session: *server.ActiveSessionS
     v2.dropOpenTurn("dropped_failure") catch |err| debug_trace.logf("session", "event=acp_refused_turn_drop_failed err={s}", .{@errorName(err)});
 }
 
+fn dropsFailedV2Turn(minimal_kernel: bool, err: anyerror) bool {
+    return !minimal_kernel and !agent_runtime.sessionWriteFailure(err);
+}
+
 /// Drops the v2 turn that a prompt ended with a JSON-RPC error left open, so the
 /// session never reads it as interrupted on reload. A failed session write is
 /// left alone: the write that failed already said so, as the orchestrator does.
 /// Native `fx acp` only, as `dropRefusedV2Turn`.
 fn dropFailedV2Turn(state: *server.ServerState, session: *server.ActiveSessionState, err: anyerror) void {
-    if (state.cfg.minimalKernel() or agent_runtime.sessionWriteFailure(err)) return;
+    if (!dropsFailedV2Turn(state.cfg.minimalKernel(), err)) return;
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const v2 = session.v2 orelse return;
     v2.dropOpenTurn("dropped_failure") catch |drop_err| debug_trace.logf("session", "event=acp_failed_turn_drop_failed err={s}", .{@errorName(drop_err)});
 }
 
+test "a failed ACP prompt drops its open turn only on native fx acp, never over a session write failure" {
+    const Row = struct { minimal_kernel: bool, err: anyerror, drops: bool };
+    const rows = [_]Row{
+        .{ .minimal_kernel = true, .err = error.ModelError, .drops = false },
+        .{ .minimal_kernel = true, .err = error.CheckpointWriteFailed, .drops = false },
+        .{ .minimal_kernel = false, .err = error.CheckpointWriteFailed, .drops = false },
+        .{ .minimal_kernel = false, .err = error.OutOfMemory, .drops = false },
+        .{ .minimal_kernel = false, .err = error.ModelError, .drops = true },
+        .{ .minimal_kernel = false, .err = error.AccessDenied, .drops = true },
+    };
+    for (rows) |row| try std.testing.expectEqual(row.drops, dropsFailedV2Turn(row.minimal_kernel, row.err));
+}
+
 /// Ends a journaled turn in the libfx journal as it ended in the session. One
 /// that failed left no history entry, so its progress is cleared: resuming is
 /// for turns a stopped process left open. Inputs it took and never placed are
 /// settled. `session_alloc` owns the journal's state. With no journal, this
-/// ends nothing: native `fx acp` drops a refused turn in `dropRefusedV2Turn`,
-/// and the session closes any other turn left open at exit.
+/// ends nothing: native `fx acp` drops a refused turn in `dropRefusedV2Turn`
+/// and a failed one in `dropFailedV2Turn`.
 fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
