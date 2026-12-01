@@ -36,12 +36,13 @@ const command_lex = @import("../shell_command/command_lex.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const doctor_check = @import("../output/doctor_check.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
 
 const Allocator = std.mem.Allocator;
-const Check = doctor_runtime.Check;
-const CheckStatus = doctor_runtime.CheckStatus;
+const Check = doctor_check.Check;
+const CheckStatus = doctor_check.CheckStatus;
 const ServerResult = output_contracts.McpServerResult;
 const ChildStatusReader = child_status.ChildStatusReader;
 const appendCheck = doctor_runtime.appendCheckOwnedFix;

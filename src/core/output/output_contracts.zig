@@ -3,7 +3,7 @@ const build_options = @import("build_options");
 const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
-const doctor_runtime = @import("../cli/doctor_runtime.zig");
+const doctor_check = @import("doctor_check.zig");
 const io_mod = @import("../shared/io.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -3432,7 +3432,7 @@ pub const DoctorSnapshot = struct {
     auth: auth_runtime.StatusSnapshot = .{},
     permission_mode: types.PermissionMode,
     agent_step_limit: usize,
-    checks: []const doctor_runtime.Check,
+    checks: []const doctor_check.Check,
     mcp: ?McpLocalSnapshot = null,
 
     pub fn render(self: DoctorSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -3953,7 +3953,7 @@ const DoctorCheckCounts = struct {
     fail: usize = 0,
 };
 
-fn countDoctorChecks(checks: []const doctor_runtime.Check) DoctorCheckCounts {
+fn countDoctorChecks(checks: []const doctor_check.Check) DoctorCheckCounts {
     var counts: DoctorCheckCounts = .{};
     for (checks) |entry| {
         switch (entry.status) {
@@ -4013,7 +4013,7 @@ const DoctorGroup = enum {
     }
 };
 
-fn doctorStatusMark(status: doctor_runtime.CheckStatus) []const u8 {
+fn doctorStatusMark(status: doctor_check.CheckStatus) []const u8 {
     return switch (status) {
         .ok => "\u{2713}",
         .warn => "!",
@@ -4091,7 +4091,7 @@ const DoctorPaint = struct {
     }
 };
 
-fn checkStatusLabel(status: doctor_runtime.CheckStatus) []const u8 {
+fn checkStatusLabel(status: doctor_check.CheckStatus) []const u8 {
     return switch (status) {
         .ok => "ok",
         .warn => "warn",
@@ -5443,7 +5443,7 @@ test "core session fork snapshot text and json stay stable" {
 }
 
 test "core doctor snapshot text and json stay stable" {
-    const checks = [_]doctor_runtime.Check{
+    const checks = [_]doctor_check.Check{
         .{ .name = @constCast("auth"), .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
         .{ .name = @constCast("gh"), .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
     };
@@ -5494,7 +5494,7 @@ test "core doctor snapshot text and json stay stable" {
 }
 
 test "doctor text wraps long values, details, and fixes under their own columns on a narrow terminal" {
-    const checks = [_]doctor_runtime.Check{.{
+    const checks = [_]doctor_check.Check{.{
         .name = "install",
         .status = .warn,
         .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead",
@@ -5539,7 +5539,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
     // 18 two-column emoji in one word: 36 columns, more than the 35 left
     // after the 15-column indent at a width of 50.
     const emoji_word = text_utils.repeat(smile, 18);
-    const checks = [_]doctor_runtime.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
+    const checks = [_]doctor_check.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
     const snapshot = DoctorSnapshot{
         .workspace_root = "/tmp/fx",
         .model = "example/a-model-with-a-long-name and-more-words-after-it",
@@ -5561,7 +5561,7 @@ test "doctor text wraps every header value, and breaks a long word between whole
 }
 
 test "doctor text escapes hostile check details while json preserves data" {
-    const checks = [_]doctor_runtime.Check{.{
+    const checks = [_]doctor_check.Check{.{
         .name = "mcp_config",
         .status = .warn,
         .detail = "warning key=bad\n\x1b]0;pwn\x07",
