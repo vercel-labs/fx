@@ -1,7 +1,7 @@
 //! What an agent's prompt submission is waiting on: the prompt the composer
 //! handed over and how far it got. The agents folder holds one per agent, so
-//! this file imports nothing from the screen; `input_submit_runtime.zig` runs
-//! it.
+//! this file imports nothing from the screen;
+//! `src/core/app/input_submit_runtime.zig` runs it.
 
 const std = @import("std");
 const types = @import("../shared/types.zig");

@@ -233,6 +233,11 @@ pub const Session = struct {
     /// one: the host using it worked in it. An import's held lines do not
     /// count (D104). Under `mutex`.
     worked: bool = false,
+    /// The log's stamp as the close left it, taken while its file was still
+    /// open. The entry a close writes describes the log after the close's own
+    /// lines, so it carries this and not a stamp read once the file is gone
+    /// (D107). Under `mutex`.
+    closed_log: ?LogStamp = null,
 
     // Scratch and held lines, under `mutex`.
     held: std.ArrayList(u8) = .empty,
@@ -274,20 +279,39 @@ pub const Session = struct {
         };
     }
 
-    /// The stamp of this session's log as it stands now, which the catalog
-    /// entry records so a reader can tell whether the entry still matches
-    /// the log. Zero before the log exists, which no reader can match.
-    pub fn logStamp(session: *Session) LogStamp {
-        const s = session.env.s;
-        session.mutex.lockUncancelable(s.io);
-        defer session.mutex.unlock(s.io);
+    /// The one read an index entry is built from: the state, whether this
+    /// host worked in the session, and the stamp of the log that state
+    /// describes, taken together under one lock. Reading them apart lets an
+    /// append land between two of the reads and pair a stale summary with a
+    /// newer stamp, which the cache would then trust for good (D107).
+    pub const IndexSnapshot = struct {
+        state: fold.State,
+        worked: bool,
+        log: LogStamp,
+    };
+
+    /// `folder`, called with the session's mutex held for the whole read.
+    pub fn indexSnapshot(session: *Session, gpa: std.mem.Allocator) error{OutOfMemory}!IndexSnapshot {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        var copy = try session.state.clone(gpa);
+        copy.created_ms = session.created_ms orelse 0;
+        copy.updated_ms = session.updated_ms;
+        return .{ .state = copy, .worked = session.worked, .log = session.stampLocked() };
+    }
+
+    /// The stamp of the log as this handle last left it. Under `mutex`.
+    fn stampLocked(session: *Session) LogStamp {
         const live = switch (session.phase) {
             .live => |live| live,
             .failed => |maybe_live| maybe_live orelse return .{},
-            .held, .closed => return .{},
+            // A close released the file; the stamp it took then is the one
+            // the entry must carry.
+            .closed => return session.closed_log orelse .{},
+            .held => return .{},
         };
-        const st = s.statFile(live.log.file) catch return .{};
-        return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+        return stampOfLog(session.env.s, live.log.file);
     }
 
     /// Whether appending `events` leaves this session held in memory, so it
@@ -1010,6 +1034,11 @@ pub const Session = struct {
                     session.observe(.closed);
                     result = session.syncThrough(session.state.last_seq);
                 } else |err| result = err;
+                // The entry a close writes describes the log as the close
+                // leaves it, so its stamp is taken now, while the file is
+                // still open (D107). A failed close keeps whatever the last
+                // write left, which is the truth about this log.
+                session.closed_log = stampOfLog(session.env.s, live.log.file);
                 const resources = switch (session.phase) {
                     .live => |l| l,
                     .failed => |l| l.?,
@@ -2684,6 +2713,14 @@ pub const LogStamp = struct {
         return a.len == b.len and a.mtime_ms == b.mtime_ms;
     }
 };
+
+/// The stamp of an open log, read from its own handle. Zero when the system
+/// will not say, which no reader can match, so the entry is repaired instead
+/// of trusted.
+fn stampOfLog(s: storage.Storage, file: storage.File) LogStamp {
+    const st = s.statFile(file) catch return .{};
+    return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+}
 
 /// Line 1, the newest snapshot and the tail of a session, read-only.
 pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {

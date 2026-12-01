@@ -10,7 +10,7 @@ const secret = @import("../auth/secret.zig");
 const credentials = @import("../auth/credentials.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
-const gateway_provider = @import("../gateway/gateway_provider.zig");
+const gateway_provider = @import("gateway_provider.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 
 pub const Start = enum { started, busy };
