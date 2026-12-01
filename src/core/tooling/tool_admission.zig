@@ -771,6 +771,9 @@ const FileMutationAdmission = union(enum) {
     resolved: command_admission.PermissionOutcome,
     prompt: struct {
         authorization: file_mutation_contract.FileExecutionAuthorization,
+        /// Set when the prompt asks the person about an action whose safety
+        /// review gave no decision: the hold that stands when no answer comes.
+        unavailable_review: ?command_admission.PermissionOutcome = null,
     },
 };
 
@@ -1130,6 +1133,7 @@ const ReviewTrace = struct {
     reason: []const u8 = "",
     rationale: []const u8 = "",
     attempts: []const diagnostics.AutoReviewAttempt = &.{},
+    attempts_omitted: u16 = 0,
 };
 
 fn reviewTraceOf(review: permission_auto_classifier.ParseOutcome) ReviewTrace {
@@ -1196,6 +1200,7 @@ fn recordAutoReview(
         .reason = trace.reason,
         .rationale = trace.rationale,
         .attempts = trace.attempts,
+        .attempts_omitted = trace.attempts_omitted,
         .at_ms = started_ms,
     });
 }
@@ -1238,9 +1243,10 @@ fn traceReviewerUnavailable(
 
 fn reviewerUnavailableOutcome(
     input: Input,
+    arena: Allocator,
     call: ToolCall,
     failure: permission_auto_classifier.InvalidReason,
-) command_admission.PermissionOutcome {
+) !command_admission.PermissionOutcome {
     traceReviewerUnavailable(call, failure);
     const now_ms = io_mod.milliTimestamp();
     recordAutoReview(call, input.permission_review_turn, null, .{ .outcome = .unavailable, .reason = @tagName(failure) }, now_ms, now_ms);
@@ -1248,13 +1254,84 @@ fn reviewerUnavailableOutcome(
         .decision = .deny,
         .denial_reason = .review_unavailable,
         .auto_review_failure = failure,
+        .review_explanation = try unavailableReviewExplanation(arena, failure, null),
     };
+}
+
+/// Why a safety review gave no decision, for the person a prompt asks, from
+/// its reason and the last send in `log`. Bounded, terminal-safe text that
+/// `arena` owns.
+fn unavailableReviewExplanation(
+    arena: Allocator,
+    failure: permission_auto_classifier.InvalidReason,
+    log: ?*const permission_auto_classifier.AttemptLog,
+) ![]const u8 {
+    const ask = "Allow or reject this action yourself.";
+    const last = if (log) |value| value.last() else null;
+    var cause_buf: [64]u8 = undefined;
+    const cause: []const u8 = if (last) |attempt|
+        if (attempt.http_status != 0)
+            std.mem.print(&cause_buf, "HTTP {d}", .{attempt.http_status}) catch "HTTP error"
+        else if (attempt.error_name.len > 0)
+            text_utils.utf8PrefixByBytes(attempt.error_name, 48)
+        else
+            @tagName(failure)
+    else
+        @tagName(failure);
+    return switch (failure) {
+        .transport_transient, .transport_timed_out => arena.print(
+            "Safety review unavailable: no answer after {d} tries ({s}). {s}",
+            .{ if (log) |value| value.sends() else 1, cause, ask },
+        ),
+        .transport_permanent, .transport_call_failed => arena.print(
+            "Safety review unavailable: the reviewer refused the request ({s}). {s}",
+            .{ cause, ask },
+        ),
+        .turn_review_budget_exhausted => arena.print("Safety review unavailable: this turn used all of its reviews. {s}", .{ask}),
+        .reviewer_unconfigured, .transport_unconfigured => arena.print("Safety review unavailable: no reviewer is set up. {s}", .{ask}),
+        .stored_answers_unread => arena.print("Safety review unavailable: the reviewer could not read all of your earlier answers. {s}", .{ask}),
+        else => if (failure.is_malformed_completion())
+            arena.print("Safety review unavailable: the reviewer did not return a valid decision. {s}", .{ask})
+        else
+            arena.print("Safety review unavailable ({s}). {s}", .{ @tagName(failure), ask }),
+    };
+}
+
+/// Whether a person answers the prompt for an action whose review gave no
+/// decision. Only the terminal's and an ACP client's prompters reach one;
+/// elsewhere the hold stands
+/// (`tests/tla/auto_classifier/ReviewWait.tla` OnlyPersonAsked, AsksPerson).
+fn unavailableReviewAsksPerson(input: Input, outcome: command_admission.PermissionOutcome) bool {
+    if (outcome.denial_reason != .review_unavailable) return false;
+    const prompter = input.permission_prompter orelse return false;
+    return prompter.person_answers;
+}
+
+/// Asks the person about `hold`, an action whose safety review gave no
+/// decision, and says why. A prompt that cannot open keeps the hold.
+fn promptUnavailableReview(
+    input: Input,
+    arena: Allocator,
+    call: ToolCall,
+    hold: command_admission.PermissionOutcome,
+    label_override: ?[]const u8,
+) !command_admission.PermissionOutcome {
+    debug_trace.logf(
+        "permission",
+        "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
+        .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
+    );
+    const asked = try promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, hold.review_explanation);
+    if (asked.decision == .permission_required) return hold;
+    return asked;
 }
 
 /// Reduces advisory review into exact execution or a model-visible hold.
 fn nonAllowAutoReviewOutcome(
+    arena: Allocator,
     review: permission_auto_classifier.ParseOutcome,
-) ?command_admission.PermissionOutcome {
+    log: ?*const permission_auto_classifier.AttemptLog,
+) !?command_admission.PermissionOutcome {
     if (review == .evidence_incomplete) {
         return .{
             .decision = .deny,
@@ -1268,6 +1345,7 @@ fn nonAllowAutoReviewOutcome(
                 .decision = .deny,
                 .denial_reason = .review_unavailable,
                 .auto_review_failure = failure,
+                .review_explanation = try unavailableReviewExplanation(arena, failure, log),
             },
             .valid, .evidence_incomplete => unreachable,
         },
@@ -1291,17 +1369,17 @@ fn automaticReviewOutcome(
     file_authorization: ?file_mutation_contract.FileExecutionAuthorization,
 ) !command_admission.PermissionOutcome {
     if (!input.auto_classifier.enabled()) {
-        return reviewerUnavailableOutcome(input, call, .reviewer_unconfigured);
+        return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
     }
     const review_turn = input.permission_review_turn orelse
-        return reviewerUnavailableOutcome(input, call, .invalid_context);
+        return reviewerUnavailableOutcome(input, arena, call, .invalid_context);
     if (!review_turn.review_attempt_available) {
         debug_trace.logf(
             "permission",
             "event=auto_review_budget_exhausted tool_name={s} call_id={s} execution_started=false",
             .{ call.name, call.id },
         );
-        return reviewerUnavailableOutcome(input, call, .turn_review_budget_exhausted);
+        return reviewerUnavailableOutcome(input, arena, call, .turn_review_budget_exhausted);
     }
 
     var request = reviewRequestForCall(
@@ -1320,7 +1398,7 @@ fn automaticReviewOutcome(
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     request.attempt_log = &attempt_log;
     const review = try runAutomaticReview(input, arena, call, request);
-    if (nonAllowAutoReviewOutcome(review)) |blocked| return blocked;
+    if (try nonAllowAutoReviewOutcome(arena, review, &attempt_log)) |blocked| return blocked;
     var outcome = if (file_authorization) |authorization|
         command_admission.PermissionOutcome{
             .decision = .once,
@@ -1344,8 +1422,8 @@ fn automaticReviewOutcome(
 fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewRequest) []const diagnostics.AutoReviewAttempt {
     const log = request.attempt_log orelse return &.{};
     const out = arena.alloc(diagnostics.AutoReviewAttempt, log.slice().len) catch return &.{};
-    for (log.slice(), out) |attempt, *slot| slot.* = .{
-        .result = switch (attempt.result) {
+    for (log.slice(), out) |attempt, *slot| slot.* = .init(
+        switch (attempt.result) {
             .answered => .answered,
             .malformed => .malformed,
             .timed_out => .timed_out,
@@ -1354,9 +1432,17 @@ fn traceAttempts(arena: Allocator, request: permission_auto_classifier.ReviewReq
             .call_failed => .call_failed,
             .cancelled => .cancelled,
         },
-        .elapsed_ms = attempt.elapsed_ms,
-    };
+        attempt.elapsed_ms,
+        attempt.error_name,
+        attempt.http_status,
+    );
     return out;
+}
+
+/// Sends `request`'s review made that its log does not keep.
+fn traceAttemptsOmitted(request: permission_auto_classifier.ReviewRequest) u16 {
+    const log = request.attempt_log orelse return 0;
+    return log.omitted;
 }
 
 fn runAutomaticReview(
@@ -1377,11 +1463,12 @@ fn runAutomaticReview(
             "event=auto_review_result tool_name={s} decision=cancelled_or_error fallback_reason={s} elapsed_ms={d} execution_started=false call_id={s}",
             .{ call.name, @errorName(err), io_mod.milliTimestamp() - started_ms, call.id },
         );
-        recordAutoReview(call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request) }, started_ms, io_mod.milliTimestamp());
+        recordAutoReview(call, request.review_turn, request.action, .{ .outcome = .@"error", .reason = @errorName(err), .attempts = traceAttempts(arena, request), .attempts_omitted = traceAttemptsOmitted(request) }, started_ms, io_mod.milliTimestamp());
         return err;
     };
     var trace = reviewTraceOf(review);
     trace.attempts = traceAttempts(arena, request);
+    trace.attempts_omitted = traceAttemptsOmitted(request);
     recordAutoReview(call, request.review_turn, request.action, trace, started_ms, io_mod.milliTimestamp());
     switch (review) {
         .valid => |result| debug_trace.logf(
@@ -1590,6 +1677,10 @@ fn resolveFileMutationPreflightAdmission(
                     authorization,
                 );
                 if (reviewed.decision != .permission_required) {
+                    if (unavailableReviewAsksPerson(input, reviewed)) break :blk .{ .prompt = .{
+                        .authorization = authorization,
+                        .unavailable_review = reviewed,
+                    } };
                     break :blk .{ .resolved = reviewed };
                 }
                 // Model ask carries auto_review_result. Without a prompter, keep
@@ -1813,6 +1904,7 @@ fn requestPermissionOutcomeResolved(
                 null,
                 vision_path_label,
                 .configured_rule,
+                null,
             ),
             vision_path_authority,
         );
@@ -1865,6 +1957,10 @@ fn requestPermissionOutcomeResolved(
         permission_mode,
     );
     if (resolution.decision != .permission_required) {
+        if (unavailableReviewAsksPerson(input, resolution)) return bindVisionPathExecutionAuthority(
+            try promptUnavailableReview(input, arena, call, resolution, vision_path_label),
+            vision_path_authority,
+        );
         return bindVisionPathExecutionAuthority(resolution, vision_path_authority);
     }
     const unavailable_requirement: command_admission.PermissionRequirement = .approval_required;
@@ -1889,6 +1985,7 @@ fn requestPermissionOutcomeResolved(
             resolution.auto_review_result,
             vision_path_label,
             unavailable_requirement,
+            null,
         ),
         vision_path_authority,
     );
@@ -2378,7 +2475,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
     return switch (admission) {
         .resolved => |outcome| outcome,
         .prompt => |pending| blk: {
-            const unavailable: command_admission.PermissionOutcome = .{
+            const unavailable: command_admission.PermissionOutcome = pending.unavailable_review orelse .{
                 .decision = .permission_required,
                 .denial_reason = .permission_required,
                 .requirement = if (fileMutationTargetsContainConfiguredAsk(
@@ -2390,10 +2487,11 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             };
             const prompter = input.permission_prompter orelse break :blk unavailable;
             var authorization = pending.authorization;
-            const request_view = try fileMutationPermissionRequest(
+            var request_view = try fileMutationPermissionRequest(
                 "file_mutation",
                 authorization,
             );
+            if (pending.unavailable_review) |hold| request_view.explanation = hold.review_explanation;
             const review = if (authorization.prepared) |*prepared|
                 &prepared.review
             else
@@ -2697,8 +2795,11 @@ fn promptPermissionOutcome(
     auto_review_result: ?permission_auto_classifier.Result,
     label_override: ?[]const u8,
     unavailable_requirement: command_admission.PermissionRequirement,
+    /// Why fx asks, shown with the prompt; null for the usual reason.
+    explanation: ?[]const u8,
 ) !command_admission.PermissionOutcome {
-    const request = try interactivePermissionRequest(input, arena, call, label_override);
+    var request = try interactivePermissionRequest(input, arena, call, label_override);
+    request.explanation = explanation;
     const unavailable: command_admission.PermissionOutcome = .{
         .decision = .permission_required,
         .denial_reason = .permission_required,
@@ -2788,6 +2889,7 @@ pub fn workerPrompter(worker: *WorkerRuntime) permission_prompter.Prompter {
     return .{
         .context = @ptrCast(worker),
         .request_fn = requestWorkerPermission,
+        .person_answers = true,
     };
 }
 
@@ -5586,6 +5688,7 @@ const RecordingPrompter = struct {
     last_label: ?[]const u8 = null,
     last_command: ?[]const u8 = null,
     last_grant_offer: ?[]const PermissionGrant = null,
+    last_explanation: ?[]const u8 = null,
 
     fn request(
         raw: *anyopaque,
@@ -5602,13 +5705,120 @@ const RecordingPrompter = struct {
         self.last_label = request_view.label;
         self.last_command = request_view.command;
         self.last_grant_offer = grant_offer;
+        self.last_explanation = request_view.explanation;
         return permission_request.OwnedPermissionResponse.init(alloc, self.decision, null);
     }
 
     fn prompter(self: *@This()) permission_prompter.Prompter {
         return .{ .context = @ptrCast(self), .request_fn = request };
     }
+
+    /// The prompter of a terminal or ACP client, which a person answers.
+    fn personPrompter(self: *@This()) permission_prompter.Prompter {
+        var value = self.prompter();
+        value.person_answers = true;
+        return value;
+    }
 };
+
+test "an unavailable review asks a person who can answer, and says why" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(std.testing.allocator);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_permanent };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    const call = ToolCall{
+        .id = "unavailable-review",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"touch created.txt\"}",
+    };
+
+    // A prompter that a model answers, as a parent answers its subagent,
+    // never sees the action: the hold stands.
+    input.permission_prompter = recording.prompter();
+    const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, held.denial_reason.?);
+    try std.testing.expect(held.execution_authority == null);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+    try std.testing.expect(std.mem.startsWith(u8, held.review_explanation.?, "Safety review unavailable: the reviewer refused the request"));
+
+    // A person sees why and allows it.
+    input.permission_prompter = recording.personPrompter();
+    const allowed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    try std.testing.expect(allowed.execution_authority != null);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expectEqualStrings(held.review_explanation.?, recording.last_explanation.?);
+    try std.testing.expect(std.mem.endsWith(u8, recording.last_explanation.?, "Allow or reject this action yourself."));
+
+    // A person who rejects it keeps it from running.
+    recording.decision = .deny;
+    const rejected = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expect(rejected.decision.isDenied());
+    try std.testing.expect(rejected.execution_authority == null);
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+
+    // A caution still holds without a prompt.
+    fake.invalid_reason = null;
+    fake.decision = .caution;
+    recording.decision = .once;
+    const caution = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, caution.denial_reason.?);
+    try std.testing.expectEqual(@as(usize, 2), recording.calls);
+}
+
+test "an unavailable review of a file change asks a person who can answer, and says why" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // A repository's git config always goes to review in auto mode.
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace/.git");
+    var editable = try tmp.dir.createFile(io_mod.getIo(), "workspace/.git/config", .{ .truncate = true });
+    defer editable.close(io_mod.getIo());
+    try editable.writeStreamingAll(io_mod.getIo(), "before\n");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var fake = FakeAutoClassifier{ .invalid_reason = .transport_transient };
+    var recording = RecordingPrompter{};
+    var input = testInputWithClassifier(
+        &worker,
+        permission_auto_classifier.Classifier.withOverride(@ptrCast(&fake), FakeAutoClassifier.classify),
+    );
+    input.workspace_root = workspace;
+    const edit_target = try std.Io.Dir.path.join(arena, &.{ workspace, ".git", "config" });
+    const arguments_json = try arena.print(
+        "{{\"path\":\"{s}\",\"old_string\":\"before\",\"new_string\":\"after\"}}",
+        .{edit_target},
+    );
+    const call = ToolCall{ .id = "unavailable-edit", .name = "edit_file", .arguments_json = arguments_json };
+
+    input.permission_prompter = recording.prompter();
+    const held = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(types.ToolPermissionDenialReason.review_unavailable, held.denial_reason.?);
+    try std.testing.expectEqual(@as(usize, 0), recording.calls);
+
+    input.permission_prompter = recording.personPrompter();
+    const allowed = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), recording.calls);
+    try std.testing.expect(std.mem.startsWith(u8, recording.last_explanation.?, "Safety review unavailable: no answer after"));
+    try std.testing.expectEqual(ToolPermissionDecision.once, allowed.decision);
+    const authority = allowed.execution_authority orelse return error.TestExpectedEqual;
+    try std.testing.expect(authority == .file_mutation);
+}
 
 test "interactive admission routes prompts through the supplied prompter" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -6011,7 +6221,7 @@ test "missing contextual review authority maps to unavailable without reviewer t
         ) anyerror!permission_auto_classifier.TransportOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw_ctx));
             self.transport_calls += 1;
-            return .permanent_failure;
+            return .{ .failed = permission_auto_classifier.TransportFailure.ofHttpStatus(400, null) };
         }
 
         fn build(

@@ -4004,7 +4004,7 @@ fn appendStatic(input: StaticContextInput, arena: Allocator, messages: *std.Arra
 fn permissionModeContext(permission_mode: types.PermissionMode) []const u8 {
     return switch (permission_mode) {
         .ask => "Runtime context: permission mode is ask. Sensitive tool calls may need user approval unless configured rules or session grants decide them.",
-        .auto => "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains.",
+        .auto => "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains. After an unavailable review, wait, then try the same action again.",
         .yolo => "Runtime context: permission mode is full access; fx permission policy is off. Argument validation, limits, and operating-system permissions still apply.",
     };
 }
@@ -4109,7 +4109,7 @@ test "runtime context composes exact auto mode with noninteractive blockers" {
     try std.testing.expectEqual(@as(usize, 2), messages.items.len);
     try std.testing.expectEqual(types.ChatRole.system, messages.items[1].role);
     try std.testing.expectEqualStrings(
-        "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains.",
+        "Runtime context: permission mode is auto. fx sends each action that rules and grants leave unresolved to a safety reviewer. A clear result allows only that exact action. A caution or unavailable review holds only that action and returns advice without ending the turn. Cautions are reused for this turn, so choose a materially different safe action or explain why no safe path remains. After an unavailable review, wait, then try the same action again.",
         messages.items[1].content.?,
     );
 }

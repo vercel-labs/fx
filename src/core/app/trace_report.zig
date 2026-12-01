@@ -2460,19 +2460,22 @@ fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !vo
     try r.text("origin", @tagName(review.origin));
     try r.boolean("reused", review.reused);
     if (!review.reused) try r.number("elapsed_ms", review.elapsed_ms);
-    // Each send to the reviewer, so a held review shows whether a timeout
-    // was retried and how long each try took.
+    // Each send to the reviewer, so a held review shows each try, how long
+    // it took, and what failed it.
     const attempts = review.attempts();
     if (attempts.len > 0) {
         try r.beginArray("attempts");
-        for (attempts) |attempt| {
+        for (attempts) |*attempt| {
             try r.beginItem();
             try r.text("result", @tagName(attempt.result));
             try r.number("elapsed_ms", attempt.elapsed_ms);
+            try r.optionalText("error", attempt.errorName());
+            if (attempt.http_status != 0) try r.number("http_status", attempt.http_status);
             try r.endItem();
         }
         try r.endArray();
     }
+    if (review.attempts_omitted > 0) try r.number("attempts_omitted", review.attempts_omitted);
     try r.text("call_id", review.callId());
     try r.optionalText("action_kind", review.actionKind());
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
@@ -7531,8 +7534,10 @@ test "a review record lists each send to the reviewer" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
     const sends = [_]diagnostics.AutoReviewAttempt{
-        .{ .result = .timed_out, .elapsed_ms = 30_001 },
-        .{ .result = .answered, .elapsed_ms = 900 },
+        .init(.timed_out, 30_001, "Timeout", 0),
+        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0),
+        .init(.transient_failure, 40, "", 503),
+        .init(.answered, 900, "", 0),
     };
     diagnostics.recordAutoReview(.{
         .outcome = .clear,
@@ -7540,6 +7545,7 @@ test "a review record lists each send to the reviewer" {
         .call_id = "call_retried",
         .tool_name = "shell",
         .attempts = &sends,
+        .attempts_omitted = 2,
         .at_ms = 1_700_000_000_000,
     });
     diagnostics.recordAutoReview(.{
@@ -7557,13 +7563,22 @@ test "a review record lists each send to the reviewer" {
     const retried = try trace.nth("auto_review", 0);
     try std.testing.expectEqualStrings("call_retried", try testString(retried, "call_id"));
     const items = retried.get("attempts").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqual(@as(usize, 4), items.len);
     try std.testing.expectEqualStrings("timed_out", try testString(items[0].object, "result"));
     try std.testing.expectEqual(@as(i64, 30_001), try testInt(items[0].object, "elapsed_ms"));
-    try std.testing.expectEqualStrings("answered", try testString(items[1].object, "result"));
+    try std.testing.expectEqualStrings("Timeout", try testString(items[0].object, "error"));
+    // The reviewer error name of each failed send.
+    try std.testing.expectEqualStrings("ConnectionSetupTimedOut", try testString(items[1].object, "error"));
+    try std.testing.expectEqual(@as(i64, 503), try testInt(items[2].object, "http_status"));
+    try expectAbsent(items[2].object, "error");
+    try std.testing.expectEqualStrings("answered", try testString(items[3].object, "result"));
+    try expectAbsent(items[3].object, "error");
+    try expectAbsent(items[3].object, "http_status");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(retried, "attempts_omitted"));
     // A review with no recorded sends writes no list.
     const plain = try trace.nth("auto_review", 1);
     try std.testing.expect(plain.get("attempts") == null);
+    try expectAbsent(plain, "attempts_omitted");
 }
 
 test "trace git record says when fx won't run git or the folder is not a repository" {

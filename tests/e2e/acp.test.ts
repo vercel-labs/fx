@@ -12175,6 +12175,60 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP asks the person when the safety reviewer refuses the request, and says why",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-auto-review-unavailable-");
+      try {
+        const target = join(root.external, "unavailable.txt");
+        writeFileSync(target, "before");
+        const reviewerRefuses = () => new Response(
+          JSON.stringify({ error: { message: "unauthorized" } }),
+          { status: 401, headers: { "content-type": "application/json" } },
+        );
+        const gateway = startFakeGateway([
+          fileToolCall("write_review_unavailable", target, "FX_ACP_PERSON_ALLOWED"),
+          finalText("ACP person allowed the write"),
+        ], { classifierResponses: [reviewerRefuses, reviewerRefuses] });
+        try {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          client.setPermissionOption("allow_once");
+          await startAutoSession(client);
+          const result = await runPrompt(
+            client,
+            `Use only the write_file tool to overwrite ${target}.`,
+            TIMEOUT,
+          );
+          expect(JSON.stringify(result)).toContain("ACP person allowed the write");
+          const asked = result.messages.filter(
+            (message: any) => message.method === "session/request_permission",
+          );
+          expect(asked).toHaveLength(1);
+          // A 401 is not sent again; the person sees why fx asks.
+          expect(asked[0].params.toolCall.content).toEqual([{
+            type: "content",
+            content: {
+              type: "text",
+              text: "Safety review unavailable: the reviewer refused the request (HTTP 401). Allow or reject this action yourself.",
+            },
+          }]);
+          expect(readFileSync(target, "utf-8")).toBe("FX_ACP_PERSON_ALLOWED");
+          expect(gateway.classifierRequests).toHaveLength(1);
+          expect(client.stderr).toBe("");
+        } finally {
+          gateway.stop();
+        }
+      } finally {
+        await client?.close();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP automatic ask returns to the agent before requesting permission",
     async () => {
       const acceptedRoot = createIsolatedRoot("fx-acp-auto-file-accepted-");
