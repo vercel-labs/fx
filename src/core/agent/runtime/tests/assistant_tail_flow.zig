@@ -10,7 +10,9 @@ const FakeAgentRuntimeDeps = test_support.FakeAgentRuntimeDeps;
 
 const TailCapture = struct {
     alloc: std.mem.Allocator,
+    paced_steps: bool = true,
     calls: usize = 0,
+    rules: usize = 0,
     last_events: usize = 0,
     last_text: std.ArrayList(u8) = .empty,
     history: std.ArrayList([]u8) = .empty,
@@ -28,8 +30,19 @@ const TailCapture = struct {
             .code_block = unexpectedCodeBlock,
             .thematic_rule = unexpectedRule,
             .assistant_tail = capture,
-            .paced_steps = true,
+            .paced_steps = self.paced_steps,
         };
+    }
+
+    fn sinkCountingRules(self: *TailCapture) SemanticPresentationSink {
+        var value = self.sink();
+        value.thematic_rule = countRule;
+        return value;
+    }
+
+    fn countRule(raw: *anyopaque) !void {
+        const self: *TailCapture = @ptrCast(@alignCast(raw));
+        self.rules += 1;
     }
 
     fn capture(raw: *anyopaque, alloc: std.mem.Allocator, events: []Event) !void {
@@ -206,4 +219,64 @@ test "a sink with no tail consumer gets no tail and builds no preview" {
     try runtime_assistant_stream.finishAssistantTail(&silent_ctx);
     try std.testing.expectEqual(@as(usize, 0), silent_ctx.tail_previews_built);
     try std.testing.expectEqual(@as(usize, 0), silent_ctx.sent_tail.items.len);
+}
+
+test "an unchanged open line is not sent twice" {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc };
+    defer capture_state.deinit();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = capture_state.sink(),
+    };
+    defer stream_ctx.deinit();
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "**hello");
+    const after_open = capture_state.calls;
+    try std.testing.expect(after_open > 0);
+    try std.testing.expect(capture_state.last_events > 0);
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "**");
+    try std.testing.expectEqual(after_open, capture_state.calls);
+    try std.testing.expectEqual(@as(usize, 0), hooks.texts.items.len);
+}
+
+fn expectTailSentAgainAfterCommit(chunk: []const u8, expected_rules: usize) !void {
+    const alloc = std.testing.allocator;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var deps = hooks.deps();
+    var capture_state = TailCapture{ .alloc = alloc, .paced_steps = false };
+    defer capture_state.deinit();
+    var stream_ctx = StreamChunkContext{
+        .hooks = &deps,
+        .turn_id = 1,
+        .alloc = alloc,
+        .semantic_presentation = capture_state.sinkCountingRules(),
+    };
+    defer stream_ctx.deinit();
+
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, "REPEAT");
+    const before = capture_state.calls;
+    try std.testing.expectEqualStrings("REPEAT", capture_state.last_text.items);
+
+    // The commit clears the consumer's tail, so the same open line must be sent again.
+    runtime_assistant_stream.onStreamContentChunk(&stream_ctx, chunk);
+    try std.testing.expectEqual(expected_rules, capture_state.rules);
+    try std.testing.expect(hooks.texts.items.len > 0 or capture_state.rules > 0);
+    try std.testing.expectEqual(before + 1, capture_state.calls);
+    try std.testing.expectEqualStrings("REPEAT", capture_state.last_text.items);
+}
+
+test "an equal open line after a committed paragraph is sent again" {
+    try expectTailSentAgainAfterCommit("\n\nREPEAT", 0);
+}
+
+test "an equal open line after a committed rule is sent again" {
+    try expectTailSentAgainAfterCommit("\n\n---\n\nREPEAT", 1);
 }

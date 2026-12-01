@@ -382,9 +382,24 @@ fn checkShortcutMap(shortcuts: std.json.Value) bool {
     return true;
 }
 
+/// The hint for the `experimental` group: every switch in `Writable`, so a new
+/// one shows here without a second list.
+const experimental_hint = blk: {
+    var names: []const []const u8 = &.{};
+    for (@typeInfo(Writable).@"enum".field_names) |name| {
+        if (std.mem.startsWith(u8, name, "experimental.")) names = names ++ .{name};
+    }
+    var text: []const u8 = "set ";
+    for (names, 0..) |name, index| {
+        if (index > 0) text = text ++ if (index + 1 < names.len) ", " else if (names.len > 2) ", or " else " or ";
+        text = text ++ name;
+    }
+    break :blk text;
+};
+
 /// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
-    if (std.mem.eql(u8, key, "experimental")) return "set experimental.hooks or experimental.sandbox_execution";
+    if (std.mem.eql(u8, key, "experimental")) return experimental_hint;
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
@@ -1059,7 +1074,7 @@ test "config set explains a bad value or a key it doesn't change" {
         .{ .args = &.{ "set", "fast_mode", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for fast_mode: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.sandbox_execution", "maybe" }, .err = error.InvalidConfigValue, .message = "invalid value for experimental.sandbox_execution: maybe (use true or false)" },
         .{ .args = &.{ "set", "experimental.workspace_capture", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental.workspace_capture with fx config; edit ~/.fx/settings.json" },
-        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks or experimental.sandbox_execution" },
+        .{ .args = &.{ "set", "experimental", "true" }, .err = error.RefusedConfigSetting, .message = "can't change experimental with fx config; set experimental.hooks, experimental.monitor, or experimental.sandbox_execution" },
         .{ .args = &.{ "set", "max_tool_result_bytes", "12" }, .err = error.InvalidConfigValue, .message = "invalid value for max_tool_result_bytes: 12 (use a whole number of bytes, at least 1024)" },
         .{ .args = &.{ "set", "permission_mode", "full-access" }, .err = error.RefusedConfigSetting, .message = "can't change permission_mode with fx config; use /permissions in a session, or --permission-mode for one run" },
         .{ .args = &.{ "unset", "review_model" }, .err = error.RefusedConfigSetting, .message = "can't change review_model with fx config; edit ~/.fx/settings.json, or set FX_REVIEW_MODEL for one run" },

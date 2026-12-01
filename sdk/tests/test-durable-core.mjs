@@ -4613,6 +4613,63 @@ test("cancelling a stream while the World still opens its read cancels the read 
   }
 });
 
+// Builds memory()'s read of a session's UI lines and keeps each of the
+// stream's own pulls and what they enqueue, so a test can see whether a pull
+// ends after a cancel.
+async function memoryUiRead(id, from) {
+  const backend = memory().create();
+  const log = await backend.session(id);
+  const Real = globalThis.ReadableStream;
+  const pulls = [];
+  const enqueued = [];
+  globalThis.ReadableStream = class extends Real {
+    constructor(underlying, strategy) {
+      super({
+        ...underlying,
+        pull(controller) {
+          const pulling = underlying.pull({ enqueue: (chunk) => { enqueued.push(chunk); controller.enqueue(chunk); } });
+          pulls.push(pulling);
+          return pulling;
+        },
+      }, strategy);
+    }
+  };
+  let stream;
+  try {
+    stream = log.ui.read(from);
+  } finally {
+    globalThis.ReadableStream = Real;
+  }
+  // The stream starts, then pulls once on its own; the pull waits for a line.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(pulls.length, 1);
+  return { log, stream, pulls, enqueued };
+}
+
+const settledAfterOneTurn = (promise) => Promise.race([
+  promise.then(() => "settled", () => "settled"),
+  new Promise((resolve) => setImmediate(() => resolve("pending"))),
+]);
+
+test("a cancelled memory() read of UI lines ends its wait and reads nothing more", async () => {
+  // A cancel while the pull waits for a line wakes the wait: the pull must end, not wait again forever.
+  {
+    const { stream, pulls, enqueued } = await memoryUiRead("ses_memcancel01", 0);
+    await stream.cancel();
+    assert.equal(await settledAfterOneTurn(pulls[0]), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+  // A line written in the same turn as the cancel must not be handed to the cancelled stream.
+  {
+    const { log, stream, pulls, enqueued } = await memoryUiRead("ses_memcancel02", 0);
+    const cancelling = stream.cancel();
+    await log.ui.write(["late"]);
+    await cancelling;
+    assert.equal(await settledAfterOneTurn(pulls[0]), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+});
+
 test("a cancel at any point while stream(cursor) opens leaves no World read open", async () => {
   for (const cursor of [0, 2]) {
     for (let wait = 0; wait <= 60; wait += 1) {

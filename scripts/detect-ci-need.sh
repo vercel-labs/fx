@@ -81,9 +81,10 @@
 # tests/evals/eval-helpers.ts.
 #
 # All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, or this script. A change to shared code the checks
-# also run, such as the agent loop, is checked by the run on main. Set
-# CI_NEED_REQUESTED to a reason to force every check.
+# .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
+# the base it diffs against. A change to shared code the checks also run, such
+# as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
+# reason to force every check.
 #
 # Writes libfx, mcp, transcript_window, subagent, managed_execution, and acp,
 # each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
