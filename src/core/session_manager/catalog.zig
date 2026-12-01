@@ -117,12 +117,9 @@ pub fn encodeRecord(gpa: std.mem.Allocator, out: *std.ArrayList(u8), record: Rec
 pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemory}!?Record {
     const payload = log_mod.checkFrame(line) catch return null;
     const object = try std.mem.concat(arena, u8, &.{ payload, "}" });
-    const f = schema.Fields.parseObject(arena, object) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        error.BadBody => null,
-    };
-    const op = f.req([]const u8, "op") catch return null;
-    const id = f.req([]const u8, "id") catch return null;
+    const f = schema.Fields.parseObject(arena, object) catch |err| return unreadable(err);
+    const op = f.req([]const u8, "op") catch |err| return unreadable(err);
+    const id = f.req([]const u8, "id") catch |err| return unreadable(err);
     // The index is outside data: a hand-edited or corrupted line must never
     // carry a name into the session folder, so an id that is not a session id
     // rejects the line like a bad checksum does (R3.1, R3.2).
@@ -130,26 +127,26 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
     if (std.mem.eql(u8, op, "put")) {
         var summary: Summary = .{
             .id = id,
-            .role = f.req(schema.Role, "role") catch return null,
-            .host = f.req(schema.Host, "host") catch return null,
-            .workspace = f.req([]const u8, "workspace") catch return null,
+            .role = f.req(schema.Role, "role") catch |err| return unreadable(err),
+            .host = f.req(schema.Host, "host") catch |err| return unreadable(err),
+            .workspace = f.req([]const u8, "workspace") catch |err| return unreadable(err),
             .title = f.raw("title"),
             .language = f.raw("language"),
-            .parent = f.opt([]const u8, "parent") catch return null,
-            .created_ms = f.req(u64, "created") catch return null,
-            .updated_ms = f.req(u64, "updated") catch return null,
-            .turns = f.req(u64, "turns") catch return null,
+            .parent = f.opt([]const u8, "parent") catch |err| return unreadable(err),
+            .created_ms = f.req(u64, "created") catch |err| return unreadable(err),
+            .updated_ms = f.req(u64, "updated") catch |err| return unreadable(err),
+            .turns = f.req(u64, "turns") catch |err| return unreadable(err),
         };
         // An older build wrote no stamp, so the entry cannot be trusted and
         // the next list repairs it from the log (D107). Half a stamp is a
         // damaged line, not an absent one, so it rejects the line.
-        const log_len: ?u64 = f.opt(u64, "log") catch return null;
-        const log_mtime: ?u64 = f.opt(u64, "log_mtime") catch return null;
+        const log_len: ?u64 = f.opt(u64, "log") catch |err| return unreadable(err);
+        const log_mtime: ?u64 = f.opt(u64, "log_mtime") catch |err| return unreadable(err);
         if ((log_len == null) != (log_mtime == null)) return null;
         if (log_len) |len| summary.log = .{ .len = len, .mtime_ms = log_mtime.? };
         const opened = f.raw("opened") orelse return null;
         summary.opened_ms = plainTimes(opened) orelse blk: {
-            const times = f.req([]const u64, "opened") catch return null;
+            const times = f.req([]const u64, "opened") catch |err| return unreadable(err);
             if (times.len != host_count) return null;
             break :blk times[0..host_count].*;
         };
@@ -158,14 +155,23 @@ pub fn decodeRecord(arena: std.mem.Allocator, line: []const u8) error{OutOfMemor
     if (std.mem.eql(u8, op, "opened")) {
         return .{ .opened = .{
             .id = id,
-            .host = f.req(schema.Host, "host") catch return null,
-            .ts_ms = f.req(u64, "ts") catch return null,
+            .host = f.req(schema.Host, "host") catch |err| return unreadable(err),
+            .ts_ms = f.req(u64, "ts") catch |err| return unreadable(err),
         } };
     }
     if (std.mem.eql(u8, op, "del")) {
-        return .{ .del = .{ .id = id, .ts_ms = f.req(u64, "ts") catch return null } };
+        return .{ .del = .{ .id = id, .ts_ms = f.req(u64, "ts") catch |err| return unreadable(err) } };
     }
     return null;
+}
+
+/// A field that does not parse makes its index line unreadable, but
+/// running out of memory while reading it stays an error.
+fn unreadable(err: schema.BodyError) error{OutOfMemory}!?Record {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.BadBody => null,
+    };
 }
 
 /// Pure: `opened` as `encodeRecord` writes it, `[t,t,...]` with one plain
@@ -831,7 +837,10 @@ pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary
     const identity = &summary.identity;
     const state = &summary.state;
     const workspace = if (state.workspace) |raw|
-        std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch identity.workspace
+        std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => identity.workspace,
+        }
     else
         identity.workspace;
     return .{
@@ -853,6 +862,7 @@ pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary
 // Tests (pure)
 
 const testing = std.testing;
+const testing_allocator = @import("testing_allocator.zig");
 
 fn sample(id: []const u8, updated: u64) Summary {
     return .{ .id = id, .role = .root, .host = .app, .workspace = "/w", .created_ms = 1, .updated_ms = updated, .turns = 2 };
@@ -921,6 +931,59 @@ test "open times decode without a second parse as written, and any other spellin
     try log_mod.appendFramed(a, &out, "{\"op\":\"put\",\"id\":\"s1\",\"role\":\"root\",\"host\":\"app\",\"workspace\":\"/w\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[3, 0, 0, 0, 9]");
     const put = (try decodeRecord(a, out.items)).?.put;
     try testing.expectEqual([host_count]u64{ 3, 0, 0, 0, 9 }, put.opened_ms);
+}
+
+test "decodeRecord reports running out of memory, never an unreadable line" {
+    // Escapes make each string field allocate as it is read, and the spaced
+    // `opened` list is read as JSON, which allocates too.
+    const payloads = [_][]const u8{
+        "{\"op\":\"p\\u0075t\",\"id\":\"\\u0061bc\",\"role\":\"r\\u006fot\",\"host\":\"\\u0061pp\",\"workspace\":\"\\u002fw\",\"parent\":\"\\u0070\",\"created\":1,\"updated\":2,\"turns\":1,\"opened\":[3, 0, 0, 0, 9]",
+        "{\"op\":\"\\u006fpened\",\"id\":\"\\u0061bc\",\"host\":\"\\u0061cp\",\"ts\":10",
+        "{\"op\":\"d\\u0065l\",\"id\":\"\\u0061bc\",\"ts\":11",
+    };
+    const Case = struct {
+        fn run(arena: std.mem.Allocator, line: []const u8) !void {
+            const record = (try decodeRecord(arena, line)) orelse return error.TestUnexpectedResult;
+            switch (record) {
+                .put => |put| {
+                    try testing.expectEqualStrings("abc", put.id);
+                    try testing.expectEqualStrings("/w", put.workspace);
+                    try testing.expectEqualStrings("p", put.parent.?);
+                },
+                .opened => |opened| try testing.expectEqual(schema.Host.acp, opened.host),
+                .del => |del| try testing.expectEqual(@as(u64, 11), del.ts_ms),
+            }
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    for (payloads) |payload| {
+        var line: std.ArrayList(u8) = .empty;
+        try log_mod.appendFramed(arena.allocator(), &line, payload);
+        try testing_allocator.expectOutOfMemoryNotLost(arena.allocator(), Case.run, .{line.items});
+    }
+}
+
+test "summaryFrom reports running out of memory while it reads the set workspace" {
+    var id = "abc".*;
+    var created_in = "/w".*;
+    // Escaped, so reading it allocates (std.json reads `\/` in place).
+    var set_workspace = "\"\\u002fset\"".*;
+    const summary: session_mod.Summary = .{
+        .identity = .{ .id = &id, .workspace = &created_in, .role = .root, .host = .app },
+        .state = .{ .workspace = &set_workspace },
+        .created_ms = 1,
+        .updated_ms = 2,
+    };
+    const Case = struct {
+        fn run(arena: std.mem.Allocator, from: *const session_mod.Summary) !void {
+            const got = try summaryFrom(arena, from);
+            try testing.expectEqualStrings("/set", got.workspace);
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+    defer arena.deinit();
+    try testing_allocator.expectOutOfMemoryNotLost(arena.allocator(), Case.run, .{&summary});
 }
 
 test "the live size is the share of folded lines still the newest of their id" {
