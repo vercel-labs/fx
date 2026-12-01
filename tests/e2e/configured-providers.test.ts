@@ -8,6 +8,7 @@ import { FX_BIN, fxChildEnv, REPO_ROOT, runFx } from "../evals/eval-helpers";
 import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, createConfiguredProviderFixture as fixture } from "./fixtures/chat-completions";
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
+import { makePrivateCa } from "./fixtures/private-ca";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
 import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
@@ -1869,18 +1870,6 @@ describe("custom connection errors name the setting", () => {
   }, 30000);
 });
 
-/** A private CA and a server certificate for `san` it signs, made with openssl. */
-function makePrivateCa(dir: string, san = "IP:127.0.0.1") {
-  const run = (args: string[]) => {
-    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
-    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
-  };
-  writeFileSync(join(dir, "san.cnf"), `subjectAltName=${san}\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
-  run(["req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
-  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
-  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
-  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
-}
 
 /** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
 function makeRsaPrivateCa(dir: string) {
@@ -1927,7 +1916,7 @@ function writeBadPem(dir: string, text: string): string {
 describe("custom connection behind a private CA", () => {
   test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
-    const pki = makePrivateCa(dir);
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
     const served: string[] = [];
     const tls = Bun.serve({
       hostname: "127.0.0.1",
@@ -1971,7 +1960,7 @@ describe("custom connection behind a private CA", () => {
     ["holds a certificate whose outer length is too short", (dir: string) => shortenCaOuterLength(join(dir, "ca.pem"), join(dir, "short-outer.pem"))],
   ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
     const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
-    const pki = makePrivateCa(dir);
+    const pki = makePrivateCa(dir, "IP:127.0.0.1");
     const served: string[] = [];
     const tls = Bun.serve({
       hostname: "127.0.0.1",
