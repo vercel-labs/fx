@@ -3288,8 +3288,8 @@ pub const CompactedSummaryHistoryTurn = struct {
     /// Legacy completeness marker retained for storage compatibility.
     permission_feedback_complete: bool = true,
     /// The raw turns right after this summary that its compaction kept: the
-    /// log held them before it. Set when a session is restored from its log,
-    /// and never saved.
+    /// log held them before it. The compaction sets it in the session that
+    /// ran it, and a restore from the log counts it again; it is never saved.
     kept_turns: usize = 0,
 };
 

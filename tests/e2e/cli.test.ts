@@ -39,7 +39,7 @@ import {
   startFakeGateway,
   tokenPassCatalog,
 } from "./tmux-helpers";
-import { onlySessionId, rewriteLogLines, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { startRemoteSetupFixture } from "./remote-setup-fixture";
@@ -3293,15 +3293,6 @@ describe("cli: resumed token calibration", () => {
     },
     60_000,
   );
-
-  // An fx from before the compaction count saved its estimates without one.
-  // Each count is blanked in place, since the log's lines keep their length.
-  function saveAsOlderFx(home: string, id: string) {
-    const counted = /("request_estimate":\{[^}]*?),"compaction_count":(\d+)/g;
-    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).toMatch(counted);
-    rewriteLogLines(home, id, (head) => head.replace(counted, (_match, estimate: string, count: string) => estimate + " ".repeat(`,"compaction_count":${count}`.length)));
-    expect(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8")).not.toMatch(counted);
-  }
 
   test(
     "fx ask --resume calibrates from a call an older fx saved in a turn after the compaction",
