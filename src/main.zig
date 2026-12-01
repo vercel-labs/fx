@@ -12956,6 +12956,54 @@ test "a typed /help query never becomes the draft when a card's model picker or 
     }
 }
 
+test "a typed query menu's query never becomes the draft when a card's model picker or the agent list replaces it" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { settings, command_skills, model, mcp, session_picker };
+    const Opener = enum { card_model_picker, agent_list };
+    for ([_]Menu{ .settings, .command_skills, .model, .mcp, .session_picker }) |menu| {
+        for ([_]Opener{ .card_model_picker, .agent_list }) |opener| {
+            // The agent list does not open over the session picker.
+            if (menu == .session_picker and opener == .agent_list) continue;
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
+            const refuser = try addTestChildAgent(&app, "refuser-id");
+            refuser.name = try alloc.dupe(u8, "refuser");
+            // A typed command opened the menu over an empty composer, and
+            // "sound" is its search query.
+            switch (menu) {
+                .settings => app.input_runtime.settings_menu.open(),
+                .command_skills => {
+                    app.skills.menu.active = true;
+                    app.skills.menu.origin = .command;
+                },
+                .model => app.model_cache.menu.active = true,
+                .mcp => app.mcp.openHostMenu(),
+                .session_picker => app.main_agent.session_persistence.session_picker.active = true,
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, "sound");
+
+            switch (opener) {
+                .card_model_picker => {
+                    try app.openModelPickerFor(&refuser.agent);
+                    try std.testing.expectEqualStrings("", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+                },
+                .agent_list => {
+                    try app.openAgentsMenu();
+                    try std.testing.expect(App.AgentsAppRuntime.closeMenu(&app));
+                    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+                    try std.testing.expect(!app.mcp.hostMenuActive());
+                },
+            }
+        }
+    }
+}
+
 const HelpShortcutDraft = enum { typed, browsed };
 
 /// Binds Ctrl+F to `/help` and leaves "keep my draft" in the composer, or

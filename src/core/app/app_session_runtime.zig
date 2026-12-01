@@ -15587,6 +15587,97 @@ test "eb03-b4d: restore while help holds a set-aside draft closes help and meets
     try std.testing.expectEqualStrings("keep my draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
 }
 
+test "eb03-b4d: restore over an edited recalled entry gives the browsed-away draft back first" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try eb03ResumeWithRestoredPrompt(alloc, paths, &app);
+
+    // Up recalled an entry over a typed draft, and the person edited it.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    try app.input_runtime.textReplacementState().replace(alloc, "history entry, edited");
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "browsed draft");
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    // As Down does, the edit goes and the draft comes back; the entry stays.
+    try std.testing.expectEqualStrings("browsed draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+    try std.testing.expectEqualStrings("history entry", app.input_runtime.composer_history.entryText(0).?);
+}
+
+test "eb03-b4d: restore while help holds a browsed-away draft gives the draft back first" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try eb03ResumeWithRestoredPrompt(alloc, paths, &app);
+
+    // History browsing set the draft aside behind an empty composer, then a
+    // shortcut opened help over that state, and "mo" is help's query.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "browsed draft");
+    app.input_runtime.openHelpMenu();
+    try app.input_runtime.textReplacementState().replace(alloc, "mo");
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    try std.testing.expect(!app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("browsed draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+}
+
+test "eb03-b4d: restore of only unreadable prompts leaves an open help menu as it was" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try eb03ResumeWithRestoredPrompt(alloc, paths, &app);
+
+    try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+    app.input_runtime.openHelpMenu();
+    try app.input_runtime.textReplacementState().replace(alloc, "mo");
+    var unreadable = [_]u64{424242};
+    var task: session_persistence.PendingInputRestore.Task = .{
+        .session_id = @constCast(app.agent().session_persistence.v2.?.id()),
+        .reader = undefined,
+        .pending = .{ .ids = &.{}, .texts = &.{}, .images = &.{}, .unreadable_ids = &unreadable },
+    };
+    try Runtime(TestApp).applyPendingInputRestore(&app, (&app).agent(), &task);
+
+    // Nothing came back to the composer, so help and its query stay.
+    try std.testing.expect(app.input_runtime.help_menu.active);
+    try std.testing.expectEqualStrings("mo", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.help_menu_draft.?.edit.input.items);
+}
+
 test "eb03: restore skips pending record with deleted blob, restores others, withdraws bad id, and adds sentence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
