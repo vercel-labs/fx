@@ -19,6 +19,8 @@ CAPTURE = "tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz"
 PERSONAL_PATH = "/Users/" + "someone/"
 REAL_TEAM_ID = "team_" + "AbCdEfGhIjKlMnOpQrStUvWx"
 ZERO_TEAM_ID = "team_" + "0" * 24
+# Allowed only inside the render fixture archive, so it is built at run time too.
+ARCHIVE_GUEST_PATH = "/Users/" + "guest/"
 
 
 class CheckPublicSurfaceTests(unittest.TestCase):
@@ -69,7 +71,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
     def test_allowed_paths_and_the_zero_team_id_pass_in_text_binary_and_the_archive(self) -> None:
         self.write("notes.md", f"/Users/example/ and /Users/<you>/ and {ZERO_TEAM_ID}\n".encode())
         self.write("corpus/input", b"\x00\x01 /Users/tester/ \xff\n")
-        self.archive({"final-grid.txt": b"sanitized-v1 /Users/guest/\n", "bug.fxtape": b"\x00/Users/me/\x00\n"})
+        self.archive({"final-grid.txt": f"sanitized-v1 {ARCHIVE_GUEST_PATH}\n".encode(), "bug.fxtape": b"\x00/Users/me/\x00\n"})
         code, output = self.check()
         self.assertEqual(0, code, output)
 
@@ -92,7 +94,7 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertIn(f"config.json:1:{REAL_TEAM_ID}", output)
 
     def test_a_personal_path_on_the_same_line_as_an_allowed_one_in_the_archive_fails(self) -> None:
-        self.archive({"final-grid.txt": f"sanitized-v1 /Users/guest/ {PERSONAL_PATH}\n".encode()})
+        self.archive({"final-grid.txt": f"sanitized-v1 {ARCHIVE_GUEST_PATH} {PERSONAL_PATH}\n".encode()})
         code, output = self.check()
         self.assertEqual(1, code, output)
         self.assertIn(PERSONAL_PATH, output)
