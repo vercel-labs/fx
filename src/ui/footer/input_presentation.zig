@@ -781,26 +781,11 @@ pub fn composeVariantHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool,
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
-    var hint = variants[variants.len - 1];
-    for (variants) |candidate| {
-        if (display_width.visibleWidth(candidate) <= width) {
-            hint = candidate;
-            break;
-        }
-    }
     try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, hint, width);
+    try row_text.appendClipped(alloc, &row, widestFittingHint(variants, width), width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
-
-const help_menu_hint_variants = [_][]const u8{
-    "↑↓ navigate     tab category     enter open     esc close",
-    "↑↓ navigate  tab category  enter open  esc close",
-    "↑↓ move  tab category  enter  esc",
-    "tab category  enter open  esc",
-    "tab enter esc",
-};
 
 pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
     const variants = [_][]const u8{
@@ -812,14 +797,6 @@ pub fn composeHelpMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool
     };
     return composeVariantHintRow(alloc, width, ctrl_c_pending, &variants);
 }
-
-const effort_menu_hint_variants = [_][]const u8{
-    "↑↓ navigate     enter use     esc close",
-    "↑↓ navigate  enter use  esc close",
-    "↑↓ move  enter  esc",
-    "enter use  esc close",
-    "enter esc",
-};
 
 pub fn composeEffortMenuHintRow(alloc: Allocator, width: u16, ctrl_c_pending: bool) !std.ArrayList(u8) {
     return composeVariantHintRow(alloc, width, ctrl_c_pending, &use_hint_variants);
@@ -840,14 +817,6 @@ fn widestFittingHint(variants: []const []const u8, width: u16) []const u8 {
     }
     return variants[variants.len - 1];
 }
-
-const settings_menu_hint_variants = [_][]const u8{
-    "↑↓ navigate     tab category     ←→ change     esc close",
-    "↑↓ navigate  tab category  ←→ change  esc close",
-    "↑↓ move  tab category  ←→ change  esc",
-    "tab category  ←→ change  esc",
-    "tab ←→ esc",
-};
 
 pub fn composeSettingsMenuHintRow(
     alloc: Allocator,
@@ -988,12 +957,7 @@ const catalog_resume_hint_variants = [_][]const u8{
 };
 
 pub fn composeSlashMenuHintRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
-    var row: std.ArrayList(u8) = .empty;
-    errdefer row.deinit(alloc);
-    try row.appendSlice(alloc, ui_render.dim_style);
-    try row_text.appendClipped(alloc, &row, widestFittingHint(&use_hint_variants, width), width);
-    try row.appendSlice(alloc, ui_render.reset_style);
-    return row;
+    return composeVariantHintRow(alloc, width, false, &use_hint_variants);
 }
 
 test "slash menu hint keeps navigation and selection controls width safe" {
