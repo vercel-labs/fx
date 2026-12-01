@@ -480,6 +480,21 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
+    // 3c. A bare fx ask with no prompt on a terminal that hung up ends quietly.
+    // macOS still calls such a pty a terminal, so the missing-prompt usage error
+    // (exit 2) must give way to the hang-up (exit 129).
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-ask-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      try {
+        const closedAsk = await runPty({ mode: "immediate", argv: ["ask"], cwd: root, env: { HOME: home } });
+        expect(closedAsk).toEqual({ status: 129, stderr: "" });
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
     // 4. Write-side hang-ups (catch=false: fx status, fx replay, fx ask mid-stream; catch=true: fx login --api-key).
     {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-write-")));

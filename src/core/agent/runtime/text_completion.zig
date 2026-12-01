@@ -169,7 +169,7 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
             // Provider error bodies are third-party text: mask secrets and
             // neutralize control bytes before the detail reaches /trace.
             const detail = failure.detail orelse "";
-            const masked = text_utils.maskSecrets(alloc, detail) catch return error.OutOfMemory;
+            const masked = try text_utils.maskSecrets(alloc, detail);
             // `maskSecrets` returns `detail` itself when it masks nothing, and
             // `streamed` frees that.
             defer if (masked.ptr != detail.ptr) alloc.free(masked);
