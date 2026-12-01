@@ -1411,10 +1411,10 @@ const ImageFile = struct {
     fn open(source: ImageFile) !std.Io.File {
         if (!source.blob) return openSnapshotFileNoFollow(source.path);
         if (!std.Io.Dir.path.isAbsolute(source.path)) return error.ImageSnapshotPathUnsafe;
-        return std.Io.Dir.openFileAbsolute(io_mod.getIo(), source.path, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        }) catch |err| return unsafeSnapshotPathError(err);
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), source.path, .no_follow) catch |err| switch (err) {
+            error.DurablePathUnsafe => error.ImageSnapshotPathUnsafe,
+            else => unsafeSnapshotPathError(err),
+        };
     }
 };
 
@@ -2373,7 +2373,6 @@ fn readImageHeaderBytes(path: []const u8, out: []u8) ![]const u8 {
     defer file.close(zio);
 
     const stat = try file.stat(zio);
-    if (stat.kind != .file) return error.NotRegularFile;
     if (stat.size > max_image_bytes) return error.ImageTooLarge;
     return readImageHeaderFromFile(&file, @intCast(stat.size), out);
 }
@@ -4084,6 +4083,31 @@ test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, 
     }
 }
 
+test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blocking" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "blob.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const blob: ImageFile = .{ .path = fifo, .blob = true };
+    const opened = blob.open();
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (opened) |file| {
+        var blob_file = file;
+        blob_file.close(io_mod.getIo());
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.ImageSnapshotPathUnsafe, err);
+}
+
 test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -4108,7 +4132,7 @@ test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses 
         if (loaded) |attachment| {
             types.freeImageAttachment(alloc, attachment);
             return error.TestUnexpectedResult;
-        } else |_| {}
+        } else |err| try std.testing.expectEqual(error.NotRegularFile, err);
     }
 }
 
@@ -5181,8 +5205,6 @@ test "an image saved as a blob is only its handle, and readers load the blob, ev
     try std.testing.expectError(error.ImageSnapshotCorrupt, loadVerifiedSnapshot(alloc, handle, .{}));
 }
 
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-
 test "eb03: verifySnapshotFile rejects a FIFO without blocking" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5192,7 +5214,7 @@ test "eb03: verifySnapshotFile rejects a FIFO without blocking" {
     defer alloc.free(root);
     const fifo_path = try alloc.printSentinel("{s}/snap.fifo", .{root}, 0);
     defer alloc.free(fifo_path);
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo_path.ptr, 0o600));
+    try testing_fifo.makeFifo(fifo_path.ptr);
     const fake_sha: [snapshot_digest_hex_len]u8 = @splat('0');
     try std.testing.expect(!verifySnapshotFile(fifo_path, &fake_sha, "image/png"));
 }
