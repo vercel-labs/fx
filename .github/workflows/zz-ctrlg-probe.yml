@@ -5,7 +5,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [isolated, whole-file]
+        mode: [tsan, debug]
     name: probe ${{ matrix.mode }}
     runs-on: macos-15
     timeout-minutes: 75
@@ -15,7 +15,8 @@ jobs:
         with:
           version: "0.17.1"
           use-cache: false
-      - run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline
+      - run: |
+          if [ "${{ matrix.mode }}" = tsan ]; then zig build -Doptimize=ReleaseSafe -Dsanitize-thread=true; else zig build -Doptimize=Debug; fi
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: "1.3.14"
@@ -31,15 +32,11 @@ jobs:
           FX_SOUND: "0"
         run: |
           set +e
-          left() { echo "--- fx processes left: $(pgrep -fl 'install/fx|zig-out/bin/fx' | wc -l | tr -d ' ')"; pgrep -fl 'install/fx|zig-out/bin/fx' | head -5; }
-          if [ "${{ matrix.mode }}" = isolated ]; then
-            for i in $(seq 1 15); do
-              echo "=== round $i"
-              bun test tui-resume.test.ts -t "upgrade ctrl-g (put off by a prompt|while a subagent runs a long shell loop)" 2>&1 | grep -E '^\((pass|fail)\)|Timed out|ended|exit status|stderr|^ +[0-9]+ (pass|fail)$' | head -30
-              left
-            done
-          else
-            bun test tui-resume.test.ts 2>&1 | grep -E '^\(fail\)|Timed out|has ended|exit status|stderr \(last|^ +[0-9]+ (pass|fail|skip)$' -A6 | head -120
-            left
-          fi
+          for i in $(seq 1 12); do
+            echo "=== round $i"
+            bun test tui-resume.test.ts -t "upgrade ctrl-g while a subagent runs a long shell loop" > out.txt 2>&1
+            grep -E '^\((pass|fail)\)' out.txt
+            if grep -q 'has ended' out.txt; then sed -n '/has ended/,/at waitForPane/p' out.txt | head -200; fi
+            grep -n -A40 'WARNING: ThreadSanitizer' out.txt | head -120
+          done
           exit 0

@@ -862,11 +862,11 @@ export class TmuxSession {
     let stderrTail = "";
     if (this.stderrPath) {
       try {
-        stderrTail = readFileSync(this.stderrPath, "utf8").slice(-2000);
+        stderrTail = readFileSync(this.stderrPath, "utf8").slice(-12000);
       } catch {}
     }
     return `\nThe tmux session has ended; its program's exit status: ${status}.` +
-      (this.stderrPath ? `\nIts stderr (last 2000 bytes):\n${stderrTail}` : "");
+      (this.stderrPath ? `\nIts stderr (last 12000 bytes):\n${stderrTail}` : "");
   }
 
   static async create(opts?: {
