@@ -2322,6 +2322,7 @@ fn runNonInteractiveWithDeps(
             var arena: std.heap.ArenaAllocator = .init(alloc);
             defer arena.deinit();
             const snapshot = slack_install.run(arena.allocator(), opts.action, cfg.gateway_provider.oauth_transport, cfg.url_opener) catch |err| {
+                if (isTerminalOrOutputGone(err)) return err;
                 try writeCommandFailure(alloc, deps, "slack", err, opts.format);
                 return .handled_failure;
             };

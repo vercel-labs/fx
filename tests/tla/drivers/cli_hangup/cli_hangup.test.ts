@@ -1,7 +1,7 @@
 // Spec-to-code driver for tests/tla/cli_hangup/CliHangup.tla (design-a.cfg).
 //
 // Runs TLC to dump the reachable state graph of design-a.cfg, drives real
-// CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`, `fx teams`)
+// CLI commands (`fx ask`, `fx replay`, `fx status`, `fx login`, `fx teams`, `fx slack install`)
 // through non-controlling PTYs (`os.setsid()` without TIOCSCTTY so SIGHUP is
 // not delivered) and fake servers, and checks that every state key in TLC's
 // graph is either observed by a run or explicitly listed in UNREACHED_STATES.
@@ -422,6 +422,46 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
       } finally {
         grokIssuer.stop(true);
+        rmSync(root, { recursive: true, force: true });
+      }
+    }
+
+    // 3c. Open -> hung_up stdin_prompt (catch=false) via fx slack install: the
+    // browser wait ends quietly (FXC-2568). Its progress lines reach stderr before
+    // the wait, so this case pins only the exit; slack-install.test.ts pins the lines.
+    {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-slack-")));
+      const home = join(root, "home");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      const slackConfig = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(request) {
+          if (new URL(request.url).pathname !== "/api/slack/install/config") return new Response("Not found", { status: 404 });
+          return Response.json({ client_id: "123.456", app_id: "AFX", team_id: "TVERCEL", scope: "app_mentions:read", redirect_uri: "https://fx.sh/api/slack/oauth/callback" });
+        },
+      });
+      try {
+        mark({ termState: "open", phase: "stdin_prompt", errKind: "none", errOnOpenTerm: false, hasCatch: false, outcome: "running", msgPrinted: "none" });
+        const closedSlack = await runPty({
+          mode: "wait_needle",
+          argv: ["slack", "install"],
+          cwd: root,
+          needle: "Open on this computer",
+          env: {
+            HOME: home,
+            FX_SOUND: "0",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_SLACK_ORIGIN: `http://127.0.0.1:${slackConfig.port}`,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+        });
+        expect(closedSlack.status).toBe(129);
+        mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: false, outcome: "quiet_129", msgPrinted: "none" });
+      } finally {
+        slackConfig.stop(true);
         rmSync(root, { recursive: true, force: true });
       }
     }
