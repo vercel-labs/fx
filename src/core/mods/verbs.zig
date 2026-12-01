@@ -14,7 +14,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const shared_theme = @import("../shared/theme.zig");
 const mods = @import("mods.zig");
 const mcp_config = mods.mcp_config;
@@ -103,9 +103,9 @@ pub const Context = struct {
 
 /// Whether stdin `fd` is a terminal to answer on. A terminal that hung up is
 /// `TerminalHungUp`, checked first, because macOS still calls its pty a terminal
-/// (`ui_terminal.terminalHungUp`).
+/// (`terminal_hangup.terminalHungUp`).
 fn stdinTtyOrHungUp(fd: std.posix.fd_t) error{TerminalHungUp}!bool {
-    if (ui_terminal.terminalHungUp(fd)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalHungUp(fd)) return error.TerminalHungUp;
     return (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).isTty(io_mod.getIo()) catch false;
 }
 
@@ -128,10 +128,10 @@ fn readConfirmAnswer(file: std.Io.File) anyerror!bool {
     var read_buf: [256]u8 = undefined;
     var reader = file.reader(io_mod.getIo(), &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
         return false;
     };
-    if (line == null and ui_terminal.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    if (line == null and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
     const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
     return answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y');
 }
@@ -154,10 +154,10 @@ test "a [y/N] answer from a pipe: y confirms, any other line declines, and end o
 }
 
 test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -198,10 +198,10 @@ test "a terminal that hung up before the install question ends the verb with 129
 }
 
 test "stdin is a terminal while its pty is open, and a hang-up once the pty's master closed" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try shell_runtime.TestPty.open();
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |file| file.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };

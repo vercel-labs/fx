@@ -12,10 +12,11 @@ const io_mod = @import("../shared/io.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
-const credits_lookup = @import("credits_lookup.zig");
+const credits_lookup = @import("../gateway/credits_lookup.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
@@ -27,6 +28,7 @@ const host_target = @import("../hosts/target.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const editor_state = @import("../input/editor_state.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const pasted_blocks = @import("../input/pasted_blocks.zig");
 const feedback_runtime = @import("../feedback/runtime.zig");
@@ -44,8 +46,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
 // The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
-const onOffText = app_agent_runtime.onOffText;
-const previousOnOff = app_agent_runtime.previousOnOff;
+const onOffText = setting_change.onOffText;
+const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
 const info_panel = @import("../input/info_panel.zig");
 const usage = @import("../../usage/usage.zig");
@@ -1730,7 +1732,7 @@ pub fn Handlers(comptime App: type) type {
             if (comptime @hasField(App, "model_cache")) {
                 if (snapshot.err_message == null) {
                     if (token_pass_check.answerOf(snapshot)) |answer| {
-                        token_pass_check.Runtime(App).record(app, answer, "credits");
+                        token_pass_runtime.Runtime(App).record(app, answer, "credits");
                     } else if (app.model_cache.tokenPassStatus() == .active) {
                         // The team uses Token Pass, but this reply does not
                         // mention Token Pass: point at the tab that has it.
@@ -2531,7 +2533,7 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
 }
 
 /// The apply step of a setting after its hooks allowed it: the same steps the synchronous path takes.
-fn applySettingFromGate(app: anytype, change: app_hook_gate_runtime.SettingChange) !void {
+fn applySettingFromGate(app: anytype, change: setting_change.SettingChange) !void {
     switch (change.setting) {
         .statusline_context, .statusline_session, .statusline_workspace => try applyStatuslineItemNow(
             app,
