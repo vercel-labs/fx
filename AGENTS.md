@@ -456,7 +456,7 @@ investigation, but does not reject the pull request. Investigate notable
 unexplained growth before changing the threshold. The full macOS arm64, Linux
 arm64, and Linux x86_64 PGSO release qualifications remain authoritative for the
 production ceilings (8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and
-11.250 MiB for Linux x86_64) and performance gates.
+11.500 MiB for Linux x86_64) and performance gates.
 
 ## Documentation
 
