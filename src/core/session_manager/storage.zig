@@ -221,6 +221,25 @@ pub const Storage = struct {
         return file.handle.length(s.io) catch |err| translate(err);
     }
 
+    /// Stats an open file's own handle, so a name that another process
+    /// appends to cannot be swapped under the read. Size and modification
+    /// time together are what a reader uses to tell whether what it cached
+    /// from this file is still current.
+    pub fn statFile(s: Storage, file: File) Error!Stat {
+        try s.alive();
+        const st = file.handle.stat(s.io) catch |err| return translate(err);
+        return .{
+            .size = st.size,
+            .kind = switch (st.kind) {
+                .file => .file,
+                .directory => .directory,
+                else => .other,
+            },
+            .mode = st.permissions.toMode() & 0o777,
+            .mtime_ms = st.mtime.toMilliseconds(),
+        };
+    }
+
     /// Reads into `buffer` from `offset` until it is full or the file ends.
     /// Returns the number of bytes read.
     pub fn readAt(s: Storage, file: File, buffer: []u8, offset: u64) Error!usize {
