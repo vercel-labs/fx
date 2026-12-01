@@ -7664,6 +7664,127 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 
+  // Opens /login, then vercel, then api-key, then `new`: the key field.
+  async function openKeyField(session: TmuxSession): Promise<void> {
+    await session.sendText("/login");
+    await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), 10_000);
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), 10_000);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("new · paste a key"), 10_000);
+    await session.sendKeys("Down");
+    await session.sendKeys("Enter");
+    await session.waitForPane((pane) => pane.includes("Paste or type a key"), 10_000);
+  }
+
+  const pasteHex = (seq: string) => Array.from(Buffer.from(seq), (b) => b.toString(16).padStart(2, "0"));
+
+  test(
+    "S2o: a key-field paste whose first read holds Ctrl+C answers no card that shows before its second read",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2O_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2o"')) {
+            return toolCall("main_s2o", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2O_CHILD" } });
+          }
+          return text("main_s2o_done", "WAIT_S2O_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2O_TASK");
+          await session.waitForText("WAIT_S2O_MAIN_DONE", 30_000);
+          await openKeyField(session);
+          // The first read of the paste ends on a Ctrl+C, which typed would
+          // close the key field. Pasted, it is text.
+          await session.sendHexBytes(pasteHex("\x1b[200~ab\x03"));
+          childWaits.release();
+          // The paste goes on while the card comes up: each byte is paste
+          // text, so a slow machine never ends the paste on a stall.
+          const cardShows = (pane: string) =>
+            pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser");
+          let card: string | null = null;
+          while (card === null) {
+            card = await session.waitForPane(cardShows, 300).catch(() => null);
+            if (card === null) await session.sendHexBytes(pasteHex("x"));
+          }
+          // Typed, this digit and Enter would stop the subagent. They are the
+          // rest of the paste.
+          await session.sendHexBytes(pasteHex(`${cardDigit(card, "Stop refuser")}\r\x1b[201~`));
+          // The card still takes its own keys after the paste, so the paste
+          // answered nothing.
+          await session.sendKeys(cardDigit(card, "Change model"));
+          await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+          expect(await session.capturePane()).not.toContain("refuser was cancelled");
+        },
+        undefined,
+        false,
+        { FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1" },
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2p: a key-field paste that never ends stops after a second, and a later card takes typed keys",
+    async () => {
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(refused);
+            return text("child_again", "WAIT_S2P_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2p"')) {
+            return toolCall("main_s2p", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2P_CHILD" } });
+          }
+          return text("main_s2p_done", "WAIT_S2P_MAIN_DONE");
+        },
+        async (session) => {
+          await session.sendText("SWITCH_USER WAIT_S2P_TASK");
+          await session.waitForText("WAIT_S2P_MAIN_DONE", 30_000);
+          await openKeyField(session);
+          // The end marker never comes, and a Kitty Esc inside the paste is
+          // text, so it closes nothing.
+          await session.sendHexBytes(pasteHex("\x1b[200~ab\x1b[27u"));
+          await session.waitForPane((pane) => pane.includes("The paste stopped before it finished"), 10_000);
+          childWaits.release();
+          const card = await session.waitForPane(
+            (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(card, "Stop refuser"));
+          await session.waitForPane((pane) => pane.includes("refuser was cancelled"), 15_000);
+        },
+        undefined,
+        false,
+        { FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1" },
+      );
+      expect(childCalls).toBe(1);
+    },
+    TIMEOUT,
+  );
+
   test(
     "S2m: Change model over the /login key field closes it and gives back an empty composer, not its command line",
     async () => {
