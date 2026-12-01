@@ -171,7 +171,7 @@ pub const ProvisionalToolStatuses = struct {
         // A toolbox call's row, once its arguments arrive, reads as what it
         // opens, runs, or searches, since the first string in them may be
         // any of those.
-        const is_toolbox = std.mem.eql(u8, tool_name, toolbox.tool_name);
+        const is_toolbox = toolbox.isCall(tool_name);
         var observed_label = if (is_toolbox) null else label_value;
         var observed_kind = activity_kind;
         var shown_tool_name = tool_name;
@@ -281,7 +281,7 @@ pub const ProvisionalToolStatuses = struct {
         if (status.label_value != null) return;
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
-        } else if (std.mem.eql(u8, status.tool_name, toolbox.tool_name)) {
+        } else if (toolbox.isCall(status.tool_name)) {
             const action = try tooling_presentation.toolboxStreamedAction(alloc, arguments) orelse return;
             alloc.free(action);
         } else {
