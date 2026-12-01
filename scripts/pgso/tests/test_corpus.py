@@ -1145,14 +1145,14 @@ def dataclasses_replace_test_file(
     )
 
 
-
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 DEFAULT_SCENARIO_TIMEOUT_SECONDS = 1800
 
 
 class PgsoBehaviorJobTimeoutTests(unittest.TestCase):
     def test_tui_resume_has_more_than_the_default_timeout(self) -> None:
-        # macOS arm64 ran 139 of its tests in the default 1800 s (validate-only release run 46585558237).
+        # macOS arm64 ran 139 of its 186 tests in the default 1800 s (validate-only release run 46585558237),
+        # so the whole file needs about 2400 s there.
         corpus = load_corpus(REPO_ROOT / "scripts" / "pgso" / "corpus.json", repo_root=REPO_ROOT)
         scenario = next(s for s in corpus.verification_scenarios if s.name == "verify-tui-resume")
         self.assertGreater(scenario.timeout_seconds, DEFAULT_SCENARIO_TIMEOUT_SECONDS)
