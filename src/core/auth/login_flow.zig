@@ -1605,6 +1605,10 @@ fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
 fn selectTeam(alloc: Allocator, teams: []const Team, current: ?[]const u8) !?usize {
     if (teams.len == 0) return null;
     if (teams.len == 1) return 0;
+    if (comptime !host_target.is_wasm) {
+        // A hung-up terminal ends the choice before the picker writes its list (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+        try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    }
 
     const current_index = currentTeamIndex(teams, current);
     const default_index = current_index orelse 0;
