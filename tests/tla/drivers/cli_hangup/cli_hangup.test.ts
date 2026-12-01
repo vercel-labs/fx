@@ -223,7 +223,8 @@ async function runPty(opts: {
   needle?: string;
   input?: string;
   onPtyClosed?: () => void;
-}): Promise<{ status: number; stderr: string }> {
+  captureStdout?: boolean;
+}): Promise<{ status: number; stderr: string; stdout?: string }> {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-cli-hangup-")));
   const stderrPath = join(root, "stderr.log");
   const proc = Bun.spawn(
@@ -251,7 +252,9 @@ async function runPty(opts: {
     const exitCode = await proc.exited;
     const helperErr = await new Response(proc.stderr).text();
     if (exitCode !== 0) throw new Error(`pty driver failed (${exitCode}): ${helperErr}`);
-    return JSON.parse(lines[lines.length - 1]!);
+    const observed = JSON.parse(lines[lines.length - 1]!);
+    if (opts.captureStdout) observed.stdout = existsSync(`${stderrPath}.stdout`) ? readFileSync(`${stderrPath}.stdout`, "utf8") : "";
+    return observed;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -981,6 +984,28 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
     }
   }, 30_000);
 
+  test("fx slack install with stdin on a hung-up pty and an unreachable origin ends quietly before its config request", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-slack-closed-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const closed = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("") });
+    const origin = `http://127.0.0.1:${closed.port}`;
+    closed.stop(true);
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_in",
+        argv: ["slack", "install"],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { FX_TEST_SLACK_ORIGIN: origin }),
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   test("fx slack install with stdin on a closed pipe still opens its browser", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-pipe-slack-")));
     const home = join(root, "home");
@@ -1015,6 +1040,53 @@ describe.skipIf(!PYTHON)("browser flows on a hung-up stdin", () => {
       const observed = await runPty({ mode: "immediate_hung_in", argv: ["mcp", "login", "fixture"], cwd: root, env });
       expect(observed).toEqual({ status: 129, stderr: "" });
       expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx mcp login with stdin on /dev/null and stdout on a hung-up pty ends quietly and opens no browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-out-mcp-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const server = mcpOAuthServer();
+    writeMcpConfig(home, server.url);
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_out",
+        argv: ["mcp", "login", "fixture"],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+      expect(existsSync(browser.opened)).toBe(false);
+    } finally {
+      server.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("fx mcp add of a server that needs a login, with stdin on a hung-up pty, ends quietly, keeps the server, and opens no browser", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-browser-hung-add-")));
+    const home = join(root, "home");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    const browser = fakeBrowserLauncher(root);
+    const server = mcpOAuthServer();
+    try {
+      const observed = await runPty({
+        mode: "immediate_hung_in",
+        argv: ["mcp", "add", "fixture", server.url],
+        cwd: root,
+        env: browserFlowEnv(home, browser.dir, { DISPLAY: ":0" }),
+        captureStdout: true,
+      });
+      expect(observed.status).toBe(129);
+      expect(observed.stderr).toBe("");
+      expect(observed.stdout).not.toContain("needs a login");
+      expect(existsSync(browser.opened)).toBe(false);
+      expect(readFileSync(join(home, ".fx", "mcp.json"), "utf8")).toContain("fixture");
     } finally {
       server.stop();
       rmSync(root, { recursive: true, force: true });
@@ -1081,5 +1153,57 @@ describe.skipIf(!PYTHON)("ask answer on a hung-up stdout", () => {
       const observed = await runPty({ mode: "immediate_file_out", argv: ["ask", "--no-save", "hi"], cwd: workspace, env });
       expect(observed).toEqual({ status: 0, stderr: "" });
     });
+  }, 30_000);
+});
+
+// The terminal hangs up while fx waits for the model, and the answer then
+// streams a line that is not finished yet, here an open bold span. Such a line
+// reaches the screen as a provisional tail, and the hang-up must end the run
+// quietly, not crash it.
+describe.skipIf(!PYTHON)("fx ask answer that streams after a hang-up", () => {
+  test("fx ask whose terminal hangs up before an unfinished line streams ends quietly with 129", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ask-tail-hangup-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}");
+    let releaseReply!: () => void;
+    const replyGate = new Promise<void>((resolve) => {
+      releaseReply = resolve;
+    });
+    const gateway = startDynamicFakeGateway(async () => {
+      await replyGate;
+      return fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: "An answer with **bold" },
+        { type: "text-delta", id: "answer_1", delta: " text still open" },
+        { type: "text-delta", id: "answer_1", delta: " and more words" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 2 }, outputTokens: { total: 10 } } },
+      ]);
+    });
+    try {
+      const observed = await runPty({
+        mode: "ask_stream",
+        argv: ["ask", "--no-save", "Reply."],
+        cwd: workspace,
+        needle: "Thinking",
+        onPtyClosed: () => releaseReply(),
+        env: {
+          HOME: home,
+          AI_GATEWAY_API_KEY: "drv-key",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        },
+      });
+      expect(observed).toEqual({ status: 129, stderr: "" });
+    } finally {
+      releaseReply();
+      gateway.stop();
+      rmSync(root, { recursive: true, force: true });
+    }
   }, 30_000);
 });

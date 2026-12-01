@@ -5,7 +5,6 @@ const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const model_cache_runtime = @import("../../core/app/model_cache_runtime.zig");
-const app_mcp_runtime = @import("../../core/app/app_mcp_runtime.zig");
 const mcp_host_menu_presentation = @import("mcp_host_menu_presentation.zig");
 const picker_state = @import("../../core/input/picker_state.zig");
 const session_adapter = @import("../../core/session/session_adapter.zig");
@@ -32,7 +31,6 @@ const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
-const interaction_state = @import("interaction_state.zig");
 
 const activity_overlay = render_engine.activity_overlay;
 const StreamState = types.StreamState;

@@ -5475,20 +5475,20 @@ fn noteModelCall(
 /// text waits in `held` until the step accepts the attempt or retries it: a
 /// retry gives that text back only while the attempt added nothing after it
 /// (`discardAssistantAttempt`), so the line shows once that is done. A failed
-/// one waits in `failed_call` until the recovery module hears of the failure.
+/// one waits in `rows` until Ctrl+O can name what came of it.
 fn noteSettledCall(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     held: *?types.ModelCallRecord,
-    failed_call: *FailedCall,
+    rows: *CallRows,
     attempt_showed_text: bool,
     record: types.ModelCallRecord,
 ) void {
-    failed_call.settle(null);
+    rows.settle(null);
     finalization.recordModelCall(record);
-    if (record.outcome == .failed) failed_call.in_held = attempt_showed_text;
+    if (record.outcome == .failed) rows.in_held = attempt_showed_text;
     if (!attempt_showed_text) {
-        if (record.outcome == .failed) return failed_call.hold(record);
+        if (record.outcome == .failed) return rows.hold(record);
         return publishModelCall(deps, record);
     }
     if (held.*) |earlier| publishHeldModelCall(deps, earlier);
@@ -5499,35 +5499,50 @@ fn noteSettledCall(
     };
 }
 
-/// A turn call that failed, until the recovery module hears of the failure
-/// and says whether fx sends the request again on its own. Its live Ctrl+O
-/// line then names that try ("retrying (try 2)") instead of showing every
-/// failure as final. The turn's saved record stays as it was first written,
-/// since the session log never rewrites a piece; a replay reads the try from
-/// the turn's records (`full_transcript_metadata.savedNextTry`). A failure
-/// the module never hears of shows as it is when the next send starts or the
-/// step ends.
-const FailedCall = struct {
+/// The Ctrl+O lines of one step's turn calls, with the tries of their
+/// request. One rule names them, live and in a replay:
+///
+/// - The try number is the recovery module's, which a resumed request
+///   carries on (`RequestRecovery.tryNumber`).
+/// - A call that answered, after earlier tries, says `recovered on try N`.
+///   A reply that did not answer is a failed try (`settledCallRecord`).
+/// - A failed call says `retrying (try N)` when the next send of its request
+///   is try N, made by the module on its own; otherwise it is an error.
+///
+/// The session log never rewrites a record, and fx saves a failed call
+/// before it knows what comes next. So the send that retries it keeps N on
+/// its own first record (`resent_as_try`), and a replay reads it from there
+/// (`full_transcript_metadata.savedNextTry`). Live, the failed call waits
+/// until that send starts, or until the module says it sends nothing on its
+/// own, and then shows with the same answer.
+const CallRows = struct {
     deps: *const AgentRuntimeDeps,
-    /// The step's `held_live_call`, which keeps a failed call whose attempt
-    /// showed text.
+    /// The step's `held_live_call`, which keeps a call whose attempt showed
+    /// text, failed or not.
     held: *?types.ModelCallRecord,
     /// A failed call whose attempt showed no text, owned with
     /// `std.heap.c_allocator` until `settle` shows it.
     waiting: ?types.ModelCallRecord = null,
     /// The failed call is the one in `held`.
     in_held: bool = false,
+    /// The try the send on the wire is, when the module made it on its own
+    /// after a failure. Its first record takes it.
+    resent_as_try: ?u16 = null,
 
-    fn hold(self: *FailedCall, record: types.ModelCallRecord) void {
+    fn hold(self: *CallRows, record: types.ModelCallRecord) void {
         self.waiting = types.dupeModelCallRecord(std.heap.c_allocator, record) catch |err| {
             debug_trace.logf("agent", "model call record dropped err={s} dropped=live_call_record", .{@errorName(err)});
             return;
         };
     }
 
-    /// Marks the failed call with the try fx makes on its own next, if any,
-    /// and shows it unless `held` still keeps it.
-    fn settle(self: *FailedCall, next_try: ?u16) void {
+    fn failedCallWaits(self: *const CallRows) bool {
+        return self.waiting != null or (self.in_held and self.held.* != null);
+    }
+
+    /// Marks the failed call with the try that sends its request again, if
+    /// fx made it on its own, and shows it unless `held` still keeps it.
+    fn settle(self: *CallRows, next_try: ?u16) void {
         const marked: ?u32 = if (next_try) |try_number| try_number else null;
         if (self.in_held) if (self.held.*) |*held| {
             held.next_try = marked;
@@ -5537,38 +5552,69 @@ const FailedCall = struct {
             shown.next_try = marked;
             publishHeldModelCall(self.deps, shown);
         }
-        self.* = .{ .deps = self.deps, .held = self.held };
+        self.waiting = null;
+        self.in_held = false;
+    }
+
+    fn showHeld(self: *CallRows) void {
+        if (self.held.*) |held| publishHeldModelCall(self.deps, held);
+        self.held.* = null;
+    }
+
+    /// Another attempt of the request begins, and any text the last one
+    /// showed is given back. A failed call the module resends on its own
+    /// waits for that send (`beginSend`); anything else shows now.
+    fn beginAttempt(self: *CallRows, request: *runtime_request_recovery.RequestRecovery) void {
+        if (self.failedCallWaits() and request.ownResendTry() != null) return;
+        self.settle(null);
+        self.showHeld();
+    }
+
+    /// The request goes out: the failed call before it shows with this
+    /// send's try when the module made it on its own.
+    fn beginSend(self: *CallRows, request: *runtime_request_recovery.RequestRecovery) void {
+        self.resent_as_try = request.takeOwnResendTry();
+        self.settle(self.resent_as_try);
+        self.showHeld();
+    }
+
+    /// Another call of the step, such as a compaction's, settles before the
+    /// send: the failed call shows first, as it happened first.
+    fn beforeOtherCall(self: *CallRows, request: *runtime_request_recovery.RequestRecovery) void {
+        if (!self.failedCallWaits()) return;
+        self.settle(request.ownResendTry());
+        self.showHeld();
+    }
+
+    /// A turn call's record with its request's tries: the try that worked
+    /// for a call that answered after earlier tries, and, on the send's
+    /// first record, the try the module resent the request as.
+    fn withTries(self: *CallRows, record: types.ModelCallRecord, request: *runtime_request_recovery.RequestRecovery) types.ModelCallRecord {
+        var marked = record;
+        const try_number = request.tryNumber();
+        if (marked.outcome == .completed and try_number > 1) marked.recovered_on_try = try_number;
+        if (self.resent_as_try) |try_number_sent| marked.resent_as_try = try_number_sent;
+        self.resent_as_try = null;
+        return marked;
     }
 
     /// At the step's end, shows what is still waiting: the failed call,
     /// then `held`. The step loop's one defer calls it; every exit of that
     /// long loop copies a defer, so it stays a single call.
-    noinline fn finishStep(self: *FailedCall) void {
+    noinline fn finishStep(self: *CallRows) void {
         self.settle(null);
-        if (self.held.*) |held| publishHeldModelCall(self.deps, held);
-        self.held.* = null;
+        self.showHeld();
     }
 
-    fn hook(self: *FailedCall) runtime_request_recovery.FailureNoted {
+    fn hook(self: *CallRows) runtime_request_recovery.FailureNoted {
         return .{ .ctx = self, .noted = noted };
     }
 
-    fn noted(ctx: *anyopaque, next_try: ?u16) void {
-        const self: *FailedCall = @ptrCast(@alignCast(ctx));
-        self.settle(next_try);
+    fn noted(ctx: *anyopaque, retries_on_its_own: bool) void {
+        const self: *CallRows = @ptrCast(@alignCast(ctx));
+        if (!retries_on_its_own) self.settle(null);
     }
 };
-
-/// A call's record with its request's tries: the try that worked, for a
-/// completed call after failed ones, and the try fx resent the request as on
-/// its own, for any call.
-fn withTries(record: types.ModelCallRecord, request_recovery: *runtime_request_recovery.RequestRecovery) types.ModelCallRecord {
-    var marked = record;
-    const attempt = request_recovery.attempt();
-    if (marked.outcome == .completed and attempt > 1) marked.recovered_on_try = attempt;
-    if (request_recovery.ownResendTry()) |try_number| marked.resent_as_try = try_number;
-    return marked;
-}
 
 /// Tells the person that a custom connection's reply named another model,
 /// through the session notice path every host wires. Each host shows a
@@ -5605,7 +5651,10 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 }
 
 /// The record of a turn request that returned a result, cancelled when a
-/// stop was asked for while it streamed. It keeps the estimate of the request
+/// stop was asked for while it streamed. A reply that did not answer the
+/// request is a failed try, as the step takes it: blocked by the content
+/// filter, ended by a provider error, cut off before its finish, or one whose
+/// finish does not match its tool calls. It keeps the estimate of the request
 /// it measured, made on `history`, which a resumed process calibrates from.
 fn settledCallRecord(
     provider: *const model_provider.ProviderId,
@@ -5617,6 +5666,10 @@ fn settledCallRecord(
     history: []const HistoryTurn,
 ) types.ModelCallRecord {
     var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    if (record.outcome == .completed) if (unansweredReply(streamCompletion(result.*))) |failure| {
+        record.outcome = .failed;
+        record.failure = failure;
+    };
     model_call_record.gateServedModel(&record, std.meta.activeTag(provider.*) == .configured);
     if (request_cost) |cost| {
         var estimate = runtime_prompt_context.estimateOf(cost);
@@ -5626,11 +5679,26 @@ fn settledCallRecord(
     return record;
 }
 
+/// What a reply that did not answer its request failed with, in the words of
+/// its Ctrl+O line, or null for one that answered, even at its length limit.
+fn unansweredReply(completion: types.ModelCompletion) ?[]const u8 {
+    return switch (types.classifyProviderCompletion(completion)) {
+        .completed, .length_limited => null,
+        .provider_failure => @tagName(completion.finish_reason.?),
+        .interrupted => "interrupted",
+        .invalid_completion => "invalid_completion",
+        // Only a turn's finish passes these; a completion never has them.
+        .step_limited, .kept_failure => null,
+    };
+}
+
 /// The turn's model call sink for requests made outside the step loop, such
 /// as compaction (`model_call_record.Sink`).
 const TurnModelCalls = struct {
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
+    rows: *CallRows,
+    request: *runtime_request_recovery.RequestRecovery,
 
     fn sink(self: *TurnModelCalls, provider: *const model_provider.ProviderId) model_call_record.Sink {
         return .{
@@ -5643,6 +5711,7 @@ const TurnModelCalls = struct {
 
     fn record(context: *anyopaque, value: types.ModelCallRecord) void {
         const self: *TurnModelCalls = @ptrCast(@alignCast(context));
+        self.rows.beforeOtherCall(self.request);
         noteModelCall(self.deps, self.finalization, value);
     }
 };
@@ -8283,13 +8352,9 @@ fn activeCredentialLease(
     } };
 }
 
-fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason, output: []const u8) ?types.ToolResultMemory {
+fn reviewFeedbackMemory(reason: types.ToolPermissionDenialReason) ?types.ToolResultMemory {
     return switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable => .{
-            .review_feedback = true,
-            .output_bytes = output.len,
-            .stored_output_bytes = output.len,
-        },
+        .review_caution, .review_evidence_incomplete, .review_unavailable => .{ .review_feedback = true },
         .user_denied, .auto_denied, .policy_denied, .permission_required => null,
     };
 }
@@ -9589,17 +9654,20 @@ fn processQueuedPromptLoop(
         );
         last_step_ctx = step_ctx;
         if (config.cancel_flag.load(.seq_cst)) {
-            if (try append_immediate_steering_after_cancel(
+            // The request never went out, so steering that joins here goes into
+            // this step's request, and the step is not spent.
+            if (!try append_immediate_steering_after_cancel(
                 deps,
                 arena,
                 &within_turn_suffix,
                 turn_id,
                 "",
-            )) continue :agent_steps_loop;
-            runtime_telemetry.traceCancelObserved(step_ctx, false);
-            try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
-            finish_trace.finish("interrupted");
-            return;
+            )) {
+                runtime_telemetry.traceCancelObserved(step_ctx, false);
+                try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+                finish_trace.finish("interrupted");
+                return;
+            }
         }
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
@@ -9739,8 +9807,8 @@ fn processQueuedPromptLoop(
         // A call whose attempt showed text, shown once the step accepts the
         // attempt or a retry has given that text back (`noteSettledCall`).
         var held_live_call: ?types.ModelCallRecord = null;
-        var failed_call: FailedCall = .{ .deps = deps, .held = &held_live_call };
-        defer failed_call.finishStep();
+        var call_rows: CallRows = .{ .deps = deps, .held = &held_live_call };
+        defer call_rows.finishStep();
         // The current failure's HTTP error notice is already on screen.
         var http_failure_notice_shown = false;
         // The next send reads the stored credential again, after a sign-in.
@@ -9773,7 +9841,7 @@ fn processQueuedPromptLoop(
         request_recovery.continue_flag = config.recovery_continue_flag;
         request_recovery.sign_in_closed_flag = config.recovery_sign_in_closed_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
-        request_recovery.failure_noted = failed_call.hook();
+        request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         // `deinit` clears a status still shown on every exit; an error exit
         // reports `failed` first, unless the person cancelled: a cancel that
@@ -9868,9 +9936,7 @@ fn processQueuedPromptLoop(
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
-                failed_call.settle(null);
-                if (held_live_call) |held| publishHeldModelCall(deps, held);
-                held_live_call = null;
+                call_rows.beginAttempt(&request_recovery);
             }
 
             gateway_model = job.model;
@@ -10302,6 +10368,7 @@ fn processQueuedPromptLoop(
                         return error.ContextCapacityExceeded;
                     };
                 } else {
+                    const compaction_was_requested = agent.compaction_requested;
                     agent.compaction_requested = false;
                     // The pending user is source too, even before the first tool.
                     const active_prefix: types.AssistantHistoryTurn = .{
@@ -10322,7 +10389,7 @@ fn processQueuedPromptLoop(
                         .tool_evidence = preserved_tool_evidence,
                         .trace_ctx = step_ctx,
                     };
-                    var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization };
+                    var turn_model_calls: TurnModelCalls = .{ .deps = deps, .finalization = finalization, .rows = &call_rows, .request = &request_recovery };
                     var summary_model: runtime_text_completion.CompactorCaller = .{
                         .observer = deps.observer,
                         .model_calls = turn_model_calls.sink(&job.provider),
@@ -10356,29 +10423,11 @@ fn processQueuedPromptLoop(
                     const pre_compact = user_hooks.preCompact(arena, "auto");
                     // A cancel stops the PreCompact hooks early, so their answer is not a check: the compaction takes the cancelled path below, with no block notice and no summary, as manual /compact does.
                     const cancelled_in_hooks = config.cancel_flag.load(.seq_cst);
-                    // Steering sets the same flag so its turn can take it at once. It joins or hands off as at every cancel point; only a person's cancel ends the turn as a cancelled compaction.
-                    if (cancelled_in_hooks) switch (try take_steering_boundary(deps, arena, turn_id, .cancelled)) {
-                        .continue_turn => |guidance| {
-                            try append_steering_guidance(arena, &within_turn_suffix, guidance);
-                            reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
-                            continue :agent_steps_loop;
-                        },
-                        .handoff => {
-                            try finish_steering_handoff(
-                                deps,
-                                finalization,
-                                job,
-                                completed_tool_names.items,
-                                &interrupted_persisted,
-                                step_ctx,
-                                within_turn_suffix.items,
-                                stop_state,
-                                &finish_trace,
-                            );
-                            return;
-                        },
-                        .none, .interrupt => {},
-                    };
+                    // Steering sets the cancel flag so its turn can take it at once. It joins this request in the same step, with the scheduled compaction and a pending overflow retry kept, so the next pass decides on compaction and runs the hooks again. A person's cancel, and an image or `$skill` steer that the boundary reports as `.interrupt`, takes the cancelled path below.
+                    if (cancelled_in_hooks and try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
+                        if (compaction_was_requested) agent.compaction_requested = true;
+                        continue;
+                    }
                     if (!cancelled_in_hooks) if (pre_compact.blocked_notice) |notice| {
                         deps.pushHookNotice(.warning, notice) catch |err| {
                             debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
@@ -10607,14 +10656,16 @@ fn processQueuedPromptLoop(
                     .go_on => try request_recovery.reopenAfterYield(),
                     .cancelled => {
                         // The request never went out, so its token count
-                        // ends here; the step that the steering starts
-                        // opens its own.
+                        // ends here; the rebuilt request opens its own.
                         _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
-                        // As at every cancel, steering that waits goes on
-                        // in place of the request that never went out.
+                        // Steering that waits joins this step's request in place
+                        // of the one that never went out, so the step is not
+                        // spent. The request reopens as `.go_on` does, so its
+                        // send's record is saved before the rebuilt send.
                         if (try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
                             reset_recovery_after_immediate_steering(&recovery_strategy, &recovery_cause, &preserved_tool_evidence);
-                            continue :agent_steps_loop;
+                            try request_recovery.reopenAfterYield();
+                            continue;
                         }
                         runtime_telemetry.traceCancelObserved(step_ctx, false);
                         try persistCancelledTurn(deps, finalization, job, null, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
@@ -10673,6 +10724,7 @@ fn processQueuedPromptLoop(
                 .cancel_flag = config.cancel_flag,
                 .provider_attempt_owner = .agent,
             };
+            call_rows.beginSend(&request_recovery);
             request_recovery.beginSend();
             var model_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
             const streamed = streamMainCompletion(deps, arena, model_request, if (model_hooks) |*turn_hooks| turn_hooks else null);
@@ -10684,7 +10736,7 @@ fn processQueuedPromptLoop(
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
-                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
+                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
                 const consumed_attempts = (request_recovery.attempt() - 1) +
                     @as(usize, @intFromBool(gateway_attempt_evidence.provider_admitted));
                 const network_failure = if (gateway_attempt_evidence.network_failure) |evidence| blk: {
@@ -10810,7 +10862,7 @@ fn processQueuedPromptLoop(
                     const interruption_source = stream_ctx.interruption_source_or("");
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                     // The stopped call's line goes after what text it wrote.
-                    if (cancel_requested) noteModelCall(deps, finalization, model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, true, err));
+                    if (cancel_requested) noteModelCall(deps, finalization, call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, true, err), &request_recovery));
                     switch (try endCancelledStep(
                         deps,
                         finalization,
@@ -10903,7 +10955,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -10937,7 +10989,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, &failed_call, stream_ctx.raw_text.items.len > 0, withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",
@@ -13327,7 +13379,7 @@ fn processQueuedPromptLoop(
                         precomputed_results[group_index] = .{
                             .status = .failure,
                             .model_output = denied_output,
-                            .tool_result_memory = reviewFeedbackMemory(reason, denied_output),
+                            .tool_result_memory = reviewFeedbackMemory(reason),
                         };
                         if (hook_retry) try runtime_tool_batch.appendToolNotice(
                             arena,
@@ -14596,7 +14648,7 @@ fn processQueuedPromptLoop(
                 const prepared_denial = try runtime_tool_batch.prepareParallelResult(arena, config, tool_call, .{
                     .status = .failure,
                     .model_output = denied_output,
-                    .tool_result_memory = reviewFeedbackMemory(reason, denied_output),
+                    .tool_result_memory = reviewFeedbackMemory(reason),
                 });
                 try runtime_tool_batch.appendToolResultContent(
                     arena,

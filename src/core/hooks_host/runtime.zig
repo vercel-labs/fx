@@ -377,6 +377,10 @@ pub const Runtime = struct {
                 debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=busy", .{line.len});
                 return;
             }
+            if (err == error.DurablePathUnsafe) {
+                debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=not a regular file", .{line.len});
+                return;
+            }
             debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
         };
     }
@@ -909,10 +913,8 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
         defer alloc.free(old_path);
         try std.Io.Dir.renameAbsolute(log_path, old_path, io);
     }
-    var file = try std.Io.Dir.createFileAbsolute(io, log_path, .{
-        .truncate = false,
-        .permissions = std.Io.File.Permissions.fromMode(trust.private_file_mode),
-    });
+    // The append open never waits on a FIFO. A log that is not a regular file fails with DurablePathUnsafe.
+    var file = try io_mod.openRegularFileForAppendAbsolute(log_path, .follow);
     defer file.close(io);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     try file.writeStreamingAll(io, line);
@@ -1645,6 +1647,52 @@ test "a run log line is not written while another writer holds the log lock" {
     defer held.release();
     try std.testing.expectError(error.TrustFileBusy, appendRunLog(alloc, home, "line\n"));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, log, .{}));
+}
+
+test "FXC-2627: a FIFO run log fails the append at once, and the lock is still released" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const log = try logPath(alloc, home);
+    defer alloc.free(log);
+    try io_mod.makeDirRecursive(std.Io.Dir.path.dirname(log) orelse return error.TestUnexpectedResult);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{log});
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const appended = appendRunLog(alloc, home, "line\n");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, appended);
+    const again = try trust.lockWriters(alloc, log, 0);
+    again.release();
+}
+
+test "FXC-2627: a regular run log takes each appended line in order, and its lock is released after each" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try appendRunLog(alloc, home, "first\n");
+    try appendRunLog(alloc, home, "second\n");
+
+    const log = try logPath(alloc, home);
+    defer alloc.free(log);
+    var file = try std.Io.Dir.openFileAbsolute(io, log, .{});
+    defer file.close(io);
+    const bytes = try io_mod.readFileToEnd(alloc, &file, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("first\nsecond\n", bytes);
+    const again = try trust.lockWriters(alloc, log, 0);
+    again.release();
 }
 
 test "a run log append holds a lock beside the log, so two processes never rotate at once" {

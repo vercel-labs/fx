@@ -3153,6 +3153,66 @@ describe("lean auto mode reliability", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI file review says why the safety review gave no decision, and the person applies the change",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      // A startup file outside the workspace always goes to review.
+      const startup = join(root.home, ".zshrc");
+      const before = "alias r='cd ~/projects && fx'\n";
+      const after = before + "export EDITOR=vi\n";
+      writeFileSync(startup, before);
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "reviewer refused" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("file_review_unavailable", "edit_file", {
+            path: startup,
+            old_string: before,
+            new_string: after,
+          }),
+          (body) => {
+            expect(toolResultText(body, "file_review_unavailable")).toContain("edited ");
+            return fakeGatewayFinalText("person applied the edit");
+          },
+        ],
+        [reviewerRefuses, reviewerRefuses],
+      );
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
+        stderrPath,
+        width: 160,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Set the editor in the startup file.");
+      await activeSession.waitForText("Apply this change?", TIMEOUT);
+      // The file review screen gives the same reason as the command prompt.
+      await activeSession.waitForText(
+        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        TIMEOUT,
+      );
+      expect(readFileSync(startup, "utf8")).toBe(before);
+      await activeSession.sendKeys("1");
+      await activeSession.waitForReplyAndTurnEnd("person applied the edit", TIMEOUT);
+      expect(readFileSync(startup, "utf8")).toBe(after);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI shows the safety review's wait and trace lists each send when a failed review is retried",
     async () => {
       const root = createIsolatedRoot();

@@ -9257,6 +9257,66 @@ test "settled resize with rows-only change resets terminal scrollback" {
     try std.testing.expect(std.mem.find(u8, emitted, "\x1b[3J") != null);
 }
 
+/// Every sent prompt on the screen keeps the rail's column and the last
+/// column on the terminal background, fills the columns between them, and
+/// draws no character in the last column.
+fn expectFilledPromptRows(h: *Harness) !void {
+    const fill: vt_emulator.Color = .{ .indexed = 236 };
+    var row: u16 = 1;
+    var found = false;
+    while (row <= h.shell.layout.content_bottom) : (row += 1) {
+        const rail = h.vt.cellAt(row, 1).?;
+        if (rail.codepoint != '┃') continue;
+        // A blank line inside a message draws the rail alone.
+        if (h.vt.cellAt(row, 3).?.codepoint == ' ' and h.vt.cellAt(row, 2).?.style.bg.eql(fill) and h.vt.cellAt(row, 2).?.codepoint == ' ') continue;
+        found = true;
+        var col: u16 = 2;
+        while (col < h.vt.cols) : (col += 1) {
+            const cell = h.vt.cellAt(row, col).?;
+            if (cell.style.bg.eql(fill)) continue;
+            std.debug.print("row {d} col {d} bg={any} cp={u}\n", .{ row, col, cell.style.bg, cell.codepoint });
+            return error.TestExpectedFill;
+        }
+        const gap = h.vt.cellAt(row, h.vt.cols).?;
+        if (gap.codepoint != ' ') {
+            std.debug.print("gap row {d} cp={u} bg={any}\n", .{ row, gap.codepoint, gap.style.bg });
+            return error.TestExpectedEmptyGap;
+        }
+        try std.testing.expect(gap.style.bg.eql(.default));
+    }
+    try std.testing.expect(found);
+}
+
+test "a filled prompt keeps every character on the fill after a narrower and a wider resize" {
+    const alloc = std.testing.allocator;
+    ui_render.initTheme(false, null);
+    ui_render.setMessageBackground(true);
+    defer {
+        ui_render.setMessageBackground(false);
+        ui_render.initTheme(false, null);
+    }
+    var h = try Harness.init(alloc, 40, 12, 4);
+    defer h.deinit();
+    try h.shell.initViewport(&h.metrics, 1);
+    _ = try h.shell.writeUserPromptCard(
+        alloc,
+        &h.metrics,
+        .{ .text = @constCast("the fill ends with the same gap as the left one"), .images = &.{} },
+        false,
+        &.{},
+    );
+    try h.shell.writeTranscript(alloc, &h.metrics, "an answer that takes a row\n", true);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    try expectFilledPromptRows(&h);
+
+    try h.driveResize(28, 12, 4, true);
+    try expectFilledPromptRows(&h);
+
+    try h.driveResize(64, 12, 4, true);
+    try expectFilledPromptRows(&h);
+}
+
 test "with NO_COLOR a resize that replays sent messages writes no color to the terminal" {
     const alloc = std.testing.allocator;
     ui_render.initTheme(false, null);

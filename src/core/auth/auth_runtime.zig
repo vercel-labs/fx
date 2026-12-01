@@ -2093,9 +2093,9 @@ pub const PickerView = struct {
             .connections => connectionChoiceAt(index),
             .provider => switch (index) {
                 0 => .{ .provider = .gateway },
-                1 => .{ .provider = .codex },
-                2 => if (comptime host_target.is_wasm) null else .{ .provider = .grok },
-                3 => if (comptime host_target.is_wasm) null else .{ .provider = .google },
+                1 => if (comptime host_target.is_wasm) .{ .provider = .codex } else .{ .provider = .google },
+                2 => if (comptime host_target.is_wasm) null else .{ .provider = .codex },
+                3 => if (comptime host_target.is_wasm) null else .{ .provider = .grok },
                 else => null,
             },
             .sign_in, .api_key => null,
@@ -2201,10 +2201,10 @@ fn connectionChoiceAt(index: usize) ?Choice {
     }
     return switch (index) {
         0 => .{ .action = .login },
-        1 => .{ .action = .chatgpt_login },
-        2 => .{ .action = .grok_login },
-        3 => .{ .action = .google_login },
-        4 => .{ .action = .gemini_api_key },
+        1 => .{ .action = .google_login },
+        2 => .{ .action = .gemini_api_key },
+        3 => .{ .action = .chatgpt_login },
+        4 => .{ .action = .grok_login },
         5 => .{ .action = .setup },
         else => null,
     };
@@ -6012,12 +6012,12 @@ test "auth onboarding picker exposes the setup paths" {
     try std.testing.expect(picker.include_skip);
     try std.testing.expectEqual(@as(usize, 6), picker.choiceCount());
     try std.testing.expect((Choice{ .action = .login }).eql(picker.choiceAt(0).?));
-    try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(1).?));
-    try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(2).?));
-    try std.testing.expect((Choice{ .action = .google_login }).eql(picker.choiceAt(3).?));
-    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", picker.choiceLabel(picker.choiceAt(3).?));
-    try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(4).?));
-    try std.testing.expectEqualStrings("Gemini API key", picker.choiceLabel(picker.choiceAt(4).?));
+    try std.testing.expect((Choice{ .action = .google_login }).eql(picker.choiceAt(1).?));
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", picker.choiceLabel(picker.choiceAt(1).?));
+    try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(2).?));
+    try std.testing.expectEqualStrings("Gemini API key", picker.choiceLabel(picker.choiceAt(2).?));
+    try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(3).?));
+    try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(4).?));
     try std.testing.expect((Choice{ .action = .setup }).eql(picker.choiceAt(5).?));
     try std.testing.expectEqualStrings("Add an API key", picker.choiceLabel(picker.choiceAt(5).?));
     try std.testing.expect(picker.choiceAt(6) == null);
@@ -6047,7 +6047,7 @@ test "setup provider and connections pickers expose Google on native builds" {
     const providers = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.provider, providers.stage);
     try std.testing.expectEqual(@as(usize, 4), providers.choiceCount());
-    try std.testing.expect((Choice{ .provider = .google }).eql(providers.choiceAt(3).?));
+    try std.testing.expect((Choice{ .provider = .google }).eql(providers.choiceAt(1).?));
     try std.testing.expectEqualStrings("current", providers.choiceDescription(.{ .provider = .google }));
 }
 
@@ -6290,7 +6290,7 @@ test "api key save from setup returns to the selected Connections row" {
     const picker = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.connections, picker.stage);
     try std.testing.expect((Choice{ .action = .setup }).eql(picker.selected_choice.?));
-    try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(4).?));
+    try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(4).?));
     try std.testing.expect(picker.choiceIsSelected(picker.choiceAt(5).?));
 }
 
@@ -7041,4 +7041,15 @@ test "reconcileAfterGoogleLogout clears active gemini_api_key credential" {
     const changed = try runtime.reconcileAfterGoogleLogout(alloc);
     try std.testing.expect(changed);
     try std.testing.expect(runtime.credentialSource() == null);
+}
+
+test "auth provider stage lists Vercel, Google, Codex, then Grok" {
+    var picker: Runtime = .{};
+    var view = picker.pickerView();
+    view.stage = .provider;
+    const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
+    try std.testing.expectEqual(expected.len, view.choiceCount());
+    for (expected, 0..) |id, index| {
+        try std.testing.expect((Choice{ .provider = id }).eql(view.choiceAt(index).?));
+    }
 }

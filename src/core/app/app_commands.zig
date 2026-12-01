@@ -612,6 +612,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openSessionPicker(app, agents.screenAgentOf(app));
         }
 
@@ -625,6 +626,7 @@ pub fn Handlers(comptime App: type) type {
                 }, true);
                 return;
             }
+            closeFooterMenus(app);
             try app_session_runtime.Runtime(App).openForkMenu(app, agents.screenAgentOf(app));
         }
 
