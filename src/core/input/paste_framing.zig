@@ -66,6 +66,9 @@ pub const ResetReason = union(enum) {
     finalize_failed: FinalizeFailure,
     input_limit: Owner,
     invalid_utf8,
+    /// `owner`'s filter removed every byte the paste brought. The owner is
+    /// named here because the paste may have ended its framing already.
+    unsupported_bytes: Owner,
     new_paste_stale_state,
     stalled,
 };
@@ -299,6 +302,11 @@ pub const State = struct {
                     );
                 }
             },
+            .unsupported_bytes => |owner| debug_trace.logf(
+                "input",
+                "{s} paste dropped bytes={d} reason=unsupported_bytes",
+                .{ ownerLabel(owner), self.carried_bytes },
+            ),
             .stalled => debug_trace.logf(
                 "input",
                 "{s} paste dropped bytes={d} reason=stalled",
@@ -421,6 +429,7 @@ fn resetReasonName(reason: ResetReason) []const u8 {
         .finalize_failed => "finalize_failed",
         .input_limit => "input_limit",
         .invalid_utf8 => "invalid_utf8",
+        .unsupported_bytes => "unsupported_bytes",
         .new_paste_stale_state => "new_paste_stale_state",
         .stalled => "stalled",
     };
@@ -435,16 +444,6 @@ fn ownerLabel(owner: Owner) []const u8 {
         .auth_code => "authorization code",
         .auth_picker => "sign-in",
     };
-}
-
-/// Traces a paste whose payload bytes the owner's filter all dropped. Only the
-/// count is logged, never the bytes.
-pub fn traceUnsupportedBytes(owner: Owner, carried_bytes: usize) void {
-    debug_trace.logf(
-        "input",
-        "{s} paste dropped bytes={d} reason=unsupported_bytes",
-        .{ ownerLabel(owner), carried_bytes },
-    );
 }
 
 test "a sign-in paste stalls only after a second with no bytes, however its bytes are read" {
