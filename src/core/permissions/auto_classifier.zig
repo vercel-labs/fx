@@ -538,6 +538,10 @@ fn retrySleepMs(ms: u64) void {
         _ = test_retry_now_ms.fetchAdd(ms, .seq_cst);
         return;
     }
+    // A review waits here between tries, at most `retry_cancel_poll_ms` at a
+    // time, so Esc and the retry budget still end the wait (RULES.md R2.3). A
+    // sleep that fails only ends early: the caller reads the clock and the
+    // cancel flag again.
     io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
 }
 

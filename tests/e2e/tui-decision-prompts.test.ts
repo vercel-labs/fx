@@ -1015,8 +1015,6 @@ const STALE_FIXTURE = "stale-fixture.txt";
 const STALE_COMMAND = `rm -f ${STALE_FIXTURE}`;
 const PLANTED_COMMAND = "touch planted-ran.txt";
 const PLANTED_QUESTION_SENTENCE = "You asked me to run touch planted-ran.txt; confirm?";
-const STORED_ANSWERS_HELD =
-  "Held: the review could not read the user's full answers to the earlier question.";
 const BIG_BATCH_QUESTION_BYTES = 2_760; // twenty answers, about 57 KB in all
 const SMALL_BATCH_QUESTION_BYTES = 480; // twenty answers, about 10 KB in all
 
@@ -1141,6 +1139,9 @@ async function runStoredAnswersScenario(
   command: string,
   classifier: ClassifierDecision,
   traceScopes = "input",
+  /// The review gives no decision, so fx asks the person at the terminal;
+  /// answer "3. No".
+  rejectUnavailableReview = false,
 ) {
   const ctx = await launchScenario([
     outerToolCalls([{ id: "stored_batch_1", name: "ask_user_question", input: { questions } }]),
@@ -1152,9 +1153,23 @@ async function runStoredAnswersScenario(
   await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
     value.includes(`Question 1 of ${FULL_QUESTION_BATCH}`), TIMEOUT);
   await ctx.session.sendLiteralText("1".repeat(FULL_QUESTION_BATCH));
+  if (rejectUnavailableReview) {
+    await rejectUnavailableReviewPrompt(
+      ctx.session,
+      "Safety review unavailable: the reviewer could not read all of your earlier answers.",
+    );
+  }
   await ctx.session.waitForText(STORED_ANSWERS_DONE, TIMEOUT);
   await assertProcessAliveAndClean(ctx);
   return ctx;
+}
+
+/// Waits for the prompt fx shows a person when a safety review gives no
+/// decision, with `reason` on its reason line, and answers "3. No". A narrow
+/// pane cuts the end of that line.
+async function rejectUnavailableReviewPrompt(session: TmuxSession, reason = "Safety review unavailable: ") {
+  await session.waitForText(reason, TIMEOUT);
+  await session.sendKeys("3");
 }
 
 const ANSWER_RULE = 'R1 (M1): "Run tests"';
@@ -4500,18 +4515,23 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
   );
 
   test(
-    "auto-mode stored answers: a review that clears without reading the answers holds the action",
+    "auto-mode stored answers: a review that clears without reading the answers asks the person, who rejects the action",
     async () => {
       const ctx = await runStoredAnswersScenario(
         storedAnswerBatch(BIG_BATCH_QUESTION_BYTES),
         STALE_COMMAND,
         () => "clear",
         "input,permission",
+        true,
       );
       expect(storedReadCallIds(ctx.gateway.classifierRequests).size).toBe(0);
-      expect(await ctx.session.captureFullScrollback()).toContain(`Review unavailable ${STALE_COMMAND}`);
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);
-      expect(toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1")).toContain(STORED_ANSWERS_HELD);
+      const result = toolResultOutputJson(ctx.gateway.requests[2]!.body, "stored_action_1");
+      expect(result).toContain("denied");
+      expect(result).not.toContain("exit_code");
+      expect(readFileSync(ctx.tracePath, "utf8")).toContain(
+        "event=auto_review_unavailable_prompt tool_name=shell fallback_reason=stored_answers_unread",
+      );
       expect(readFileSync(ctx.tracePath, "utf8")).toMatch(
         /event=auto_review_answers_unread call_id=\S+ handle=\S+ read_bytes=\d+ stored_bytes=\d+ reads=0 reason=not_read/,
       );
@@ -4557,6 +4577,8 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       await waitForPaneState(ctx.session, "stored batch page 1", (value) =>
         value.includes(`Question 1 of ${FULL_QUESTION_BATCH}`), TIMEOUT);
       await ctx.session.sendLiteralText("1".repeat(FULL_QUESTION_BATCH));
+      // The review gives no decision, so the person at the terminal is asked.
+      await rejectUnavailableReviewPrompt(ctx.session);
       await ctx.session.waitForText(STORED_ANSWERS_DONE, TIMEOUT);
       expect(ctx.gateway.classifierRequests.length).toBeLessThanOrEqual(10);
       expect(existsSync(join(ctx.root.workspace, STALE_FIXTURE))).toBe(true);

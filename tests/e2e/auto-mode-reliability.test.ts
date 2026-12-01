@@ -3231,17 +3231,12 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Run the marker command.");
       await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
-      // The first Esc arms the stop and the second, within a second, stops
-      // the turn.
+      // The first Esc arms the stop and the second stops the turn.
       await activeSession.sendKeys("Escape");
-      await Bun.sleep(150);
+      await activeSession.waitForText("esc again to interrupt", TIMEOUT);
       await activeSession.sendKeys("Escape");
       await activeSession.waitForComposer(TIMEOUT);
-      const deadline = Date.now() + 5_000;
-      while (Date.now() < deadline && (await activeSession.capturePane()).includes("Waiting for safety review")) {
-        await Bun.sleep(100);
-      }
-      expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
+      await activeSession.waitForPane((pane) => !pane.includes("Waiting for safety review"), 5_000);
       expect(existsSync(marker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(gateway.requests).toHaveLength(1);
