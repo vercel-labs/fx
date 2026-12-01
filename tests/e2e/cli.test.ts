@@ -28,6 +28,7 @@ import {
   REPO_ROOT,
   runFx,
 } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -8922,7 +8923,7 @@ describe("cli: completion", () => {
   }, TIMEOUT);
 });
 
-describe.skipIf(process.platform !== "linux")("fx login team picker on a revoked terminal", () => {
+describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("fx login team picker on a revoked terminal", () => {
   function startTeamPickerIssuer(armPath: string) {
     const server = Bun.serve({
       hostname: "127.0.0.1",
@@ -10668,7 +10669,7 @@ describe("cli: ask stream events", () => {
   );
 });
 
-describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("fx ask on a revoked terminal, Linux", () => {
   const mcpTool = "mcp_fixture_echo";
 
   test("a revoked terminal at an MCP question ends the ask quietly with 129 and answers nothing", async () => {
@@ -10884,7 +10885,7 @@ describe.skipIf(process.platform !== "linux")("fx ask on a revoked terminal, Lin
   }, 60_000);
 });
 
-describe.skipIf(process.platform !== "linux")("fx mcp call on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("fx mcp call on a revoked terminal, Linux", () => {
   test.each([
     ["a read error", {}, "readv-eio"],
     ["end of input", { FX_STDIN_HANGUP_EOF: "1" }, "readv-eof"],
@@ -10952,7 +10953,7 @@ describe.skipIf(process.platform !== "linux")("fx mcp call on a revoked terminal
   }, 60_000);
 });
 
-describe.skipIf(process.platform !== "linux")("fx ask prompt on a revoked terminal, Linux", () => {
+describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("fx ask prompt on a revoked terminal, Linux", () => {
   test("fx ask --no-save with stdin revoked ends quietly with 129 and writes nothing to stderr", async () => {
     const home = realpathSync(createIsolatedTestHome());
     const dir = join(home, "pty");
