@@ -503,9 +503,8 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
 pub fn markFastVariantFolds(alloc: std.mem.Allocator, entries: []ModelCatalogEntry) !void {
     var offers_fast_mode: std.StringHashMapUnmanaged(bool) = .empty;
     defer offers_fast_mode.deinit(alloc);
-    try offers_fast_mode.ensureTotalCapacity(alloc, @intCast(entries.len));
     for (entries) |entry| {
-        const slot = offers_fast_mode.getOrPutAssumeCapacity(entry.id);
+        const slot = try offers_fast_mode.getOrPut(alloc, entry.id);
         if (!slot.found_existing) slot.value_ptr.* = entry.supports_fast_mode;
     }
     for (entries) |*entry| {
