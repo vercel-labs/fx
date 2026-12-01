@@ -1501,6 +1501,21 @@ test "a full-width row in a guessed fill keeps the terminal's own text color in 
         // Readable on the terminal it was drawn for.
         const ratio = contrast(shownRgb(last.style.bg, case.terminal), shownRgb(last.style.fg, case.terminal_fg));
         try std.testing.expect(ratio >= 4.5);
+
+        // A wide glyph that spans the fill's last column and the one after it
+        // leaves the fill whole, so neither of its cells keeps the fill's
+        // text color.
+        const wide = try buildUserPromptCard(alloc, "abcdefghijklmnopqrst\u{4f60}", &.{}, cols);
+        defer alloc.free(wide);
+        var wide_grid = try gridWithCard(alloc, wide, cols, 2);
+        defer wide_grid.deinit();
+        try std.testing.expectEqual(@as(u21, 0x4f60), wide_grid.cellAt(1, cols - 1).?.codepoint);
+        var col: u16 = cols - 1;
+        while (col <= cols) : (col += 1) {
+            const cell = wide_grid.cellAt(1, col).?;
+            try std.testing.expect(cell.style.bg.eql(.default));
+            try std.testing.expect(cell.style.fg.eql(.default));
+        }
     }
 }
 
