@@ -34,6 +34,8 @@ const KEYS: Record<string, string> = { a: "drive-key-a", b: "drive-key-b" };
 const BASE: Record<string, number> = { a: 10, b: 20 };
 /** The finished days' 7d spend the driver answers. */
 const FIN_7D = 1000;
+/** UsageModel's DAY: wall ticks per UTC day (midnight falls on tick 4). */
+const DAY_TICKS = 4;
 const SETTLE_MS = 300;
 const TIMEOUT_MS = 8_000;
 
@@ -399,7 +401,9 @@ async function settleAndCheck(t: State, procs: Record<Proc, Process>, home: stri
     if (rec(t.open)[p] !== true) continue;
     const shown = rec(rec(t.shown)[p]);
     const today = shown.today === null ? null : { ident: shown.ident as string, today: shown.today as number };
-    const days7 = (shown.fin === null ? 0 : FIN_7D) + (today === null ? 0 : BASE[today.ident] + today.today);
+    // view.buildParts adds today to the 7d row only when the finished day is today.
+    const finishedToday = shown.fin !== null && shown.fin === Math.floor(wall(t) / DAY_TICKS);
+    const days7 = (shown.fin === null ? 0 : FIN_7D) + (finishedToday && today !== null ? BASE[today.ident] + today.today : 0);
     let last: ReturnType<typeof shownRows> | null = null;
     const ok = await until(async () => {
       last = shownRows(await procs[p].session.capturePane());

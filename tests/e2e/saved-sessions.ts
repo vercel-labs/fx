@@ -140,11 +140,12 @@ export function onlySessionId(home: string): string {
 }
 
 /// Saved root sessions: a child's folder sits beside its parent's, and its
-/// log's first line names its role.
+/// log's first line names its role. A log with no complete line yet is not
+/// known to be a root, so it is left out.
 export function rootSessionIds(home: string): string[] {
   return savedSessionIds(home).filter((id) => {
-    const first = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n", 1)[0]!;
-    return JSON.parse(first).role !== "child";
+    const first = readLog(home, id)[0];
+    return first !== undefined && first.role !== "child";
   });
 }
 

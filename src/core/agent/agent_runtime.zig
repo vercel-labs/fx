@@ -23,6 +23,7 @@ pub const LivePermissionRevalidation = runtime_tool_contracts.LivePermissionReva
 pub const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
 pub const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 pub const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
+pub const ToolCallValidationTexts = runtime_tool_contracts.ToolCallValidationTexts;
 pub const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 pub const HookNoticeTone = runtime_deps.HookNoticeTone;
 pub const HookNotice = runtime_deps.HookNotice;

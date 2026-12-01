@@ -2282,6 +2282,23 @@ pub fn Runtime(comptime App: type) type {
             return anyTurnBusy(app, false);
         }
 
+        /// Whether any agent's worker runs a turn now: main's, another
+        /// instance's, or a subagent's. A closed window then ends fx by SIGHUP
+        /// with every running request saved clean, so the next launch resumes
+        /// main's and each instance's turn; a subagent's work ends interrupted,
+        /// and its report goes to main. Unlike `anyTurnRunning` it leaves out
+        /// events the main loop has not applied, since that exit skips the
+        /// shutdown that commits an ended turn
+        /// (`tests/tla/tui_close/HangupClose.tla` RunningResumes,
+        /// IdleCloseIsGraceful).
+        pub fn anyTurnProcessing(app: *App) bool {
+            if (app.main_agent.worker.isProcessing()) return true;
+            for (app.child_agents.items) |child| {
+                if (child.agent.worker.isProcessing()) return true;
+            }
+            return false;
+        }
+
         /// As `anyTurnRunning`, with a turn held at its step boundary for the
         /// restart counted as stopped: the restart lets the held turns return
         /// once this is false (`tests/tla/recovery/RestartWait.tla` Release).
@@ -4106,6 +4123,9 @@ pub fn Runtime(comptime App: type) type {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
             dropResumeHandoffOnClose(first, "first");
+            // A close the user chose leaves no monitors to restart, as a quit
+            // does; after it no session is left to name the record by.
+            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
             try closeTree(app, first, null, next, "first");
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
@@ -4611,6 +4631,7 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
+            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             agent.worker.deinit(std.heap.c_allocator);
             // Only `agent`'s own images. The composer's image tokens are the
             // draft of the agent on screen, never this one's: a close shows

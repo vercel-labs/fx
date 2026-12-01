@@ -420,6 +420,10 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) agentSaveRecoveryRecord else null
                 else
                     null,
+                .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.v2 != null
+                else
+                    false,
                 .mark_turn_yielded = if (comptime agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentMarkTurnYielded else null
                 else
@@ -478,6 +482,9 @@ pub fn Bindings(comptime App: type) type {
                     .removed = ui_render.diff_removed_marker_style,
                 },
             };
+            if (comptime @hasDecl(App, "validateToolCallTexts")) {
+                deps.validate_tool_call_texts = agentValidateToolCallTexts;
+            }
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
                 deps.release_agent_terminal_lease = agentReleaseTerminalLease;
             }
@@ -1052,8 +1059,10 @@ pub fn Bindings(comptime App: type) type {
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
             if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
-                // Wait out a still-loading catalog so early delegation does not
-                // skip matching. Only cancellation maps to passthrough.
+                // Wait a moment for a still-loading catalog so early delegation
+                // does not skip matching. Cancellation, and a catalog still
+                // loading after the wait, pass the override through unchecked,
+                // as a failed catalog does.
                 _ = app.resolveModelCapabilitiesForRequest(agent, raw_model) catch return .no_catalog;
             }
             if (comptime @hasDecl(App, "snapshotCachedModelIds")) {
@@ -1162,6 +1171,12 @@ pub fn Bindings(comptime App: type) type {
             return app.validateToolCall(agent, arena, call);
         }
 
+        fn agentValidateToolCallTexts(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            const app = appOf(agent);
+            return app.validateToolCallTexts(agent, arena, call);
+        }
+
         fn agentCheckToolAvailability(ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
@@ -1219,6 +1234,7 @@ pub fn Bindings(comptime App: type) type {
             call: ToolCall,
             model_output: []const u8,
             _: ?[]const u8,
+            _: ?[]const u8,
         ) !void {
             _ = ctx;
             diagnostics.recordToolCallResult(.{
@@ -1236,6 +1252,7 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
+            _: ?[]const u8,
             _: ?[]const u8,
         ) !void {
             _ = ctx;
@@ -2935,7 +2952,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);

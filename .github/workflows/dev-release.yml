@@ -55,6 +55,13 @@ jobs:
     name: Dev gate
     needs: plan
     if: needs.plan.outputs.needed == 'true'
+    # A called workflow's job cannot ask for more than its caller gives, even
+    # a job the dev gate skips, and ci.yml's SDK package guards job asks for
+    # these.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     uses: ./.github/workflows/ci.yml
     with:
       dev_gate: true

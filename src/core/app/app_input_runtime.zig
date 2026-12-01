@@ -2,7 +2,9 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const ctrl_o_byte: u8 = 15;
+const ctrl_p_byte: u8 = 16;
 const ctrl_r_byte: u8 = 18;
+const ctrl_t_byte: u8 = 20;
 const ctrl_v_byte: u8 = 22;
 const ctrl_d_byte: u8 = 4;
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -27,6 +29,7 @@ const composer_stash = @import("../input/composer_stash.zig");
 const clipboard_read = @import("../images/clipboard_read.zig");
 const gesture_state = @import("../input/gesture_state.zig");
 const horizontal_navigation = @import("../input/horizontal_navigation.zig");
+const info_panel = @import("../input/info_panel.zig");
 const input_action = @import("../input/input_action.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -842,7 +845,14 @@ pub fn Runtime(comptime App: type) type {
                     .action => |decoded| {
                         std.debug.assert(decoded.action == .escape);
                         disarmCtrlCExit(app, "semantic_action");
+                        if (comptime runtime_profile.allows(App, .native_auth)) {
+                            if (authPickerPasteHiddenByPrompt(app, agent)) {
+                                debug_trace.logf("input", "auth picker paste key dropped action=escape reason=prompt_shows", .{});
+                                return;
+                            }
+                        }
                         defer settleModelPickerDraft(app);
+                        defer endAuthPickerPasteIfPickerClosed(app);
                         try resolveEscape(app, agent, decoded.cancel_pending, now);
                     },
                     .paste_byte, .raw => unreachable,
@@ -1144,7 +1154,17 @@ pub fn Runtime(comptime App: type) type {
             }
 
             if (comptime runtime_profile.allows(App, .native_auth)) {
-                if (!modalPromptShows(app, agent) and try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
+                if (!modalPromptShows(app, agent)) {
+                    defer endAuthPickerPasteIfPickerClosed(app);
+                    if (try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
+                } else if (app.input_runtime.auth_picker_paste) {
+                    // The rest of a paste the picker took stays its own, so
+                    // a prompt that showed meanwhile never reads it as keys.
+                    if (!try app_auth_runtime.Runtime(App).routeAuthPickerByte(app, agent, byte)) {
+                        debug_trace.logf("input", "auth picker paste byte dropped reason=picker_closed_under_prompt", .{});
+                    }
+                    return;
+                }
             }
             if (try full_transcript_rt.routeByte(app, agent, byte)) return endArmedExitOnCtrlC(app, byte);
             if (try routeActiveModalInput(app, agent, raw, input_limits.decision_bytes)) return endArmedExitOnCtrlC(app, byte);
@@ -1198,6 +1218,10 @@ pub fn Runtime(comptime App: type) type {
                 else => if (!notAKey(resolved)) endArmedPresses(app, "semantic_action"),
             }
 
+            if (comptime runtime_profile.allows(App, .native_auth)) {
+                if (try routeAuthPickerPasteAction(app, resolved)) |route| return route;
+            }
+
             if (resolved == .escape) {
                 if (try full_transcript_rt.routeAction(app, agents.screenAgentOf(app), resolved)) {
                     _ = disarmEscapeInterrupt(app, "full_transcript");
@@ -1213,9 +1237,10 @@ pub fn Runtime(comptime App: type) type {
             // sees none of its keys and no paste marker either: it would eat
             // `.paste_start` and leave the pasted bytes to answer the prompt as
             // keys. A paste still reaches an open sign-in code entry below.
-            if (!modalPromptShows(app, agents.screenAgentOf(app)) and
-                app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved))
-            {
+            if (authPickerTakesAction(app, resolved)) {
+                // A paste start the picker takes opens no paste capture: the
+                // picker reads the paste as its own keys.
+                if (resolved == .paste_start) app.input_runtime.auth_picker_paste = true;
                 return .done;
             }
 
@@ -2618,11 +2643,68 @@ pub fn Runtime(comptime App: type) type {
             return agent.wait_card_prompt.isActive() and !agentsMenuActive(app);
         }
 
+        /// Whether the sign-in or key picker takes `action`. A prompt over the
+        /// picker hides it, so the picker sees none of its keys and no paste
+        /// start either: it would eat the start and leave the pasted text to
+        /// answer the prompt. Both a bracketed paste and a terminal paste
+        /// event ask here. A paste still reaches an open sign-in code entry.
+        pub fn authPickerTakesAction(app: *App, action: input_action.Action) bool {
+            if (modalPromptShows(app, agents.screenAgentOf(app))) return false;
+            return app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, action);
+        }
+
+        /// Ends the picker's paste once its picker has closed with no prompt
+        /// over it, so later keys are the person's even if the end marker
+        /// never came. Under a prompt the paste stays marked: the rest of a
+        /// paste that closed its own picker, such as a key and Enter, still
+        /// reaches no prompt.
+        fn endAuthPickerPasteIfPickerClosed(app: *App) void {
+            if (comptime !@hasField(App, "auth")) return;
+            if (!app.input_runtime.auth_picker_paste) return;
+            if (app.auth.signInEntryActive() or app.auth.apiKeyEntryActive()) return;
+            app.input_runtime.auth_picker_paste = false;
+            debug_trace.logf("input", "auth picker paste ended reason=picker_closed", .{});
+        }
+
+        fn authPickerPasteHiddenByPrompt(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasField(App, "auth")) return false;
+            return app.input_runtime.auth_picker_paste and modalPromptShows(app, agent);
+        }
+
+        /// Keeps the rest of a paste the sign-in or key picker took away from
+        /// a prompt that showed meanwhile: its keys, Esc included, go to the
+        /// picker or nowhere. Its end marker, or a new paste, ends it. Null
+        /// when the action is routed as usual.
+        fn routeAuthPickerPasteAction(app: *App, resolved: input_action.Action) !?ResolvedEscapeRoute {
+            switch (resolved) {
+                .paste_start, .paste_end => {
+                    const was_open = app.input_runtime.auth_picker_paste;
+                    app.input_runtime.auth_picker_paste = false;
+                    if (resolved == .paste_end and was_open and modalPromptShows(app, agents.screenAgentOf(app))) return .done;
+                    return null;
+                },
+                else => {},
+            }
+            if (!app.input_runtime.auth_picker_paste) return null;
+            if (!modalPromptShows(app, agents.screenAgentOf(app))) {
+                endAuthPickerPasteIfPickerClosed(app);
+                return null;
+            }
+            switch (resolved) {
+                // The raw byte path keeps it with the picker as well.
+                .remapped_byte => |byte| return .{ .remapped_byte = byte },
+                .escape => {},
+                else => if (app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, resolved)) return .done,
+            }
+            debug_trace.logf("input", "auth picker paste key dropped action={s} reason=prompt_shows", .{@tagName(resolved)});
+            return .done;
+        }
+
         /// Whether a question, an approval, or a wait card shows on
         /// `agent`'s screen. Each one hides the sign-in or key picker behind
         /// it (`surface_frame`), so it takes the keys before the picker does.
         /// The open agent list covers them all, as in `routeActiveModalInput`.
-        fn modalPromptShows(app: *App, agent: *AppAgent) bool {
+        pub fn modalPromptShows(app: *App, agent: *AppAgent) bool {
             if (agentsMenuActive(app)) return false;
             if (agent.question_prompt.isActive() or approvalOwnsCurrentSurface(app, agent)) return true;
             return waitCardHoldsKeys(app, agent);
@@ -2773,10 +2855,6 @@ pub fn Runtime(comptime App: type) type {
             if (!app.skills.menu.active) return false;
             app.skills.closeMenu();
             return true;
-        }
-
-        fn closeHelpMenu(app: *App, clear_query: bool) bool {
-            return app.input_runtime.closeHelpMenu(app.alloc, "cancel", clear_query);
         }
 
         fn closeSettingsMenu(app: *App, clear_query: bool) bool {
@@ -3307,7 +3385,7 @@ pub fn Runtime(comptime App: type) type {
             // does. Over a draft the menu set aside, Enter runs nothing and
             // gives the draft back.
             if (app.input_runtime.help_menu_draft != null) {
-                _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft", true);
+                _ = app.input_runtime.closeHelpMenu(app.alloc, "enter_over_draft");
                 try app.writeDomainNotice(.{
                     .topic = "help",
                     .tone = .warning,
@@ -3988,7 +4066,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn cancelHelpMenu(app: *App) bool {
-            return closeHelpMenu(app, true);
+            return app.input_runtime.closeHelpMenu(app.alloc, "cancel");
         }
 
         fn cancelSettingsMenu(app: *App) bool {
@@ -5363,17 +5441,17 @@ test "Ctrl+C closes each composer menu and clears its query, then arms and exits
         try std.testing.expect(routingComposerMenuActive(&app, menu));
 
         // The first Ctrl+C closes the menu and its query, as Esc does.
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(!routingComposerMenuActive(&app, menu));
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
         try std.testing.expect(!app.should_exit);
 
         // With no menu open, Ctrl+C arms the exit and a second one exits.
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 150);
         try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
         try std.testing.expect(!app.should_exit);
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 200);
         try std.testing.expect(app.should_exit);
     }
 }
@@ -5386,7 +5464,7 @@ test "Ctrl+C over a composer menu during a response closes the menu and leaves t
     try feedRoutingBytes(&app, "zq");
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.input_runtime.help_menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -5402,12 +5480,12 @@ test "Ctrl+D on an empty query closes each composer menu without exiting, then e
         defer app.deinit();
         try openRoutingComposerMenu(&app, menu);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(!routingComposerMenuActive(&app, menu));
         try std.testing.expect(!app.should_exit);
 
         // With no menu open, Ctrl+D on the empty composer still exits.
-        try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 150);
+        try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 150);
         try std.testing.expect(app.should_exit);
     }
 }
@@ -5422,7 +5500,7 @@ test "Ctrl+D over a composer menu with a query deletes forward and keeps the men
         // Ctrl+A puts the cursor before the query, so Ctrl+D has a byte to delete.
         try feedRoutingBytes(&app, "\x01");
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expect(routingComposerMenuActive(&app, menu));
         try std.testing.expectEqualStrings("q", app.input_runtime.edit_state.input.items);
@@ -5508,7 +5586,7 @@ test "app_input_runtime Tab cycles the active auth picker" {
     app.auth.source_inventory = auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .fx_login });
     app.auth.openPicker(alloc);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect((auth_runtime.Choice{ .action = .switch_provider }).eql(app.auth.pickerView().selected_choice.?));
 }
@@ -5520,7 +5598,7 @@ test "app_input_runtime Tab leaves a dismissed slash query unchanged" {
     try app.input_runtime.textReplacementState().replace(alloc, "/he");
     app.input_runtime.picker.dismissInlinePicker(.slash);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.slash));
@@ -5532,7 +5610,7 @@ test "app_input_runtime workspace add handoff dismisses argument completion" {
     defer app.deinit();
     app.input_runtime.workspace_menu.open();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.input_runtime.workspace_menu.active);
     try std.testing.expectEqualStrings(
@@ -5556,7 +5634,7 @@ test "help menu whole replacement preserves the prior draft when staging fails" 
 
     try std.testing.expectError(
         error.OutOfMemory,
-        Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100),
+        Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100),
     );
 
     try std.testing.expect(app.input_runtime.help_menu.active);
@@ -5578,7 +5656,7 @@ test "workspace menu whole replacement preserves the prior draft when staging fa
 
     try std.testing.expectError(
         error.OutOfMemory,
-        Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100),
+        Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100),
     );
 
     try std.testing.expect(app.input_runtime.workspace_menu.active);
@@ -5597,7 +5675,7 @@ test "app_input_runtime auth picker enter closes before selecting a switched sou
     app.auth.openSwitchCredentialPicker(alloc);
     _ = app.auth.movePicker(1);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.auth.pickerView().active);
     try std.testing.expectEqual(types.CredentialSource.fx_login, app.selected_credential_source.?);
@@ -5610,10 +5688,10 @@ test "app_input_runtime connections picker delegates typed acquisition actions" 
     app.auth.source_inventory = auth_runtime.SourceSet.initMany(&.{ .ai_gateway_api_key, .fx_login });
     app.auth.openPicker(alloc);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(auth_runtime.PickerStage.connections, app.auth.pickerView().stage);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.auth.pickerView().active);
     try std.testing.expectEqual(auth_runtime.AcquisitionAction.login, app.selected_auth_action.?);
@@ -5659,7 +5737,7 @@ test "app_input_runtime auth stage Escape pops before closing the picker" {
         app.auth.pickerView().selected_choice.?,
     ));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(auth_runtime.PickerStage.switch_credential, app.auth.pickerView().stage);
     try std.testing.expect(app.auth.pickerView().active);
 
@@ -5687,7 +5765,7 @@ test "app_input_runtime navigation bypasses disabled change team action" {
         app.auth.pickerView().selected_choice.?,
     ));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.auth.pickerView().active);
     try std.testing.expectEqual(auth_runtime.PickerStage.switch_credential, app.auth.pickerView().stage);
@@ -5776,7 +5854,7 @@ test "app_input_runtime Escape dismisses model and file pickers through one cont
         try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(case.kind));
         try std.testing.expect(!app.input_runtime.gestures.escapeClearArmed());
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(case.kind));
     }
 }
@@ -5843,7 +5921,7 @@ test "app_input_runtime double Escape interrupts an active operation with arm, e
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
     // Non-escape input disarms the pending interrupt.
-    try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 103 + gesture_state.escape_interrupt_window_ms);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 103 + gesture_state.escape_interrupt_window_ms);
     try std.testing.expect(!app.input_runtime.gestures.escapeInterruptArmed());
     try std.testing.expect(!app.agent().worker.cancel_requested);
 
@@ -5925,7 +6003,7 @@ test "app_input_runtime composer editing dismisses auth picker before inserting"
     app.auth.openPicker(alloc);
     app.prompt_retry_after_auth = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.auth.pickerView().active);
     try std.testing.expect(!app.prompt_retry_after_auth);
@@ -5960,7 +6038,7 @@ test "app_input_runtime at path dollars do not enter typed or pasted skill menus
         defer app.deinit();
         app.skills.items = @constCast(&skills);
         try app.input_runtime.textReplacementState().replace(alloc, prefix);
-        try Runtime(RoutingFakeApp).handleByte(&app, '$', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '$', RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(!app.skills.menu.active);
         try std.testing.expectEqual(prefix.len + 1, app.input_runtime.edit_state.input.items.len);
     }
@@ -5968,14 +6046,14 @@ test "app_input_runtime at path dollars do not enter typed or pasted skill menus
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.skills.items = @constCast(&skills);
-        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), text, 4096);
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), text, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(!app.skills.menu.active);
         try std.testing.expectEqualStrings(text, app.input_runtime.edit_state.input.items);
     }
     var control = try RoutingFakeApp.init(alloc);
     defer control.deinit();
     control.skills.items = @constCast(&skills);
-    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&control, (&control).agent(), "$review", 4096);
+    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&control, (&control).agent(), "$review", RoutingFakeApp.input_byte_limit);
     try std.testing.expect(control.skills.menu.active);
 }
 
@@ -6082,7 +6160,7 @@ test "app_input_runtime command skills menu reuses composer input as its query" 
     app.skills.items = @constCast(&skills);
     app.skills.openMenu();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings("x", app.input_runtime.edit_state.input.items);
@@ -6176,7 +6254,7 @@ test "app_input_runtime Space edits and filters a command skills query" {
     app.skills.items = @constCast(&skills);
     app.skills.openMenu();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, ' ', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings(" ", app.input_runtime.edit_state.input.items);
@@ -6205,7 +6283,7 @@ test "app_input_runtime command skills search owns Space in model-shaped queries
         const model_query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return error.TestExpectedEqual;
         try std.testing.expectEqual(case.exact, std.ascii.eqlIgnoreCase(model_query.query, model));
 
-        try Runtime(RoutingFakeApp).handleByte(&app, ' ', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expect(app.skills.menu.active);
         try std.testing.expectEqual(case.query.len + 1, app.input_runtime.edit_state.input.items.len);
@@ -6228,7 +6306,7 @@ test "app_input_runtime Tab cycles skills menu sources before autocomplete" {
     app.skills.openMenu();
     try app.input_runtime.textReplacementState().replace(alloc, "/sk");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, app.skills.menu.source_filter);
@@ -6247,7 +6325,7 @@ test "app_input_runtime Tab cycles skills menu sources while streaming" {
     app.skills.openMenu();
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(skill_runtime.SkillMenuSourceFilter.fx, app.skills.menu.source_filter);
 }
@@ -6260,7 +6338,7 @@ test "app_input_runtime Tab advances settings categories before autocomplete" {
     app.input_runtime.settings_menu.selected_index = 2;
     app.input_runtime.settings_menu.window_start = 1;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@import("../config/settings_catalog.zig").Category.interface, app.input_runtime.settings_menu.category);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.settings_menu.selected_index);
@@ -6283,7 +6361,7 @@ test "app_input_runtime Tab advances help categories before autocomplete" {
     app.input_runtime.help_menu.selected_index = 2;
     app.input_runtime.help_menu.window_start = 1;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(?command_specs.SlashPresentationCategory, .general), app.input_runtime.help_menu.category);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.help_menu.selected_index);
@@ -6305,7 +6383,7 @@ test "app_input_runtime Tab cycles usage periods in both directions" {
     app.input_runtime.usage_menu.active = true;
     app.input_runtime.usage_menu.period = .month;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(usage.Period.today, app.input_runtime.usage_menu.period);
 
     try feedRoutingBytes(&app, "\x1b[Z");
@@ -6331,7 +6409,7 @@ test "app_input_runtime Tab toggles session picker scope before autocomplete" {
     app.agent().session_persistence.session_picker.scope = .current_workspace;
     try app.input_runtime.textReplacementState().replace(alloc, "/sk");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().session_persistence.session_picker.active);
     try std.testing.expectEqual(app_session_runtime.SessionPickerScope.all_workspaces, app.agent().session_persistence.session_picker.scope);
@@ -6346,9 +6424,9 @@ test "app_input_runtime Shift+Tab cycles permission mode and queued prompts" {
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     app.shell.render_requests.clearReason(.footer);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.agent().worker.synced_permission_mode);
@@ -6359,9 +6437,9 @@ test "app_input_runtime Shift+Tab cycles permission mode and queued prompts" {
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
     try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.agent().worker.synced_permission_mode);
@@ -6371,9 +6449,9 @@ test "app_input_runtime Shift+Tab cycles permission mode and queued prompts" {
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'Z', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.agent().worker.synced_permission_mode);
@@ -6423,7 +6501,7 @@ test "app_input_runtime Enter stays inside the inline settings list" {
     defer app.deinit();
     app.input_runtime.settings_menu.open();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.input_runtime.settings_menu.active);
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
@@ -6436,13 +6514,13 @@ test "app_input_runtime Space edits the session catalog query" {
     defer app.deinit();
     app.agent().session_persistence.session_picker.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, ' ', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().session_persistence.session_picker.active);
     try std.testing.expectEqualStrings(" ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings(" ", app.agent().session_persistence.session_picker.query());
 
-    try Runtime(RoutingFakeApp).handleByte(&app, ' ', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().session_persistence.session_picker.active);
     try std.testing.expectEqualStrings("  ", app.input_runtime.edit_state.input.items);
@@ -6462,7 +6540,7 @@ test "app_input_runtime Enter binds a selected skill token" {
     app.skills.items = @constCast(&skills);
     app.skills.openMenu();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$review ", app.input_runtime.edit_state.input.items);
@@ -6475,7 +6553,7 @@ test "app_input_runtime Enter binds a selected skill token" {
     try std.testing.expect(app.last_command == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Unknown command") == null);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
     try std.testing.expect(app.last_command == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Unknown command") == null);
@@ -6554,7 +6632,7 @@ test "app_input_runtime keeps the skill picker open when binding allocation fail
 
     try std.testing.expectError(
         error.OutOfMemory,
-        Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100),
+        Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100),
     );
 
     try std.testing.expect(app.skills.menu.active);
@@ -6578,7 +6656,7 @@ test "app_input_runtime Enter replaces the full command skills query" {
     try app.input_runtime.textReplacementState().replace(alloc, "man");
     app.skills.openMenuWithQuery(.command, null, "man");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$managed ", app.input_runtime.edit_state.input.items);
@@ -6619,13 +6697,13 @@ test "app_input_runtime dollar opens skills menu and Escape preserves raw text" 
     }};
     app.skills.items = @constCast(&skills);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '$', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '$', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqual(skill_runtime.SkillMenuOrigin.dollar, app.skills.menu.origin);
     try std.testing.expectEqualStrings("", app.skills.menu.query());
     try std.testing.expectEqualStrings("$", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 's', 4096, 101);
+    try Runtime(RoutingFakeApp).handleByte(&app, 's', RoutingFakeApp.input_byte_limit, 101);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings("s", app.skills.menu.query());
     try std.testing.expectEqual(@as(usize, 0), app.skills.menu.target.?.start);
@@ -6636,11 +6714,11 @@ test "app_input_runtime dollar opens skills menu and Escape preserves raw text" 
     try std.testing.expectEqualStrings("$s", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.isInlinePickerDismissed(.skill));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 'c', 4096, 103);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'c', RoutingFakeApp.input_byte_limit, 103);
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expect(input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleInlineSkillCompletion(&app, (&app).agent()) == null);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '$', 4096, 104);
+    try Runtime(RoutingFakeApp).handleByte(&app, '$', RoutingFakeApp.input_byte_limit, 104);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expect(!app.input_runtime.picker.isInlinePickerDismissed(.skill));
     try std.testing.expectEqual(@as(usize, "$sc".len), app.skills.menu.target.?.start);
@@ -6693,12 +6771,12 @@ test "app_input_runtime Tab and Right Arrow accept visible inline skill completi
         try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.skill_tokens.items.len);
 
         switch (key) {
-            .tab => try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100),
+            .tab => try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100),
             .right => try Runtime(RoutingFakeApp).routeComposerShortcutAction(
                 &app,
                 (&app).agent(),
                 .{ .move = .{ .kind = .character_right } },
-                4096,
+                RoutingFakeApp.input_byte_limit,
             ),
         }
 
@@ -6726,12 +6804,12 @@ test "app_input_runtime Tab and Right Arrow accept visible inline slash completi
         try std.testing.expectEqualStrings("explain /he", app.input_runtime.edit_state.input.items);
 
         switch (key) {
-            .tab => try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100),
+            .tab => try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100),
             .right => try Runtime(RoutingFakeApp).routeComposerShortcutAction(
                 &app,
                 (&app).agent(),
                 .{ .move = .{ .kind = .character_right } },
-                4096,
+                RoutingFakeApp.input_byte_limit,
             ),
         }
 
@@ -6761,7 +6839,7 @@ test "app_input_runtime Right Arrow collapses selection before inline completion
         &app,
         (&app).agent(),
         .{ .move = .{ .kind = .character_right } },
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
 
     try std.testing.expectEqualStrings("explain $man", app.input_runtime.edit_state.input.items);
@@ -6784,7 +6862,7 @@ test "app_input_runtime ctrl-l preserves an active inline picker" {
     try feedRoutingBytes(&app, "$man");
     try std.testing.expect(app.skills.menu.active);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 12, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 12, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings("$man", app.input_runtime.edit_state.input.items);
 
@@ -6795,7 +6873,7 @@ test "app_input_runtime ctrl-l preserves an active inline picker" {
         null,
         null,
         false,
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expectEqualStrings("$man", app.input_runtime.edit_state.input.items);
@@ -6812,7 +6890,7 @@ test "app_input_runtime Enter keeps backslash newline semantics when history all
     );
     app.alloc = failing.allocator();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     app.alloc = alloc;
 
     try std.testing.expectEqualStrings("draft\n", app.input_runtime.edit_state.input.items);
@@ -6825,7 +6903,7 @@ test "app_input_runtime Tab accepts a root slash completion after multiline whit
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "\n   /he");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(app.input_runtime.edit_state.input.items.len, app.input_runtime.edit_state.cursor);
@@ -7123,20 +7201,20 @@ test "app_input_runtime model catalog owns search navigation and provider tabs" 
     defer app.deinit();
     try openRoutingModelMenu(&app, &.{ "anthropic/one", "openai/two", "private/three" });
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '$', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '$', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("$", app.model_cache.menu.query());
 
     // Ctrl+U clears the query and keeps the menu; Ctrl+C would close it.
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x15, 4096, 101);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x15, RoutingFakeApp.input_byte_limit, 101);
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("", app.model_cache.menu.query());
 
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.menu.selected_index);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 102);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 102);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.menu.provider_index);
     try std.testing.expectEqual(@as(usize, 0), app.model_cache.menu.selected_index);
     try std.testing.expectEqual(model_cache_runtime.ModelProviderFilter.anthropic, app.model_cache.menu.providerFilter());
@@ -7149,7 +7227,7 @@ test "app_input_runtime model catalog selection reuses immediate model persisten
     defer app.deinit();
     try openRoutingModelMenu(&app, &.{ "alpha/one", "beta/two" });
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("alpha/one", app.selected_model.items);
@@ -7167,7 +7245,7 @@ test "app_input_runtime model catalog selection preserves effort and fast picker
     app.setGatewayControls(model, &efforts, true);
     try openRoutingModelMenu(&app, &.{model});
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("test/model", app.selected_model.items);
@@ -7209,7 +7287,7 @@ test "app_input_runtime unselectable model catalog states consume Enter without 
             },
         }
 
-        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expect(app.model_cache.menu.active);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -7225,7 +7303,7 @@ test "app_input_runtime typing filters the active session catalog" {
 
     try std.testing.expect(Runtime(RoutingFakeApp).isComposerEditingByte(22, null));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().session_persistence.session_picker.active);
     try std.testing.expectEqualStrings("x", app.input_runtime.edit_state.input.items);
@@ -7240,7 +7318,7 @@ test "app_input_runtime session catalog keeps Shift Enter out of the search quer
     try app.input_runtime.textReplacementState().replace(alloc, "session");
     app.agent().session_persistence.session_picker.setQuery(app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .insert_newline, 4096);
+    try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .insert_newline, RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqualStrings("session", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("session", app.agent().session_persistence.session_picker.query());
@@ -7279,7 +7357,7 @@ test "app_input_runtime Enter consumes an active session picker on target failur
         .history_len = 0,
     });
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(picker.active);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -7310,7 +7388,7 @@ test "app_input_runtime reports resume failure after picker transition" {
     app.resume_selected_closes_picker = true;
     app.resume_selected_error = error.SessionCommitBoundaryUnavailable;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!picker.active);
     try std.testing.expectEqual(@as(usize, 1), app.notice_write_count);
@@ -7329,7 +7407,7 @@ test "app_input_runtime Enter loads the next session page from the catalog actio
     for (0..2) |index| try appendRoutingSessionPickerSummary(alloc, picker, index);
     picker.selected = picker.filteredItemCount();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.load_more_session_count);
     try std.testing.expectEqual(@as(usize, 0), app.resume_selected_count);
@@ -7347,7 +7425,7 @@ test "app_input_runtime Enter consumes an empty session catalog result" {
     try appendRoutingSessionPickerSummary(alloc, picker, 0);
     picker.setQuery("missing");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.resume_selected_count);
     try std.testing.expect(picker.active);
@@ -7393,10 +7471,10 @@ test "app_input_runtime approval amendment arrows edit the selected draft" {
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
         .label = "shell.run npm test",
     }));
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'a', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'b', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'c', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'a', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'b', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'c', RoutingFakeApp.input_byte_limit, 100);
 
     try Runtime(RoutingFakeApp).routeApprovalEscapeAction(&app, (&app).agent(), .cursor_left, null);
     try std.testing.expectEqual(@as(usize, 3), app.agent().approval_prompt.draftCursorForChoice(0));
@@ -7413,8 +7491,8 @@ test "app_input_runtime routes approval amendment home end delete and word movem
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
         .label = "shell.run npm test",
     }));
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
-    for ("alpha beta") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    for ("alpha beta") |byte| try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
 
     try Runtime(RoutingFakeApp).routeApprovalEscapeAction(&app, (&app).agent(), .home, .cursor_home);
     try std.testing.expectEqual(@as(usize, 0), app.agent().approval_prompt.draftCursorForChoice(0));
@@ -7436,35 +7514,35 @@ test "app_input_runtime routes focused editor aliases into approval amendment on
         .label = "shell.run npm test",
     }));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "alpha beta gamma");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 1, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 0), app.agent().approval_prompt.draftCursorForChoice(0));
-    try Runtime(RoutingFakeApp).handleByte(&app, 5, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(app.agent().approval_prompt.decision.selectedDraft().len, app.agent().approval_prompt.draftCursorForChoice(0));
-    try Runtime(RoutingFakeApp).handleByte(&app, 2, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 2, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(app.agent().approval_prompt.decision.selectedDraft().len - 1, app.agent().approval_prompt.draftCursorForChoice(0));
-    try Runtime(RoutingFakeApp).handleByte(&app, 6, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 6, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(app.agent().approval_prompt.decision.selectedDraft().len, app.agent().approval_prompt.draftCursorForChoice(0));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 23, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 23, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("alpha beta ", app.agent().approval_prompt.decision.selectedDraft());
-    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.selectedDraft());
 
     try feedRoutingBytes(&app, "alpha beta");
-    try Runtime(RoutingFakeApp).handleByte(&app, 1, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
     try std.testing.expectEqualStrings("beta", app.agent().approval_prompt.decision.selectedDraft());
-    try Runtime(RoutingFakeApp).handleByte(&app, 5, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().approval_prompt.decision.selectedDraft());
 
     try feedRoutingBytes(&app, "left right");
-    try Runtime(RoutingFakeApp).handleByte(&app, 1, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 6, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 11, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 6, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 11, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("l", app.agent().approval_prompt.decision.selectedDraft());
     try std.testing.expectEqualStrings("hidden composer", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
@@ -7660,7 +7738,7 @@ test "model picker enter commits normal speed from the speed stage" {
         .fast,
     );
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings(
@@ -7702,7 +7780,7 @@ test "active stream Enter commits a complete model choice for the next turn" {
     );
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -7729,7 +7807,7 @@ test "active stream Enter selects the visible model choice" {
     try app.input_runtime.textReplacementState().replace(alloc, "/model provider/plain");
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -7758,10 +7836,10 @@ test "app_input_runtime staged model picker Enter ignores hidden slash skill mat
     app.model_completion_values = &completions;
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings("xai/grok-build-1", app.selected_model.items);
@@ -7779,7 +7857,7 @@ test "app_input_runtime Tab on bare model opens the staged picker" {
     app.model_completion_values = &.{"openai/gpt-5"};
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) != null);
@@ -7792,7 +7870,7 @@ test "app_input_runtime Enter on bare model opens the browse catalog" {
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -7805,7 +7883,7 @@ test "app_input_runtime Enter on selected model slash completion opens browse on
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "/mode");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -7836,7 +7914,7 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
     app.fast_mode = false;
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     var projected: [32][]const u8 = undefined;
@@ -7850,7 +7928,7 @@ test "app_input_runtime bare model Tab opens on current scrolled selection befor
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     try std.testing.expect(!app.input_runtime.picker.hasPendingModelPickerSelection());
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings(current_model, app.input_runtime.picker.model_picker_pending_model.items);
@@ -7885,9 +7963,9 @@ test "app_input_runtime bare model Tab keeps current selection across catalog re
     try app.selected_model.appendSlice(alloc, current_model);
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     app.model_cache_loading = false;
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings(current_model, app.input_runtime.picker.model_picker_pending_model.items);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
@@ -7908,8 +7986,8 @@ test "app_input_runtime bare model Tab keeps current selection beyond completion
     try app.selected_model.appendSlice(alloc, current_model);
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings(current_model, app.input_runtime.picker.model_picker_pending_model.items);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
@@ -7927,10 +8005,10 @@ test "app_input_runtime stream model picker opens navigates and selects" {
     app.agent().stream.active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "/model");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -7949,13 +8027,13 @@ test "app_input_runtime fast-only model opens the Fast stage while streaming" {
     app.agent().stream.active = true;
     try app.input_runtime.textReplacementState().replace(alloc, "/model provider/fast");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     const query = app.input_runtime.picker.activeModelPickerQuery(&app.input_runtime.edit_state) orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(ModelPickerStage.fast, query.stage);
     try std.testing.expectEqualStrings("", query.query);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqualStrings(model, app.selected_model.items);
@@ -7979,7 +8057,7 @@ test "app_input_runtime Enter submits a dismissed slash skill query as text" {
     try app.input_runtime.textReplacementState().replace(alloc, "/custom");
     app.input_runtime.picker.dismissInlinePicker(.slash);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
@@ -8004,7 +8082,7 @@ test "app_input_runtime Enter binds a slash skill after multiline whitespace" {
     app.skills.items = @constCast(&skills);
     try app.input_runtime.textReplacementState().replace(alloc, "\n   /custom");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("\n   $custom-skill ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
@@ -8027,7 +8105,7 @@ test "app_input_runtime retired slash alias no longer shadows a matching skill" 
     app.skills.items = @constCast(&skills);
     try app.input_runtime.textReplacementState().replace(alloc, "/input");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqualStrings("$input-helper ", app.input_runtime.edit_state.input.items);
@@ -8056,7 +8134,7 @@ test "app_input_runtime file picker replaces only the active query for Tab and E
         app.input_runtime.edit_state.cursor = before_suffix.len;
 
         presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(expected_cursor, app.input_runtime.edit_state.cursor);
@@ -8082,7 +8160,7 @@ test "app_input_runtime file completion preserves a selected skill binding" {
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("$review @target.txt ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.entities.skill_tokens.items.len);
@@ -8122,7 +8200,7 @@ test "app_input_runtime file picker reuses one existing terminator and preserves
         app.input_runtime.edit_state.cursor = prefix.len;
 
         presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
         const expected = try std.mem.concat(alloc, u8, &.{ "prefix @src/main.zig", case.expected_tail });
         defer alloc.free(expected);
@@ -8173,7 +8251,7 @@ test "app_input_runtime opens typed directories with Tab and selects them with E
             app.input_runtime.edit_state.cursor = case.cursor;
 
             presentRoutingFilePicker(&app);
-            try Runtime(RoutingFakeApp).handleByte(&app, byte, 4096, 100);
+            try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
 
             try std.testing.expectEqualStrings(if (opens) case.opened else case.selected, app.input_runtime.edit_state.input.items);
             try std.testing.expectEqual(if (opens) case.opened_cursor else case.selected_cursor, app.input_runtime.edit_state.cursor);
@@ -8209,13 +8287,13 @@ test "app_input_runtime quotes whitespace paths only while they are active" {
     try app.input_runtime.textReplacementState().replace(alloc, "@space");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("@\"space dir/", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) != null);
 
     app.file_completion_values = &file;
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("@\"space dir/item.txt\" ", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.picker.activeFilePickerQuery(&app.input_runtime.edit_state) == null);
 }
@@ -8229,7 +8307,7 @@ test "app_input_runtime file completion escapes quotes inside whitespace paths" 
     try app.input_runtime.textReplacementState().replace(alloc, "@space");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("@\"space\\\" dir/", app.input_runtime.edit_state.input.items);
 }
 
@@ -8250,7 +8328,7 @@ test "app_input_runtime rejects kind-changed selections and preserves the query"
         try app.input_runtime.textReplacementState().replace(alloc, "@changed");
 
         presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqualStrings("@changed", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(candidate.kind, app.validated_file_completion_kind.?);
@@ -8269,7 +8347,7 @@ test "app_input_runtime consumes file search errors without stale insertion" {
     try app.input_runtime.textReplacementState().replace(alloc, "@stale");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("@stale", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -8291,7 +8369,7 @@ test "app_input_runtime file query submits only an acknowledged successful empty
         try app.input_runtime.textReplacementState().replace(alloc, "@not-present");
 
         presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
         if (state.loading or state.failed) {
             try std.testing.expectEqualStrings("@not-present", app.input_runtime.edit_state.input.items);
@@ -8312,7 +8390,7 @@ test "app_input_runtime dismissed file query submits as ordinary prompt text" {
 
     try Runtime(RoutingFakeApp).resolveEscape(&app, (&app).agent(), false, 1);
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
     try std.testing.expectEqualStrings("@not-present", app.submitted_prompt[0..app.submitted_prompt_len]);
@@ -8328,7 +8406,7 @@ test "app_input_runtime stale file selection is rejected and refreshed" {
     try app.input_runtime.textReplacementState().replace(alloc, "@deleted");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("@deleted", app.input_runtime.edit_state.input.items);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
@@ -8348,7 +8426,7 @@ test "app_input_runtime stale explicit selection does not refresh the workspace 
     try app.input_runtime.textReplacementState().replace(alloc, "@../deleted");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("@../deleted", app.input_runtime.edit_state.input.items);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
@@ -8365,7 +8443,7 @@ test "app_input_runtime stale Tab selection requests a footer repaint" {
     try app.input_runtime.textReplacementState().replace(alloc, "@deleted");
 
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("@deleted", app.input_runtime.edit_state.input.items);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
@@ -8388,7 +8466,7 @@ test "app_input_runtime stream file picker navigates and selects without submitt
     presentRoutingFilePicker(&app);
     try Runtime(RoutingFakeApp).routeComposerVertical(&app, (&app).agent(), .down, 1, false, false);
     presentRoutingFilePicker(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.agent().stream.active);
     try std.testing.expectEqualStrings("@second.txt ", app.input_runtime.edit_state.input.items);
@@ -8403,7 +8481,7 @@ test "app_input_runtime terminated and unmatched file tokens submit as prompt te
         defer app.deinit();
         try app.input_runtime.textReplacementState().replace(alloc, "@literal ");
         presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
         try std.testing.expectEqualStrings("@literal ", app.submitted_prompt[0..app.submitted_prompt_len]);
     }
@@ -8415,7 +8493,7 @@ test "app_input_runtime terminated and unmatched file tokens submit as prompt te
         try app.input_runtime.textReplacementState().replace(alloc, "@queued");
         try std.testing.expect(Runtime(RoutingFakeApp).nonSlashPickerOwnsEnter(&app, (&app).agent()));
         presentRoutingFilePicker(&app);
-        try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
         try std.testing.expectEqualStrings("@queued", app.submitted_prompt[0..app.submitted_prompt_len]);
@@ -8428,26 +8506,26 @@ test "app_input_runtime refreshes each file picker episode after startup loading
     defer app.deinit();
 
     for ("@first") |byte| {
-        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expect(app.input_runtime.picker.file_picker_episode_seen);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 1), app.file_index_refresh_count);
 
-    try Runtime(RoutingFakeApp).handleTerminalByte(&app, ' ', 4096, 100);
-    try Runtime(RoutingFakeApp).handleTerminalByte(&app, '@', 4096, 100);
+    try Runtime(RoutingFakeApp).handleTerminalByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleTerminalByte(&app, '@', RoutingFakeApp.input_byte_limit, 100);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 2), app.file_index_refresh_count);
 
     for ("second") |byte| {
-        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 2), app.file_index_refresh_count);
 
-    try Runtime(RoutingFakeApp).handleTerminalByte(&app, ' ', 4096, 100);
-    try Runtime(RoutingFakeApp).handleTerminalByte(&app, '@', 4096, 100);
+    try Runtime(RoutingFakeApp).handleTerminalByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleTerminalByte(&app, '@', RoutingFakeApp.input_byte_limit, 100);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 3), app.file_index_refresh_count);
 }
@@ -8484,7 +8562,7 @@ test "app_input_runtime does not duplicate the startup file index load" {
     app.file_index_loading = true;
 
     for ("@first") |byte| {
-        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expect(app.input_runtime.picker.file_picker_episode_seen);
@@ -8492,8 +8570,8 @@ test "app_input_runtime does not duplicate the startup file index load" {
     try std.testing.expectEqual(@as(usize, 0), app.file_index_refresh_count);
 
     app.file_index_loading = false;
-    try Runtime(RoutingFakeApp).handleTerminalByte(&app, ' ', 4096, 100);
-    try Runtime(RoutingFakeApp).handleTerminalByte(&app, '@', 4096, 100);
+    try Runtime(RoutingFakeApp).handleTerminalByte(&app, ' ', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleTerminalByte(&app, '@', RoutingFakeApp.input_byte_limit, 100);
     Runtime(RoutingFakeApp).prepareFilePicker(&app, (&app).agent());
     try std.testing.expectEqual(@as(usize, 1), app.file_index_refresh_count);
 }
@@ -8585,7 +8663,7 @@ test "app_input_runtime model picker consumes Enter while cache is loading for a
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
     app.shell.render_requests.clearReason(.footer);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -8612,7 +8690,7 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
     app.input_runtime.picker.model_completion_index = 1;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings(
         "anthropic/claude-opus-4.7",
@@ -8632,9 +8710,9 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     try std.testing.expectEqualStrings("/model anthropic/claude-opus-4.7", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.picker.model_completion_index);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     Runtime(RoutingFakeApp).navigateModelPicker(&app, 2);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ModelPickerStage.fast, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings(
         "/model anthropic/claude-opus-4.7 medium ",
@@ -8648,7 +8726,7 @@ test "app_input_runtime model picker preserves staged selections and backs out s
     Runtime(RoutingFakeApp).navigateModelPicker(&app, 1);
     try std.testing.expect(app.input_runtime.picker.selectedModelPickerFast());
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.7", app.selected_model.items);
     try std.testing.expectEqual(types.ReasoningEffort.literal("medium"), app.agent().effort);
@@ -8667,7 +8745,7 @@ test "app_input_runtime model picker commits a model without options directly" {
     app.model_completion_values = &completions;
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings("openai/gpt-4o", app.selected_model.items);
@@ -8692,7 +8770,7 @@ test "app_input_runtime model picker skips effort stage for reasoning model with
     try std.testing.expect(capabilities.supports_reasoning);
     try std.testing.expectEqual(@as(usize, 0), capabilities.reasoning_efforts.len);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings(model, app.selected_model.items);
@@ -8714,7 +8792,7 @@ test "app_input_runtime model picker exposes opaque Gateway reasoning effort" {
     app.setGatewayControls("provider/new-reasoning-model", &efforts, false);
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
     try std.testing.expectEqual(ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
@@ -8724,7 +8802,7 @@ test "app_input_runtime model picker exposes opaque Gateway reasoning effort" {
     );
 
     Runtime(RoutingFakeApp).navigateModelPicker(&app, 1);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings("provider/new-reasoning-model", app.selected_model.items);
@@ -8760,7 +8838,7 @@ test "app_input_runtime fatal admission rejects byte before input mutation" {
 
     try std.testing.expectError(
         error.TurnFinalizationDeliveryFailed,
-        Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100),
+        Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100),
     );
 
     try std.testing.expect(app.should_exit);
@@ -8895,44 +8973,44 @@ test "app_input_runtime routes focused editor aliases into question freeform onl
     };
     try app.agent().question_prompt.syncFrom(alloc, &entries);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '2', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '2', RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "alpha beta gamma");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 1, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 0), app.agent().question_prompt.entries.items[0].freeform_cursor);
-    try Runtime(RoutingFakeApp).handleByte(&app, 5, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(
         app.agent().question_prompt.entries.items[0].freeform_buffer.items.len,
         app.agent().question_prompt.entries.items[0].freeform_cursor,
     );
-    try Runtime(RoutingFakeApp).handleByte(&app, 2, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 2, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(
         app.agent().question_prompt.entries.items[0].freeform_buffer.items.len - 1,
         app.agent().question_prompt.entries.items[0].freeform_cursor,
     );
-    try Runtime(RoutingFakeApp).handleByte(&app, 6, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 6, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(
         app.agent().question_prompt.entries.items[0].freeform_buffer.items.len,
         app.agent().question_prompt.entries.items[0].freeform_cursor,
     );
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 23, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 23, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("alpha beta ", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
-    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
 
     try feedRoutingBytes(&app, "alpha beta");
-    try Runtime(RoutingFakeApp).handleByte(&app, 1, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1bd");
     try std.testing.expectEqualStrings("beta", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
-    try Runtime(RoutingFakeApp).handleByte(&app, 5, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 5, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1b\x7f");
     try std.testing.expectEqualStrings("", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
 
     try feedRoutingBytes(&app, "left right");
-    try Runtime(RoutingFakeApp).handleByte(&app, 1, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 6, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 11, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 1, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 6, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 11, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("l", app.agent().question_prompt.entries.items[0].freeform_buffer.items);
     try std.testing.expectEqualStrings("hidden composer", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.modal));
@@ -9018,7 +9096,7 @@ test "app_input_runtime modal controls win before ordinary modal input" {
         };
         try app.agent().question_prompt.syncFrom(alloc, &entries);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, '2', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '2', RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqual(@as(usize, 1), app.agent().worker.submitted_question_count);
         try std.testing.expectEqualStrings(
@@ -9036,8 +9114,8 @@ test "app_input_runtime modal controls win before ordinary modal input" {
             .amendment_allowed = true,
         }));
 
-        try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
-        try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expect(app.agent().approval_prompt.isAmending());
         try std.testing.expectEqualStrings("x", app.agent().approval_prompt.decision.selectedDraft());
@@ -9050,7 +9128,7 @@ test "app_input_runtime modal controls win before ordinary modal input" {
         defer app.deinit();
         try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
 
-        try Runtime(RoutingFakeApp).handleByte(&app, '3', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '3', RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqual(ToolPermissionDecision.deny, app.agent().worker.submitted_permission.?);
         try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -9304,7 +9382,7 @@ test "app_input_runtime usage dashboard accepts search typing, refreshes on ctrl
     try std.testing.expectEqual(@as(usize, 0), app.usage_reload_count);
 
     app.input_runtime.usage_menu.detail = true;
-    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_r_byte, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_r_byte, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 1), app.usage_reload_count);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
@@ -9410,7 +9488,7 @@ test "B1828 U1: Ctrl+C clears /usage search and keeps selected model" {
         app.input_runtime.usage_menu.selectedModelName(app.input_runtime.edit_state.input.items).?,
     );
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.input_runtime.usage_menu.detail);
@@ -9433,7 +9511,7 @@ test "B1828 U2: Ctrl+C clears /usage search and keeps detail view on selected mo
     try std.testing.expect(app.input_runtime.usage_menu.openDetail(app.input_runtime.edit_state.input.items));
     try std.testing.expect(app.input_runtime.usage_menu.detail);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expect(app.input_runtime.usage_menu.detail);
@@ -9460,7 +9538,7 @@ test "B1829 T2: Ctrl+D closing /usage traces reason=ctrl_d instead of reason=esc
     defer app.deinit();
     app.input_runtime.usage_menu.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.should_exit);
     debug_trace.shutdown();
@@ -9536,7 +9614,7 @@ test "B1829 T3b: bracketed paste of $skill under composer-borrowing catalog menu
             .session => app.agent().session_persistence.session_picker.active = true,
         }
 
-        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", 4096);
+        try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", RoutingFakeApp.input_byte_limit);
         try std.testing.expect(!app.skills.menu.active);
         try std.testing.expectEqualStrings("$demo", app.input_runtime.edit_state.input.items);
     }
@@ -9570,7 +9648,7 @@ test "B1829 T4: Ctrl+C under /usage with search and pasted block clears pasted_b
     try std.testing.expect(app.input_runtime.entities.pasted_blocks.items.len > 0);
     try std.testing.expect(app.input_runtime.edit_state.input.items.len > 0);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.entities.pasted_blocks.items.len);
     try std.testing.expect(app.input_runtime.usage_menu.active);
@@ -9631,7 +9709,7 @@ test "FXC-2079 T1: Tab under /mcp menu keeps filter text without running inline 
     try feedRoutingBytes(&app, "/he");
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("/he", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.mcp.hostMenuActive());
 }
@@ -9643,7 +9721,7 @@ test "FXC-2079 T2: insert_newline under /mcp menu stays a no-op like other catal
     app.mcp.host_menu_active = true;
 
     try feedRoutingBytes(&app, "abc");
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.mcp.hostMenuActive());
 }
@@ -9656,7 +9734,7 @@ test "FXC-2121: insert_newline under /help and /settings menus leaves filter tex
         app.input_runtime.help_menu.active = true;
 
         try feedRoutingBytes(&app, "abc");
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.help_menu.active);
     }
@@ -9666,7 +9744,7 @@ test "FXC-2121: insert_newline under /help and /settings menus leaves filter tex
         app.input_runtime.settings_menu.active = true;
 
         try feedRoutingBytes(&app, "abc");
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqualStrings("abc", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.input_runtime.settings_menu.active);
     }
@@ -9679,7 +9757,7 @@ test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other ca
         defer app.deinit();
         app.mcp.host_menu_active = true;
 
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
         try std.testing.expect(app.mcp.hostMenuActive());
@@ -9690,7 +9768,7 @@ test "FXC-2079 T3: open_all_sessions under /mcp menu stays a no-op like other ca
         app.mcp.host_menu_active = true;
 
         try feedRoutingBytes(&app, "abc");
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
         try std.testing.expect(app.mcp.hostMenuActive());
@@ -9713,7 +9791,7 @@ test "app_input_runtime usage dashboard preserves a stashed draft across search 
     try std.testing.expectEqualStrings("op", app.input_runtime.edit_state.input.items);
 
     // Ctrl+C clears the active search without touching the stashed prompt or closing /usage.
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
 
@@ -9744,7 +9822,7 @@ test "U1: Ctrl+C under /usage clears search first, then closes /usage and restor
     try std.testing.expectEqualStrings("gp", app.input_runtime.edit_state.input.items);
 
     // 1st Ctrl+C clears only the query and keeps /usage, stashed draft, and pending image without arming exit.
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.usage_menu.active);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -9755,7 +9833,7 @@ test "U1: Ctrl+C under /usage clears search first, then closes /usage and restor
     // 2nd Ctrl+C closes /usage and gives back the stashed draft and image, as
     // Ctrl+D and /effort do. Arming the exit here kept /usage open behind the
     // exit hint, so it looked closed and came back when the hint timed out.
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 150);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expectEqualStrings("keep my prompt", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -9764,7 +9842,7 @@ test "U1: Ctrl+C under /usage clears search first, then closes /usage and restor
     try std.testing.expect(!app.should_exit);
 
     // 3rd Ctrl+C is the plain composer's: it arms the exit hint.
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 200);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.should_exit);
@@ -9776,16 +9854,16 @@ test "Ctrl+C that closes /usage also disarms an exit armed before /usage opened"
     defer app.deinit();
 
     // A personal shortcut can open /usage while the exit hint is armed.
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     app.input_runtime.usage_menu.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 150);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 200);
     try std.testing.expect(!app.should_exit);
 }
 
@@ -9797,7 +9875,7 @@ test "Ctrl+C that closes help, settings, or /effort also disarms an exit armed b
         defer app.deinit();
 
         // A personal shortcut can open the menu while the exit hint is armed.
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
         switch (menu) {
             .help => app.input_runtime.help_menu.open(),
@@ -9805,14 +9883,14 @@ test "Ctrl+C that closes help, settings, or /effort also disarms an exit armed b
             .effort => try app.input_runtime.openEffortMenu(alloc, "test/model", .{ .reasoning_efforts = .fromSlice(&routing_cycle_efforts) }, .auto),
         }
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 150);
         try std.testing.expect(!app.input_runtime.help_menu.active);
         try std.testing.expect(!app.input_runtime.settings_menu.active);
         try std.testing.expect(!app.input_runtime.effort_menu.active);
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
         try std.testing.expect(!app.should_exit);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 200);
         try std.testing.expect(!app.should_exit);
     }
 }
@@ -9825,7 +9903,7 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
         defer app.deinit();
 
         // A running turn can open the prompt while the exit hint is armed.
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
         switch (prompt) {
             .question => {
@@ -9841,11 +9919,11 @@ test "Ctrl+C that a question or approval prompt takes ends an exit armed before 
             .approval => try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" })),
         }
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 150);
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
         try std.testing.expect(!app.should_exit);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 200);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 200);
         try std.testing.expect(!app.should_exit);
     }
 }
@@ -9959,11 +10037,11 @@ test "an Alt chord that fx ignores ends an armed double-Esc clear or interrupt" 
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
         try feedRoutingBytes(&app, alt_j);
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 150);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 150);
         try std.testing.expect(!app.should_exit);
     }
 }
@@ -9990,10 +10068,10 @@ test "a mouse report or a stray paste end keeps every armed double press" {
     for (reports) |report| {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
         try feedRoutingBytes(&app, report);
         try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.should_exit);
     }
 
@@ -10044,7 +10122,7 @@ test "Ctrl+C on an empty /usage detail view closes /usage without arming exit" {
     );
     try std.testing.expect(app.input_runtime.usage_menu.openDetail(""));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
@@ -10082,7 +10160,7 @@ test "U3: Ctrl+D under /usage with empty query closes /usage and restores draft 
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.should_exit);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
@@ -10137,7 +10215,7 @@ test "U4: Space under /usage keeps /model and /provider queries in search withou
         try std.testing.expect((try input_completion_runtime.CompletionRuntime(RoutingFakeApp).autocompleteInlineCompletion(
             &app,
             (&app).agent(),
-            4096,
+            RoutingFakeApp.input_byte_limit,
         )) == .inactive);
     }
 }
@@ -10251,7 +10329,7 @@ test "U8: composerBorrowedAsQuery is true under /usage and pasted $demo does not
     app.input_runtime.usage_menu.active = true;
 
     try std.testing.expect(input_paste_runtime.PasteEditRuntime(RoutingFakeApp).composerBorrowedAsQuery(&app));
-    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", 4096);
+    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).handlePastedBytes(&app, (&app).agent(), "$demo", RoutingFakeApp.input_byte_limit);
     try std.testing.expect(!app.skills.menu.active);
     try std.testing.expectEqualStrings("$demo", app.input_runtime.edit_state.input.items);
 }
@@ -10264,7 +10342,7 @@ test "U9: Ctrl+C with empty search under /usage and no draft closes /usage witho
     app.input_runtime.usage_menu.active = true;
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
@@ -10372,7 +10450,7 @@ test "app_input_runtime ctrl+g invokes upgrade shortcut without composer mutatio
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.upgrade_apply_count);
     try std.testing.expectEqual(@as(usize, 0), app.upgrade_denied_count);
@@ -10397,7 +10475,7 @@ test "app_input_runtime ctrl+r no longer invokes the ready upgrade shortcut" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 18, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 18, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.upgrade_apply_count);
     try std.testing.expectEqual(@as(usize, 0), app.upgrade_denied_count);
@@ -10411,7 +10489,7 @@ test "app_input_runtime ctrl+z suspends to job control without composer mutation
     try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 26, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 26, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.suspend_count);
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
@@ -10423,8 +10501,8 @@ test "app_input_runtime ctrl+z is inert mid-escape sequence" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 26, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 26, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.suspend_count);
 }
@@ -10474,7 +10552,7 @@ test "app_input_runtime ctrl+d exits on an empty idle composer" {
 
     try std.testing.expect(!app.should_exit);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(
@@ -10491,7 +10569,7 @@ test "app_input_runtime ctrl+d deletes forward when the composer holds a draft" 
     try app.input_runtime.edit_state.input.appendSlice(alloc, "draft");
     app.input_runtime.edit_state.cursor = 0;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.should_exit);
     try std.testing.expectEqualStrings("raft", app.input_runtime.edit_state.input.items);
@@ -10503,7 +10581,7 @@ test "app_input_runtime ctrl+d does not exit while a response is streaming" {
     defer app.deinit();
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.should_exit);
 }
@@ -10516,7 +10594,7 @@ test "app_input_runtime ctrl+g is denied while stream or modal owns state" {
         defer app.deinit();
         app.agent().stream.active = true;
 
-        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqual(@as(usize, 0), app.upgrade_apply_count);
         try std.testing.expectEqual(@as(usize, 1), app.upgrade_denied_count);
@@ -10534,7 +10612,7 @@ test "app_input_runtime ctrl+g is denied while stream or modal owns state" {
         };
         try app.agent().question_prompt.syncFrom(alloc, &entries);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_g_upgrade_byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqual(@as(usize, 0), app.upgrade_apply_count);
         try std.testing.expectEqual(@as(usize, 1), app.upgrade_denied_count);
@@ -10574,11 +10652,11 @@ test "app_input_runtime ctrl+c clears an image-only draft" {
     });
     try app.input_runtime.textReplacementState().replace(alloc, "[Image #1]");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
 }
 
@@ -10845,7 +10923,7 @@ test "app_input_runtime composer control aliases move, delete, and preserve proc
 
     try feedRoutingBytes(&app, "\x02");
     try feedRoutingBytes(&app, "\x06");
-    try Runtime(RoutingFakeApp).handleByte(&app, 'X', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'X', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("abcXd", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 4), app.input_runtime.edit_state.cursor);
 
@@ -10910,7 +10988,7 @@ fn enterRoutingShortcutEffortStage(app: *RoutingFakeApp, draft: []const u8, curs
     app.input_runtime.edit_state.cursor = cursor;
     try feedRoutingBytes(app, "\x10");
     try setRoutingModelMenuReady(app, &.{routing_staged_model});
-    try Runtime(RoutingFakeApp).handleByte(app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(app, '\r', RoutingFakeApp.input_byte_limit, 100);
 }
 
 test "app_input_runtime ctrl+p opens the model catalog and escape restores the draft" {
@@ -10950,14 +11028,14 @@ test "app_input_runtime ctrl+p catalog enter offers the effort and fast stages b
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 
     try feedRoutingBytes(&app, "future");
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(picker_state.ModelPickerStage.fast, app.input_runtime.picker.model_picker_stage);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
 
     // Fast is preselected; choosing normal proves the stage decides.
     try feedRoutingBytes(&app, "normal");
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings(routing_staged_model, app.selected_model.items);
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
@@ -10981,7 +11059,7 @@ test "app_input_runtime ctrl+p inline stages back out to the draft without chang
 
         switch (exit) {
             .escape => {
-                try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+                try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
                 try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
             },
             .ctrl_p => try feedRoutingBytes(&app, "\x10"),
@@ -11020,14 +11098,14 @@ test "app_input_runtime ctrl+p model stage never submits the borrowed composer" 
     // clear the stashed draft's pending image.
     try feedRoutingBytes(&app, "\x1b[D");
     try feedRoutingBytes(&app, "zz");
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqualStrings("/model " ++ routing_staged_model ++ "zz", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
     try std.testing.expectEqualStrings("draft [Image #1]", app.input_runtime.edit_state.input.items);
@@ -11325,13 +11403,13 @@ test "app_input_runtime shift+tab leaves the permission mode alone while the eff
         app.agent().effort,
     );
 
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expect(app.input_runtime.effort_menu.active);
 }
 
-test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork menu or its question is open" {
+test "app_input_runtime blocks shift+tab, Super+R, and stray edits while fork menu or its question is open" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
@@ -11343,12 +11421,12 @@ test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork men
     app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 1 };
 
     // Shift+Tab must not toggle permission mode while /fork is open.
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
     try std.testing.expect(app.agent().session_persistence.fork_menu.active());
 
     // Super+R must not dismiss /fork or open the session picker.
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expect(app.agent().session_persistence.fork_menu.active());
     try std.testing.expect(!app.agent().session_persistence.session_picker.active);
 
@@ -11367,7 +11445,7 @@ test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork men
 
     // Ctrl+V must not read the clipboard into the composer behind the fork question.
     app.clipboard_text = "pasted behind the question";
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -11378,18 +11456,18 @@ test "app_input_runtime blocks shift+tab, ctrl+r, and stray edits while fork men
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 
     // Shift+Enter (.insert_newline)
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .insert_newline, .insert_newline, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 
     // Bracketed paste carrying 'n' must not close the question or answer it.
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .paste_start, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .paste_start, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try feedRoutingBytes(&app, "no thanks");
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .paste_end, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .paste_end, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
     // Ctrl+X must not open the agent list behind the fork question.
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expect(app.agent().session_persistence.fork_menu.asking());
 }
 
@@ -11463,7 +11541,7 @@ test "FXC-2133: fork question ignores Ctrl+D, Tab, Ctrl+K, Ctrl+J, and Shift/Alt
     }
 }
 
-test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
+test "FXC-2133: wait card blocks Shift+Tab, Super+R, Ctrl+P, Ctrl+T, and Shift/Alt+Enter" {
     const alloc = std.testing.allocator;
     {
         var app = try RoutingFakeApp.init(alloc);
@@ -11474,7 +11552,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Al
         app.agent().wait_card_prompt.active = true;
 
         // Shift+Tab must not toggle permission mode behind the card.
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .toggle_permission_mode, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
 
         // Ctrl+P must not open the model catalog behind the card.
@@ -11484,7 +11562,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Al
         try std.testing.expectEqualStrings("keep draft", app.input_runtime.edit_state.input.items);
 
         // Ctrl+T must not cycle effort behind the card.
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .cycle_effort, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .cycle_effort, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
 
         // Shift+Enter and Alt+Enter must not insert a newline into the hidden draft.
@@ -11499,7 +11577,7 @@ test "FXC-2133: wait card blocks Shift+Tab, Ctrl+R, Ctrl+P, Ctrl+T, and Shift/Al
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.agent().wait_card_prompt.active = true;
-        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, 4096);
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
         try std.testing.expect(!app.agent().session_persistence.session_picker.active);
         try std.testing.expect(app.agent().wait_card_prompt.isActive());
     }
@@ -11767,7 +11845,7 @@ test "FXC-2247: wait card holds Ctrl+R before hidden usage menu reload" {
     app.input_runtime.usage_menu.period = .today;
     app.agent().wait_card_prompt.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_r_byte, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, ctrl_r_byte, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 0), app.usage_reload_count);
     try std.testing.expect(app.agent().wait_card_prompt.isActive());
 
@@ -11807,7 +11885,7 @@ test "FXC-2247: wait card holds Left and Right before hidden /statusline menu wh
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         app.shell.stdout_file = sink;
-        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_o_byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, ctrl_o_byte, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
         app.input_runtime.statusline_menu.open();
         app.agent().wait_card_prompt.active = true;
@@ -11892,6 +11970,25 @@ fn startInputTraceForTest(alloc: std.mem.Allocator, tmp: std.testing.TmpDir, fil
     return trace_path;
 }
 
+/// Rows well past the footer's visible lines, so a Down that reaches the
+/// hidden `/status` panel would move its scroll.
+const hidden_status_row_count_for_test: usize = 64;
+
+/// A `/status` snapshot with enough rows to scroll. Takes no input from
+/// the app, so the test owns it only until the panel takes it.
+fn hiddenStatusPanelForTest(alloc: std.mem.Allocator) !info_panel.Snapshot {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    errdefer arena.deinit();
+    const rows = try arena.allocator().alloc(info_panel.Row, hidden_status_row_count_for_test);
+    for (rows) |*row| row.* = .{ .label = "Setting", .value = "value" };
+    return .{
+        .arena = arena,
+        .rows = rows,
+        .facts = .{ .status = .{ .history_turns = 0, .session_saved = null, .session_grants = 0 } },
+        .inputs = .{ .status = .{ .preferred = null, .settings_error = null } },
+    };
+}
+
 test "FXC-2429: wait card over hidden /statusline and /status takes Down and Enter for its own choice" {
     const alloc = std.testing.allocator;
     {
@@ -11920,7 +12017,7 @@ test "FXC-2429: wait card over hidden /statusline and /status takes Down and Ent
     {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
-        app.input_runtime.info_panel.active = true;
+        app.input_runtime.info_panel.open(try hiddenStatusPanelForTest(alloc));
         app.agent().wait_card_prompt.active = true;
 
         try feedRoutingBytes(&app, "\x1b[B");
@@ -11964,8 +12061,8 @@ test "FXC-2429: wait card over hidden /statusline drops Shift+Tab, Ctrl+P, Ctrl+
     const effort_before = app.agent().effort;
 
     try feedRoutingBytes(&app, "\x1b[Z");
-    try feedRoutingBytes(&app, &.{16});
-    try feedRoutingBytes(&app, &.{20});
+    try feedRoutingBytes(&app, &.{ctrl_p_byte});
+    try feedRoutingBytes(&app, &.{ctrl_t_byte});
     try feedRoutingBytes(&app, "\x1b[114;9u");
     try feedRoutingBytes(&app, "\x1b[13;2u");
 
@@ -12015,6 +12112,77 @@ test "FXC-2429: with no wait card, Ctrl+O over a visible /statusline stays with 
     try std.testing.expect(app.input_runtime.statusline_menu.active);
 }
 
+test "FXC-2484: wait card over hidden /settings and /fork traces Super+R as held by the card" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startInputTraceForTest(alloc, tmp, "fxc-2484-super-r.log");
+    defer alloc.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        app.input_runtime.settings_menu.open();
+        app.agent().wait_card_prompt.active = true;
+
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
+        try std.testing.expect(app.input_runtime.settings_menu.active);
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+    {
+        var app = try RoutingFakeApp.init(alloc);
+        defer app.deinit();
+        const points = try alloc.alloc(session_adapter.Session.ForkPoint, 1);
+        points[0] = .{ .turn = 1, .prompt = try alloc.dupe(u8, "first") };
+        app.agent().session_persistence.fork_menu = .{ .points = points, .selected = 0 };
+        app.agent().wait_card_prompt.active = true;
+
+        _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_all_sessions, null, null, null, false, RoutingFakeApp.input_byte_limit);
+        try std.testing.expect(app.agent().session_persistence.fork_menu.active());
+        try std.testing.expect(!app.agent().session_persistence.session_picker.active);
+        try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    }
+
+    debug_trace.shutdown();
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "open_all_sessions ignored reason=wait_card_holds_keys"));
+    try std.testing.expect(std.mem.find(u8, trace, "open_all_sessions ignored reason=settings_menu_active") == null);
+    try std.testing.expect(std.mem.find(u8, trace, "open_all_sessions ignored reason=fork_menu_active") == null);
+}
+
+test "FXC-2484: wait card over hidden /workspace takes Down and Enter for its own choice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(std.testing.io, "primary", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "saved-a", .default_dir);
+    try tmp.dir.createDir(std.testing.io, "saved-b", .default_dir);
+    const primary = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "primary");
+    defer alloc.free(primary);
+    const saved_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved-a");
+    defer alloc.free(saved_a);
+    const saved_b = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "saved-b");
+    defer alloc.free(saved_b);
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.workspace_access = try app_workspace_runtime.Access.init(alloc, primary, &.{ saved_a, saved_b }, &.{}, false);
+    app.input_runtime.workspace_menu.open();
+    app.agent().wait_card_prompt.active = true;
+
+    try feedRoutingBytes(&app, "\x1b[B");
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.workspace_menu.selected_index);
+    try std.testing.expectEqual(wait_card.Choice.sign_in, app.agent().wait_card_prompt.highlighted().?);
+    try feedRoutingBytes(&app, "\r");
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+    try std.testing.expectEqual(wait_card.Choice.sign_in, app.last_wait_card_choice.?);
+    try std.testing.expect(app.input_runtime.workspace_menu.active);
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
 test "app_input_runtime typing over the open effort menu filters it, and Enter with no match sends nothing" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -12057,7 +12225,7 @@ test "app_input_runtime ctrl+c while the picker borrows the composer keeps the s
     try std.testing.expect(app.model_cache.menu.active);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
     // The picker backs out instead of clearing draft state: the pending image
     // payload and the draft text both survive, and no exit gesture was armed.
@@ -12078,7 +12246,7 @@ test "app_input_runtime ctrl+d while the picker borrows the composer closes inst
     try feedRoutingBytes(&app, "\x10");
     try std.testing.expect(app.model_cache.menu.active);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 4, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 4, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.model_cache.menu.active);
     try std.testing.expectEqualStrings("keep me", app.input_runtime.edit_state.input.items);
@@ -12100,7 +12268,7 @@ test "app_input_runtime Enter on a query a card's model picker cannot match keep
     app.input_runtime.stashModelPickerDraft();
     try app.input_runtime.textReplacementState().replace(alloc, "/model zzz");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -12118,7 +12286,7 @@ test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model 
     app.input_runtime.stashModelPickerDraft();
     try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " high");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings(model, app.selected_model.items);
@@ -12150,12 +12318,12 @@ test "app_input_runtime Esc over a card's model picker gives the draft back, so 
     app.input_runtime.stashModelPickerDraft();
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
     try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
     try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("/help", app.last_command.?);
 }
 
@@ -12175,7 +12343,7 @@ test "app_input_runtime ctrl+c and ctrl+d over a card's model picker give the dr
         app.input_runtime.stashModelPickerDraft();
         try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
-        try Runtime(RoutingFakeApp).handleByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqualStrings("draft [Image #1]", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
@@ -12260,7 +12428,7 @@ test "app_input_runtime ctrl+p catalog enter failure still closes and restores t
 
     try std.testing.expectError(
         error.OutOfMemory,
-        Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100),
+        Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100),
     );
 
     try std.testing.expect(!app.model_cache.menu.active);
@@ -12277,7 +12445,7 @@ test "app_input_runtime image attach is skipped while the model catalog borrows 
     try feedRoutingBytes(&app, "\x10");
     try std.testing.expect(app.model_cache.menu.active);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.model_cache.menu.active);
@@ -12337,7 +12505,7 @@ test "a clipboard read that finishes while the model catalog borrows the compose
     try std.testing.expectEqual(notices_before, app.notice_write_count);
     try std.testing.expect(app.clipboard_read.phase == .done);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
     try std.testing.expect(!app.model_cache.menu.active);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
@@ -12407,7 +12575,7 @@ test "app_input_runtime ctrl+v with a clipboard image attaches it and reads no c
     app.clipboard_text = "never pasted";
     try app.input_runtime.textReplacementState().replace(alloc, "see ");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
     try waitClipboardReadDone(&app.clipboard_read);
     try Runtime(RoutingFakeApp).collectClipboardImageFacts(&app);
 
@@ -12468,7 +12636,7 @@ test "app_input_runtime ctrl+v whose agent is hidden pastes the clipboard text i
     var control = try RoutingFakeApp.init(alloc);
     defer control.deinit();
     control.skills.items = @constCast(&skills);
-    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).insertClipboardText(&control, (&control).agent(), "words $review ", 4096);
+    try input_paste_runtime.PasteEditRuntime(RoutingFakeApp).insertClipboardText(&control, (&control).agent(), "words $review ", RoutingFakeApp.input_byte_limit);
     try std.testing.expect(control.skills.menu.active);
 }
 
@@ -12510,7 +12678,7 @@ test "app_input_runtime image attach is skipped while ctrl+p inline stages borro
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     // Skipped before the clipboard is read: no image and no clipboard notice.
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
@@ -12541,7 +12709,7 @@ test "app_input_runtime image path paste stays text while ctrl+p inline stages b
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
     try std.testing.expectEqualStrings("draft", app.input_runtime.edit_state.input.items);
@@ -12575,7 +12743,7 @@ test "app_input_runtime plain arrows keep history ownership across recalled slas
     );
 
     app.input_runtime.inputResetState().clearCurrent(alloc);
-    try Runtime(RoutingFakeApp).handleByte(&app, '/', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '/', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(
         input_completion_runtime.CompletionRuntime(RoutingFakeApp).visibleSlashCompletionCount(&app, (&app).agent()) > 0,
     );
@@ -12657,7 +12825,7 @@ test "app_input_runtime decoded history recall disarms pending Ctrl-C exit" {
     defer app.deinit();
     try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history sentinel"});
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     armEscapeClearForTest(&app.input_runtime, io_mod.milliTimestamp());
     app.shell.render_requests.clearReason(.footer);
@@ -12672,7 +12840,7 @@ test "app_input_runtime decoded history recall disarms pending Ctrl-C exit" {
     try std.testing.expect(!app.should_exit);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
@@ -12684,8 +12852,8 @@ test "app_input_runtime bare Escape disarms pending Ctrl-C exit" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     app.terminal_input_runtime.terminal_action_decoder.started_ms = io_mod.milliTimestamp() - 31;
     app.shell.render_requests.clearReason(.footer);
 
@@ -12695,7 +12863,7 @@ test "app_input_runtime bare Escape disarms pending Ctrl-C exit" {
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
 }
@@ -12937,6 +13105,101 @@ test "app_input_runtime a paste over a wait card, question, or approval never an
     }
 }
 
+test "app_input_runtime a card that shows mid-paste over the key field or a device sign-in gets none of the paste" {
+    const alloc = std.testing.allocator;
+    const Prompt = enum { wait_card, question, approval };
+    const Picker = enum { device_sign_in, api_key_entry };
+    for ([_]Prompt{ .wait_card, .question, .approval }) |prompt| {
+        for ([_]Picker{ .device_sign_in, .api_key_entry }) |picker| {
+            var app = try RoutingFakeApp.init(alloc);
+            defer app.deinit();
+            switch (picker) {
+                .device_sign_in => try enterPendingTestSignIn(&app, alloc, false),
+                .api_key_entry => app.auth.openApiKeyPicker(alloc),
+            }
+            // The paste starts while the picker shows, so the picker takes it.
+            try feedRoutingBytes(&app, "\x1b[200~ab");
+            switch (prompt) {
+                .wait_card => app.agent().wait_card_prompt.active = true,
+                .question => try activateRoutingDecision(&app, .question),
+                .approval => try activateRoutingDecision(&app, .approval),
+            }
+            // Typed, Down, `1`, Esc, and Enter would answer the prompt that
+            // showed meanwhile. They are the rest of the picker's paste, and
+            // its Ctrl+C closes the picker first, which ends nothing.
+            try feedRoutingBytes(&app, "\x03\x1b[B1\x1b\r\x1b[201~");
+
+            switch (prompt) {
+                .wait_card => {
+                    try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
+                    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+                    try std.testing.expectEqual(@as(usize, 0), app.agent().wait_card_prompt.selected);
+                },
+                .question => {
+                    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.submitted_question_count);
+                    try std.testing.expect(app.agent().question_prompt.isActive());
+                },
+                .approval => {
+                    try std.testing.expect(app.agent().worker.submitted_permission == null);
+                    try std.testing.expect(app.agent().approval_prompt.isActive());
+                },
+            }
+            // The paste is over, so the next typed key is the prompt's again.
+            try std.testing.expect(!app.input_runtime.auth_picker_paste);
+        }
+    }
+}
+
+test "app_input_runtime a picker paste that never ends stops at its picker, so a later card takes typed keys" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    // The end marker never comes, and typed Ctrl+C closes the key field.
+    try feedRoutingBytes(&app, "\x1b[200~ab");
+    try feedRoutingBytes(&app, "\x03");
+    try std.testing.expect(!app.auth.apiKeyEntryActive());
+
+    app.agent().wait_card_prompt.active = true;
+    try feedRoutingBytes(&app, "\r");
+
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+    try std.testing.expect(!app.input_runtime.auth_picker_paste);
+}
+
+test "app_input_runtime a picker paste that never ends does not follow the person into a reopened key field" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    try feedRoutingBytes(&app, "\x1b[200~ab");
+    try feedRoutingBytes(&app, "\x03");
+    try std.testing.expect(!app.input_runtime.auth_picker_paste);
+
+    // The person opens the key field again, and a card shows over it.
+    app.auth.openApiKeyPicker(alloc);
+    app.agent().wait_card_prompt.active = true;
+    try feedRoutingBytes(&app, "\r");
+
+    try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
+}
+
+test "app_input_runtime a lone Esc that ends a read in a picker's paste never reaches a card that showed meanwhile" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.auth.openApiKeyPicker(alloc);
+    try feedRoutingBytes(&app, "\x1b[200~ab");
+    app.agent().wait_card_prompt.active = true;
+    // The read ends on an Esc, which only the escape timeout resolves.
+    try feedRoutingBytes(&app, "\x1b");
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
+
+    try std.testing.expect(app.agent().wait_card_prompt.isActive());
+    try std.testing.expectEqual(@as(usize, 0), app.wait_card_answers);
+    try std.testing.expect(!app.agent().worker.cancel_requested);
+}
+
 const RoutingDraftKind = enum {
     text,
     paste,
@@ -13150,7 +13413,7 @@ test "app_input_runtime Ctrl+C over an empty composer leaves a draft history bro
         try std.testing.expect(!app.should_exit);
         try expectRoutingDraftForGuard(&app, .browsed);
 
-        try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, app.agent(), .history_next, 4096);
+        try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, app.agent(), .history_next, RoutingFakeApp.input_byte_limit);
         try std.testing.expectEqualStrings("guarded draft", app.input_runtime.edit_state.input.items);
     }
 }
@@ -13270,7 +13533,7 @@ test "app_input_runtime editing recalled history keeps the original draft reacha
     try app.input_runtime.textReplacementState().replace(alloc, "unsent draft");
 
     try input_completion_runtime.CompletionRuntime(RoutingFakeApp).navigatePromptHistory(&app, (&app).agent(), -1);
-    try Runtime(RoutingFakeApp).handleByte(&app, '!', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '!', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("historical prompt!", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
@@ -13280,7 +13543,7 @@ test "app_input_runtime editing recalled history keeps the original draft reacha
         &app,
         (&app).agent(),
         .history_next,
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expectEqualStrings("unsent draft", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
@@ -13306,7 +13569,7 @@ test "app_input_runtime backslash enter inserts newline after enter-owned handle
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "one\\");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("one\n", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -13328,7 +13591,7 @@ test "app_input_runtime backslash enter is consumed by an active command skills 
     // Enter. A query of only `\` would match every skill.
     try app.input_runtime.textReplacementState().replace(alloc, "zq\\");
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!std.mem.eql(u8, app.input_runtime.edit_state.input.items, "\n"));
     try std.testing.expectEqual(@as(usize, 0), app.submitted_prompt_count);
@@ -13725,7 +13988,7 @@ test "app_input_runtime ctrl+v paste of only control bytes traces the dropped by
     app.clipboard_text = "\x01\x02";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -13969,7 +14232,7 @@ test "app_input_runtime ctrl+v reads the clipboard through the app's reader" {
     defer app.deinit();
 
     countClipboardReads(&app);
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
     try waitClipboardReadDone(&app.clipboard_read);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_image_reads);
 }
@@ -13982,7 +14245,7 @@ test "app_input_runtime ctrl+v pastes clipboard text when the clipboard has no i
     app.clipboard_text = "hello";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
     // The image read runs off the loop and starts silently: no text yet, no
     // "reading clipboard" line, and no "no image" notice ever.
     try std.testing.expect(clipboardReadStarted(&app.clipboard_read));
@@ -14007,7 +14270,7 @@ test "app_input_runtime ctrl+v pastes clipboard text at once where clipboard ima
     app.clipboard_text = "hello";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("hello", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -14024,7 +14287,7 @@ test "app_input_runtime ctrl+v pastes long clipboard text as a pasted block" {
     for (long_text, 0..) |*byte, index| byte.* = if (index % 100 == 99) '\n' else 'x';
     app.clipboard_text = long_text;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     const blocks = app.input_runtime.entities.pasted_blocks.items;
     try std.testing.expectEqual(@as(usize, 1), blocks.len);
@@ -14040,7 +14303,7 @@ test "app_input_runtime ctrl+v with an empty clipboard shows one notice" {
     defer app.deinit();
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.clipboard_text_reads);
@@ -14054,7 +14317,7 @@ test "app_input_runtime ctrl+v filters control bytes like a bracketed paste" {
     app.clipboard_text = "a\x1b[31mb";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("a[31mb", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before, app.notice_write_count);
@@ -14067,7 +14330,7 @@ test "app_input_runtime ctrl+v rejects clipboard text with invalid utf-8" {
     app.clipboard_text = "a\xffb";
     const notices_before = app.notice_write_count;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -14085,7 +14348,7 @@ test "app_input_runtime ctrl+v keeps the clipboard untouched while the model pic
     app.clipboard_text = "clip";
     try enterRoutingShortcutEffortStage(&app, "draft", "draft".len);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_image_reads);
     try std.testing.expectEqual(@as(usize, 0), app.clipboard_text_reads);
@@ -14105,7 +14368,7 @@ test "app_input_runtime ctrl+v reports a failed clipboard read, not an empty cli
         app.clipboard_text_error = case.err;
         const notices_before = app.notice_write_count;
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 22, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 22, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(notices_before + 1, app.notice_write_count);
@@ -14132,7 +14395,7 @@ test "app_input_runtime clipboard text traces an allocation failure while copyin
     app.alloc = failing.allocator();
 
     const paste = input_paste_runtime.PasteEditRuntime(RoutingFakeApp);
-    try std.testing.expectError(error.OutOfMemory, paste.insertClipboardText(&app, (&app).agent(), "hello", 4096));
+    try std.testing.expectError(error.OutOfMemory, paste.insertClipboardText(&app, (&app).agent(), "hello", RoutingFakeApp.input_byte_limit));
     debug_trace.shutdown();
 
     const trace = try readTraceFileForTest(alloc, trace_path);
@@ -14303,8 +14566,8 @@ test "app_input_runtime rejects invalid utf8 paste without changing the draft" {
     try app.input_runtime.textReplacementState().replace(alloc, "safe draft");
 
     try feedRoutingBytes(&app, "\x1b[200~");
-    try Runtime(RoutingFakeApp).handleByte(&app, 0xC3, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '(', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0xC3, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '(', RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1b[201~");
 
     try std.testing.expectEqualStrings("safe draft", app.input_runtime.edit_state.input.items);
@@ -14457,7 +14720,7 @@ test "app_input_runtime routes typed utf8 scalars to modal editors" {
         var app = try RoutingFakeApp.init(alloc);
         defer app.deinit();
         try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
-        try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
 
         try feedRoutingBytes(&app, "🙂");
 
@@ -14510,19 +14773,19 @@ test "app_input_runtime routes input to the innermost active modal" {
         .{ .question = "Continue?", .options = &opts },
     };
     try app.agent().question_prompt.syncFrom(alloc, &entries);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.agent().question_prompt.isActive());
     try std.testing.expect(!app.agent().approval_prompt.isAmending());
     try std.testing.expectEqual(@as(usize, 0), app.subagents.handled_keys);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);
 
     app.agent().question_prompt.discard(alloc, "test_cleanup");
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.agent().approval_prompt.isAmending());
     try std.testing.expectEqual(@as(usize, 0), app.subagents.handled_keys);
 
     app.agent().approval_prompt.clear(alloc);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'x', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'x', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("x", app.input_runtime.edit_state.input.items);
 }
 
@@ -14534,7 +14797,7 @@ test "app_input_runtime active paste shields prompts from escape timeout cancell
 
     try feedRoutingBytes(&app, "\x1b[200~");
     try std.testing.expectEqual(paste_framing.Owner.decision_prompt, app.input_runtime.paste.owner);
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(usize, 1), app.input_runtime.paste.end_match_len);
 
     app.terminal_input_runtime.terminal_action_decoder.stage = 1;
@@ -14557,7 +14820,7 @@ test "app_input_runtime terminal paste pauses and resumes the resize cursor prob
     try app.terminal_input_runtime.terminal_cursor_probe.begin(.ansi_tagged, 0);
 
     for ("\x1b[200~") |byte| {
-        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
     try std.testing.expectEqual(paste_framing.Owner.composer, app.input_runtime.paste.owner);
     switch (app.terminal_input_runtime.terminal_cursor_probe.poll(std.math.maxInt(i64))) {
@@ -14566,7 +14829,7 @@ test "app_input_runtime terminal paste pauses and resumes the resize cursor prob
     }
 
     for ("\x1b[201;1~") |byte| {
-        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
     try std.testing.expectEqual(paste_framing.Owner.composer, app.input_runtime.paste.owner);
     switch (app.terminal_input_runtime.terminal_cursor_probe.poll(std.math.maxInt(i64))) {
@@ -14575,7 +14838,7 @@ test "app_input_runtime terminal paste pauses and resumes the resize cursor prob
     }
 
     for ("\x1b[201~") |byte| {
-        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleTerminalByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
     try Runtime(RoutingFakeApp).settleTerminalPasteDeliveryEpochWithLimits(
         &app,
@@ -14605,12 +14868,12 @@ test "app_input_runtime false paste starts leave decision prompt controls usable
     try std.testing.expect(app.agent().approval_prompt.isActive());
     try std.testing.expect(app.agent().worker.submitted_permission == null);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'C', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'C', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(u8, 1), app.agent().approval_prompt.decision.choice_index);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(ToolPermissionDecision.always, app.agent().worker.submitted_permission.?);
 }
 
@@ -14682,7 +14945,7 @@ test "app_input_runtime ctrl-o toggles full transcript while arrows preserve det
         app.shell.stdout_file = sink;
 
         app.shell.render_requests.clearReason(.modal);
-        try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(!app.terminal.alternate_mouse_tracking_active);
         try std.testing.expect(app.shell.fullTranscriptActive());
@@ -14706,7 +14969,7 @@ test "app_input_runtime ctrl-o toggles full transcript while arrows preserve det
             app.shell.transcriptPresentationDepth(),
         );
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(!app.terminal.alternate_mouse_tracking_active);
         try std.testing.expect(!app.shell.fullTranscriptActive());
@@ -14717,8 +14980,8 @@ test "app_input_runtime ctrl-o toggles full transcript while arrows preserve det
         try std.testing.expect(app.shell.fullTranscriptActive());
 
         app.shell.render_requests.clearReason(.footer);
-        try Runtime(RoutingFakeApp).handleByte(&app, 'a', 4096, 100);
-        try Runtime(RoutingFakeApp).handleByte(&app, 'b', 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 'a', RoutingFakeApp.input_byte_limit, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 'b', RoutingFakeApp.input_byte_limit, 100);
         try feedRoutingBytes(&app, "\x1b[D");
         try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
@@ -14734,7 +14997,7 @@ test "app_input_runtime ctrl-o toggles full transcript while arrows preserve det
         );
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 24, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 24, RoutingFakeApp.input_byte_limit, 100);
         try feedRoutingBytes(&app, "\x1b[120;5u");
         try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
@@ -14774,7 +15037,7 @@ test "app_input_runtime ctrl-o toggles full transcript while arrows preserve det
         approval_app.shell.stdout_file = sink;
         try std.testing.expect(try approval_app.agent().approval_prompt.syncRequest(alloc, .{ .label = "shell.run npm test" }));
 
-        try Runtime(RoutingFakeApp).handleByte(&approval_app, 15, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&approval_app, 15, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expect(!approval_app.terminal.fullTranscriptScreenActive());
         try std.testing.expect(!approval_app.shell.fullTranscriptActive());
 
@@ -14808,7 +15071,7 @@ test "app_input_runtime skills catalog owns ctrl-o without opening another scree
     app.skills.openMenu();
     app.terminal.alternate_screen_owner = .catalog_menu;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expect(app.terminal.catalogMenuScreenActive());
@@ -14822,7 +15085,7 @@ test "app_input_runtime skills catalog ignores ctrl-x" {
     defer app.deinit();
     app.skills.openMenu();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 24, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 24, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.skills.menu.active);
     try std.testing.expect(!app.subagents.isViewActive());
@@ -14849,12 +15112,12 @@ test "app_input_runtime full transcript retains ownership while ctrl-x is inert"
     activateFullTranscriptForRoutingTest(&app);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 'a', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'a', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("a", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 'b', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'b', RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1b[D");
     try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
@@ -14863,7 +15126,7 @@ test "app_input_runtime full transcript retains ownership while ctrl-x is inert"
         app.shell.transcriptPresentationDepth(),
     );
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 24, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 24, RoutingFakeApp.input_byte_limit, 100);
     try feedRoutingBytes(&app, "\x1b[120;5u");
     try std.testing.expectEqualStrings("ab", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.edit_state.cursor);
@@ -14929,7 +15192,7 @@ test "app_input_runtime ctrl-o opens full detail and closes it from each encodin
         defer app.deinit();
         app.shell.stdout_file = sink;
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
         try feedRoutingBytes(&app, "\x1b[C");
         try std.testing.expectEqual(
             transcript_presentation.Depth.full,
@@ -14937,7 +15200,7 @@ test "app_input_runtime ctrl-o opens full detail and closes it from each encodin
         );
         try std.testing.expect(app.terminal.fullTranscriptScreenActive());
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expectEqual(
             transcript_presentation.Depth.inline_mode,
             app.shell.transcriptPresentationDepth(),
@@ -14953,7 +15216,7 @@ test "app_input_runtime ctrl-o opens full detail and closes it from each encodin
         try feedRoutingBytes(&app, "hi");
 
         try feedRoutingBytes(&app, "\x1b[C");
-        try Runtime(RoutingFakeApp).handleByte(&app, 15, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 15, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
         try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
@@ -15014,7 +15277,7 @@ test "app_input_runtime full transcript ctrl-c closes the screen and preserves t
         app.shell.stdout_file = sink;
         try feedRoutingBytes(&app, "hi");
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
         try std.testing.expectEqualStrings("hi", app.input_runtime.edit_state.input.items);
@@ -15051,7 +15314,7 @@ test "app_input_runtime raw escape closes full transcript without cancelling act
     app.shell.stdout_file = sink;
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
     try std.testing.expect(!app.terminal.fullTranscriptScreenActive());
@@ -15086,7 +15349,7 @@ test "app_input_runtime full transcript malformed private CSI does not leak digi
 
     const draft = "CTRL_O_MALFORMED_ESCAPE_DRAFT";
     try feedRoutingBytes(&app, draft);
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.submitted_prompt_count);
     try std.testing.expectEqualStrings(draft, app.submitted_prompt[0..app.submitted_prompt_len]);
@@ -15234,7 +15497,7 @@ test "app_input_runtime exact paste start clears pending ctrl-c and esc gestures
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
 }
@@ -15246,13 +15509,13 @@ test "app_input_runtime idle Ctrl-C clears composer before second press exits" {
     try app.input_runtime.textReplacementState().replace(alloc, "draft");
     app.shell.render_requests.clearReason(.footer);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqual(
         app_session_runtime.ResumeHandoffIntent.requested,
@@ -15265,7 +15528,7 @@ test "app_input_runtime pending Ctrl-C expires from state and rendering" {
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     armCtrlCExitForTest(
         &app.input_runtime,
         io_mod.milliTimestamp() - Runtime(RoutingFakeApp).ctrl_c_exit_window_ms,
@@ -15281,7 +15544,7 @@ test "app_input_runtime pending Ctrl-C expires from state and rendering" {
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 30);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
 }
@@ -15350,7 +15613,7 @@ test "app_input_runtime active Ctrl-C cancels stream and arms exit window" {
     app.agent().stream.active = true;
     app.shell.render_requests.clearReason(.footer);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(!app.agent().stream.active);
     try std.testing.expect(app.agent().worker.cancel_requested);
@@ -15429,8 +15692,8 @@ test "app_input_runtime second Ctrl-C after active cancellation exits without du
     defer app.deinit();
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.should_exit);
     var rendered = try app.shell.prepareTranscriptSource(alloc, null);
@@ -15450,7 +15713,7 @@ test "app_input_runtime pending Ctrl-C exits before repeating active cancellatio
     app.agent().worker.cancel_requested = true;
     armCtrlCExitForTest(&app.input_runtime, io_mod.milliTimestamp());
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 3, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.should_exit);
     try std.testing.expectEqualStrings("", app.transcript.items);
@@ -15498,7 +15761,7 @@ test "app_input_runtime refreshes the pending escape deadline on decoder progres
     app.terminal_input_runtime.terminal_action_decoder.started_ms = old_started_ms;
     app.terminal_input_runtime.terminal_action_decoder.cancel_pending = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '[', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(u8, 2), app.terminal_input_runtime.terminal_action_decoder.stage);
     try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.started_ms > old_started_ms);
@@ -15575,7 +15838,7 @@ test "app_input_runtime fresh Escape restarts expired mouse recovery before canc
         try std.testing.expect(app.agent().approval_prompt.isActive());
         try std.testing.expect(!app.agent().worker.cancel_requested);
 
-        try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expectEqual(@as(u8, 1), app.terminal_input_runtime.terminal_action_decoder.stage);
         try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.cancel_pending);
         app.terminal_input_runtime.terminal_action_decoder.started_ms = 0;
@@ -15598,7 +15861,7 @@ test "app_input_runtime fresh escape rearms generic decoder before paste start" 
     app.terminal_input_runtime.terminal_action_decoder.cancel_pending = false;
     app.agent().stream.active = true;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqual(@as(u8, 1), app.terminal_input_runtime.terminal_action_decoder.stage);
     try std.testing.expect(app.terminal_input_runtime.terminal_action_decoder.started_ms > old_started_ms);
     try std.testing.expectEqual(app.agent().stream.active, app.terminal_input_runtime.terminal_action_decoder.cancel_pending);
@@ -16008,7 +16271,7 @@ test "file approval enter waits for the matching committed modal frame" {
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -16018,7 +16281,7 @@ test "file approval enter waits for the matching committed modal frame" {
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expectEqual(
@@ -16037,7 +16300,7 @@ test "file approval digit submits the mapped choice when the modal is ready" {
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '2',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expectEqual(
@@ -16082,7 +16345,7 @@ test "file approval keeps the active review when feedback materialization fails"
         Runtime(RoutingFakeApp).handleByte(
             &app,
             '\r',
-            4096,
+            RoutingFakeApp.input_byte_limit,
             100,
         ),
     );
@@ -16101,12 +16364,12 @@ test "approval submission transfers feedback to the worker without a local card"
     try std.testing.expect(try app.agent().approval_prompt.syncRequest(alloc, .{
         .label = "shell.run printf done",
     }));
-    try Runtime(RoutingFakeApp).handleByte(&app, '\t', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\t', RoutingFakeApp.input_byte_limit, 100);
     for ("summarize the output") |byte| {
-        try Runtime(RoutingFakeApp).handleByte(&app, byte, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
     }
 
-    try Runtime(RoutingFakeApp).handleByte(&app, '\r', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "summarize the output") == null);
     try std.testing.expectEqualStrings(
@@ -16131,7 +16394,7 @@ test "byte-identical replacement waits for commit and rejects stale request inpu
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -16169,7 +16432,7 @@ test "byte-identical replacement waits for commit and rejects stale request inpu
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expectEqual(
@@ -16193,7 +16456,7 @@ test "file approval affirmative enter admits a pending raw resize" {
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expect(app.agent().worker.submitted_permission == null);
@@ -16211,7 +16474,7 @@ test "resize signal after readiness blocks affirmative before worker submission"
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
 
@@ -16232,7 +16495,7 @@ test "resize signal after readiness blocks affirmative before worker submission"
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expectEqual(
@@ -16253,7 +16516,7 @@ test "affirmative claim preserves resize raised during worker submission" {
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '\r',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
 
@@ -16277,7 +16540,7 @@ test "file approval denial remains actionable while modal work is pending" {
     try Runtime(RoutingFakeApp).handleByte(
         &app,
         '3',
-        4096,
+        RoutingFakeApp.input_byte_limit,
         100,
     );
     try std.testing.expectEqual(
@@ -16957,7 +17220,7 @@ test "composer shortcut line delete handles decoded and raw mutations" {
             null,
             null,
             false,
-            4096,
+            RoutingFakeApp.input_byte_limit,
         );
         try std.testing.expectEqualStrings("alpha\nright\ngamma", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -16975,7 +17238,7 @@ test "composer shortcut line delete handles decoded and raw mutations" {
 
         const action = test_ui_input.shortcutFromControlByte(11);
         try std.testing.expectEqual(@as(?input_action.ShortcutAction, .delete_to_line_end), action);
-        try Runtime(RoutingFakeApp).handleByte(&app, 11, 4096, 100);
+        try Runtime(RoutingFakeApp).handleByte(&app, 11, RoutingFakeApp.input_byte_limit, 100);
         try std.testing.expectEqualStrings("alpha\nleftMID\ngamma", app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     }
@@ -16991,12 +17254,12 @@ test "typed composer byte replaces a semantic selection and remains undoable" {
         &app,
         (&app).agent(),
         .{ .move = .{ .kind = .word_left, .extend_selection = true } },
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
-    try Runtime(RoutingFakeApp).handleByte(&app, 'X', 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'X', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("(alpha X", app.input_runtime.edit_state.input.items);
 
-    try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .undo, 4096);
+    try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .undo, RoutingFakeApp.input_byte_limit);
     try std.testing.expectEqualStrings("(alpha beta)", app.input_runtime.edit_state.input.items);
 }
 
@@ -17007,7 +17270,7 @@ test "Ctrl+X with no other agent to switch to leaves the draft as it is" {
     try app.input_runtime.edit_state.setText(alloc, "one two");
     app.input_runtime.edit_state.cursor = 3;
 
-    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, 4096);
+    _ = try Runtime(RoutingFakeApp).routeResolvedEscapeAction(&app, .open_agent_list, null, null, null, false, RoutingFakeApp.input_byte_limit);
     try std.testing.expectEqualStrings("one two", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 3), app.input_runtime.edit_state.cursor);
 }
@@ -17034,7 +17297,7 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
 
     const line_start_action = test_ui_input.shortcutFromControlByte(21);
     try std.testing.expectEqual(@as(?input_action.ShortcutAction, .delete_to_line_start), line_start_action);
-    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(picker_state.ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
     try std.testing.expectEqualStrings("openai/gpt-5", app.input_runtime.picker.model_picker_pending_model.items);
@@ -17049,7 +17312,7 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         null,
         null,
         false,
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(picker_state.ModelPickerStage.effort, app.input_runtime.picker.model_picker_stage);
@@ -17064,7 +17327,7 @@ test "composer shortcut line delete preserves no-op picker redraw and metadata s
         null,
         null,
         false,
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(picker_state.ModelPickerStage.fast, app.input_runtime.picker.model_picker_stage);
@@ -17082,7 +17345,7 @@ test "composer shortcut line delete joins at non-final line end and rejects unkn
 
     const action = test_ui_input.shortcutFromControlByte(11);
     try std.testing.expectEqual(@as(?input_action.ShortcutAction, .delete_to_line_end), action);
-    try Runtime(RoutingFakeApp).handleByte(&app, 11, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 11, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("\n", app.input_runtime.kill_ring.text.items);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(?input_action.ShortcutAction, null), test_ui_input.shortcutFromControlByte('x'));
@@ -17105,7 +17368,7 @@ test "composer shortcut line delete joins at non-first line start" {
         null,
         null,
         false,
-        4096,
+        RoutingFakeApp.input_byte_limit,
     );
     try std.testing.expectEqualStrings("alphabeta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "alpha".len), app.input_runtime.edit_state.cursor);
@@ -17114,7 +17377,7 @@ test "composer shortcut line delete joins at non-first line start" {
 
     app.shell.render_requests.clearReason(.footer);
     app.input_runtime.edit_state.cursor = 0;
-    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("alphabeta", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("\n", app.input_runtime.kill_ring.text.items);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
@@ -17151,18 +17414,18 @@ test "composer shortcut yank commits fresh image ids only after insertion" {
     app.input_runtime.edit_state.cursor = app.input_runtime.edit_state.input.items.len;
     app.next_image_id_counter = 9;
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 0), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 9), app.next_image_id_counter);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 25, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 25, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("[Image #9]", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
     try std.testing.expectEqual(@as(usize, 9), app.agent().pending_images.items[0].id);
     try std.testing.expectEqual(@as(usize, 10), app.next_image_id_counter);
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 25, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 25, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings(
         "[Image #9][Image #10]",
         app.input_runtime.edit_state.input.items,
@@ -17175,7 +17438,7 @@ test "composer shortcut yank commits fresh image ids only after insertion" {
         image_attachments.imageAttachmentsSortedById(app.agent().pending_images.items),
     );
 
-    try Runtime(RoutingFakeApp).handleByte(&app, 21, 4096, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 21, RoutingFakeApp.input_byte_limit, 100);
     try app.input_runtime.textReplacementState().replace(alloc, "full");
     try Runtime(RoutingFakeApp).routeComposerShortcutAction(&app, (&app).agent(), .yank, 4);
     try std.testing.expectEqualStrings("full", app.input_runtime.edit_state.input.items);
@@ -19659,7 +19922,7 @@ test "app_input_runtime paste edit keeps the original history draft reachable" {
         RoutingFakeApp.input_byte_limit,
     );
     try app.input_runtime.paste.buffer.appendSlice(alloc, " pasted edit");
-    try Runtime(RoutingFakeApp).finishPaste(&app, (&app).agent(), 4096);
+    try Runtime(RoutingFakeApp).finishPaste(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqualStrings("recalled prompt pasted edit", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(?usize, 0), app.input_runtime.composer_history.activeIndex());
@@ -19690,7 +19953,7 @@ test "app_input_runtime small paste opens skills menu for matching dollar token"
     app.skills.items = @constCast(&skills);
     try app.input_runtime.paste.buffer.appendSlice(alloc, "use $sca now");
 
-    try Runtime(RoutingFakeApp).finalizePastedBlock(&app, (&app).agent(), 4096);
+    try Runtime(RoutingFakeApp).finalizePastedBlock(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqualStrings("use $sca now", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.skills.menu.active);
@@ -19714,7 +19977,7 @@ test "app_input_runtime multi dollar paste preserves spaces and opens first matc
     const pasted = "Need $fx-test and $notaskill in pasted text";
     try app.input_runtime.paste.buffer.appendSlice(alloc, pasted);
 
-    try Runtime(RoutingFakeApp).finalizePastedBlock(&app, (&app).agent(), 4096);
+    try Runtime(RoutingFakeApp).finalizePastedBlock(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqualStrings(pasted, app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.skills.menu.active);
@@ -19742,7 +20005,7 @@ test "app_input_runtime no-match dollar paste remains raw without opening skills
     const pasted = "Need $notaskill in pasted text";
     try app.input_runtime.paste.buffer.appendSlice(alloc, pasted);
 
-    try Runtime(RoutingFakeApp).finalizePastedBlock(&app, (&app).agent(), 4096);
+    try Runtime(RoutingFakeApp).finalizePastedBlock(&app, (&app).agent(), RoutingFakeApp.input_byte_limit);
 
     try std.testing.expectEqualStrings(pasted, app.input_runtime.edit_state.input.items);
     try std.testing.expect(!app.skills.menu.active);
@@ -20717,7 +20980,7 @@ test "FXC-2205: app.mcp-only probes work without mcpHostMenuKey" {
 
     app.mcp.active = true;
     try app.input_runtime.edit_state.input.appendSlice(alloc, "mcp");
-    try std.testing.expect(app_worker_runtime.Runtime(McpOnlyFakeApp).giveBackBorrowedComposer(&app));
+    try std.testing.expect(app_worker_runtime.Runtime(McpOnlyFakeApp).giveBackBorrowedComposer(&app, "failed_prompt_restored"));
     try std.testing.expectEqual(@as(usize, 2), app.mcp.close_calls);
     try std.testing.expect(!app.mcp.active);
     try std.testing.expectEqual(@as(usize, 0), app.input_runtime.edit_state.input.items.len);

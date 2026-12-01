@@ -925,9 +925,6 @@ const App = struct {
                 // with the startup instances, or once the picker has chosen.
                 if (picks) app.instances.restore_on_pick = true else app.instances.restore_pending = true;
                 SessionAppRuntime.syncTerminalTitle(&app, &app.main_agent);
-                if (comptime !host_target.is_wasm) {
-                    if (app.monitor_enabled) MonitorAppRuntime.noteLeftRunning(&app);
-                }
             } else if (launch.upgrade_relaunch) |relaunch| {
                 SessionAppRuntime.writeUpgradeNotice(&app, app_version, build_update_channel, relaunch.previous_revision orelse "", build_revision) catch |err|
                     debug_trace.logf("session", "event=upgrade_notice_unavailable err={s}", .{@errorName(err)});
@@ -1362,10 +1359,11 @@ const App = struct {
         if (was_interactive) app_lifecycle.writeLastShutdownReport(self.alloc, &shutdown_trace);
     }
 
-    /// Ends fx as a closed window while the main conversation's turn runs
-    /// (`app_lifecycle.closeOnHangup`); returns when no turn is running.
+    /// Ends fx as a closed window while any agent's turn runs: main's,
+    /// another instance's, or a subagent's (`app_lifecycle.closeOnHangup`);
+    /// returns when no turn is running.
     pub fn closeOnHangup(self: *App) void {
-        app_lifecycle.closeOnHangup(self.main_agent.worker.isProcessing());
+        app_lifecycle.closeOnHangup(AgentsAppRuntime.anyTurnProcessing(self));
     }
 
     pub fn releaseTerminal(self: *App) void {
@@ -2392,6 +2390,13 @@ const App = struct {
         );
     }
 
+    /// Whether `agent` runs monitors: only the main conversation does. The
+    /// main loop polls, saves, and stops only its monitors, so another
+    /// instance or a subagent never gets the tool.
+    pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
+        return !host_target.is_wasm and self.monitor_enabled and agent == &self.main_agent;
+    }
+
     fn snapshotModelToolProjectionForRules(
         self: *App,
         agent: *agents.Agent,
@@ -2412,8 +2417,7 @@ const App = struct {
             .permission_mode = permission_mode,
             .permission_rules = permission_rules,
             .subagent_available = subagent_available,
-            // Monitors run for the main conversation only.
-            .monitor_available = !host_target.is_wasm and self.monitor_enabled and agent.child_run == null,
+            .monitor_available = self.runsMonitors(agent),
             .subagent_profiles = subagent_profiles,
             .behind_toolbox = self.toolbox_behind.slice(),
         }, .{ .runner = self.sandbox_policy != null });
@@ -2670,6 +2674,10 @@ const App = struct {
 
     pub fn validateToolCall(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
         return AgentAppRuntime.validateToolCall(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
+    }
+
+    pub fn validateToolCallTexts(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+        return AgentAppRuntime.validateToolCallTexts(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn resolveUnselectedMcpTool(self: *App, agent: *agents.Agent, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
@@ -6439,6 +6447,40 @@ test "the screen's subagents count as working until their host is quiet" {
     try std.testing.expect(app.screenSubagentsWorking());
     alloc.free(busy_host.busy.swapRemove(0));
     try std.testing.expect(!app.screenSubagentsWorking());
+}
+
+test "a closed window closes as a hang-up for a turn on any agent, not for an ended turn the main loop has not applied" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+    const runtime = App.AgentsAppRuntime;
+    const reviewer = try addTestChildAgent(&app, "reviewer");
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    try std.testing.expect(!runtime.anyTurnProcessing(&app));
+
+    // Main is idle while another instance or a subagent runs a turn.
+    second.agent.worker.worker_processing = true;
+    try std.testing.expect(runtime.anyTurnProcessing(&app));
+    second.agent.worker.worker_processing = false;
+    reviewer.agent.worker.worker_processing = true;
+    try std.testing.expect(runtime.anyTurnProcessing(&app));
+    reviewer.agent.worker.worker_processing = false;
+    app.main_agent.worker.worker_processing = true;
+    try std.testing.expect(runtime.anyTurnProcessing(&app));
+    app.main_agent.worker.worker_processing = false;
+
+    // An ended turn that waits for the main loop counts for the restart, but
+    // not for the hang-up: the normal shutdown commits it.
+    try reviewer.agent.worker.pushTurnFinished(std.heap.c_allocator, .{ .turn_id = 1, .outcome = .completed });
+    try std.testing.expect(runtime.anyTurnRunning(&app));
+    try std.testing.expect(!runtime.anyTurnProcessing(&app));
+    var events = reviewer.agent.worker.takeEvents();
+    events.deinit(std.heap.c_allocator);
 }
 
 test "an upgrade waits for agents that need the user and stops instances and subagents between steps" {
@@ -12820,7 +12862,7 @@ test "a worker's model picker that opens over /help closes it and sets the draft
     // A shortcut bound to /help opened help over the draft, and help is
     // still open when the card's "Switch to another model" asks for the
     // picker.
-    app.input_runtime.help_menu.open();
+    app.input_runtime.openHelpMenu();
     const handlers = app_callbacks.Bindings(App).workerEventHandlers(&payer.agent);
 
     try handlers.open_model_picker(handlers.ctx);
@@ -12871,7 +12913,7 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
     // A shortcut bound to /help opened help over the draft before the
     // refused request's card showed.
-    app.input_runtime.help_menu.open();
+    app.input_runtime.openHelpMenu();
 
     try app.openModelPickerFor(&refuser.agent);
 
@@ -12879,6 +12921,39 @@ test "a wait card's Change model that opens over /help closes it and sets the dr
     try std.testing.expect(app.model_choice_target == &refuser.agent);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+}
+
+test "a typed /help query never becomes the draft when a card's model picker or the agent list replaces help" {
+    const alloc = std.testing.allocator;
+    const Opener = enum { card_model_picker, agent_list };
+    for ([_]Opener{ .card_model_picker, .agent_list }) |opener| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const refuser = try addTestChildAgent(&app, "refuser-id");
+        refuser.name = try alloc.dupe(u8, "refuser");
+        // A typed `/help` opens over an empty composer, and "mo" is its query.
+        app.input_runtime.openHelpMenu();
+        try app.input_runtime.textReplacementState().replace(alloc, "mo");
+
+        switch (opener) {
+            .card_model_picker => {
+                try app.openModelPickerFor(&refuser.agent);
+                try std.testing.expectEqualStrings("", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+            },
+            .agent_list => {
+                try app.openAgentsMenu();
+                try std.testing.expect(App.AgentsAppRuntime.closeMenu(&app));
+                try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            },
+        }
+        try std.testing.expect(!app.input_runtime.help_menu.active);
+    }
 }
 
 const HelpShortcutDraft = enum { typed, browsed };

@@ -333,7 +333,9 @@ pub noinline fn decodeNextRune(text: []const u8, index: usize) DecodedRune {
 /// sequence through its final byte, an OSC string through its BEL or ST, an
 /// escape with intermediate bytes, such as ESC ( B, through its final byte or
 /// up to a byte that can end no escape, and any other escape through the byte
-/// after it. A sequence the text cuts off runs to the end of the text.
+/// after it, unless that byte is 0x80 or more: then the escape is only the
+/// ESC, and the character after it is left for the caller. A sequence the
+/// text cuts off runs to the end of the text.
 pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     if (index >= text.len or text[index] != 0x1b) return index;
     if (index + 1 >= text.len) return text.len;
@@ -363,7 +365,9 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
         return text.len;
     }
 
-    return @min(index + 2, text.len);
+    // A byte of 0x80 or more is a character's lead byte, never a two-byte
+    // escape's final byte, so the escape ends at its ESC.
+    return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
 }
 
 /// An escape sequence is ESC, then any intermediate bytes, then one final
@@ -718,6 +722,16 @@ test "ansiSequenceEnd preserves current CSI OSC and ESC boundaries" {
 
     const bare_escape = "\x1b";
     try std.testing.expectEqual(bare_escape.len, ansiSequenceEnd(bare_escape, 0));
+}
+
+test "ansiSequenceEnd ends a bare ESC before a multi-byte character at the ESC" {
+    // A byte of 0x80 or more is a character's lead byte, never the final byte
+    // of a two-byte escape, so the character after the ESC stays whole.
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xd0\xaf", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xe2\x82\xac", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xf0\x9f\x98\x80", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\x80", 0));
+    try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1bA\xd0\xaf", 0));
 }
 
 test "ansiSequenceEnd skips an escape with intermediate bytes through its final byte" {

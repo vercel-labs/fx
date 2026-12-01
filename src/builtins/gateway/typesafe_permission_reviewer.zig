@@ -338,7 +338,7 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
 /// How a review whose request failed with `err` ends. A proxy that rejects
 /// its credentials (407) rejects them again, so that review is not retried.
 fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
-    if (err == error.Cancelled or cancelled) return .cancelled;
+    if (err == error.Cancelled or err == error.Canceled or cancelled) return .cancelled;
     if (err == error.ProxyAuthenticationRequired) return .permanent_failure;
     return .transient_failure;
 }
@@ -559,6 +559,9 @@ test "a request that fails on a proxy's 407 is a permanent failure; other failur
     try std.testing.expectEqual(Outcome.transient_failure, fetchErrorOutcome(error.ProxyConnectFailed, false));
     try std.testing.expectEqual(Outcome.transient_failure, fetchErrorOutcome(error.ConnectionRefused, false));
     try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.ProxyAuthenticationRequired, true));
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.Canceled, false));
     try std.testing.expectEqual(Outcome.cancelled, fetchErrorOutcome(error.Cancelled, false));
 }
 
