@@ -3205,7 +3205,7 @@ test "a provisional row keeps its call's arguments once they are whole, while th
     try std.testing.expectEqual(@as(usize, 1), runtime.notebook.tool_details.items.len);
 }
 
-test "a provider's search that streamed in and completed no longer streams, and one cancelled while it streamed still does" {
+test "a provider's search that streamed in and ran no longer streams, whether it completed or failed, and one cancelled while it streamed still does" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{};
     defer runtime.deinit(alloc);
@@ -3216,6 +3216,13 @@ test "a provider's search that streamed in and completed no longer streams, and 
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = done, .tool_name = "exa_search", .activity_kind = .read, .arguments_json = arguments_json } });
     _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = done, .outcome = .{ .kind = .completed, .summary = "Searched zig 0.17" }, .result = "{\"results\":[]}" } });
     try std.testing.expect(!runtime.toolDetailForEntry(runtime.toolActivityRecord(done).?.entry_id).?.streaming);
+
+    // A search the provider ran and that failed had its whole arguments too,
+    // so Ctrl+O shows them live, as after a resume.
+    const failed = types.ToolLifecycleId{ .turn_id = 7, .call_id = "provider-search-failed" };
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = failed, .tool_name = "exa_search", .activity_kind = .read, .arguments_json = arguments_json } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .terminal = .{ .id = failed, .outcome = .{ .kind = .failed, .summary = "Failed zig 0.17" }, .result = "{\"error\":{\"type\":\"tool_execution_failed\",\"message\":\"rate limit\"}}" } });
+    try std.testing.expect(!runtime.toolDetailForEntry(runtime.toolActivityRecord(failed).?.entry_id).?.streaming);
 
     const cancelled = types.ToolLifecycleId{ .turn_id = 7, .call_id = "streaming-read" };
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{ .id = cancelled, .tool_name = "read_tool_result", .activity_kind = .read, .arguments_json = "{\"handle\":\"result-1111.txt\"}" } });
@@ -7990,10 +7997,12 @@ pub const TranscriptRuntime = struct {
         const detail = self.toolDetailPtr(entry_id).?;
         detail.activity_kind = activity_kind;
         detail.outcome = outcome;
-        // A call that completed had its whole arguments, even a provider's
-        // own search, which ends with no start of fx's own to say so. One
-        // cancelled while they streamed in keeps what came.
-        if (outcome == .completed) detail.streaming = false;
+        // A call that ran had its whole arguments: one that completed, or
+        // one with a result, as a provider's own search that failed has. A
+        // provider's search ends with no start of fx's own to say so. One
+        // cancelled or refused while its arguments streamed in has no result
+        // and keeps what came.
+        if (outcome == .completed or pending.result != null or pending.result_handle != null) detail.streaming = false;
         detail.fallback_disposition = null;
         if (pending.result) |owned| {
             if (detail.result) |old| alloc.free(old);
