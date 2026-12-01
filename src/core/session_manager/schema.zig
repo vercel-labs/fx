@@ -280,7 +280,8 @@ pub fn appendBody(gpa: std.mem.Allocator, out: *std.ArrayList(u8), body: Body) e
 pub const BodyError = error{ BadBody, OutOfMemory };
 
 /// A JSON scanner or parser failure as a body error: running out of memory stays itself, anything else is a broken body.
-fn bodyError(err: anyerror) BodyError {
+/// Kept out of line because each type's copy of `Fields.opt` calls it, and a call there is smaller than this check.
+noinline fn bodyError(err: anyerror) BodyError {
     return if (err == error.OutOfMemory) error.OutOfMemory else error.BadBody;
 }
 
@@ -525,7 +526,7 @@ pub const Fields = struct {
         const value = f.raw(field_name) orelse return null;
         if (std.mem.eql(u8, value, "null")) return null;
         if (fastValue(T, value)) |fast| return fast;
-        return std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch error.BadBody;
+        return std.json.parseFromSliceLeaky(T, f.arena, value, .{}) catch |err| bodyError(err);
     }
 };
 
@@ -1141,6 +1142,49 @@ test "rawElements reports running out of memory, not a broken body" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectError(error.BadBody, rawElements(arena_state.allocator(), "[1,}"));
+}
+
+test "an optional field's full parse reports running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const fields: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[\"a\\nb\"]"} };
+            _ = try fields.opt([]const []const u8, "blobs");
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const damaged: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[\"a\""} };
+    try testing.expectError(error.BadBody, damaged.opt([]const []const u8, "blobs"));
+    const wrong_type: Fields = .{ .arena = arena_state.allocator(), .names = &.{"blobs"}, .values = &.{"[1]"} };
+    try testing.expectError(error.BadBody, wrong_type.opt([]const []const u8, "blobs"));
+}
+
+test "a checked line's escaped string and slice fields report running out of memory, not a broken body" {
+    const Case = struct {
+        fn run(gpa: std.mem.Allocator, line: []const u8) !void {
+            var arena_state = std.heap.ArenaAllocator.init(gpa);
+            defer arena_state.deinit();
+            const body = try parseLineBody(arena_state.allocator(), .item, line);
+            try testing.expectEqualStrings("text", body.item.type);
+            try testing.expectEqual(2 + long_blob.len, body.item.blobs[0].len);
+            try testing.expect(std.mem.startsWith(u8, body.item.blobs[0], "a\n"));
+        }
+        // Long enough that decoding it takes a new arena chunk, so a failure lands in the field's own parse.
+        const long_blob: [3000]u8 = @splat('b');
+    };
+    const line = try std.mem.concat(testing.allocator, u8, &.{
+        "{\"v\":1,\"seq\":2,\"ts\":1,\"kind\":\"item\",\"turn\":1,\"type\":\"te\\u0078t\",\"data\":{},\"blobs\":[\"a\\n",
+        &Case.long_blob,
+        "\"],\"crc\":\"00000000\"}\n",
+    });
+    defer testing.allocator.free(line);
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{line});
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    try testing.expectError(error.BadBody, parseLineBody(arena_state.allocator(), .item, "{\"v\":1,\"seq\":2,\"ts\":1,\"kind\":\"item\",\"turn\":1,\"type\":\"text\",\"data\":{},\"blobs\":[1],\"crc\":\"00000000\"}\n"));
 }
 
 test "validItemType: short lowercase names only" {

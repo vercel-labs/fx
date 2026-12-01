@@ -105,6 +105,8 @@ pub const Settings = struct {
     cache_warming: ?bool = null,
     /// Name the Rex session after the chat's title. Profile-only.
     rex_session_rename: ?bool = null,
+    /// Fill the background behind sent messages. Profile-only.
+    message_background: ?bool = null,
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
@@ -201,6 +203,7 @@ pub const ConfigSources = struct {
     session_titles: ConfigSource = .compiled_default,
     cache_warming: ConfigSource = .compiled_default,
     rex_session_rename: ConfigSource = .compiled_default,
+    message_background: ConfigSource = .compiled_default,
     notification_turn_end: ConfigSource = .compiled_default,
     notification_attention_required: ConfigSource = .compiled_default,
     notification_max: ConfigSource = .compiled_default,
@@ -1354,6 +1357,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.session_titles != null) sources.session_titles = source;
     if (settings.cache_warming != null) sources.cache_warming = source;
     if (settings.rex_session_rename != null) sources.rex_session_rename = source;
+    if (settings.message_background != null) sources.message_background = source;
     if (settings.prompt_history_enabled != null) sources.prompt_history_enabled = source;
     if (settings.experimental_hooks != null) sources.experimental_hooks = source;
     if (settings.statusline_context != null) sources.statusline_context = source;
@@ -2360,6 +2364,11 @@ fn parseProfileOnlyFields(
         settings.rex_session_rename = value.bool;
     }
 
+    if (root.object.get("message_background")) |value| {
+        if (value != .bool) return error.InvalidMessageBackgroundType;
+        settings.message_background = value.bool;
+    }
+
     if (root.object.get("auto_upgrade")) |auto_upgrade_value| {
         const value = auto_upgrade_value;
         if (value != .bool) return error.InvalidAutoUpgradeType;
@@ -2662,6 +2671,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.session_titles) |value| target.session_titles = value;
     if (incoming.cache_warming) |value| target.cache_warming = value;
     if (incoming.rex_session_rename) |value| target.rex_session_rename = value;
+    if (incoming.message_background) |value| target.message_background = value;
     if (incoming.auto_upgrade) |value| target.auto_upgrade = value;
     if (incoming.rex_resume_rule) |value| target.rex_resume_rule = value;
     if (incoming.update_channel) |value| target.update_channel = value;
@@ -3574,6 +3584,25 @@ test "collapse tool calls parses merges and rejects invalid types" {
         error.InvalidCollapseToolCallsType,
         parseSettingsJson(std.testing.allocator, "{\"collapse_tool_calls\":\"off\"}"),
     );
+}
+
+test "message background is off when unset, parses merges, and rejects a value that is not true or false" {
+    var absent = try parseSettingsJson(std.testing.allocator, "{}");
+    defer absent.deinit(std.testing.allocator);
+    try std.testing.expect(absent.message_background == null);
+
+    var first = try parseSettingsJson(std.testing.allocator, "{\"message_background\":true}");
+    defer first.deinit(std.testing.allocator);
+    try std.testing.expect(first.message_background.?);
+
+    var second = try parseSettingsJson(std.testing.allocator, "{\"message_background\":false}");
+    defer second.deinit(std.testing.allocator);
+    try mergeSettings(&first, &second, std.testing.allocator);
+    try std.testing.expect(!first.message_background.?);
+
+    for ([_][]const u8{ "{\"message_background\":\"on\"}", "{\"message_background\":1}", "{\"message_background\":null}" }) |json| {
+        try std.testing.expectError(error.InvalidMessageBackgroundType, parseSettingsJson(std.testing.allocator, json));
+    }
 }
 
 test "slash menu categories parses merges and rejects invalid types" {

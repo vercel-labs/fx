@@ -7,6 +7,7 @@ import { waitForRootTurnCommitted } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  shellQuote,
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -52,10 +53,6 @@ type RunFiles = {
   tape: string;
   stderr: string;
 };
-
-function shellQuote(text: string): string {
-  return `'${text.replaceAll("'", "'\\''")}'`;
-}
 
 function fakeRexScript(dir: string): string {
   const calls = shellQuote(join(dir, "calls.log"));
