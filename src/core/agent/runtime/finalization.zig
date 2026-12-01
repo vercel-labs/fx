@@ -246,7 +246,8 @@ pub const TurnFinalizationGuard = struct {
         self.ended_by_user = ended_by_user;
         const stop_detached = self.stops_steering_detached_commands(ended_by_user);
 
-        self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, disposition) catch |err| {
+        const settled = settledDisposition(outcome, disposition, finished_prompt != null);
+        self.deps.finalize_turn(self.deps.ctx, self.turn_id, outcome, settled) catch |err| {
             self.state = .fatal;
             if (stop_detached) self.stop_steering_detached_commands();
             if (finished_prompt) |finished| {
@@ -262,7 +263,7 @@ pub const TurnFinalizationGuard = struct {
         defer lifecycle_runtime.dispatchPostTurnEndCheckpoint(self.lifecycle, .{
             .turn_id = self.turn_id,
             .outcome = outcome,
-            .provider_disposition = disposition,
+            .provider_disposition = settled,
         });
 
         if (finished_prompt) |finished| {
@@ -272,6 +273,40 @@ pub const TurnFinalizationGuard = struct {
         }
     }
 };
+
+/// What a finish tells its host about the turn's place in the history. A
+/// disposition the caller passed stays. A failed finish that carries a
+/// finished prompt and no disposition is a kept failure: fx attaches a finished
+/// prompt exactly where it saves the turn in the history, so the next request
+/// holds this turn and the host must not report it as left out
+/// (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut, DroppedTurnRefuses).
+fn settledDisposition(
+    outcome: types.TurnPresentationOutcome,
+    disposition: ?types.ProviderCompletionDisposition,
+    finished_prompt_attached: bool,
+) ?types.ProviderCompletionDisposition {
+    if (disposition != null) return disposition;
+    if (outcome == .failed and finished_prompt_attached) return .kept_failure;
+    return null;
+}
+
+test "settledDisposition fills a null disposition only for a failed finish with a finished prompt" {
+    const Disposition = types.ProviderCompletionDisposition;
+    // The rule.
+    try std.testing.expectEqual(@as(?Disposition, .kept_failure), settledDisposition(.failed, null, true));
+    // A failed turn fx did not save has no finished prompt.
+    try std.testing.expectEqual(@as(?Disposition, null), settledDisposition(.failed, null, false));
+    // No other outcome is a failure.
+    for ([_]types.TurnPresentationOutcome{ .completed, .interrupted, .paused }) |outcome| {
+        try std.testing.expectEqual(@as(?Disposition, null), settledDisposition(outcome, null, true));
+    }
+    // A disposition the caller passed always stays.
+    for ([_]Disposition{ .completed, .length_limited, .step_limited, .kept_failure }) |explicit| {
+        for ([_]bool{ false, true }) |attached| {
+            try std.testing.expectEqual(@as(?Disposition, explicit), settledDisposition(.failed, explicit, attached));
+        }
+    }
+}
 
 pub const TerminalText = struct {
     history: []const u8,
@@ -353,6 +388,41 @@ pub fn finishExecutionOnlyFailureIfNeeded(
     );
     if (execution.isEmpty()) return false;
 
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+    return true;
+}
+
+/// A turn that a hook stopped before its first request is saved as a failed
+/// turn with its prompt even when it did nothing else, so each stopped turn
+/// keeps its prompt, not only one that happened to hold a turn note.
+pub fn finishFailureKeepingPrompt(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    job: QueuedPrompt,
+    current_turn_messages: []const ChatMessage,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
+    const execution = try execution_memory.buildExecutionMemory(
+        arena,
+        current_turn_messages,
+    );
+    try finishFailedTurn(deps, finalization, job, execution, summary, finish_trace, terminal_materializing, trace_outcome);
+}
+
+fn finishFailedTurn(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    execution: types.ExecutionMemory,
+    summary: *TurnSummaryAccumulator,
+    finish_trace: *PromptFinishTrace,
+    terminal_materializing: *bool,
+    trace_outcome: []const u8,
+) !void {
     terminal_materializing.* = true;
     try finishAssistantTerminalWithExecution(
         deps,
@@ -368,7 +438,6 @@ pub fn finishExecutionOnlyFailureIfNeeded(
         null,
         null,
     );
-    return true;
 }
 
 pub fn finalizeRetainedCandidateFailure(

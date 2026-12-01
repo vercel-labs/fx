@@ -276,25 +276,36 @@ fn set_process_group(
     attributes: *std.c.posix_spawnattr_t,
     process_group: std.posix.pid_t,
 ) std.process.SpawnError!void {
-    const result = posix_spawnattr_setpgroup(attributes, process_group);
+    return check_process_group(posix_spawnattr_setpgroup(attributes, process_group));
+}
+
+fn check_process_group(result: c_int) std.process.SpawnError!void {
     if (result == 0) return;
-    const err: std.posix.E = @fromBackingInt(@intCast(result));
+    const err = errno_from_code(result) orelse return error.Unexpected;
     if (err == .INVAL) return error.InvalidProcessGroupId;
     return map_errno(err);
 }
 
 fn check_spawn_call(result: c_int) std.process.SpawnError!void {
     if (result == 0) return;
-    return map_errno(@fromBackingInt(@intCast(result)));
+    return map_errno(errno_from_code(result) orelse return error.Unexpected);
 }
 
 fn map_spawn_error(
     result: c_int,
     options: std.process.SpawnOptions,
 ) std.process.SpawnError {
-    const err: std.posix.E = @fromBackingInt(@intCast(result));
+    const err = errno_from_code(result) orelse return error.Unexpected;
     if (err == .INVAL and options.pgid != null) return error.InvalidProcessGroupId;
     return map_errno(err);
+}
+
+/// The errno for a libc result code, or null when the code does not fit the
+/// errno type. A libc code is an errno, so only a bad value gets here.
+fn errno_from_code(code: c_int) ?std.posix.E {
+    const Backing = @typeInfo(std.posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
 }
 
 fn map_errno(err: std.posix.E) std.process.SpawnError {
@@ -443,6 +454,29 @@ fn close_new_fds(before: [max_tracked_fd]bool, after: [max_tracked_fd]bool) void
     for (before, after, 0..) |was_open, is_open, fd| {
         if (!was_open and is_open) _ = std.posix.system.close(@intCast(fd));
     }
+}
+
+test "Darwin spawn turns a result code outside the errno range into Unexpected" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    const out_of_range = [_]c_int{ 70000, -1 };
+    for (out_of_range) |code| {
+        try std.testing.expectError(error.Unexpected, check_process_group(code));
+        try std.testing.expectError(error.Unexpected, check_spawn_call(code));
+        try std.testing.expectEqual(@as(std.process.SpawnError, error.Unexpected), map_spawn_error(code, .{ .argv = &.{"true"}, .pgid = 1 }));
+    }
+}
+
+test "Darwin spawn keeps the named errno for a result code in the errno range" {
+    if (comptime builtin.target.os.tag != .macos) return error.SkipZigTest;
+    try std.testing.expectError(error.InvalidProcessGroupId, check_process_group(@as(c_int, @backingInt(std.posix.E.INVAL))));
+    try std.testing.expectError(error.SystemResources, check_spawn_call(@as(c_int, @backingInt(std.posix.E.NOMEM))));
+}
+
+test "FXC-2431: errno_from_code names a code in the errno range and returns null outside it" {
+    try std.testing.expectEqual(@as(?std.posix.E, .SRCH), errno_from_code(@backingInt(std.posix.E.SRCH)));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(-1));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.minInt(c_int)));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.maxInt(c_int)));
 }
 
 test "Darwin spawn resolves argv through parent PATH and replaces the child environment" {

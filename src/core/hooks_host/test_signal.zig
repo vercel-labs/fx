@@ -3,14 +3,103 @@
 
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const poll_once = @import("../shared/poll_once.zig");
+const signal_storm = @import("../shared/testing_signal_storm.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
+/// How many times `groupGone` asks the kernel while the answer is EPERM. XNU can
+/// report EPERM for a short time after a group dies, so the answer settles later.
+const settle_max_polls = 600;
+/// The pause between two `groupGone` asks, in milliseconds.
+const settle_poll_ms = 5;
+
 /// Whether a process group has no members left, by the kernel's answer to signal 0.
+/// ProcessNotFound means gone. EPERM is polled again, up to `settle_max_polls`, and
+/// a group that still answers so after that is not gone. Any other answer is not gone.
 pub fn groupGone(group: std.posix.pid_t) bool {
-    std.posix.kill(-group, @fromBackingInt(@intCast(0))) catch |err| return err == error.ProcessNotFound;
+    return groupGoneWith(LibcKill, group);
+}
+
+const LibcKill = struct {
+    fn call(group: std.posix.pid_t) std.posix.KillError!void {
+        return std.posix.kill(-group, @fromBackingInt(@intCast(0)));
+    }
+
+    fn pause() void {
+        io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
+    }
+};
+
+fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
+    for (0..settle_max_polls) |_| {
+        Killer.call(group) catch |err| switch (err) {
+            error.ProcessNotFound => return true,
+            error.PermissionDenied => {
+                Killer.pause();
+                continue;
+            },
+            else => return false,
+        };
+        return false;
+    }
     return false;
 }
+
+test "FXC-2431: a group that answers EPERM and then ProcessNotFound counts as gone" {
+    ScriptedKill.reset(&.{
+        .{ .failed = error.PermissionDenied },
+        .{ .failed = error.PermissionDenied },
+        .{ .failed = error.ProcessNotFound },
+    });
+    try std.testing.expect(groupGoneWith(ScriptedKill, 7));
+    try std.testing.expectEqual(@as(usize, 3), ScriptedKill.calls);
+}
+
+test "FXC-2431: a group that still accepts signal 0 is not gone and is asked once" {
+    ScriptedKill.reset(&.{.alive});
+    try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
+    try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
+}
+
+test "FXC-2431: a group that keeps answering EPERM is not gone after the settle bound" {
+    ScriptedKill.reset(&.{.{ .failed = error.PermissionDenied }});
+    try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
+    try std.testing.expectEqual(@as(usize, settle_max_polls), ScriptedKill.calls);
+}
+
+test "FXC-2431: an unexpected kill error is not gone and is not polled again" {
+    ScriptedKill.reset(&.{.{ .failed = error.Unexpected }});
+    try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
+    try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
+}
+
+/// A kill that answers each call with the next step of the script, and repeats the
+/// last step once the script runs out.
+const ScriptedKill = struct {
+    const Step = union(enum) {
+        alive,
+        failed: std.posix.KillError,
+    };
+    var steps: []const Step = &.{};
+    var calls: usize = 0;
+
+    fn reset(script: []const Step) void {
+        steps = script;
+        calls = 0;
+    }
+
+    fn pause() void {}
+
+    fn call(_: std.posix.pid_t) std.posix.KillError!void {
+        const step = steps[@min(calls, steps.len - 1)];
+        calls += 1;
+        return switch (step) {
+            .alive => {},
+            .failed => |err| err,
+        };
+    }
+};
 
 pub const Signal = struct {
     path: [:0]u8,
@@ -47,7 +136,11 @@ pub const Signal = struct {
             const left = deadline - std.Io.Clock.awake.now(io).toMilliseconds();
             if (left <= 0) return error.Timeout;
             var fds = [_]std.posix.pollfd{.{ .fd = self.file.handle, .events = std.posix.POLL.IN, .revents = 0 }};
-            if (try std.posix.poll(&fds, @intCast(left)) == 0) return error.Timeout;
+            switch (try poll_once.pollOnce(&fds, left)) {
+                .interrupted => continue,
+                .timed_out => return error.Timeout,
+                .ready => {},
+            }
             const n = try std.posix.read(self.file.handle, buf[filled..]);
             if (n == 0) return error.EndOfStream;
             filled += n;
@@ -84,4 +177,26 @@ test "a signal with no writer times out" {
 
     var buf: [64]u8 = undefined;
     try std.testing.expectError(error.Timeout, signal.waitLine(&buf, 10));
+}
+
+test "a signal with no writer keeps its deadline while SIGUSR1 interrupts the wait" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var signal = try Signal.create(alloc, dir, "pid");
+    defer signal.deinit(alloc);
+
+    var storm: signal_storm.Storm = .{};
+    try storm.start();
+    defer storm.stop();
+    var buf: [64]u8 = undefined;
+    const started_ms = io_mod.milliTimestamp();
+    try std.testing.expectError(error.Timeout, signal.waitLine(&buf, 300));
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    std.testing.expect(elapsed_ms < 1_000) catch |err| {
+        std.debug.print("the line wait took {d} ms against its 300 ms deadline\n", .{elapsed_ms});
+        return err;
+    };
 }

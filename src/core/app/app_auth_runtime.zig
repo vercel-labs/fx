@@ -423,7 +423,7 @@ pub fn Runtime(comptime App: type) type {
                 try writeAuthNotice(app, .{
                     .topic = "auth",
                     .tone = .neutral,
-                    .body = "Signed out of Google AI Pro or Ultra plan on this device.",
+                    .body = "Signed out of Google AI Ultra plan on this device.",
                 });
             }
             if (key_deleted) {
@@ -609,7 +609,7 @@ pub fn Runtime(comptime App: type) type {
                 .available_sources = app.auth.pickerView().available_sources,
             });
             if (candidates[0]) |target| {
-                try startProviderSwitch(app, agent, target, false, .manual, candidates[1]);
+                try startProviderSwitch(app, agent, target, false, .manual, candidates[1], null);
                 return;
             }
             try app.writeDomainNotice(.{
@@ -943,7 +943,9 @@ pub fn Runtime(comptime App: type) type {
                 } else if (app.auth.signInCodeEntryActive()) {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        '\r', '\n' => {
+                        // Only Enter (0x0d) submits; Ctrl+J (0x0a) is
+                        // a control byte the entry drops.
+                        '\r' => {
                             _ = app.auth.submitSignInCode(app.alloc) catch |err| switch (err) {
                                 error.OutOfMemory => return error.OutOfMemory,
                                 error.InvalidGoogleCallbackUrl => {
@@ -981,7 +983,7 @@ pub fn Runtime(comptime App: type) type {
                 } else {
                     switch (byte) {
                         3, 4 => cancelAndPopPickerStage(app, agent),
-                        '\r', '\n' => try openSignInBrowser(app),
+                        '\r' => try openSignInBrowser(app),
                         else => {},
                     }
                 }
@@ -1001,7 +1003,7 @@ pub fn Runtime(comptime App: type) type {
             if (!app.auth.apiKeyEntryActive()) return false;
             switch (byte) {
                 3, 4 => cancelAndPopPickerStage(app, agent),
-                '\r', '\n' => try submitApiKeyEntry(app),
+                '\r' => try submitApiKeyEntry(app),
                 8, 127 => _ = app.auth.deleteApiKeyByte(),
                 else => _ = try app.auth.appendApiKeyByte(app.alloc, byte),
             }
@@ -1119,9 +1121,9 @@ pub fn Runtime(comptime App: type) type {
         ) !void {
             try app.auth.refreshSourceInventory(app.alloc);
             const connected_body = if (safe_email.len > 0)
-                try app.alloc.print("Google AI Pro or Ultra plan connected ({s}).", .{safe_email})
+                try app.alloc.print("Google AI Ultra plan connected ({s}).", .{safe_email})
             else
-                try app.alloc.dupe(u8, "Google AI Pro or Ultra plan connected.");
+                try app.alloc.dupe(u8, "Google AI Ultra plan connected.");
             defer app.alloc.free(connected_body);
 
             switch (auth_transition.signInCompletion(
@@ -1147,7 +1149,7 @@ pub fn Runtime(comptime App: type) type {
                         try writeAuthNotice(app, .{
                             .topic = "auth",
                             .tone = .@"error",
-                            .body = "Signed in, but the Google AI Pro or Ultra plan credential could not be loaded.",
+                            .body = "Signed in, but the Google AI Ultra plan credential could not be loaded.",
                         });
                         return;
                     }
@@ -1314,9 +1316,10 @@ pub fn Runtime(comptime App: type) type {
                         .tone = .neutral,
                         .body = "Gemini API key saved.",
                     }, true);
+                    rememberCredentialSource(app, .gemini_api_key);
                     if (comptime provider_runtime.supported(App)) {
                         if (provider_runtime.providerOf(app, agent) != .google) {
-                            try switchProvider(app, agent, .google, false, .manual);
+                            try switchProviderWithPreferredSource(app, agent, .google, false, .manual, .gemini_api_key);
                         } else {
                             applyCredentialChange(app, changed);
                         }
@@ -1608,7 +1611,18 @@ pub fn Runtime(comptime App: type) type {
             allow_login: bool,
             intent: ProviderSwitchIntent,
         ) !void {
-            try startProviderSwitch(app, agent, target, allow_login, intent, null);
+            try startProviderSwitch(app, agent, target, allow_login, intent, null, null);
+        }
+
+        fn switchProviderWithPreferredSource(
+            app: *App,
+            agent: *AppAgent,
+            target: model_provider.ProviderId,
+            allow_login: bool,
+            intent: ProviderSwitchIntent,
+            preferred_source: credentials.Source,
+        ) !void {
+            try startProviderSwitch(app, agent, target, allow_login, intent, null, preferred_source);
         }
 
         fn startProviderSwitch(
@@ -1618,6 +1632,7 @@ pub fn Runtime(comptime App: type) type {
             allow_login: bool,
             intent: ProviderSwitchIntent,
             fallback: ?model_provider.ProviderId,
+            explicit_preferred_source: ?credentials.Source,
         ) !void {
             if (comptime !provider_runtime.supported(App) or
                 !@hasDecl(App, "providerCatalog") or
@@ -1681,7 +1696,9 @@ pub fn Runtime(comptime App: type) type {
                 .intent = .{ .provider = .{ .target = target, .allow_login = allow_login, .origin = intent, .fallback = fallback } },
                 .catalog_provider = catalog_provider,
                 .models_path = app.model_cache.models_path,
-                .preferred_source = if (target == .google and intent == .post_oauth)
+                .preferred_source = if (explicit_preferred_source) |source|
+                    source
+                else if (target == .google and intent == .post_oauth)
                     .google_subscription
                 else if ((target == .gateway or target == .google) and model_provider.authorizesCredential(target, settings.credential_source))
                     settings.credential_source
@@ -1772,7 +1789,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (task.input.intent == .provider) {
                 if (task.input.intent.provider.fallback) |target| {
-                    try startProviderSwitch(app, agent, target, false, .manual, null);
+                    try startProviderSwitch(app, agent, target, false, .manual, null, null);
                     if (app.auth.providerPreparationPending()) return;
                 }
             }
@@ -1915,7 +1932,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
 
-            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names);
+            app.model_cache.adoptOwnedCatalog(access, &catalog, task.input.catalog_provider.shows_display_names, task.input.catalog_provider.provider_id);
             try adoptProviderSwitch(app, agent, target, owned_model);
             if (credential) |*value| _ = app.auth.adoptCredential(app.alloc, value);
 
@@ -2874,7 +2891,7 @@ pub fn Runtime(comptime App: type) type {
             else if (source == .google_subscription)
                 switch (err) {
                     error.GoogleClientNotConfigured => .{ .topic = "auth", .tone = .@"error", .body = "This build has no Google client secret, so it cannot sign in with Google. Use Gemini API key." },
-                    error.GoogleScopeMissing => .{ .topic = "auth", .tone = .@"error", .body = "Google did not grant permission to run Gemini models on your Google AI Pro or Ultra plan." },
+                    error.GoogleScopeMissing => .{ .topic = "auth", .tone = .@"error", .body = "Google did not grant permission to run Gemini models on your Google AI Ultra plan." },
                     error.GoogleOAuthStateMismatch => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in could not be verified. The current credential is unchanged." },
                     error.GoogleAuthorizationFailed => .{ .topic = "auth", .tone = .@"error", .body = "Google sign-in was denied. The current credential is unchanged." },
                     error.LoginTimedOut => .{ .topic = "auth", .tone = .warning, .body = "Google sign-in timed out. The current credential is unchanged; run /login to try again." },
@@ -3280,6 +3297,8 @@ const TestAuth = struct {
     sign_in_code_submit_count: usize = 0,
     sign_in_code_submit_succeeds: bool = true,
     sign_in_code_submit_error: ?anyerror = null,
+    api_key_entry_active: bool = false,
+    api_key_save_count: usize = 0,
     google_logout_reconcile_count: usize = 0,
     remote_revocation_count: usize = 0,
     inventory_refresh_action: ?auth_runtime.InventoryRefreshAction = null,
@@ -3408,8 +3427,8 @@ const TestAuth = struct {
         return false;
     }
 
-    fn apiKeyEntryActive(_: *const TestAuth) bool {
-        return false;
+    fn apiKeyEntryActive(self: *const TestAuth) bool {
+        return self.api_key_entry_active;
     }
 
     fn deleteApiKeyByte(_: *TestAuth) bool {
@@ -3420,17 +3439,19 @@ const TestAuth = struct {
         return false;
     }
 
-    pub fn pickerView(_: *const TestAuth) auth_runtime.PickerView {
+    pub fn pickerView(self: *const TestAuth) auth_runtime.PickerView {
         return .{
             .active = false,
             .available_sources = .empty,
             .selected_choice = null,
             .active_source = null,
             .include_skip = false,
+            .api_key_mask_count = if (self.api_key_entry_active) 1 else 0,
         };
     }
 
-    fn beginApiKeySave(_: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+    fn beginApiKeySave(self: *TestAuth, _: std.mem.Allocator) auth_runtime.ApiKeySaveStart {
+        self.api_key_save_count += 1;
         return .empty;
     }
 
@@ -4025,6 +4046,39 @@ test "interactive manual code entry never reopens the browser on empty submit" {
     try std.testing.expectEqual(@as(usize, 0), app.test_url_opener.calls);
 }
 
+test "sign-in and API key entries submit on Enter only, not on Ctrl+J" {
+    const route = Runtime(TestApp).routeAuthPickerByte;
+
+    // The browser prompt opens the browser on Enter.
+    var browser: TestApp = .{};
+    defer browser.deinit();
+    browser.auth.sign_in_entry_active = true;
+    browser.auth.sign_in_url = "https://issuer.test/authorize";
+    try std.testing.expect(try route(&browser, (&browser).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), browser.test_url_opener.calls);
+    try std.testing.expect(try route(&browser, (&browser).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), browser.test_url_opener.calls);
+
+    // The sign-in code entry submits its code on Enter.
+    var code: TestApp = .{};
+    defer code.deinit();
+    code.auth.sign_in_entry_active = true;
+    code.auth.sign_in_code_entry_active = true;
+    try std.testing.expect(try route(&code, (&code).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), code.auth.sign_in_code_submit_count);
+    try std.testing.expect(try route(&code, (&code).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), code.auth.sign_in_code_submit_count);
+
+    // The API key entry saves its key on Enter.
+    var key: TestApp = .{};
+    defer key.deinit();
+    key.auth.api_key_entry_active = true;
+    try std.testing.expect(try route(&key, (&key).agent(), '\n'));
+    try std.testing.expectEqual(@as(usize, 0), key.auth.api_key_save_count);
+    try std.testing.expect(try route(&key, (&key).agent(), '\r'));
+    try std.testing.expectEqual(@as(usize, 1), key.auth.api_key_save_count);
+}
+
 test "interactive sign-in preserves manual fallback when the host launcher fails" {
     var app: TestApp = .{};
     app.auth.sign_in_url = "https://vercel.test/verify";
@@ -4207,13 +4261,14 @@ test "cancelled login and rejected API key do not persist a source" {
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
 }
 
-test "gemini API key save writes notice without Gateway preference and reports store failure" {
+test "gemini API key save writes notice, remembers gemini_api_key preference, and reports store failure" {
     var app: TestApp = .{};
     defer app.deinit();
     app.auth.active_source = .gemini_api_key;
 
     try Runtime(TestApp).applyApiKeySaveResult(&app, (&app).agent(), .{ .gemini_saved = true });
-    try std.testing.expectEqual(@as(usize, 0), app.preference_write_count);
+    try std.testing.expectEqual(@as(usize, 1), app.preference_write_count);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.last_preference_source);
     try std.testing.expectEqual(@as(usize, 1), app.model_cache.reset_count);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Gemini API key saved.") != null);
 
@@ -4941,4 +4996,193 @@ test "logout google reconciles auth and starts remote revocation when Gemini key
     try std.testing.expectEqual(@as(usize, 1), local_app.auth.google_logout_reconcile_count);
     try std.testing.expect(std.mem.find(u8, local_app.transcript.items, "Could not durably remove saved Gemini API key.") != null);
     try std.testing.expect(std.mem.find(u8, local_app.transcript.items, "The current source is unchanged.") == null);
+}
+
+test "gemini API key save switches to Google and persists preference despite damaged Google sign-in" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var env = try StartupCredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "FX_DISABLE_KEYCHAIN", "1" },
+    });
+    defer env.deinit(alloc);
+
+    try gemini_api_key.save(alloc, "AIza-saved-gemini-key");
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = ".fx/google-auth.json",
+        .data = "not-valid-google-session",
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+
+    const GeminiSwitchApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        auth: auth_runtime.Runtime = .{},
+        provider_selection: provider_runtime.Runtime,
+        workspace_root: []const u8,
+        main_agent: struct {
+            submission: @import("input_submit_runtime.zig").State = .{},
+            stream: struct { active: bool = false } = .{},
+            worker: struct {
+                fn queuedPromptCount(_: @This()) usize {
+                    return 0;
+                }
+            } = .{},
+        } = .{},
+        model_cache: struct {
+            alloc: std.mem.Allocator,
+            models_path: []const u8 = "/models",
+            resets: usize = 0,
+
+            fn reset(self: *@This()) void {
+                self.resets += 1;
+            }
+
+            fn adoptOwnedCatalog(
+                self: *@This(),
+                _: credentials.CatalogAccess,
+                catalog: *std.ArrayList(model_catalog.ModelCatalogEntry),
+                _: bool,
+                _: model_provider.ProviderId,
+            ) void {
+                model_catalog.freeModelCatalog(self.alloc, catalog);
+                catalog.* = .empty;
+            }
+        },
+        shell: struct { render_requests: TestRenderRequests = .{} } = .{},
+        transcript: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *@This()) void {
+            self.auth.deinit(self.alloc);
+            self.provider_selection.deinit();
+            self.transcript.deinit(self.alloc);
+        }
+
+        fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            try self.transcript.appendSlice(self.alloc, notice.body);
+            try self.transcript.append(self.alloc, '\n');
+        }
+
+        fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+
+        fn urlOpener(_: *@This()) host.UrlOpener {
+            return host.unavailable_url_opener;
+        }
+
+        pub fn startModelCacheWarmup(_: *@This()) void {}
+
+        pub fn providerCatalog(self: *@This(), _: model_provider.ProviderId) ?model_catalog.Provider {
+            return .{ .context = self, .fetch_fn = fetchCatalog };
+        }
+
+        fn fetchCatalog(
+            raw: ?*anyopaque,
+            a: std.mem.Allocator,
+            _: model_catalog.FetchInput,
+        ) std.mem.Allocator.Error!model_catalog.ProviderResult {
+            _ = raw;
+            var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+            errdefer model_catalog.freeModelCatalog(a, &entries);
+            try entries.append(a, .{
+                .id = try a.dupe(u8, "gemini-4-hydrogen"),
+                .model_type = try a.dupe(u8, "language"),
+            });
+            return .{ .catalog = entries };
+        }
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+
+    var app = GeminiSwitchApp{
+        .provider_selection = provider_runtime.Runtime.init(alloc),
+        .workspace_root = home,
+        .model_cache = .{ .alloc = alloc },
+    };
+    defer app.deinit();
+    try app.provider_selection.replaceSelection(.gateway, "grok-4.7");
+
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app, app.agent(), .{ .gemini_saved = true });
+    var waited_ms: usize = 0;
+    while (app.auth.provider_preparation) |task| : (waited_ms += 1) {
+        if (task.done.load(.acquire)) break;
+        if (waited_ms >= 5000) return error.TestProviderPreparationTimedOut;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    try Runtime(GeminiSwitchApp).collectProviderPreparationFacts(&app, app.agent());
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Your saved Google sign-in is damaged.") == null);
+    try std.testing.expectEqual(model_provider.ProviderId.google, app.provider_selection.selection().provider);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app.auth.credentialSource());
+
+    var settings = try config_runtime.loadMergedSettings(alloc, home);
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), settings.credential_source);
+
+    // Even when a valid Google plan session is also present on disk, the next
+    // resolve and provider selection keep the remembered `.gemini_api_key` choice.
+    const dpop = @import("../auth/dpop.zig");
+    const google_session = @import("../auth/google_session.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const native_secret_store = @import("../hosts/native_secret_store.zig");
+    try tmp.dir.deleteFile(std.testing.io, ".fx/google-auth.json");
+    {
+        const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+        const kp = try dpop.keyPairFromSeed(seed);
+        const encoded_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+        defer alloc.free(encoded_key);
+        const now_s = @divFloor(io_mod.milliTimestamp(), 1000);
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "sub-plan-1",
+            .email = "u@example.com",
+            .client_id = "cid",
+            .refresh_token = "1//refresh-secret",
+            .refresh_token_expires_at_s = now_s + 86_400,
+            .access_token = "ya29.plan-access",
+            .access_token_expires_at_s = now_s + 3_600,
+            .dpop_private_key = encoded_key,
+            .dpop_nonce = null,
+            .granted_scopes = &.{"openid"},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    var resolved = try credentials.resolveForProvider(
+        alloc,
+        oauth_transport.unavailable_provider,
+        native_secret_store.provider,
+        .stored,
+        .google,
+        settings.credential_source,
+    );
+    defer if (resolved.credential) |*cred| cred.deinit(alloc);
+    try std.testing.expect(resolved.credential != null);
+    try std.testing.expectEqual(credentials.Source.gemini_api_key, resolved.credential.?.source);
+    try std.testing.expectEqualStrings("AIza-saved-gemini-key", resolved.credential.?.token);
+
+    var app2 = GeminiSwitchApp{
+        .provider_selection = provider_runtime.Runtime.init(alloc),
+        .workspace_root = home,
+        .model_cache = .{ .alloc = alloc },
+    };
+    defer app2.deinit();
+    try app2.provider_selection.replaceSelection(.gateway, "grok-4.7");
+    try Runtime(GeminiSwitchApp).applyApiKeySaveResult(&app2, app2.agent(), .{ .gemini_saved = true });
+    var waited2_ms: usize = 0;
+    while (app2.auth.provider_preparation) |task| : (waited2_ms += 1) {
+        if (task.done.load(.acquire)) break;
+        if (waited2_ms >= 5000) return error.TestProviderPreparationTimedOut;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    try Runtime(GeminiSwitchApp).collectProviderPreparationFacts(&app2, app2.agent());
+    try std.testing.expectEqual(model_provider.ProviderId.google, app2.provider_selection.selection().provider);
+    try std.testing.expectEqual(@as(?credentials.Source, .gemini_api_key), app2.auth.credentialSource());
 }

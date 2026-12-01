@@ -576,6 +576,11 @@ pub fn Runtime(comptime App: type) type {
                     agent.managed_executions.replayStore()
                 else
                     null,
+                // Only the main conversation runs monitors; a subagent has none.
+                .monitors = if (comptime agents.hasAgentField(App, "monitors") and @hasField(App, "monitor_enabled"))
+                    (if (agent.child_run == null and app.monitor_enabled) &agent.monitors else null)
+                else
+                    null,
                 .session = &agent.session,
                 .session_allocator = app.alloc,
                 .skills_dir = app.skills.dir,
@@ -791,7 +796,7 @@ pub fn Runtime(comptime App: type) type {
             // A wait, or a status that names no agent, concerns every
             // subagent this agent runs, so its row names them as its host
             // lists them now: `waiting for reviewer, builder`.
-            if (try tool_presentation.subagentRoster(arena, call)) |roster| {
+            if (try tool_presentation.subagentRoster(call)) |roster| {
                 const subagent_host = ctx.subagent_host orelse return null;
                 return subagent_host.rosterNames(arena, roster == .working) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -1544,9 +1549,16 @@ pub fn Runtime(comptime App: type) type {
                 .renewal_deps = &deps,
             };
             defer summary_model.deinit();
-            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, null);
+            var user_hooks = runtime_user_hooks.TurnHooks.init(lifecycleContext(app, agent), &deps, job.turn_id, &agent.worker.worker_cancel_requested);
+            // The manual compaction runs outside a turn, so it reads the hook files itself (no turn's refresh ran yet).
+            if (comptime !host_target.is_wasm) {
+                if (user_hooks.runtime) |rt| rt.refresh();
+            }
             user_hooks.mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
             const pre_compact = user_hooks.preCompact(arena, "manual");
+            // A cancel stops the PreCompact hooks early, so their answer is not a check, and the compaction does not start.
+            // This matches the quiet return on a cancelled compaction below.
+            if (agent.worker.worker_cancel_requested.load(.seq_cst)) return;
             if (pre_compact.blocked_notice) |notice| {
                 deps.pushHookNotice(.warning, notice) catch |err| {
                     debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
@@ -1581,7 +1593,14 @@ pub fn Runtime(comptime App: type) type {
                 return @as(anyerror!void, err);
             };
             if (result) |value| user_hooks.postCompact(arena, "manual", value.cut.turns, value.model_text.len);
-            if (result == null) agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+            if (result == null) {
+                // This `/compact` is the newest request and found nothing to
+                // compact, so it also answers an earlier `/compact` that
+                // waited for the next turn.
+                if (agent.session.agent.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+                agent.session.agent.compaction_requested = false;
+                agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op });
+            }
         }
 
         pub fn lifecycleContext(app: *App, agent: *AppAgent) agent_runtime.LifecycleContext {
@@ -1966,6 +1985,8 @@ fn formatToolAction(
         defer arena.free(activity.detail);
         const base_label = if (activity.compatibility_tool) |compatibility_tool|
             specLabel(compatibility_tool, state, denied_label)
+        else if (try ownCommandLabel(arena, spec, call, state, denied_label)) |own|
+            own
         else switch (state) {
             .active => "Running",
             .completed => "Ran",
@@ -2072,6 +2093,24 @@ fn formatCommandActionValue(arena: Allocator, label: []const u8, command: []cons
         theme.tool_stdout_style,
     );
     return arena.print("● {s}\x1b[0m {s}\x1b[0m", .{ label, highlighted });
+}
+
+/// The label of a command that a tool other than `shell` runs, such as a
+/// monitor's start, from that tool's own presentation, so its row does not
+/// read like a shell run. Null for the shell itself and for a tool with none.
+fn ownCommandLabel(
+    arena: Allocator,
+    spec: *const tool_dispatch.Tool,
+    call: ToolCall,
+    state: ToolActionState,
+    denied_label: ?[]const u8,
+) !?[]const u8 {
+    if (std.mem.eql(u8, call.name, "shell") or spec.presentation_fn == null) return null;
+    const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return presentationLabel(tool_dispatch.presentationForArgs(spec.*, args), state, denied_label);
 }
 
 fn specLabel(spec: *const tool_dispatch.Tool, state: ToolActionState, denied_label: ?[]const u8) []const u8 {
@@ -2264,13 +2303,58 @@ fn testToolContext(app: *FakeApp) tool_runtime.Context {
     return Runtime(FakeApp).toolContext(app, app.agent(), &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
 }
 
+/// Holds a projection inside its snapshot until the test releases it.
 const ProjectionBarrier = struct {
-    entered: std.atomic.Value(bool) = .init(false),
-    release: std.atomic.Value(bool) = .init(false),
+    mutex: std.Io.Mutex = .init,
+    changed: std.Io.Condition = .init,
+    entered: bool = false,
+    released: bool = false,
+    finished: bool = false,
 
+    /// The projection's side: says it is inside, then waits for `release`.
     fn wait(self: *ProjectionBarrier) void {
-        self.entered.store(true, .release);
-        while (!self.release.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.entered = true;
+        self.changed.broadcast(io);
+        while (!self.released) self.changed.waitUncancelable(io, &self.mutex);
+    }
+
+    fn release(self: *ProjectionBarrier) void {
+        self.set(&self.released);
+    }
+
+    /// The projection's thread ends, inside the barrier first or not.
+    fn finish(self: *ProjectionBarrier) void {
+        self.set(&self.finished);
+    }
+
+    /// Waits until the projection is inside, its thread ends, or `timeout_ms`
+    /// passes, and says whether it is inside.
+    fn awaitEntered(self: *ProjectionBarrier, timeout_ms: i64) bool {
+        const io = io_mod.getIo();
+        const deadline = io_mod.milliTimestamp() + timeout_ms;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        while (!self.entered and !self.finished) {
+            const left = deadline - io_mod.milliTimestamp();
+            if (left <= 0) break;
+            self.changed.waitTimeout(io, &self.mutex, .{
+                .duration = .{ .raw = .fromMilliseconds(left), .clock = .awake },
+            }) catch |err| switch (err) {
+                error.Timeout, error.Canceled => {},
+            };
+        }
+        return self.entered;
+    }
+
+    fn set(self: *ProjectionBarrier, flag: *bool) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        flag.* = true;
+        self.changed.broadcast(io);
     }
 };
 
@@ -3708,7 +3792,12 @@ test "manual compaction worker call commits a checkpoint without a continuation"
             Runtime(FakeApp).processContextCompaction(target, target.agent(), task, 1, null) catch |err| {
                 self.failure = err;
             };
+            // A worker that returns without an event wakes the wait for one.
+            const runtime = &target.agent().worker;
+            runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.worker_mutex.unlock(io_mod.getIo());
             self.returned.store(true, .release);
+            runtime.worker_cond.broadcast(io_mod.getIo());
         }
 
         fn commit(raw: *anyopaque, event: worker_runtime.ContextCompaction) !void {
@@ -3726,15 +3815,22 @@ test "manual compaction worker call commits a checkpoint without a continuation"
     var events: std.ArrayList(worker_runtime.WorkerEvent) = .empty;
     defer events.deinit(std.heap.c_allocator);
     defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (events.items.len == 0) {
-        var batch = app.agent().worker.takeEvents();
-        defer batch.deinit(std.heap.c_allocator);
-        try events.appendSlice(std.heap.c_allocator, batch.items);
-        if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionEvent;
-        if (events.items.len == 0) io_mod.sleep(std.time.ns_per_ms);
+    // The worker broadcasts its condition when it pushes an event
+    // (`pushOwnedEvent`) and when it returns without one.
+    {
+        const runtime = &app.agent().worker;
+        const timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } };
+        runtime.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.worker_mutex.unlock(io_mod.getIo());
+        while (runtime.worker_events.items.len == 0 and !worker.returned.load(.acquire)) {
+            runtime.worker_cond.waitTimeout(io_mod.getIo(), &runtime.worker_mutex, timeout) catch return error.TestExpectedCompactionEvent;
+        }
     }
-    try std.testing.expect(events.items[0] == .context_compaction);
+    var batch = app.agent().worker.takeEvents();
+    defer batch.deinit(std.heap.c_allocator);
+    try events.appendSlice(std.heap.c_allocator, batch.items);
+    if (events.items.len == 0) if (worker.failure) |err| return err;
+    try std.testing.expect(events.items.len > 0 and events.items[0] == .context_compaction);
     try std.testing.expect(!worker.returned.load(.acquire));
     const pending_activity = app.agent().worker.compactionActivitySnapshot();
     try std.testing.expectEqual(compaction_activity.Stage.publication, pending_activity.operation.?.phase.running);
@@ -3875,6 +3971,72 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     try std.testing.expectEqual(@as(usize, 0), events.items[0].context_compaction.summary.kept_turns);
     try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
     app.agent().worker.finishProcessing();
+}
+
+test "a manual compaction that finds nothing to compact settles an earlier pending /compact and says so" {
+    const Gateway = struct {
+        requests: usize = 0,
+
+        fn stream(raw: ?*anyopaque, _: Allocator, _: agent_stream_provider.ModelRequest) !agent_stream_provider.Result {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.requests += 1;
+            return error.UnexpectedRequest;
+        }
+    };
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ try io_mod.dirRealpathAlloc(arena, tmp.dir, "."), "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var gateway = Gateway{};
+    var provider = testAgentStreamProvider(Gateway.stream);
+    provider.context = &gateway;
+    app.agent_stream_provider = provider;
+
+    // One short turn: a compaction keeps the newest turns, so it finds
+    // nothing to compact.
+    var job = worker_runtime.ContextCompactionTask{
+        .model = try alloc.dupe(u8, "google/gemini-3-pro"),
+        .api_key = try alloc.dupe(u8, "api-key"),
+        .credential_source = .ai_gateway_api_key,
+        .history = try alloc.alloc(types.HistoryTurn, 1),
+    };
+    defer worker_runtime.freeContextCompactionTask(alloc, job);
+    job.history[0] = try types.dupeHistoryTurn(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("TURN 1 Short.") },
+        .assistant = @constCast("Turn 1 done."),
+    } });
+    try app.agent().session.appendHistoryEntry(alloc, job.history[0]);
+
+    // An earlier `/compact` on a model whose provider compacts asked the next
+    // turn to compact. This `/compact`, after a switch to a model without
+    // provider compaction, answers it, though it finds nothing to compact.
+    app.agent().session.agent.compaction_requested = true;
+    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
+    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expectEqual(compaction_activity.Outcome.no_op, app.agent().worker.compactionActivitySnapshot().operation.?.phase.terminal.outcome);
+
+    // With no request pending, nothing is dropped and nothing is traced.
+    try Runtime(FakeApp).processContextCompaction(&app, app.agent(), job, 1, null);
+    try std.testing.expect(!app.agent().session.agent.compaction_requested);
+    try std.testing.expectEqual(@as(usize, 0), gateway.requests);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
+    var events = app.agent().worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    app.agent().worker.finishProcessing();
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "[agent] dropping the requested compaction: /compact found nothing to compact\n"));
 }
 
 test "app agent runtime processes a cancelled queued prompt" {
@@ -4061,11 +4223,11 @@ test "a subagent turn's tool projection uses its immutable admission permission 
     app.snapshot_tools_error = error.TestExpectedEqual;
     const Project = struct {
         app: *FakeApp,
-        done: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        barrier: *ProjectionBarrier,
         err: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            defer self.done.store(true, .release);
+            defer self.barrier.finish();
             // The job's own mode is main's; a subagent's turn ignores it.
             var projection = Runtime(FakeApp).turnToolProjection(self.app, (self.app).agent(), std.testing.allocator, .yolo) catch |err| {
                 self.err = err;
@@ -4074,28 +4236,21 @@ test "a subagent turn's tool projection uses its immutable admission permission 
             projection.deinit(std.testing.allocator);
         }
     };
-    var project = Project{ .app = &app };
+    var project = Project{ .app = &app, .barrier = &barrier };
     const projection_thread = try std.Thread.spawn(.{}, Project.run, .{&project});
     var joined = false;
     defer if (!joined) {
-        barrier.release.store(true, .release);
+        barrier.release();
         projection_thread.join();
     };
-    const observation_deadline = io_mod.milliTimestamp() + 5_000;
-    while (!barrier.entered.load(.acquire) and
-        !project.done.load(.acquire) and
-        io_mod.milliTimestamp() < observation_deadline)
-    {
-        io_mod.sleep(std.time.ns_per_ms);
-    }
-    if (!barrier.entered.load(.acquire)) {
-        barrier.release.store(true, .release);
+    if (!barrier.awaitEntered(5_000)) {
+        barrier.release();
         projection_thread.join();
         joined = true;
         return error.TestProjectionNotEntered;
     }
     app.permission_engine.rules = .{ .rules = &replacement_rules };
-    barrier.release.store(true, .release);
+    barrier.release();
     projection_thread.join();
     joined = true;
 

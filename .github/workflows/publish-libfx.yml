@@ -40,6 +40,7 @@ jobs:
        github.event.workflow_run.event == 'push' &&
        github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       channel: ${{ steps.metadata.outputs.channel }}
       npm_tag: ${{ steps.metadata.outputs.npm_tag }}
@@ -120,6 +121,7 @@ jobs:
     if: needs.metadata.outputs.should_publish == 'true'
     name: Native (${{ matrix.package_platform }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -193,6 +195,7 @@ jobs:
     if: needs.metadata.outputs.should_publish == 'true'
     name: WebAssembly (ReleaseSmall)
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -236,6 +239,7 @@ jobs:
   package:
     needs: [metadata, native, wasm]
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -353,6 +357,7 @@ jobs:
   publish:
     needs: [metadata, package]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     # Only a dev publish that a passing CI run on main starts runs in npm-dev, which has no reviewer; manual runs and stable wait for approval in npm.
     environment: ${{ github.event_name == 'workflow_run' && needs.metadata.outputs.channel == 'dev' && 'npm-dev' || 'npm' }}
     permissions:
@@ -444,6 +449,7 @@ jobs:
     needs: [metadata, publish]
     if: needs.publish.outputs.skipped != 'true'
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:

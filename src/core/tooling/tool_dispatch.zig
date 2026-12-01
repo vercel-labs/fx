@@ -21,6 +21,7 @@ const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const monitor = @import("../monitor/monitor.zig");
 const subagent_tool_provider = @import("../subagent/tool_provider.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const web_fetch_runtime = @import("web_fetch_runtime.zig");
@@ -40,6 +41,16 @@ const tool_args = @import("tool_args.zig");
 const result_commit = @import("result_commit.zig");
 
 const Allocator = std.mem.Allocator;
+
+/// Backs the scratch of a helper that has no `DispatchContext.scratch_allocator`,
+/// such as a presentation helper's argument parse or the startup-file check
+/// of a finished call. Its callers often hold only the turn's arena, which
+/// frees nothing until the turn ends; this one frees when the helper returns,
+/// and is thread-safe. Tests use the leak-checking allocator.
+pub const presentation_scratch_allocator: Allocator = if (@import("builtin").is_test)
+    std.testing.allocator
+else
+    std.heap.c_allocator;
 
 pub const default_ignored_list_entries = [_][]const u8{
     ".git",
@@ -218,6 +229,8 @@ pub const DispatchError = std.json.ParseError(std.json.Scanner) || error{
     PathOutsideWorkspace,
     WorkspaceUnavailable,
     Cancelled,
+    /// The terminal hung up at an MCP question the call asked (R2.5). The turn ends.
+    TerminalHungUp,
 };
 
 /// Core-owned execution backend used by the registered run_command callback.
@@ -289,6 +302,9 @@ pub const DispatchContext = struct {
     on_output_chunk: ?command_runner.CommandOutputCallback = null,
     command_artifact_dir: ?[]const u8 = null,
     managed_executions: ?*managed_execution.Runtime = null,
+    /// The agent's monitors. Set only where monitors run, the terminal UI's
+    /// main agent; a `monitor` call without it says so.
+    monitors: ?*monitor.Registry = null,
     tool_result_dir: ?[]const u8 = null,
     session_child_capability: ?*session_child_store.SessionChildCapability = null,
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
@@ -724,12 +740,11 @@ pub fn presentationForArgs(tool: Tool, args: std.json.ObjectMap) CallPresentatio
 }
 
 pub fn toolCallPresentation(
-    alloc: Allocator,
     registry: Registry,
     call: core_types.ToolCall,
 ) ?CallPresentation {
     const tool = registry.lookup(call.name) orelse return null;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(presentation_scratch_allocator);
     defer scratch_state.deinit();
     const args = tool_args.parseToolArgsObject(
         scratch_state.allocator(),
@@ -739,11 +754,10 @@ pub fn toolCallPresentation(
 }
 
 pub fn toolActivityKindForCall(
-    alloc: Allocator,
     registry: Registry,
     call: core_types.ToolCall,
 ) core_types.ToolActivityKind {
-    const presentation = toolCallPresentation(alloc, registry, call) orelse
+    const presentation = toolCallPresentation(registry, call) orelse
         return unregisteredActivityKind(call.name);
     return presentation.activity_kind;
 }

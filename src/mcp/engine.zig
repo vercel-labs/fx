@@ -508,6 +508,9 @@ pub const Engine = struct {
                     .needs_auth => "needs_auth",
                     .auth_unavailable => "auth_unavailable",
                 };
+                // A request whose trusted roots did not load never reached the
+                // server, so that is why it failed, not what fx made of the silence.
+                if (slot.server.?.rootsError()) |err| slot.last_error = @errorName(err);
                 // One that needs a sign-in is dropped, as the host would,
                 // and what waits ends needs_auth; once signed in, the next
                 // need starts it again.
@@ -638,7 +641,7 @@ pub const Engine = struct {
         errdefer e.gpa.destroy(s);
         try s.init(e.io, e.gpa, .{
             .link = switch (slot.config.transport) {
-                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell } },
+                .http => |h| .{ .http = .{ .url = h.url, .headers = h.headers, .bell = &e.bell, .prepare_tls = e.host.prepare_tls, .proxy = e.host.proxy } },
                 .stdio => |p| .{ .stdio = .{
                     .argv = p.argv,
                     .environ_map = p.environ_map,

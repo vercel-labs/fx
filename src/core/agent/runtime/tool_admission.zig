@@ -16,6 +16,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -909,6 +910,28 @@ test "auto permission lifecycle deferral applies only to shell run" {
     ));
 }
 
+/// The review schema for the advertised dynamic tool named `name`, or null
+/// when none has that name. The caller owns the returned slice.
+fn dynamicToolReviewSchema(
+    arena: Allocator,
+    advertised_dynamic_tools: []const @import("../stream_provider.zig").DynamicFunctionTool,
+    name: []const u8,
+) Allocator.Error!?[]u8 {
+    for (advertised_dynamic_tools) |tool| {
+        if (!std.mem.eql(u8, tool.name, name)) continue;
+        var input: std.Io.Writer.Allocating = .init(arena);
+        defer input.deinit();
+        std.json.Stringify.value(tool.input_schema, .{}, &input.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        };
+        return schema_json;
+    }
+    return null;
+}
+
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -925,16 +948,7 @@ pub fn requestToolPermissionTraced(
 ) !command_admission.PermissionOutcome {
     const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
-    const review_schema = schema: {
-        for (advertised_dynamic_tools) |tool| {
-            if (!std.mem.eql(u8, tool.name, call.name)) continue;
-            var input: std.Io.Writer.Allocating = .init(arena);
-            defer input.deinit();
-            try std.json.Stringify.value(tool.input_schema, .{}, &input.writer);
-            break :schema try @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written());
-        }
-        break :schema null;
-    };
+    const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
     var observed_review = review_turn;
     observed_review.observer = hooks.observer;
@@ -1131,7 +1145,7 @@ pub fn applyFrozenFileMutationSessionGrants(
     }
 }
 
-pub fn appendFrozenFileMutationGrants(
+fn appendFrozenFileMutationGrants(
     arena: Allocator,
     grants: *std.ArrayList(PermissionGrant),
     frozen_grants: []const PermissionGrant,
@@ -1147,16 +1161,18 @@ pub fn appendOnceFileMutationExecutionGrants(
     file_auth: file_mutation_contract.FileExecutionAuthorization,
     shell_epoch: u64,
 ) !void {
-    const once_grants: []const PermissionGrant = if (file_auth.read_disclosure_required and
+    // Prefer exact recorded approved_once_grants first (defense-in-depth so a
+    // .once execution never falls through to a wider directory grant_offer).
+    const once_grants: []const PermissionGrant = if (file_auth.approved_once_grants.len > 0)
+        file_auth.approved_once_grants
+    else if (file_auth.read_disclosure_required and
         file_auth.approval_intent == .equality_disclosure)
-    blk: {
-        if (file_auth.approved_once_grants.len > 0) break :blk file_auth.approved_once_grants;
-        break :blk try tooling_tool_admission.exactTargetReadGrants(
+        try tooling_tool_admission.exactTargetReadGrants(
             arena,
             file_auth.policy_targets,
             shell_epoch,
-        );
-    } else if (file_auth.grant_offer) |offer|
+        )
+    else if (file_auth.grant_offer) |offer|
         offer.grants
     else
         return;
@@ -1405,4 +1421,62 @@ test "turn file mutation denial state is local and does not retain approvals" {
     try std.testing.expect(root_denials.preservedOutcome(action_b) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_a) == null);
     try std.testing.expect(child_denials.preservedOutcome(action_b) != null);
+}
+
+test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls back to exact read grants" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const target_path = "/workspace/secret.txt";
+    const items = [_]file_mutation_contract.EvaluatedPermissionTarget{.{
+        .kind = .target,
+        .disposition = .target_entry,
+        .path_end = target_path.len,
+        .expected_identity = null,
+        .rule = .none,
+        .session_grant_allowed = false,
+    }};
+    // The fallback reads only the policy targets and the approval fields, never the input.
+    const file_auth: file_mutation_contract.FileExecutionAuthorization = .{
+        .input = undefined,
+        .policy_targets = .{
+            .canonical_target_path = target_path,
+            .anchor = .{
+                .scope = .workspace,
+                .path_end = "/workspace".len,
+                .identity = .{ .device = 0, .inode = 0, .kind = .directory },
+                .relative_components = &.{},
+            },
+            .traversal_directories = &.{},
+            .items = &items,
+            .prompt_required = true,
+        },
+        .read_disclosure_required = true,
+        .approval_intent = .equality_disclosure,
+    };
+    var grants: std.ArrayList(PermissionGrant) = .empty;
+    try appendOnceFileMutationExecutionGrants(arena_state.allocator(), &grants, file_auth, 7);
+    try std.testing.expectEqual(@as(usize, 1), grants.items.len);
+    try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
+    try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
+    try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
+}
+
+test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
+    const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
+    const tools = [_]DynamicFunctionTool{.{
+        .name = "mcp_tool",
+        .description = "Runs the tool",
+        .input_schema = .{ .integer = 1 },
+    }};
+    const Sweep = struct {
+        fn run(alloc: Allocator, advertised: []const DynamicFunctionTool) !void {
+            const schema = dynamicToolReviewSchema(alloc, advertised, "mcp_tool") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer if (schema) |text| alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, schema.?, "\"name\":\"mcp_tool\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{tools[0..]});
 }

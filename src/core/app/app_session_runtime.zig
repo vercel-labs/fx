@@ -37,6 +37,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const session_runtime = @import("../session/session.zig");
 const session_catalog = @import("../session/session_catalog.zig");
 const session_codec = @import("../session/session_codec.zig");
+const continuation = @import("../continuation/continuation.zig");
 const js_host_session_store = @import("../session/js_host_session_store.zig");
 const session_event = @import("../session/session_event.zig");
 const session_child_store = @import("../session/session_child_store.zig");
@@ -148,6 +149,53 @@ fn liveSessionWaitTimeout(wait: LiveSessionWait, processing: bool, now_ms: u64) 
         .worker => |started| if (processing and now_ms -| started >= live_session_worker_cancel_timeout_ms) .worker else null,
         .geometry => |started| if (!processing and now_ms -| started >= live_session_handoff_timeout_ms) .geometry else null,
     };
+}
+
+/// Whether a frame painted the transcript entry `entry_id`. Entries paint in
+/// order, so a painted row of it or of any later entry means it was painted.
+/// The open reply's rows carry `tail_entry_id`, the largest id, wherever the
+/// reply stands, so they say nothing about order and are skipped.
+fn savedNoticePainted(rows: anytype, entry_id: u32) bool {
+    const tail_entry_id = @import("../../ui/transcript/store.zig").tail_entry_id;
+    for (rows) |row| {
+        const painted_id: ?u32 = switch (row.source) {
+            .entry => |entry| entry.entry_id,
+            .folded_command_output => |folded| folded.entry_id,
+            else => null,
+        };
+        if (painted_id) |id| {
+            if (id != tail_entry_id and id >= entry_id) return true;
+        }
+    }
+    return false;
+}
+
+test "a save-failure notice counts as painted only when its row or a later one was painted" {
+    const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
+    const RowProvenance = transcript_blocks.RowProvenance;
+    const earlier = [_]RowProvenance{
+        .{ .row = 1, .source = .{ .entry = .{ .entry_id = 6, .entry_class = .system_notice } } },
+        .{ .row = 2, .source = .boundary_blank },
+    };
+    try std.testing.expect(!savedNoticePainted(&earlier, 7));
+    try std.testing.expect(!savedNoticePainted(&[_]RowProvenance{}, 7));
+    const with_notice = earlier ++ [_]RowProvenance{
+        .{ .row = 3, .source = .{ .entry = .{ .entry_id = 7, .entry_class = .system_notice } } },
+    };
+    try std.testing.expect(savedNoticePainted(&with_notice, 7));
+    const later_only = [_]RowProvenance{
+        .{ .row = 1, .source = .{ .folded_command_output = .{ .entry_id = 9, .stream = .stdout } } },
+    };
+    try std.testing.expect(savedNoticePainted(&later_only, 7));
+    // While a reply still reveals, the painted rows are its open rows, which
+    // carry the tail id. They do not show that the notice was painted.
+    const open_reply = earlier ++ [_]RowProvenance{
+        .{ .row = 3, .source = .{ .entry = .{
+            .entry_id = @import("../../ui/transcript/store.zig").tail_entry_id,
+            .entry_class = .assistant_turn,
+        } } },
+    };
+    try std.testing.expect(!savedNoticePainted(&open_reply, 7));
 }
 
 fn decideLiveSessionTransition(
@@ -379,20 +427,6 @@ const CheckpointAction = union(enum) {
     },
 };
 
-/// The checkpoint that continues a turn which yielded between steps, as
-/// libfx continues one (`libfx_journal.resumeCheckpoint` with `yielded`):
-/// its prompt and finished steps, no partial reply, nothing sent yet, and
-/// no tool evidence, so the resend strategy adds no text and the model
-/// reads no note. Owned by `alloc`; the caller calls `deinit`.
-fn yieldedTurnCheckpoint(
-    alloc: Allocator,
-    entry: types.InterruptedHistoryTurn,
-    provider: model_provider.ProviderId,
-    model: []const u8,
-) !session_codec.RecoveryCheckpoint {
-    return turnCheckpoint(alloc, entry.user, entry.execution, provider, model);
-}
-
 /// The checkpoint for a turn whose prompt and finished steps are `user` and
 /// `execution`, as the agent loop saves them before a model request. Owned by
 /// `alloc`; the caller calls `deinit`.
@@ -403,23 +437,7 @@ fn turnCheckpoint(
     provider: model_provider.ProviderId,
     model: []const u8,
 ) !session_codec.RecoveryCheckpoint {
-    const view: session_codec.RecoveryCheckpoint = .{
-        .turn_id = debug_trace.nextTurnId(),
-        .user = user,
-        .assistant_source = @constCast(""),
-        .execution = execution,
-        .cause = .network_interrupted,
-        .action = .retrying_request,
-        .tool_state = .none,
-        .authority = .{ .provider = provider, .model = @constCast(model) },
-        .requested_fast_mode = false,
-        .fast_mode = false,
-        // As the agent loop saves it: no cap of its own.
-        .max_provider_attempts = std.math.maxInt(u16) + 1,
-        .consumed_provider_attempts = 0,
-        .outstanding_reservation = false,
-    };
-    return view.dupe(alloc);
+    return session_codec.unsentTurnCheckpoint(user, execution, provider, model).dupe(alloc);
 }
 
 test "resume handoff policy requires requested durable non-pristine state" {
@@ -480,7 +498,7 @@ test "a yielded turn's checkpoint holds its prompt and steps and nothing sent" {
         .user = .{ .text = @constCast("work") },
         .terminal_reason = .cancelled,
     };
-    var checkpoint = try yieldedTurnCheckpoint(alloc, entry, .gateway, "test/model");
+    var checkpoint = try session_codec.stoppedTurnCheckpoint(alloc, entry, .gateway, "test/model", .yielded);
     defer checkpoint.deinit(alloc);
     try std.testing.expectEqualStrings("work", checkpoint.user.text);
     try std.testing.expectEqualStrings("", checkpoint.assistant_source);
@@ -708,22 +726,29 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The v2 store's notice that converting a v1 session is slow, as a
-        /// dim line (D61).
+        /// dim line (D61), or what it left out. It names files of the v1
+        /// folder, which is outside text (R4.6).
         fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const app: *App = @ptrCast(@alignCast(context.?));
-            app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = text }, true) catch |err|
+            const safe = text_utils.dupeTerminalSafeText(app.alloc, text) catch |err| {
+                debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
+                return;
+            };
+            defer app.alloc.free(safe);
+            app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = safe }, true) catch |err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
         }
 
         /// The reason a v1 session the startup resume refused with `err`
         /// can't be converted (D61), for the launch's exit message, or null.
+        /// It names a file of the v1 folder, so it is terminal-safe (R4.6).
         /// Caller owns it.
         pub fn conversionRefusal(agent: *AppAgent, alloc: Allocator, err: anyerror) ?[]u8 {
             if (err != error.InvalidSessionFormat) return null;
             const store = agent.session_persistence.v2_store orelse return null;
             const problem = store.conversionProblem() orelse return null;
-            return alloc.dupe(u8, problem) catch null;
+            return text_utils.dupeTerminalSafeText(alloc, problem) catch null;
         }
 
         /// Says in a notice why a session v1 holds can't be converted (D61),
@@ -733,7 +758,8 @@ pub fn Runtime(comptime App: type) type {
             if (err != error.InvalidSessionFormat) return;
             const problem = store.conversionProblem() orelse return;
             var buffer: [640]u8 = undefined;
-            const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {s}", .{problem}) catch problem;
+            // It names a file of the v1 folder, which is outside text (R4.6).
+            const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {f}", .{text_utils.terminalSafeText(problem)}) catch "This session can't be converted (InvalidSessionFormat).";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
                 debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
         }
@@ -775,7 +801,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn syncAcceptedInputHooks(agent: *AppAgent) void {
-            if (comptime !@hasField(AppAgent, "worker") or
+            if (comptime !agents.hasAgentField(App, "worker") or
                 !@hasField(@FieldType(AppAgent, "worker"), "accepted_input_hooks") or
                 !@hasDecl(@FieldType(AppAgent, "worker"), "setAcceptedInputHooks"))
             {
@@ -798,7 +824,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn clearAcceptedInputHooks(agent: *AppAgent) void {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
-            if (comptime !@hasField(AppAgent, "worker") or
+            if (comptime !agents.hasAgentField(App, "worker") or
                 !@hasField(@FieldType(AppAgent, "worker"), "accepted_input_hooks") or
                 !@hasDecl(@FieldType(AppAgent, "worker"), "setAcceptedInputHooks"))
             {
@@ -945,7 +971,6 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
-            agent.session_persistence.degraded_warning_emitted = false;
         }
 
         /// The preferences `agent`'s JS-host session has saved, or null when
@@ -1078,6 +1103,7 @@ pub fn Runtime(comptime App: type) type {
                     app.shell.cancelSessionScrollbackHandoff("geometry_changed");
                     releaseLiveSessionTransitionHold(app, agent);
                     debug_trace.logf("session", "event=live_session_transition_cancelled reason=scrollback_handoff_geometry_changed", .{});
+                    noteSwitchSaveFailure(app, agent);
                     if (comptime @hasDecl(App, "writeDomainNotice")) {
                         app.writeDomainNotice(.{
                             .topic = "session",
@@ -1112,6 +1138,7 @@ pub fn Runtime(comptime App: type) type {
             try giveUpScrollbackHandoff(app, reason);
             releaseLiveSessionTransitionHold(app, agent);
             debug_trace.logf("session", "event=live_session_transition_cancelled reason={s}", .{reason});
+            noteSwitchSaveFailure(app, agent);
             try app.writeDomainNotice(.{ .topic = "session", .tone = .warning, .body = notice }, true);
         }
 
@@ -1215,6 +1242,18 @@ pub fn Runtime(comptime App: type) type {
             try finishLiveSessionTransition(app);
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            noteSwitchSaveFailure(app, agent);
+        }
+
+        fn noteSwitchSaveFailure(app: *App, agent: *AppAgent) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "switch_deferred_save_failure"))
+            {
+                return;
+            }
+            const failure = agent.session_persistence.switch_deferred_save_failure orelse return;
+            agent.session_persistence.switch_deferred_save_failure = null;
+            writeDroppedSaveFailureNotice(app, failure, "session_switch");
         }
 
         fn noteKeptQueuedPrompts(app: *App, agent: *AppAgent) !void {
@@ -1310,6 +1349,7 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 beginLiveSessionCancellation(app, agent);
             }
+            errdefer noteSwitchSaveFailure(app, agent);
             agent.worker.waitUntilIdle();
             try applyIdleLiveSessionTransition(app, agent, background_policy, preserve_scrollback);
         }
@@ -1322,6 +1362,20 @@ pub fn Runtime(comptime App: type) type {
                 @hasDecl(@TypeOf(agent.worker), "countPendingAcceptedUserPrompts"))
             {
                 agent.session_persistence.switch_kept_queued_prompts = agent.worker.countPendingAcceptedUserPrompts();
+            }
+            if (comptime agents.hasAgentField(App, "session_persistence") and
+                @hasField(@TypeOf(agent.session_persistence), "switch_deferred_save_failure"))
+            {
+                if (app.pacer.takeDeferredSaveFailure()) |failure| {
+                    if (agent.session_persistence.switch_deferred_save_failure) |previous| {
+                        debug_trace.logf(
+                            "session",
+                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
+                            .{@errorName(previous)},
+                        );
+                    }
+                    agent.session_persistence.switch_deferred_save_failure = failure;
+                }
             }
             app_worker_runtime.Runtime(App).clearPacer(app, agent, "session_switch");
             if (comptime @hasDecl(App, "clearPendingSubmissionForSessionTransition")) {
@@ -1348,6 +1402,9 @@ pub fn Runtime(comptime App: type) type {
             background_policy: BackgroundSessionPolicy,
             preserve_scrollback: bool,
         ) !void {
+            // Read before the handoff moves the painted rows; applied only once
+            // the switch goes ahead, since a deferred handoff paints again.
+            const unpainted_save_failure = unpaintedSaveFailure(app, agent);
             if (preserve_scrollback) {
                 if (comptime @hasField(App, "terminal")) {
                     if (comptime @hasField(@TypeOf(app.terminal), "alternate_screen_owner")) {
@@ -1358,6 +1415,8 @@ pub fn Runtime(comptime App: type) type {
                 try app.shell.commitVisibleTranscriptBeforeFreshSession(app.alloc, &app.metrics);
                 beginLiveSessionCancellation(app, agent);
             }
+            carryUnpaintedSaveFailure(agent, unpainted_save_failure);
+            errdefer noteSwitchSaveFailure(app, agent);
             retireLiveSessionCompaction(agent);
             clearCachedSessionTitle(app, agent);
             agent.worker.discardEvents(std.heap.c_allocator);
@@ -1954,6 +2013,7 @@ pub fn Runtime(comptime App: type) type {
             }
             const startup_pick = if (comptime @hasDecl(App, "takeStartupPickerGroupRestore")) app.takeStartupPickerGroupRestore(agent) else false;
             try app.prepareLiveSessionResume(agent);
+            errdefer noteSwitchSaveFailure(app, agent);
             var resumed = task.resumed.?;
             task.resumed = null;
             defer resumed.deinit(std.heap.c_allocator);
@@ -2004,6 +2064,7 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            noteSwitchSaveFailure(app, agent);
             // What the conversion said shows in the session it opened, never
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
@@ -2101,6 +2162,7 @@ pub fn Runtime(comptime App: type) type {
             var fork_owned = true;
             errdefer if (fork_owned) fork.close();
             try app.prepareLiveSessionResume(agent);
+            errdefer noteSwitchSaveFailure(app, agent);
             fork_owned = false;
             // The fork is committed: it keeps the source's captures from
             // retention (D98), copied off the UI thread. `copies` and the fork
@@ -2113,6 +2175,7 @@ pub fn Runtime(comptime App: type) type {
             try app.finishLiveSessionResume();
             try noteStoppedSubagentTasks(app, agent);
             try noteKeptQueuedPrompts(app, agent);
+            noteSwitchSaveFailure(app, agent);
             return prompt;
         }
 
@@ -2251,6 +2314,7 @@ pub fn Runtime(comptime App: type) type {
             const has_composer = comptime @hasField(App, "input_runtime");
             const has_images_owner = comptime agents.hasAgentField(App, "pending_images") and
                 agents.hasAgentField(App, "next_image_id");
+            if (has_composer) try returnToBrowsedDraft(app, agent, has_images_owner);
             const existing_len = if (has_composer) app.input_runtime.edit_state.input.items.len else 0;
             const base_offset: usize = if (existing_len > 0) existing_len + 2 else 0;
             var next_image_id: usize = if (has_images_owner) agent.next_image_id else 1;
@@ -2328,6 +2392,24 @@ pub fn Runtime(comptime App: type) type {
                     debug_trace.logf("session", "event=input_withdrawn_unreadable_failed count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
                 };
             }
+        }
+
+        /// History browsing swaps the composer on Up and Down, which would
+        /// trade restored prompts for the draft it set aside. Over an empty
+        /// composer, that draft comes back first and the prompts follow it.
+        fn returnToBrowsedDraft(app: *App, agent: *AppAgent, comptime has_images_owner: bool) !void {
+            const input = &app.input_runtime;
+            if (input.edit_state.input.items.len > 0) return;
+            const result = try input.composer_history.returnToDraft(app.alloc, .{
+                .edit = &input.edit_state,
+                .entities = &input.entities,
+                .picker = &input.picker,
+                .vertical_navigation = &input.vertical_navigation,
+                .input_limit_rejection = &input.input_limit_rejection,
+                .images = if (has_images_owner) &agent.pending_images else null,
+            }, std.math.maxInt(usize));
+            if (result == .unchanged) return;
+            debug_trace.logf("session", "event=pending_input_restore_ended_history_browsing draft_bytes={d}", .{input.edit_state.input.items.len});
         }
 
         const MappedAcceptedImage = struct {
@@ -2501,11 +2583,14 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("recovery", "event=resume_pending record={} stale={} yielded={} saved_ms={d} now_ms={d}", .{ found.record != null, stale, found.yielded, found.saved_ms, now_ms });
         }
 
-        /// Sends the noted request again, as a turn whose prompt is fx's note
-        /// to the model. The recovery module decides whether it goes at once
-        /// or asks first.
+        /// Sends the noted request again: the turn a previous process stopped
+        /// goes on as the same turn (`continueStoppedTurn`). After a yield the
+        /// model reads nothing new; after a crash or a closed window it reads
+        /// fx's resume notice once. If the turn cannot go on, a notice says so
+        /// and the turn's work stays in the session. The recovery module
+        /// decides how the first request goes.
         pub fn startPendingResume(app: *App, agent: *AppAgent) void {
-            if (comptime !@hasDecl(App, "queueResumedRequest")) return;
+            if (comptime !@hasDecl(App, "queueContinuedTurn")) return;
             const resumed = agent.session_persistence.pending_request_resume orelse return;
             agent.session_persistence.pending_request_resume = null;
             const yielded = agent.session_persistence.pending_resume_yielded;
@@ -2515,19 +2600,9 @@ pub fn Runtime(comptime App: type) type {
             // screen (`commitStartupResumeReplayAnchor`), so nothing is read
             // before the first paint (RULES.md R2.2).
             debug_trace.logf("recovery", "event=resume_start yielded={}", .{yielded});
-            // A turn that stopped for an upgrade's restart goes on as the
-            // same turn, with no note to the model; if it cannot, the note
-            // resume still sends the request again.
-            // Only a host that restarts for an upgrade stops a turn so.
-            if (comptime runtime_profile.allows(App, .auto_upgrade)) {
-                if (yielded) {
-                    if (continueYieldedTurn(app, agent, resumed)) return else |err| {
-                        debug_trace.logf("recovery", "event=yield_continue_failed err={s} fallback=resume_note", .{@errorName(err)});
-                    }
-                }
-            }
-            _ = app.queueResumedRequest(agent, session_runtime.resumed_request_prompt, resumed) catch |err| {
-                debug_trace.logf("recovery", "event=resume_dropped reason=queue_failed err={s}", .{@errorName(err)});
+            const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
+            continueStoppedTurn(app, agent, resumed, stop) catch |err| {
+                debug_trace.logf("recovery", "event=resume_dropped reason=continue_failed stop={s} err={s}", .{ @tagName(stop), @errorName(err) });
                 noteResumeDropped(app, err);
             };
         }
@@ -2542,35 +2617,43 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("recovery", "event=resume_drop_notice_failed err={s}", .{@errorName(write_err)});
         }
 
-        /// Continues the turn that yielded for an upgrade's restart, which
-        /// the resume left as the history's newest turn: takes it out of the
-        /// history and queues a turn that goes on from its pieces. The
-        /// session's next turn then says it continues the yielded one, so a
-        /// later replay drops that one (`session_adapter.Session.setContinuesYielded`).
-        pub fn continueYieldedTurn(app: *App, agent: *AppAgent, resumed: types.RecoveryResume) !void {
-            if (comptime !@hasDecl(App, "queueYieldedTurn")) return error.YieldedTurnUnsupported;
-            const v2 = agent.session_persistence.v2 orelse return error.SessionPersistenceUnavailable;
-            const taken = agent.session.takeNewestTurn() orelse return error.YieldedTurnMissing;
+        /// Continues the turn a previous process stopped, which the resume left
+        /// as the history's newest turn: takes it out of the history and queues
+        /// a turn that goes on from its pieces as the same turn. A yield's turn
+        /// reads no new note; an interrupted turn reads fx's resume notice once,
+        /// after its finished steps. A CLI session's log holds the turn's own
+        /// pieces, so the continued turn's base is the turn as the log holds it,
+        /// and the next turn says it continues the stopped one, so a later replay
+        /// joins the two (`session_adapter.Session.setContinuesYielded`). A libfx
+        /// terminal session saves whole snapshots and needs no base.
+        pub fn continueStoppedTurn(app: *App, agent: *AppAgent, resumed: types.RecoveryResume, stop: continuation.Stop) !void {
+            if (comptime !@hasDecl(App, "queueContinuedTurn")) return error.ContinuedTurnUnsupported;
+            if (agent.session_persistence.v2 == null and agent.session_persistence.js_host_session == null) {
+                return error.SessionPersistenceUnavailable;
+            }
+            const taken = agent.session.takeNewestTurn() orelse return error.StoppedTurnMissing;
             var taken_owned_elsewhere = false;
             errdefer if (!taken_owned_elsewhere) agent.session.returnNewestTurn(taken);
             const entry = switch (taken.turn) {
                 .interrupted => |value| value,
-                else => return error.YieldedTurnMissing,
+                else => return error.StoppedTurnMissing,
             };
-            var checkpoint = try yieldedTurnCheckpoint(
+            var checkpoint = try session_codec.stoppedTurnCheckpoint(
                 app.alloc,
                 entry,
                 provider_runtime.providerOf(app, agent),
                 provider_runtime.modelOf(app, agent),
+                stop,
             );
             defer checkpoint.deinit(app.alloc);
-            v2.setContinuesYielded(&checkpoint.execution);
-            app.queueYieldedTurn(agent, &checkpoint, resumed) catch |err| {
-                v2.setContinuesYielded(null);
+            const v2 = agent.session_persistence.v2;
+            if (v2) |v2_session| v2_session.setContinuesYielded(&entry.execution);
+            app.queueContinuedTurn(agent, &checkpoint, resumed, stop) catch |err| {
+                if (v2) |v2_session| v2_session.setContinuesYielded(null);
                 return err;
             };
             taken_owned_elsewhere = true;
-            debug_trace.logf("recovery", "event=yield_continued tool_steps={d}", .{entry.execution.tool_steps.len});
+            debug_trace.logf("recovery", "event=turn_continued stop={s} tool_steps={d}", .{ @tagName(stop), entry.execution.tool_steps.len });
             types.freeHistoryTurn(app.alloc, taken.turn);
         }
 
@@ -3020,7 +3103,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn scheduleMoreSessions(app: *App, agent: *AppAgent) !void {
             const picker = &agent.session_persistence.session_picker;
-            const continuation = picker.continuation orelse
+            const picker_continuation = picker.continuation orelse
                 return error.SessionStoreUnavailable;
             const source = pickerSource(app, agent) orelse return error.SessionStoreUnavailable;
             const active_id = pickerActiveId(agent);
@@ -3037,7 +3120,7 @@ pub fn Runtime(comptime App: type) type {
                 app.alloc,
                 cache,
                 source.workspace_root,
-                continuation.view(),
+                picker_continuation.view(),
                 limit,
                 true,
             ) catch |err| {
@@ -3156,7 +3239,7 @@ pub fn Runtime(comptime App: type) type {
             committed: ?types.HistoryTurn,
             ownership: ?types.SnapshotFileOwnership,
         ) void {
-            if (comptime @hasField(AppAgent, "worker") and
+            if (comptime agents.hasAgentField(App, "worker") and
                 @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishCommitted"))
             {
                 if (comptime @hasDecl(@TypeOf(agent.worker), "acknowledgeFinishCommittedTurn")) {
@@ -3217,6 +3300,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn writeSaveFailureNotice(app: *App, failure: anyerror) !void {
+            const entry_id_before = nextTranscriptEntryId(app);
+            defer rememberWrittenSaveFailure(app, entry_id_before, failure);
             if (comptime @hasDecl(App, "writeDomainNotice")) {
                 var plain_buf: [96]u8 = undefined;
                 const body = try app.alloc.print(
@@ -3232,6 +3317,88 @@ pub fn Runtime(comptime App: type) type {
                     );
                 };
             }
+        }
+
+        /// Writes the notice for a finished turn's save failure. While a
+        /// session switch waits for the screen agent, the notice waits too:
+        /// the switch hands off only rows already painted and then clears the
+        /// transcript, so the new session shows it once instead, or the old
+        /// one does if the switch is cancelled.
+        pub fn writeFinishedSaveFailureNotice(app: *App, failure: anyerror) !void {
+            if (comptime agents.hasAgentField(App, "session_persistence") and
+                @hasField(@TypeOf(agents.screenAgentOf(app).session_persistence), "switch_deferred_save_failure"))
+            {
+                const persistence = &agents.screenAgentOf(app).session_persistence;
+                if (persistence.pending_live_session_policy != null) {
+                    if (persistence.switch_deferred_save_failure) |previous| {
+                        debug_trace.logf(
+                            "session",
+                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
+                            .{@errorName(previous)},
+                        );
+                    }
+                    persistence.switch_deferred_save_failure = failure;
+                    debug_trace.logf("session", "save failure notice deferred reason=pending_session_switch save_err={s}", .{@errorName(failure)});
+                    return;
+                }
+            }
+            try writeSaveFailureNotice(app, failure);
+        }
+
+        fn nextTranscriptEntryId(app: *App) ?u32 {
+            if (comptime !@hasField(App, "shell") or !@hasField(@TypeOf(app.shell), "notebook")) return null;
+            return app.shell.notebook.next_entry_id;
+        }
+
+        /// Keeps the entry of a save-failure notice that was just written, so a
+        /// switch can tell whether a frame painted it.
+        fn rememberWrittenSaveFailure(app: *App, entry_id_before: ?u32, failure: anyerror) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agents.screenAgentOf(app).session_persistence), "written_save_failure"))
+            {
+                return;
+            }
+            const entry_id = entry_id_before orelse return;
+            if (nextTranscriptEntryId(app) == entry_id) return;
+            agents.screenAgentOf(app).session_persistence.written_save_failure = .{ .entry_id = entry_id, .failure = failure };
+        }
+
+        /// The failure of a save-failure notice that no frame painted yet. A
+        /// switch hands off only painted rows and then clears the transcript, so
+        /// such a notice must go to the next session.
+        fn unpaintedSaveFailure(app: *App, agent: *AppAgent) ?anyerror {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure") or
+                !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "committedRowProvenance"))
+            {
+                return null;
+            }
+            const written = agent.session_persistence.written_save_failure orelse return null;
+            if (savedNoticePainted(app.shell.committedRowProvenance(), written.entry_id)) return null;
+            return written.failure;
+        }
+
+        /// Moves an unpainted save-failure notice to the next session once the
+        /// switch is committed. `noteSwitchSaveFailure` writes it there.
+        fn carryUnpaintedSaveFailure(agent: *AppAgent, unpainted: ?anyerror) void {
+            if (comptime !agents.hasAgentField(App, "session_persistence") or
+                !@hasField(@TypeOf(agent.session_persistence), "written_save_failure"))
+            {
+                return;
+            }
+            agent.session_persistence.written_save_failure = null;
+            const failure = unpainted orelse return;
+            if (agent.session_persistence.switch_deferred_save_failure != null) {
+                // The pacer's held failure is newer; keep it and trace this one.
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
+                    .{@errorName(failure)},
+                );
+                return;
+            }
+            agent.session_persistence.switch_deferred_save_failure = failure;
+            debug_trace.logf("session", "save failure notice carried reason=unpainted_at_switch save_err={s}", .{@errorName(failure)});
         }
 
         pub fn writeDroppedSaveFailureNotice(app: *App, failure: anyerror, reason: []const u8) void {
@@ -3506,7 +3673,7 @@ pub fn Runtime(comptime App: type) type {
         /// cancel that stops its turn, never by a steer or a subagent's report
         /// that only interrupts the model (`WorkerRuntime.turn_cancel_requested`).
         fn captureCancelFlag(agent: *AppAgent) ?*const std.atomic.Value(bool) {
-            if (comptime !@hasField(AppAgent, "worker") or !@hasField(@FieldType(AppAgent, "worker"), "turn_cancel_requested")) return null;
+            if (comptime !agents.hasAgentField(App, "worker") or !@hasField(@FieldType(AppAgent, "worker"), "turn_cancel_requested")) return null;
             return &agent.worker.turn_cancel_requested;
         }
 
@@ -4244,12 +4411,28 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn deinitPersistence(app: *App, agent: *AppAgent) void {
+            if (agent.session_persistence.switch_deferred_save_failure) |failure| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=persistence_deinit save_err={s}",
+                    .{@errorName(failure)},
+                );
+                agent.session_persistence.switch_deferred_save_failure = null;
+            }
             closeWritableSession(app, agent);
             agent.session_persistence.deinit(app.alloc);
             finishCaptureMaintenance(app, agent);
         }
 
         pub fn deinitPersistenceForProcessExit(app: *App, agent: *AppAgent) void {
+            if (agent.session_persistence.switch_deferred_save_failure) |failure| {
+                debug_trace.logf(
+                    "session",
+                    "save failure notice dropped kind=semantic_notice size=1 reason=process_exit save_err={s}",
+                    .{@errorName(failure)},
+                );
+                agent.session_persistence.switch_deferred_save_failure = null;
+            }
             closeWritableSession(app, agent);
             agent.session_persistence.deinitForProcessExit(app.alloc);
             finishCaptureMaintenance(app, agent);
@@ -4508,7 +4691,6 @@ pub fn Runtime(comptime App: type) type {
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
                     const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        scratch,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
                         call,
                     ) catch |err| {
@@ -5263,15 +5445,17 @@ pub fn Runtime(comptime App: type) type {
             display: *const session_display_metadata.DisplayMetadata,
             notice: ResumeNotice,
         ) !void {
-            // A saved title is outside text (R4.6).
-            const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
-            defer app.alloc.free(title);
             switch (notice) {
-                .session => try sink.appendNotice(.{
-                    .topic = "session resumed",
-                    .tone = .neutral,
-                    .body = title,
-                }),
+                .session => {
+                    // A saved title is outside text (R4.6).
+                    const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+                    defer app.alloc.free(title);
+                    try sink.appendNotice(.{
+                        .topic = "session resumed",
+                        .tone = .neutral,
+                        .body = title,
+                    });
+                },
                 .upgrade => |upgrade| {
                     var body: std.Io.Writer.Allocating = .init(app.alloc);
                     defer body.deinit();
@@ -5285,6 +5469,8 @@ pub fn Runtime(comptime App: type) type {
                     });
                 },
                 .fork => |source_id| {
+                    const title = try text_utils.dupeTerminalSafeText(app.alloc, display.title);
+                    defer app.alloc.free(title);
                     try sink.appendNotice(.{
                         .topic = "session forked",
                         .tone = .neutral,
@@ -5649,7 +5835,7 @@ pub fn Runtime(comptime App: type) type {
                     if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
                 }
                 if (steering.text.len == 0 or isRecoveryPrompt(steering.text)) continue;
-                try sink.appendUserTurn(savedSteeringTurn(steering.text), true);
+                try writeSavedSteering(sink, steering.text);
             }
         }
 
@@ -5700,6 +5886,16 @@ pub fn Runtime(comptime App: type) type {
             return .{ .text = text, .author = .user };
         }
 
+        /// A saved steering entry as it was shown live: fx's resume notice as the
+        /// notice a resumed request shows, and any other text as the user's own
+        /// message (RULES.md R4.4: fx's own text is never the user's words).
+        fn writeSavedSteering(sink: anytype, text: []u8) !void {
+            if (std.mem.eql(u8, text, continuation.resume_notice)) {
+                return sink.appendNotice(session_runtime.resumed_request_notice);
+            }
+            return sink.appendUserTurn(savedSteeringTurn(text), true);
+        }
+
         fn writePersistedSteeringAtBoundary(
             app: *App,
             sink: anytype,
@@ -5715,7 +5911,7 @@ pub fn Runtime(comptime App: type) type {
                     if (prefix.len > 0) try writeAssistantHistoryMarkdownToSink(app, sink, prefix);
                 }
                 if (item.text.len > 0 and !isRecoveryPrompt(item.text)) {
-                    try sink.appendUserTurn(savedSteeringTurn(item.text), true);
+                    try writeSavedSteering(sink, item.text);
                 }
                 index.* += 1;
             }
@@ -5855,7 +6051,7 @@ pub fn Runtime(comptime App: type) type {
                     action_arena.allocator(),
                     call,
                     action_target,
-                    try tooling_presentation.subagentFailureLabel(action_arena.allocator(), call, result.output),
+                    try tooling_presentation.subagentFailureLabel(call, result.output),
                     &.{},
                 );
             // A failed MCP call's line says why, as it did live
@@ -6423,6 +6619,9 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.resumed_archive_boundary = null;
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+            // The degraded warning is about this session: the next one that
+            // opens, new, resumed, forked, or picked, warns again.
+            agent.session_persistence.degraded_warning_emitted = false;
             discardAnyPendingCancelledCommand(app, agent, "writable_session_close");
             if (comptime runtime_profile.allows(App, .durable_sessions)) {
                 agent.session_persistence.pending_input_restore.onSessionClosed();
@@ -6473,7 +6672,7 @@ pub fn Runtime(comptime App: type) type {
                         .context = app,
                         .bind_fn = App.bindSubagentWorker,
                         .run_fn = App.runSubagentChild,
-                        .restarting_fn = if (comptime runtime_profile.allows(App, .auto_upgrade) and @hasDecl(App, "subagentRestarting")) App.subagentRestarting else null,
+                        .restart_waits_fn = if (comptime runtime_profile.allows(App, .auto_upgrade) and @hasDecl(App, "subagentRestartWaits")) App.subagentRestartWaits else null,
                     }
                 else
                     .{},
@@ -7015,8 +7214,10 @@ pub fn Runtime(comptime App: type) type {
                 );
                 return;
             }
-            agent.session_persistence.degraded_warning_emitted = true;
             try warnNonDurable(app, "session persistence degraded", err);
+            // Marked only once written: the callers drop a failed write, so
+            // marking it first would hide the warning for the rest of the run.
+            agent.session_persistence.degraded_warning_emitted = true;
         }
 
         fn warnNonDurable(
@@ -7446,8 +7647,10 @@ const TestApp = struct {
         authority_mutex: std.Io.Mutex = .init,
     } = .{},
     mcp_tool_names: std.ArrayList([]u8) = .empty,
-    resume_queue_count: usize = 0,
-    resume_queue_error: ?anyerror = null,
+    continued: ?session_codec.RecoveryCheckpoint = null,
+    continued_kind: ?continuation.Stop = null,
+    continued_count: usize = 0,
+    continue_error: ?anyerror = null,
 
     fn init(alloc: Allocator, workspace_root: []const u8) !TestApp {
         return .{
@@ -7456,10 +7659,18 @@ const TestApp = struct {
         };
     }
 
-    pub fn queueResumedRequest(self: *TestApp, _: anytype, _: []const u8, _: types.RecoveryResume) !bool {
-        self.resume_queue_count += 1;
-        if (self.resume_queue_error) |err| return err;
-        return true;
+    pub fn queueContinuedTurn(
+        self: *TestApp,
+        _: anytype,
+        checkpoint: *const session_codec.RecoveryCheckpoint,
+        _: types.RecoveryResume,
+        kind: continuation.Stop,
+    ) !void {
+        if (self.continue_error) |err| return err;
+        self.continued_count += 1;
+        self.continued_kind = kind;
+        if (self.continued) |*old| old.deinit(self.alloc);
+        self.continued = try checkpoint.dupe(self.alloc);
     }
 
     fn toolAdvertisementSet(_: *const TestApp, _: anytype) tool_set_contract.ToolSet {
@@ -7470,8 +7681,8 @@ const TestApp = struct {
         return builtin_tools.advertisement_set.registry;
     }
 
-    fn historicalToolActivityKind(self: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *TestApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 
     pub fn snapshotMcpToolNames(self: *TestApp, alloc: Allocator) ![][]u8 {
@@ -7520,6 +7731,7 @@ const TestApp = struct {
         self.agent().session_title.deinit(self.alloc);
         self.shell.deinit(self.alloc);
         self.agent().pending_images.deinit(self.alloc);
+        if (self.continued) |*checkpoint| checkpoint.deinit(self.alloc);
         for (self.notices.items) |notice| self.alloc.free(notice);
         self.notices.deinit(self.alloc);
         for (self.cards.items) |*card| card.deinit(self.alloc);
@@ -7939,20 +8151,159 @@ test "js-host resume restores transcript context preferences and revision" {
     );
 }
 
+/// Opens a v2 session in `workspace` for `agent`, whose newest history turn
+/// is a turn a previous process stopped after one finished tool step.
+fn seedStoppedTurn(alloc: Allocator, agent: anytype, workspace: []const u8) !void {
+    const persistence = &agent.session_persistence;
+    _ = try persistence.adoptStore(alloc, try session_adapter.Store.openFromEnv(alloc));
+    var model = "test-model".*;
+    persistence.v2 = try session_adapter.Session.create(alloc, persistence.v2_store.?, workspace, .app, .{
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .language = .literal("en"),
+        .permission_state = .{},
+    });
+    var steps = [_]types.ToolExecutionStep{.{}};
+    const stopped = try types.dupeHistoryTurn(alloc, .{ .interrupted = .{
+        .user = .{ .text = @constCast("work") },
+        .execution = .{ .tool_steps = &steps },
+        .stopped_by_exit = true,
+        .terminal_reason = .cancelled,
+    } });
+    try agent.session.agent.history.append(alloc, stopped);
+}
+
 test "a resumed request that cannot be queued says so in a notice" {
     const alloc = std.testing.allocator;
-    var app = try TestApp.init(alloc, "/workspace");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
     defer app.deinit();
-    (&app).agent().session_persistence.pending_request_resume = .{};
-    app.resume_queue_error = error.AccessDenied;
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+    app.continue_error = error.AccessDenied;
 
-    Runtime(TestApp).startPendingResume(&app, (&app).agent());
+    Runtime(TestApp).startPendingResume(&app, agent);
 
-    try std.testing.expectEqual(@as(usize, 1), app.resume_queue_count);
     try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
     try std.testing.expect(std.mem.find(u8, app.notices.items[0], "could not send the interrupted request again") != null);
     try std.testing.expect(std.mem.find(u8, app.notices.items[0], "AccessDenied") != null);
-    try std.testing.expect((&app).agent().session_persistence.pending_request_resume == null);
+    try std.testing.expect(agent.session_persistence.pending_request_resume == null);
+    try std.testing.expectEqual(@as(usize, 1), agent.session.historyLen());
+}
+
+test "a crash-stopped turn resumes as the same turn with the resume notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+
+    Runtime(TestApp).startPendingResume(&app, agent);
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    try std.testing.expectEqual(continuation.Stop.interrupted, app.continued_kind.?);
+    const checkpoint = app.continued.?;
+    try std.testing.expectEqualStrings("work", checkpoint.user.text);
+    const steering = checkpoint.execution.steering;
+    try std.testing.expectEqual(@as(usize, 1), steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, steering[0].text);
+    try std.testing.expectEqual(@as(usize, 1), steering[0].after_tool_step_count);
+}
+
+test "a yielded turn still resumes with no notice" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    const agent = (&app).agent();
+    try seedStoppedTurn(alloc, agent, paths.workspace);
+    agent.session_persistence.pending_request_resume = .{};
+    agent.session_persistence.pending_resume_yielded = true;
+
+    Runtime(TestApp).startPendingResume(&app, agent);
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    try std.testing.expectEqual(continuation.Stop.yielded, app.continued_kind.?);
+    try std.testing.expectEqual(@as(usize, 0), app.continued.?.execution.steering.len);
+}
+
+test "a libfx terminal session continues the turn its reload stopped" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{
+        .state = try makeJsHostTestState(
+            alloc,
+            "reloaded-session",
+            "remember this prompt",
+            "remembered reply",
+        ),
+        .updated_at_ms = 99,
+    };
+    defer fake.deinit(alloc);
+    if (fake.state) |*state| {
+        state.recovery_checkpoint = try session_codec.unsentTurnCheckpoint(
+            .{ .text = @constCast("reloaded work") },
+            .{},
+            .gateway,
+            "test/model",
+        ).dupe(alloc);
+    }
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "startup/model",
+        .user_global,
+        "startup/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    (&app).agent().session_persistence.js_host_store = fake.store();
+    app.requested_resume = .last;
+
+    try Runtime(TestApp).resumeRequestedJsHostSession(&app, (&app).agent());
+    Runtime(TestApp).startPendingResume(&app, (&app).agent());
+
+    try std.testing.expectEqual(@as(usize, 1), app.continued_count);
+    try std.testing.expectEqual(continuation.Stop.interrupted, app.continued_kind.?);
+    const checkpoint = app.continued.?;
+    try std.testing.expectEqualStrings("reloaded work", checkpoint.user.text);
+    const steering = checkpoint.execution.steering;
+    try std.testing.expectEqual(@as(usize, 1), steering.len);
+    try std.testing.expectEqualStrings(continuation.resume_notice, steering[0].text);
 }
 
 test "js-host compaction store failure preserves live history and revision" {
@@ -9098,6 +9449,23 @@ test "execution replay shows the user's steering and not fx's own recovery promp
     try std.testing.expectEqual(@as(usize, 2), app.cards.items.len);
     try std.testing.expectEqualStrings("focus on rendering", app.cards.items[0].text);
     try std.testing.expectEqualStrings("later update", app.cards.items[1].text);
+}
+
+test "a replayed resume notice shows as fx's notice, not as the user's words" {
+    const alloc = std.testing.allocator;
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+
+    var steps = [_]types.ToolExecutionStep{.{}};
+    var steering = [_]types.PersistedSteering{
+        .{ .text = @constCast(continuation.resume_notice), .after_tool_step_count = 0 },
+    };
+
+    try Runtime(TestApp).writeExecutionHistory(&app, (&app).agent(), .{ .tool_steps = steps[0..], .steering = steering[0..] });
+
+    try std.testing.expectEqual(@as(usize, 0), app.cards.items.len);
+    try std.testing.expectEqual(@as(usize, 1), app.notices.items.len);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[0], session_runtime.resumed_request_notice.body) != null);
 }
 
 test "execution replay draws a parent's steer as its own words, without the label" {
@@ -11148,6 +11516,40 @@ test "a failure notice that names a moved-from session shows its saved title as 
     try std.testing.expect(std.mem.findScalar(u8, body, 0x07) == null);
     // A joined emoji keeps its joiner.
     try std.testing.expect(std.mem.find(u8, body, "InjectedTitle \u{1f469}\u{200d}\u{1f4bb}: This session is open in another fx") != null);
+}
+
+test "a conversion's notices, problem, and exit reason show v1 file names as terminal-safe text" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const store = app.agent().session_persistence.v2_store.?;
+
+    const before = app.notices.items.len;
+    store.notice.?.emit(store.notice.?.context, "This session was converted without terminal/bad\x1b[31m\x1b]999;owned\x07link \u{1f469}\u{200d}\u{1f4bb} because it is not a file or folder.");
+    try std.testing.expectEqual(error.InvalidSessionFormat, store.problem.set("images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)", .{}));
+    Runtime(TestApp).noteConversionProblem(&app, store, error.InvalidSessionFormat);
+    try std.testing.expectEqual(before + 2, app.notices.items.len);
+    for (app.notices.items[before..]) |notice| {
+        try std.testing.expect(std.mem.findScalar(u8, notice, 0x1b) == null);
+        try std.testing.expect(std.mem.findScalar(u8, notice, 0x07) == null);
+    }
+    try std.testing.expect(std.mem.find(u8, app.notices.items[before], "terminal/bad\\x1b[31m\\x1b]999;owned\\x07link \u{1f469}\u{200d}\u{1f4bb}") != null);
+    try std.testing.expect(std.mem.find(u8, app.notices.items[before + 1], "images/bad\\x1b[31mimg.png can't be read") != null);
+
+    const refusal = Runtime(TestApp).conversionRefusal(app.agent(), alloc, error.InvalidSessionFormat).?;
+    defer alloc.free(refusal);
+    try std.testing.expectEqualStrings("images/bad\\x1b[31mimg.png can't be read (DurablePathUnsafe)", refusal);
 }
 
 test "the resume and fork lines show a saved title as terminal-safe text" {
@@ -14191,8 +14593,8 @@ const Eb03SwitchApp = struct {
     fn toolRegistry(_: *const Eb03SwitchApp, _: anytype) tool_dispatch.Registry {
         return builtin_tools.advertisement_set.registry;
     }
-    fn historicalToolActivityKind(self: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
-        return tool_dispatch.toolActivityKindForCall(self.alloc, builtin_tools.advertisement_set.registry, call);
+    fn historicalToolActivityKind(_: *Eb03SwitchApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
     }
 };
 
@@ -14974,6 +15376,53 @@ test "eb03-b4d: restore arriving after user typed appends after blank line" {
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
 }
 
+test "eb03-b4d: restore over a draft history browsing set aside appends to that draft" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    _ = try v2.recordInputAccepted("restored prompt");
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+
+    // Up recalled an entry over a typed draft, and the entry was cleared.
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    app.input_runtime.composer_history.index = 0;
+    app.input_runtime.composer_history.draft = .{};
+    try app.input_runtime.composer_history.draft.?.text.appendSlice(alloc, "browsed draft");
+    try eb03DrainPendingInputRestore(&app, (&app).agent());
+
+    // Browsing ended, so Up and Down can no longer swap the restored prompt
+    // out for the draft.
+    try std.testing.expectEqualStrings("browsed draft\n\nrestored prompt", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, null), app.input_runtime.composer_history.activeIndex());
+    try std.testing.expect(app.input_runtime.composer_history.draftView() == null);
+}
+
 test "eb03: restore skips pending record with deleted blob, restores others, withdraws bad id, and adds sentence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -15266,4 +15715,341 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "app_session_runtime says again that persistence is degraded when the warning could not be written" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: struct {
+            session_persistence: struct { degraded_warning_emitted: bool = false } = .{},
+        } = .{},
+        fail_notice: bool = true,
+        notices: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (self.fail_notice) return error.InjectedNoticeFailure;
+            try std.testing.expectEqualStrings("session", notice.topic);
+            try std.testing.expectEqualStrings("session persistence degraded: DiskQuota; continuing non-durably", notice.body);
+            self.notices += 1;
+        }
+    };
+    var app: FakeApp = .{};
+
+    try std.testing.expectError(error.InjectedNoticeFailure, Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota));
+    try std.testing.expect(!app.main_agent.session_persistence.degraded_warning_emitted);
+
+    app.fail_notice = false;
+    try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
+    try Runtime(FakeApp).warnDegraded(&app, &app.main_agent, error.DiskQuota);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expect(app.main_agent.session_persistence.degraded_warning_emitted);
+}
+
+test "app_session_runtime warns again about degraded persistence after resuming another session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var writer = try TestApp.init(alloc, paths.workspace);
+    defer writer.deinit();
+    try configureTestPreferences(&writer);
+    try Runtime(TestApp).initializePersistence(&writer, (&writer).agent(), true);
+    try Runtime(TestApp).beginFresh(&writer, (&writer).agent(), .later, null);
+    const v2 = writer.agent().session_persistence.v2.?;
+    try v2.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("turn one") },
+        .assistant = @constCast("done"),
+    } }, types.ConversationLanguage.default());
+    const sid = try alloc.dupe(u8, v2.id());
+    defer alloc.free(sid);
+    Runtime(TestApp).closeWritableSession(&writer, (&writer).agent());
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+    try Runtime(TestApp).warnDegraded(&app, (&app).agent(), error.DiskQuota);
+    try std.testing.expect(app.agent().session_persistence.degraded_warning_emitted);
+
+    const reopened = try session_adapter.Session.resumeSession(alloc, app.agent().session_persistence.v2_store.?, .{ .id = sid }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened, .session);
+    try std.testing.expect(!app.agent().session_persistence.degraded_warning_emitted);
+
+    const before = app.notices.items.len;
+    try Runtime(TestApp).warnDegraded(&app, (&app).agent(), error.DiskQuota);
+    try std.testing.expectEqual(before + 1, app.notices.items.len);
+
+    try Runtime(TestApp).beginFresh(&app, (&app).agent(), .later, null);
+    try std.testing.expect(!app.agent().session_persistence.degraded_warning_emitted);
+}
+
+const SwitchSaveNoticeApp = struct {
+    alloc: Allocator,
+    workspace_root: []u8,
+    main_agent: agents.Agent = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+    shell: transcript_runtime.TranscriptRuntime = .{ .layout = .{
+        .rows = 24,
+        .cols = 80,
+        .content_bottom = 21,
+        .divider_top_row = 22,
+        .input_row = 23,
+        .divider_bottom_row = 24,
+        .hint_row = 22,
+    } },
+    metrics: types.Metrics = .{},
+    terminal: shell_runtime.TerminalState = .{},
+    pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+    selected_model: std.ArrayList(u8) = .empty,
+    fast_mode: bool = false,
+    permission_engine: permissions.PermissionEngine = .{},
+    permission_state: struct {
+        authority_mutex: std.Io.Mutex = .init,
+    } = .{},
+
+    fn init(alloc: Allocator, workspace_root: []const u8) !SwitchSaveNoticeApp {
+        return .{
+            .alloc = alloc,
+            .workspace_root = try alloc.dupe(u8, workspace_root),
+        };
+    }
+
+    fn deinit(self: *SwitchSaveNoticeApp) void {
+        self.input_runtime.deinit(self.alloc);
+        self.terminal_input_runtime.deinit(self.alloc);
+        self.shell.deinit(self.alloc);
+        self.pacer.deinit(self.alloc);
+        self.selected_model.deinit(self.alloc);
+        self.permission_engine.deinit(self.alloc);
+        Runtime(SwitchSaveNoticeApp).deinitPersistence(self, self.agent());
+        self.agent().session.deinit(self.alloc);
+        self.agent().worker.deinit(std.heap.c_allocator);
+        self.agent().session_title.deinit(self.alloc);
+        for (self.agent().pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        self.agent().pending_images.deinit(self.alloc);
+        self.agent().managed_executions.deinit();
+        self.agent().change_tracker.deinit(std.heap.c_allocator);
+        self.agent().context_snapshot.deinit(self.alloc);
+        self.agent().approval_prompt.deinit(self.alloc);
+        self.agent().question_prompt.deinit(self.alloc);
+        self.alloc.free(self.workspace_root);
+        self.* = undefined;
+    }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+
+    pub fn writeDomainNotice(self: *SwitchSaveNoticeApp, notice: types.SemanticNotice, record: bool) !void {
+        try self.shell.writeNotice(self.alloc, &self.metrics, notice, record);
+    }
+
+    fn writeTranscriptClassified(
+        self: *SwitchSaveNoticeApp,
+        text: []const u8,
+        record: bool,
+        class: transcript_runtime.RawEntryClass,
+    ) !void {
+        try self.shell.writeTranscriptClassified(self.alloc, &self.metrics, text, record, class);
+    }
+
+    pub fn prepareLiveSessionResume(self: *SwitchSaveNoticeApp, target: *agents.Agent) !void {
+        try Runtime(SwitchSaveNoticeApp).prepareLiveSessionResume(self, target);
+    }
+
+    pub fn finishLiveSessionResume(self: *SwitchSaveNoticeApp) !void {
+        try Runtime(SwitchSaveNoticeApp).finishLiveSessionResume(self);
+    }
+
+    fn stopStream(_: *SwitchSaveNoticeApp, target: *agents.Agent) void {
+        target.stream.active = false;
+    }
+
+    pub fn clearPendingImages(self: *SwitchSaveNoticeApp, target: *agents.Agent) void {
+        self.input_runtime.entities.image_tokens.clearRetainingCapacity();
+        for (target.pending_images.items) |image| types.freeImageAttachment(self.alloc, image);
+        target.pending_images.clearRetainingCapacity();
+    }
+
+    fn toolAdvertisementSet(_: *const SwitchSaveNoticeApp, _: anytype) tool_set_contract.ToolSet {
+        return builtin_tools.advertisement_set;
+    }
+
+    pub fn nextImageId(_: *SwitchSaveNoticeApp, target: *agents.Agent) usize {
+        return image_attachments.allocateImageId(&target.next_image_id);
+    }
+
+    pub fn peekNextImageId(_: *const SwitchSaveNoticeApp, target: *const agents.Agent) usize {
+        return target.next_image_id;
+    }
+
+    fn writeUserPromptCardWithSpacing(_: *SwitchSaveNoticeApp, _: types.UserTurn, _: bool) !void {}
+    fn writeTranscript(self: *SwitchSaveNoticeApp, text: []const u8, record: bool) !void {
+        try self.shell.writeTranscript(self.alloc, &self.metrics, text, record);
+    }
+    fn writeCompletedToolStatus(_: *SwitchSaveNoticeApp, _: types.ToolOutcomeKind, _: []const u8, _: bool) !void {}
+    fn writeCommandOutputChunk(_: *SwitchSaveNoticeApp, _: command_output_content.Stream, _: []const u8, _: bool) !void {}
+    fn flushCommandOutputSummary(_: *SwitchSaveNoticeApp, _: bool) !void {}
+    fn pacerEmit(_: *anyopaque, _: []const u8) anyerror!void {}
+    fn appendAssistantTable(_: *SwitchSaveNoticeApp, _: assistant_presentation.TablePayload) !void {}
+    fn appendAssistantCodeBlock(_: *SwitchSaveNoticeApp, _: assistant_presentation.CodeBlockPayload) !void {}
+    fn appendAssistantThematicRule(_: *SwitchSaveNoticeApp) !void {}
+    fn describeToolActionCompletedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, call.name);
+    }
+    fn describeToolActionDeniedWithAdvertised(_: *SwitchSaveNoticeApp, _: anytype, arena: Allocator, call: types.ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, call.name);
+    }
+    fn toolRegistry(_: *const SwitchSaveNoticeApp, _: anytype) tool_dispatch.Registry {
+        return builtin_tools.advertisement_set.registry;
+    }
+    fn historicalToolActivityKind(_: *SwitchSaveNoticeApp, _: anytype, call: types.ToolCall) types.ToolActivityKind {
+        return tool_dispatch.toolActivityKindForCall(builtin_tools.advertisement_set.registry, call);
+    }
+};
+
+fn countTranscriptSaveFailureNotices(shell: *const transcript_runtime.TranscriptRuntime) usize {
+    var count: usize = 0;
+    for (shell.notebook.entries.items) |entry| {
+        switch (entry) {
+            .semantic_notice => |notice| {
+                if (std.mem.find(u8, notice.body, "Couldn't save this turn") != null) count += 1;
+            },
+            else => {},
+        }
+    }
+    return count;
+}
+
+test "session switch keeps deferred save-failure notice on screen once after clear" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+
+    // 1. /new (preserve_scrollback = true) while pacer holds a deferred save failure.
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast("prompt one") },
+        .assistant = @constCast("answer one\n"),
+    } };
+    try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    try app.pacer.enqueue(app.alloc, "answer one\n");
+    var deferred = @import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn });
+    deferred.save_failure = error.FileTooBig;
+    try std.testing.expect(app.pacer.deferFinish(deferred));
+
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    // No frame painted the notice in this test, so a second /new carries it
+    // once more: the new session shows it once, never twice.
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    // 2. /fork (preserve_scrollback = false) while pacer holds a deferred save failure.
+    try app.agent().session_persistence.v2.?.commitTurn(turn, types.ConversationLanguage.default());
+    try app.pacer.enqueue(app.alloc, "answer two\n");
+    var deferred_fork = @import("../../ui/assistant/pacer.zig").DeferredPresentation.fromFinishedPrompt(.{ .turn = turn });
+    deferred_fork.save_failure = error.FileTooBig;
+    try std.testing.expect(app.pacer.deferFinish(deferred_fork));
+
+    try Runtime(SwitchSaveNoticeApp).openForkMenu(&app, app.agent());
+    const chosen = try Runtime(SwitchSaveNoticeApp).submitForkMenu(&app, app.agent(), null);
+    if (chosen) |text| app.alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+}
+
+test "a save failure that finishes while a session switch waits shows once after the switch, or in the old session if it is cancelled" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+    const Bindings = app_callbacks.Bindings(SwitchSaveNoticeApp);
+
+    // 1. /new arrived while the turn was open, so the switch waits. The
+    // reveal then finishes with a failed save before the switch applies.
+    app.agent().session_persistence.pending_live_session_policy = .carry_forward;
+    const finished = Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished == .committed);
+    // The switch would clear a notice written now, so none is written yet.
+    try std.testing.expectEqual(@as(usize, 0), countTranscriptSaveFailureNotices(&app.shell));
+    try Runtime(SwitchSaveNoticeApp).settlePendingLiveSessionTransition(&app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.pending_live_session_policy == null);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    // 2. The waiting switch is cancelled: the old session keeps the notice.
+    const before = countTranscriptSaveFailureNotices(&app.shell);
+    app.agent().session_persistence.pending_live_session_policy = .carry_forward;
+    const finished_again = Bindings.finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished_again == .committed);
+    try std.testing.expectEqual(before, countTranscriptSaveFailureNotices(&app.shell));
+    try Runtime(SwitchSaveNoticeApp).cancelPendingLiveSessionForTimeout(&app, app.agent());
+    try std.testing.expectEqual(before + 1, countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
+}
+
+test "a save failure whose notice no frame painted yet shows once after a switch that starts later" {
+    const alloc = std.testing.allocator;
+    const app_callbacks = @import("app_callbacks.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try SwitchSaveNoticeApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(SwitchSaveNoticeApp).initializePersistence(&app, app.agent(), true);
+    try Runtime(SwitchSaveNoticeApp).beginFresh(&app, app.agent(), .later, null);
+    Runtime(SwitchSaveNoticeApp).enableSessionStores(&app, app.agent());
+
+    // The reveal finishes with a failed save while no switch waits, so the
+    // notice goes into this transcript. No frame paints it before /new.
+    const finished = app_callbacks.Bindings(SwitchSaveNoticeApp).finishPromptPresentation(&app, .{ .save_failure = error.FileTooBig });
+    try std.testing.expect(finished == .committed);
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+
+    try Runtime(SwitchSaveNoticeApp).newSession(&app, app.agent());
+    try std.testing.expectEqual(@as(usize, 1), countTranscriptSaveFailureNotices(&app.shell));
+    try std.testing.expect(app.agent().session_persistence.switch_deferred_save_failure == null);
 }

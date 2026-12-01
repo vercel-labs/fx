@@ -29,6 +29,11 @@
 # fix, whose contraction rule took "Can'a" for English and whose clause
 # splitter knew only ASCII spaces (RequestedLanguageAccepted). The third fix
 # is the mutation break-hides below: only LF ended a clause.
+# response-language-fourth-cut.cfg is the fourth fix, whose clause and word
+# scans read quotations, brackets, and code spans unlike the script scan,
+# whose word list took "And'a" for "and", and which read a request in another
+# script as Latin when the English it quoted outweighed it
+# (RequestedLanguageAccepted).
 # response-language-limit.cfg adds requests that run into the English with no
 # punctuation, have only clauses of fewer than three words, have a stray
 # backtick, or share only "the", "that", or a capital "I" with it, which the
@@ -43,6 +48,9 @@
 #   stem-hides        a contraction stem counts before any ending           RequestedLanguageAccepted
 #   space-hides       only ASCII spaces split words                         RequestedLanguageAccepted
 #   break-hides       a line break other than LF ends no clause             RequestedLanguageAccepted
+#   quote-hides       quotations and code spans count as prose words        RequestedLanguageAccepted
+#   suffix-hides      a function word counts before any ending              RequestedLanguageAccepted
+#   long-hides        quoted English outweighs a request in another script  RequestedLanguageAccepted
 #   abstain-all       the guard never expects a script                      EnglishGuardKept
 #   retry-twice       no cap on corrections                                 OneCorrection
 #   tools-reject      a reply with tool calls is replaced                   CallsKept
@@ -99,7 +107,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -136,6 +144,7 @@ ResponseLanguage response-language -
 ResponseLanguage response-language-today RequestedLanguageAccepted
 ResponseLanguage response-language-first-cut RequestedLanguageAccepted
 ResponseLanguage response-language-second-cut RequestedLanguageAccepted
+ResponseLanguage response-language-fourth-cut RequestedLanguageAccepted
 ResponseLanguage response-language-limit RequestedLanguageAccepted
 ResponseLanguage response-language-mutation-accent-only RequestedLanguageAccepted
 ResponseLanguage response-language-mutation-cut-hides RequestedLanguageAccepted
@@ -144,6 +153,9 @@ ResponseLanguage response-language-mutation-shared-hides RequestedLanguageAccept
 ResponseLanguage response-language-mutation-stem-hides RequestedLanguageAccepted
 ResponseLanguage response-language-mutation-space-hides RequestedLanguageAccepted
 ResponseLanguage response-language-mutation-break-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-quote-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-suffix-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-long-hides RequestedLanguageAccepted
 ResponseLanguage response-language-mutation-abstain-all EnglishGuardKept
 ResponseLanguage response-language-mutation-retry-twice OneCorrection
 ResponseLanguage response-language-mutation-tools-reject CallsKept

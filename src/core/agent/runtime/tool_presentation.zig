@@ -877,7 +877,21 @@ pub fn activityKindForCall(
         debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
         break :blk null;
     };
-    return tool_dispatch.toolActivityKindForCall(alloc, registry, shown orelse call);
+    return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
+}
+
+test "a call's kind is read without keeping a parse of its arguments in the turn" {
+    var arguments: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"path\":\"notes.txt\",\"note\":\"");
+    for (0..32 * 1024 / "a line\\n".len) |_| try arguments.writer.writeAll("a line\\n");
+    try arguments.writer.writeAll("\"}");
+    const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments.written() };
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    // The agent loop asks this with its turn's arena several times a call.
+    try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(turn.allocator(), test_builtin_tools.advertisement_set.registry, read));
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
 }
 
 test "a toolbox run of a built-in tool does what that tool does" {
@@ -1444,11 +1458,7 @@ pub fn publishSubagentCompletionPreview(
             arena,
             call,
             null,
-            try tooling_presentation.subagentFailureLabel(
-                arena,
-                call,
-                result.model_output,
-            ),
+            try tooling_presentation.subagentFailureLabel(call, result.model_output),
             advertised_dynamic_tool_names,
         ),
     };
@@ -1520,7 +1530,7 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 display_target,
-                try tooling_presentation.subagentFailureLabel(arena, call, safe_result),
+                try tooling_presentation.subagentFailureLabel(call, safe_result),
                 advertised_dynamic_tool_names,
             );
             if (std.mem.eql(u8, call.name, "shell")) {
@@ -3482,6 +3492,38 @@ test "subagent completion preview updates progress without publishing a terminal
             try std.testing.expectEqualStrings("● reviewer still running · inspect auth", progress.text);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a subagent row reads its result without keeping a parse of it in the turn" {
+    const note = text_utils.repeat("a line\\n", 4096);
+    const call = ToolCall{
+        .id = "child",
+        .name = "subagent",
+        .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}",
+    };
+    const cases = [_]struct { result: ToolExecutionResult, line: []const u8 }{
+        // The status line reads the result.
+        .{ .result = .{ .model_output = "{\"ok\":true,\"pending\":true,\"note\":\"" ++ note ++ "\"}" }, .line = "● reviewer still running · inspect auth" },
+        // The status line reads it and finds nothing; the failure label reads it again.
+        .{ .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\",\"note\":\"" ++ note ++ "\"}" }, .line = "Busy subagent" },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var turn: testing_allocator.TurnArena = .init();
+        defer turn.deinit();
+        // The agent loop passes its turn's arena.
+        try std.testing.expect(try publishSubagentCompletionPreview(&hooks, turn.allocator(), 3, call, case.result, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), capture.events.items.len);
+        switch (capture.events.items[0]) {
+            .progress => |progress| try std.testing.expectEqualStrings(case.line, progress.text),
+            else => return error.TestExpectedEqual,
+        }
+        // The turn keeps the row. Each parse of the 28 KiB result went back
+        // when its helper returned.
+        try std.testing.expect(turn.requested_bytes < 1024);
     }
 }
 

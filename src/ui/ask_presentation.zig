@@ -64,6 +64,19 @@ pub const Runtime = struct {
         );
     }
 
+    /// For tests in other modules: a presentation on `stdout_file` with a fixed layout, with no terminal probe.
+    pub fn initConfiguredForTest(
+        alloc: Allocator,
+        header: ui_render.AskHeader,
+        no_color: bool,
+        stdout_file: std.Io.File,
+        layout: types.Layout,
+        cursor: shell_runtime.CursorPosition,
+        sync_updates_enabled: bool,
+    ) !Runtime {
+        return initConfigured(alloc, header, no_color, stdout_file, layout, cursor, sync_updates_enabled);
+    }
+
     fn initConfigured(
         alloc: Allocator,
         header: ui_render.AskHeader,

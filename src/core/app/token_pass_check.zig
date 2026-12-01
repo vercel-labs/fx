@@ -13,6 +13,7 @@ const builtin = @import("builtin");
 const agents = @import("../agents/agents.zig");
 const credentials = @import("../auth/credentials.zig");
 const jwt_claims = @import("../auth/jwt_claims.zig");
+const secret = @import("../auth/secret.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
@@ -21,6 +22,7 @@ const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_memory = @import("../gateway/token_pass_memory.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
+const config_runtime = @import("../config/config_runtime.zig");
 const credits_lookup = @import("credits_lookup.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
@@ -81,7 +83,8 @@ const max_oidc_token_bytes: usize = 16 * 1024;
 /// Caller owns the result.
 fn oidcSubject(alloc: Allocator, token: []const u8) ?[]u8 {
     if (token.len > max_oidc_token_bytes) return null;
-    var parsed = jwt_claims.parse(alloc, token) catch return null;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = jwt_claims.parse(&wiping, token) catch return null;
     defer parsed.deinit();
     const owner = claimString(parsed.value.object, "owner_id") orelse return null;
     const project = claimString(parsed.value.object, "project_id") orelse return null;
@@ -331,6 +334,8 @@ pub const State = struct {
     fx_moved_to_default: bool = false,
     /// Whether this run's transcript says Token Pass is active.
     default_noted: bool = false,
+    /// Where `main_agent`'s own start model came from (`startup.model_source`).
+    start_model_source: config_runtime.ModelSource = .compiled_default,
 
     pub fn deinit(self: *State) void {
         self.lookup.deinit();
@@ -546,7 +551,7 @@ pub fn Runtime(comptime App: type) type {
             const state = &app.token_pass_check;
             if (state.start_settled) return .current;
             if (agent != &app.main_agent or agent.session.agent.history.items.len != 0 or
-                app.instances.seed.model_source != .compiled_default)
+                state.start_model_source != .compiled_default)
             {
                 state.start_settled = true;
                 return .current;
@@ -567,8 +572,8 @@ pub fn Runtime(comptime App: type) type {
         fn applyStartModel(app: *App) !void {
             const state = &app.token_pass_check;
             if (state.start_settled) return;
+            if (state.start_model_source != .compiled_default) return;
             const seed = &app.instances.seed;
-            if (seed.model_source != .compiled_default) return;
             const agent = &app.main_agent;
             if (provider_runtime.providerOf(app, agent) != .gateway) return;
             if (agent.session.agent.history.items.len != 0) return;
@@ -598,13 +603,16 @@ pub fn Runtime(comptime App: type) type {
             const state = &app.token_pass_check;
             const model_is_default = std.mem.eql(u8, provider_runtime.modelOf(app, &app.main_agent), token_pass.default_model);
             if (!state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, model_is_default)) return;
-            state.default_noted = true;
-            debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
             try app.writeDomainNotice(.{
                 .topic = "",
                 .tone = .neutral,
                 .body = token_pass.default_model_notice,
             }, true);
+            // Marked only once written: a notice that failed is tried again,
+            // and the "not active" line above never follows one the
+            // transcript does not show.
+            state.default_noted = true;
+            debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
         }
     };
 }
@@ -660,6 +668,24 @@ test "token pass check: an OIDC token is saved under the team and project it nam
     try std.testing.expect(!std.mem.eql(u8, &named.saved_as.?, &name(alloc, .vercel_oidc_token, other, null, null).?.saved_as.?));
     try std.testing.expect(name(alloc, .vercel_oidc_token, partial, null, null).?.saved_as == null);
     try std.testing.expect(name(alloc, .vercel_oidc_token, "header.%%%.sig", null, null).?.saved_as == null);
+}
+
+test "token pass check: naming an OIDC token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    var named_buf: [512]u8 = undefined;
+    var partial_buf: [512]u8 = undefined;
+    const named = testOidcToken(&named_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"project_id\":\"prj_example\",\"exp\":1}");
+    const partial = testOidcToken(&partial_buf, "{\"sub\":\"SECRET_MARK\",\"owner_id\":\"team_example\",\"exp\":1}");
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect(name(scan.allocator(), .vercel_oidc_token, named, null, null).?.saved_as != null);
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try std.testing.expect(name(scan.allocator(), .vercel_oidc_token, partial, null, null).?.saved_as == null);
+        try scan.expectWiped();
+    }
 }
 
 test "token pass check: a credits reply answers only when it names Token Pass" {
@@ -840,8 +866,42 @@ test "token pass check: the transcript says Token Pass is active only once it is
     try std.testing.expect(!state.shouldNoteDefault(false, true, true));
 }
 
+test "token pass check: a Token Pass notice that could not be written counts as not shown" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        token_pass_check: State = .{ .heard = true, .fx_moved_to_default = true },
+        main_agent: struct {} = .{},
+        selected_model: std.ArrayList(u8) = .empty,
+        model_cache: struct {
+            pub fn tokenPassStatus(_: *const @This()) token_pass.Status {
+                return .active;
+            }
+        } = .{},
+        fail_notice: bool = true,
+        notices: usize = 0,
+
+        pub fn writeDomainNotice(self: *@This(), notice: anytype, _: bool) !void {
+            if (self.fail_notice) return error.InjectedNoticeFailure;
+            try std.testing.expectEqualStrings(token_pass.default_model_notice, notice.body);
+            self.notices += 1;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(std.testing.allocator);
+    try app.selected_model.appendSlice(std.testing.allocator, token_pass.default_model);
+
+    try std.testing.expectError(error.InjectedNoticeFailure, Runtime(FakeApp).noteStartModel(&app));
+    try std.testing.expect(!app.token_pass_check.default_noted);
+
+    app.fail_notice = false;
+    try Runtime(FakeApp).noteStartModel(&app);
+    try Runtime(FakeApp).noteStartModel(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expect(app.token_pass_check.default_noted);
+}
+
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
-    const config_runtime = @import("../config/config_runtime.zig");
     const FakeApp = struct {
         token_pass_check: State = .{},
         main_agent: struct {
@@ -861,17 +921,25 @@ test "token pass check: collectPendingPrompt settles at once when a model was al
     };
     const now = io_mod.awakeMilliTimestamp();
 
-    for ([_]config_runtime.ModelSource{ .user_global, .process_override }) |source| {
+    for ([_]config_runtime.ModelSource{ .user_global, .user_workspace, .process_override }) |source| {
         var app: FakeApp = .{
-            .token_pass_check = .{ .started_ms = now },
+            .token_pass_check = .{ .started_ms = now, .start_model_source = source },
             .instances = .{ .seed = .{ .model_source = source } },
         };
         try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&app, &app.main_agent));
         try std.testing.expect(app.token_pass_check.start_settled);
     }
 
+    // A launch profile sets main's own start model while keeping the instance seed compiled_default.
+    var profile_app: FakeApp = .{
+        .token_pass_check = .{ .started_ms = now, .start_model_source = .process_override },
+        .instances = .{ .seed = .{ .model_source = .compiled_default } },
+    };
+    try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&profile_app, &profile_app.main_agent));
+    try std.testing.expect(profile_app.token_pass_check.start_settled);
+
     var default_app: FakeApp = .{
-        .token_pass_check = .{ .started_ms = now },
+        .token_pass_check = .{ .started_ms = now, .start_model_source = .compiled_default },
         .instances = .{ .seed = .{ .model_source = .compiled_default } },
     };
     try std.testing.expectEqual(Readiness.pending, Runtime(FakeApp).collectPendingPrompt(&default_app, &default_app.main_agent));

@@ -20,6 +20,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
 } from "./tmux-helpers";
 import {
   assertPaneContains,
@@ -193,6 +194,16 @@ function rowHasBackgroundSgr(row: string): boolean {
   return /\x1b\[[0-9;:]*48[;:]/.test(row) || /\x1b\[(?:4[0-7]|10[0-7])m/.test(row);
 }
 
+// A sent message keeps its rail on the terminal background; the fill starts
+// right after the rail and runs to the right edge of the pane.
+function expectFilledAfterRail(row: string, width: number): void {
+  const rail = row.indexOf("┃");
+  expect(rail).toBeGreaterThanOrEqual(0);
+  expect(rowHasBackgroundSgr(row.slice(0, rail))).toBe(false);
+  expect(rowHasBackgroundSgr(row.slice(rail))).toBe(true);
+  expect([...stripAnsi(row)].length).toBe(width);
+}
+
 test("selected slash row ignores the welcome header help hint", () => {
   const header = `${SELECTED_COMPLETION_SGR}𝒇x\x1b[0m\x1b[38;5;245m v0.3.27 · Run /help for commands`;
   const composer = `${SELECTED_COMPLETION_SGR}┃ /\x1b[39m`;
@@ -246,11 +257,14 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
   await active.sendKeys("M-Enter");
   await typeLiteral(active, "newer bottom");
   await active.sendKeys("Enter");
+  // Both replies say "history prompt complete", so the second reply is the one
+  // drawn after the newer prompt.
   await active.waitForPane(
     (pane) =>
       gateway?.requests.length === 2 &&
+      pane.lastIndexOf("history prompt complete") > pane.lastIndexOf("newer bottom") &&
       pane.includes("┃") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     READY_TIMEOUT,
   );
 }
@@ -892,6 +906,37 @@ tmuxTest(
       (position) => position.col === 2 + "draft".length,
       READY_TIMEOUT,
     );
+    expect(active.isAlive()).toBe(true);
+    expectCleanStderr();
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
+  "double Esc clears a draft history browsing set aside behind the empty composer",
+  async () => {
+    const active = await startFx(80, 24, true);
+    await setupPromptHistory(active);
+    await typeLiteral(active, "browsed-draft");
+    await waitForActiveFooter(active, (footer) => footer === "┃ browsed-draft");
+
+    // Up recalls the last prompt over the draft, and Ctrl+U clears it, so
+    // history browsing holds the draft behind an empty composer.
+    await active.sendKeys("C-a");
+    await active.sendKeys("Up");
+    await waitForActiveFooter(active, (footer) => footer === "┃ zz-history");
+    await active.sendKeys("C-u");
+    await waitForActiveFooter(active, (footer) => footer.trim() === "┃");
+
+    await active.sendHexBytes(["1b"]);
+    await active.waitForText("esc again to clear", READY_TIMEOUT);
+    await active.sendHexBytes(["1b"]);
+    await active.waitForPane((pane) => !pane.includes("esc again to clear"), READY_TIMEOUT);
+
+    // Down has no draft left to bring back, so only the typed Z shows.
+    await active.sendKeys("Down");
+    await typeLiteral(active, "Z");
+    await waitForActiveFooter(active, (footer) => footer === "┃ Z");
     expect(active.isAlive()).toBe(true);
     expectCleanStderr();
   },
@@ -1779,7 +1824,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "current composer and submitted prompt use connected rails",
+  "current composer and submitted prompt use connected rails, with a fill behind the submitted prompt only",
   async () => {
     testHome = mkdtempSync(join(tmpdir(), "fx-tui-current-rails-"));
     mkdirSync(join(testHome, ".fx"), { recursive: true });
@@ -1846,9 +1891,10 @@ tmuxTest(
       transcript,
       (visible) => visible.includes(lines.at(-1)!),
     );
-    expect(rowHasBackgroundSgr(first)).toBe(false);
-    expect(rowHasBackgroundSgr(last)).toBe(false);
-    expect(first).toContain(`\x1b[38;5;255m┃\x1b[39m \x1b[1m${lines[0]}`);
+    expectFilledAfterRail(first, 80);
+    expectFilledAfterRail(last, 80);
+    expect(first).toContain("\x1b[38;5;255m┃");
+    expect(stripAnsi(first).startsWith(`┃ ${lines[0]}`)).toBe(true);
     expect(stripAnsi(last).trimStart().startsWith("┃ ")).toBe(true);
 
     await active.sendText("/quit");

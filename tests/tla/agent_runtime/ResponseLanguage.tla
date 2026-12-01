@@ -12,18 +12,21 @@
 (* with a correction request; a second one ends the turn without saving    *)
 (* it.                                                                     *)
 (*                                                                         *)
-(* A prompt is a record of what fx can see in it:                          *)
+(* A prompt is a record of what fx can see in it. Its prose is the text    *)
+(* outside code spans, quotations, and brackets:                           *)
 (*   lang    "english" or "other": the language the person wrote in        *)
-(*   script  "latin", "nonlatin", or "none" when there is too little text  *)
-(*   word    it has an English word the guard trusts, such as "the"        *)
+(*   script  "latin", "nonlatin", or "none" when there is too little text; *)
+(*           "nonlatin" when its prose has two or more letters of another  *)
+(*           script, however much English it quotes                        *)
+(*   word    its prose has an English word the guard trusts, such as "the" *)
 (*   switch  it names a language or asks for a translation in English      *)
 (*   accent  it has a Latin letter outside ASCII, such as "ị" or "é"       *)
 (*   mark    it has a combining accent after a Latin letter: "ị" stored as *)
 (*           "i" and U+0323, which Unicode allows for Vietnamese           *)
 (*   cut     it has a UTF-8 lead byte that claims more bytes than remain,  *)
 (*           ahead of every accented letter                                *)
-(*   bare    it has a clause of three or more words, outside code spans,   *)
-(*           with no English function word                                 *)
+(*   bare    its prose has a clause of three or more words with no English *)
+(*           function word                                                 *)
 (*   shared  a bare clause uses a word that English also has, such as      *)
 (*           Dutch "we" or Polish "to"                                     *)
 (*   stem    a bare clause has an English contraction stem before an       *)
@@ -33,17 +36,36 @@
 (*           as U+00A0, U+202F, or U+3000, not by an ASCII one             *)
 (*   eol     a bare clause ends at a line break other than LF: CR, VT,     *)
 (*           FF, U+0085, U+2028, or U+2029                                 *)
+(*   quoted  only text the guard reads past keeps it from showing a bare   *)
+(*           clause or from lacking a trusted word: English in quotation   *)
+(*           marks, brackets, or a code span, a closing quote mark or      *)
+(*           bracket after the punctuation that ends the sentence before a *)
+(*           bare clause, as in `again."`, `again.)`, or `again.」`, or a  *)
+(*           lone backtick inside a fenced block, a quotation, or brackets *)
+(*           before one                                                    *)
+(*   suffix  an English function word of a bare clause, or its only       *)
+(*           trusted English word, has something English does not put     *)
+(*           after an apostrophe: another ending, as in Turkish "And'a" or *)
+(*           "What'a", or more after the apostrophe or ending, as in       *)
+(*           "And'-a", "And''a", or "And's1"                               *)
+(*   long    a request in another script has fewer than eight letters of   *)
+(*           its own, or quotes English with more than four times as many  *)
 (*                                                                         *)
 (* Prompts holds what a person can write. A request in another Latin-      *)
-(* script language either names its language in English, has an accented   *)
-(* letter (with its accent in the letter or stored apart), or has a bare   *)
-(* clause: its own words are not English. A request that runs its words    *)
-(* into the English with no punctuation between them, whose clauses all    *)
-(* have fewer than three words, whose bare clause sits after a stray       *)
-(* backtick that makes the rest a code span, or whose only English         *)
-(* function words are "the", "that", or a capital "I", breaks that;        *)
-(* AllowUnmarked = TRUE adds it, and response-language-limit.cfg shows the *)
-(* guard still rejects the reply then.                                     *)
+(* script language either names its language in English, has no English    *)
+(* word the guard trusts, has an accented letter (with its accent in the   *)
+(* letter or stored apart), or has a bare clause: its own words are not    *)
+(* English. A request that runs its words into the English with no         *)
+(* punctuation between them, whose clauses all have fewer than three       *)
+(* words, whose bare clause sits after a stray backtick that makes the     *)
+(* rest a code span, or whose only English function words are "the",      *)
+(* "that", or a capital "I", breaks that; AllowUnmarked = TRUE adds it,    *)
+(* and response-language-limit.cfg shows the guard still rejects the reply *)
+(* then.                                                                   *)
+(*                                                                         *)
+(* A request in another script has letters of its own in its prose, so its *)
+(* script is "nonlatin" and it never reads as English, however much       *)
+(* English it quotes.                                                      *)
 (*                                                                         *)
 (* The law is RequestedLanguageAccepted: the expectation follows the       *)
 (* request's language, so a request in another language never gets the     *)
@@ -56,7 +78,9 @@
 (* of the first fix of #809, and first_cut has all three. The defects      *)
 (* stem_hides and space_hides are the two flaws of the second fix, and     *)
 (* second_cut has both. The defect break_hides is the flaw of the third    *)
-(* fix: only LF ended a clause.                                            *)
+(* fix: only LF ended a clause. The defects quote_hides, suffix_hides, and *)
+(* long_hides are the three flaws of the fourth fix, and fourth_cut has    *)
+(* all three.                                                              *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -67,14 +91,18 @@ PromptScripts == {"latin", "nonlatin", "none"}
 AllPrompts == [lang : Langs, script : PromptScripts, word : BOOLEAN,
                switch : BOOLEAN, accent : BOOLEAN, mark : BOOLEAN,
                cut : BOOLEAN, bare : BOOLEAN, shared : BOOLEAN,
-               stem : BOOLEAN, space : BOOLEAN, eol : BOOLEAN]
+               stem : BOOLEAN, space : BOOLEAN, eol : BOOLEAN,
+               quoted : BOOLEAN, suffix : BOOLEAN, long : BOOLEAN]
 Prompts == {p \in AllPrompts :
               /\ p.cut => (p.accent \/ p.mark)
               /\ p.shared => (p.lang = "other" /\ p.bare)
               /\ p.stem => (p.lang = "other" /\ p.bare)
               /\ p.space => (p.lang = "other" /\ p.bare)
               /\ p.eol => (p.lang = "other" /\ p.bare)
-              /\ (p.lang = "other" /\ p.script = "latin" /\ ~p.switch)
+              /\ p.quoted => (p.lang = "other" /\ (p.bare \/ ~p.word))
+              /\ p.suffix => (p.lang = "other" /\ (p.bare \/ ~p.word))
+              /\ p.long => (p.lang = "other" /\ p.script = "nonlatin")
+              /\ (p.lang = "other" /\ p.script = "latin" /\ ~p.switch /\ p.word)
                      => (p.accent \/ p.mark \/ p.bare \/ AllowUnmarked)}
 
 \* A reply: the script of its prose, and whether it has tool calls.
@@ -116,6 +144,20 @@ SpaceHides == Bug \in {"space_hides", "second_cut"}
 \* clause of another language joined to the English line after it.
 BreakHides == Bug = "break_hides"
 
+\* The three flaws of the fourth fix of #809.
+\* quote_hides: the clause and word scans read quotation marks, brackets, and
+\* code spans unlike the script scan: they counted the English inside, kept a
+\* clause open after a closing quote mark or bracket, and ended a code span at
+\* any run of backticks.
+QuoteHides == Bug \in {"quote_hides", "fourth_cut"}
+\* suffix_hides: an English function word or trusted word counted before any
+\* ending after an apostrophe, or with more after it.
+SuffixHides == Bug \in {"suffix_hides", "fourth_cut"}
+\* long_hides: a request in another script read as Latin when it had fewer than
+\* eight letters of its own or the English it quoted had more than four times
+\* as many.
+LongHides == Bug \in {"long_hides", "fourth_cut"}
+
 \* has_non_ascii_latin_letter: the scan finds an accented letter.
 AccentSeen(p) ==
     /\ ~(CutHides /\ p.cut)
@@ -128,13 +170,21 @@ BareSeen(p) ==
     /\ ~(StemHides /\ p.stem)
     /\ ~(SpaceHides /\ p.space)
     /\ ~(BreakHides /\ p.eol)
+    /\ ~(QuoteHides /\ p.quoted)
+    /\ ~(SuffixHides /\ p.suffix)
+
+\* has_english_authority_signal: the scan finds a word the guard trusts.
+WordSeen(p) == p.word \/ (QuoteHides /\ p.quoted) \/ (SuffixHides /\ p.suffix)
+
+\* The script that evidence and the letter count in infer_expectation see.
+ScriptSeen(p) == IF LongHides /\ p.long THEN "latin" ELSE p.script
 
 \* infer_expectation: Latin only for a prompt that reads as English.
 Expect(p) ==
     IF /\ Bug # "abstain_all"
        /\ ~p.switch
-       /\ p.script = "latin"
-       /\ p.word
+       /\ ScriptSeen(p) = "latin"
+       /\ WordSeen(p)
        /\ (Rule \in {"accent_only", "fixed"} => ~AccentSeen(p))
        /\ (Rule = "fixed" => ~BareSeen(p))
     THEN "latin" ELSE "none"
@@ -228,8 +278,9 @@ ClearEnglish(p) ==
 
 \* #809: the expectation follows the request's language. fx never expects a
 \* script for, and so never rejects the reply to, a request written in another
-\* language that shows it, with an accented letter or a bare clause, whatever
-\* English it quotes and whichever words it shares with it.
+\* language that shows it, with letters of another script, an accented letter,
+\* or a bare clause, whatever English it quotes, in quotation marks or not, and
+\* whichever words it shares with it.
 RequestedLanguageAccepted ==
     prompt.lang = "other" =>
         /\ expected = "none"

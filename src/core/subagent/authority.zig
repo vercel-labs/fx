@@ -10,6 +10,7 @@ const profiles = @import("../profiles/profiles.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const started_with_mod = @import("../profiles/started_with.zig");
 const tool_placement = @import("../config/tool_placement.zig");
+const tool_admission = @import("../tooling/tool_admission.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -652,11 +653,7 @@ pub fn decideToolAuthority(
         return .unavailable;
     }
     if (live.permission_mode == .yolo) return .allow;
-    const permission_name = if (target_kind == .command_cwd and
-        std.mem.eql(u8, tool_name, "shell"))
-        "terminal"
-    else
-        tool_name;
+    const permission_name = tool_admission.permissionNameForTool(tool_name, target_kind);
     return switch (try permissions.ruleDecisionFor(
         alloc,
         live.rules,
@@ -962,6 +959,151 @@ test "a session approval lets an asked action run, and never a tool the child la
     try std.testing.expectEqual(
         ToolAuthorityDecision.deny,
         try decideToolAuthority(alloc, denied, "/tmp/workspace", "write_file", target, .path_create_parent),
+    );
+}
+
+test "FXC-2119: decideToolAuthority maps shell run to run_command and shell interact/stop to terminal" {
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hello";
+    const cases = [_]struct {
+        label: []const u8,
+        rules: [2]types.PermissionRule,
+        expected_run: ToolAuthorityDecision,
+        expected_terminal: ToolAuthorityDecision,
+    }{
+        .{
+            .label = "allow terminal, deny run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+            },
+            .expected_run = .deny,
+            .expected_terminal = .allow,
+        },
+        .{
+            .label = "deny terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .deny },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .deny,
+        },
+        .{
+            .label = "ask terminal, allow run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .ask },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .allow },
+            },
+            .expected_run = .allow,
+            .expected_terminal = .ask,
+        },
+        .{
+            .label = "allow terminal, ask run_command",
+            .rules = .{
+                .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+                .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .ask },
+            },
+            .expected_run = .ask,
+            .expected_terminal = .allow,
+        },
+    };
+    for (cases) |case| {
+        var rules = case.rules;
+        const live = LiveAuthority{
+            .generation = 1,
+            .root_id = "root",
+            .tools = &.{"shell"},
+            .integrations = &.{},
+            .rules = .{ .rules = &rules },
+            .grants = &.{},
+            .permission_mode = .ask,
+        };
+        try std.testing.expectEqual(
+            case.expected_run,
+            try decideToolAuthority(alloc, live, workspace, "shell", run_target, .command_cwd),
+        );
+        // shell interact and shell stop both arrive with target_kind = .none
+        try std.testing.expectEqual(
+            case.expected_terminal,
+            try decideToolAuthority(alloc, live, workspace, "shell", "", .none),
+        );
+    }
+}
+
+test "FXC-2262: decideToolAuthority separates run_command and terminal grants and maps renamed command tools" {
+    const shell_snapshot = @import("../terminal/shell_snapshot.zig");
+    const alloc = std.testing.allocator;
+    const workspace = "/tmp/workspace";
+    const run_target = "/tmp/workspace::echo hi";
+    const epoch = shell_snapshot.processOwner().approvalEpoch();
+
+    const run_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("echo hi"), .shell_epoch = epoch },
+    };
+    const live_run_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &run_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_run_grant, workspace, "shell", "", .none),
+    );
+
+    const terminal_grant = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("terminal"), .target_path = @constCast("*"), .shell_epoch = epoch },
+    };
+    const live_terminal_grant = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"shell"},
+        .integrations = &.{},
+        .rules = .{},
+        .grants = &terminal_grant,
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.ask,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_terminal_grant, workspace, "shell", "", .none),
+    );
+
+    // A renamed command-authority tool with .command_cwd maps to run_command/bash,
+    // not to its tool name or terminal; with .none it uses its own name.
+    var renamed_rules = [_]types.PermissionRule{
+        .{ .permission = @constCast("terminal"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("custom_exec"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("run_command"), .pattern = @constCast("*"), .action = .deny },
+    };
+    const live_renamed = LiveAuthority{
+        .generation = 1,
+        .root_id = "root",
+        .tools = &.{"custom_exec"},
+        .integrations = &.{},
+        .rules = .{ .rules = &renamed_rules },
+        .grants = &.{},
+        .permission_mode = .ask,
+    };
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.deny,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", run_target, .command_cwd),
+    );
+    try std.testing.expectEqual(
+        ToolAuthorityDecision.allow,
+        try decideToolAuthority(alloc, live_renamed, workspace, "custom_exec", "", .none),
     );
 }
 

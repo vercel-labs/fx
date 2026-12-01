@@ -9,6 +9,8 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.workflow_text import comment_out, has_line, top_level_block
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
@@ -111,16 +113,9 @@ for page in pages if paginate else pages[:1]:
 '''
 
 
-def top_level_block(workflow: str, key: str) -> str:
-    match = re.search(rf"^{re.escape(key)}:\n((?:[ \n].*\n?)*)", workflow, re.MULTILINE)
-    if match is None:
-        raise AssertionError(f"the workflow has no top-level '{key}'")
-    return match.group(1)
-
-
 def jobs(workflow: str) -> dict[str, str]:
     body = top_level_block(workflow, "jobs")
-    parts = re.split(r"^  ([A-Za-z0-9_-]+):\n", body, flags=re.MULTILINE)
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?$\n?", body, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -151,6 +146,42 @@ def artifact_names(workflow: str, action: str) -> list[str]:
     )
 
 
+class WorkflowJobsTests(unittest.TestCase):
+    def test_jobs_reads_headers_with_a_trailing_space_or_a_comment(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  plain:\n"
+            "    runs-on: a\n"
+            "  spaced: \n"
+            "    runs-on: b\n"
+            "  commented:  # the last job\n"
+            "    runs-on: c\n"
+        )
+        self.assertEqual(
+            {"plain": "    runs-on: a\n", "spaced": "    runs-on: b\n", "commented": "    runs-on: c\n"},
+            jobs(workflow),
+        )
+
+    def test_jobs_reads_a_commented_jobs_line_and_an_empty_last_job(self) -> None:
+        workflow = (
+            "jobs:  # every job\n"
+            "  first:\n"
+            "    runs-on: a\n"
+            "# a comment at column 0 does not end the jobs block\n"
+            "  last:"
+        )
+        self.assertEqual(
+            {"first": "    runs-on: a\n# a comment at column 0 does not end the jobs block\n", "last": ""},
+            jobs(workflow),
+        )
+
+    def test_top_level_block_reads_a_header_with_a_trailing_space_or_a_comment(self) -> None:
+        for name, header in (("a trailing space", "concurrency: \n"), ("a comment", "concurrency:  # one at a time\n")):
+            with self.subTest(header=name):
+                workflow = header + "  group: g\njobs:\n  publish:\n    runs-on: a\n"
+                self.assertEqual("  group: g\n", top_level_block(workflow, "concurrency"))
+
+
 class DevReleaseScheduleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
@@ -167,17 +198,29 @@ class DevReleaseScheduleTests(unittest.TestCase):
         minutes = [int(value) for value in minute.split(",")]
         self.assertEqual(len(minutes), 2)
         self.assertEqual(minutes[1] - minutes[0], 30)
-        self.assertIn("workflow_dispatch:", triggers)
+        self.assertTrue(has_line(triggers, "workflow_dispatch:"))
 
     def test_runs_for_different_commits_overlap(self) -> None:
         concurrency = top_level_block(self.workflow, "concurrency")
         self.assertIn("github.sha", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
+
+    def test_the_top_level_block_ends_at_the_next_top_level_key(self) -> None:
+        workflow = "concurrency:\n  group: g\n\njobs:\n  publish:\n    cancel-in-progress: false\n"
+        self.assertEqual(top_level_block(workflow, "concurrency"), "  group: g\n\n")
+
+    def test_a_commented_out_top_level_cancel_is_caught(self) -> None:
+        # The publish job has its own copy of this line, which must not stand
+        # in for the top-level one.
+        broken = comment_out(self.workflow, "cancel-in-progress: false")
+        self.assertNotEqual(broken, self.workflow)
+        self.assertIn("\n  # cancel-in-progress: false", top_level_block(broken, "concurrency"))
+        self.assertFalse(has_line(top_level_block(broken, "concurrency"), "cancel-in-progress: false"))
 
     def test_the_gate_is_ci_in_dev_gate_mode(self) -> None:
         gate = self.jobs["gate"]
         self.assertEqual(job_key(gate, "uses"), "./.github/workflows/ci.yml")
-        self.assertRegex(job_key(gate, "with"), r"dev_gate: true")
+        self.assertTrue(has_line(job_key(gate, "with"), "dev_gate: true"))
         self.assertEqual(needs(gate), {"plan"})
 
     def test_publish_waits_for_the_gate_and_runs_only_from_the_schedule_on_main(self) -> None:
@@ -191,16 +234,16 @@ class DevReleaseScheduleTests(unittest.TestCase):
     def test_publishes_go_one_at_a_time(self) -> None:
         publish = self.jobs["publish"]
         concurrency = job_key(publish, "concurrency")
-        self.assertIn("group: dev-release-publish", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertTrue(has_line(concurrency, "group: dev-release-publish"))
+        self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
         # Gates can end out of order, so a newer commit's waiting publish must
         # not be replaced by an older one's.
-        self.assertIn("queue: max", concurrency)
+        self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
     def test_publish_builds_and_names_the_commit_the_gate_tested(self) -> None:
         publish = self.jobs["publish"]
-        self.assertIn("RELEASE_SHA: ${{ github.sha }}", publish)
+        self.assertTrue(has_line(publish, "RELEASE_SHA: ${{ github.sha }}"))
         for name in ("build", "web", "publish"):
             self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
 
@@ -209,13 +252,21 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
         permissions = job_key(publish, "permissions")
-        self.assertIn("actions: read", permissions)
-        self.assertIn("contents: read", permissions)
+        self.assertTrue(has_line(permissions, "actions: read"))
+        self.assertTrue(has_line(permissions, "contents: read"))
         decide = step_script(publish, "Decide whether the dev channel moves")
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
-        self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
+        self.assertTrue(has_line(publish, "CHANNEL_SHA: ${{ steps.channel.outputs.sha }}"))
         self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
+
+    def test_a_commented_out_permission_is_not_granted(self) -> None:
+        publish = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]
+        for scope in ("actions: read", "contents: read"):
+            with self.subTest(scope):
+                # Comment out the publish job's own line, not an earlier one.
+                broken = comment_out(publish, scope)
+                self.assertFalse(has_line(job_key(broken, "permissions"), scope))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         own = artifact_names(self.workflow, "actions/upload-artifact@v4")
@@ -226,7 +277,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
             self.assertFalse(name.startswith("dev-"), f"ci.yml artifact {name} would reach the dev publish")
         download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
-        self.assertIn("pattern: dev-*", download.group(1))
+        self.assertTrue(has_line(download.group(1), "pattern: dev-*"))
 
     def test_build_and_web_skip_when_the_plan_says_no(self) -> None:
         for name in ("gate", "build", "web"):

@@ -325,7 +325,7 @@ pub fn Bindings(comptime App: type) type {
 
         pub fn finishPromptPresentation(app: *App, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {
             if (presentation.save_failure) |failure| {
-                app_session_runtime.Runtime(App).writeSaveFailureNotice(app, failure) catch |err| {
+                app_session_runtime.Runtime(App).writeFinishedSaveFailureNotice(app, failure) catch |err| {
                     return .{ .presentation_failed = err };
                 };
             }
@@ -796,7 +796,6 @@ pub fn Bindings(comptime App: type) type {
                                     };
                                     defer if (session_display) |bytes| alloc.free(bytes);
                                     const session_label = tool_presentation.terminalSessionCompletedActionLabel(
-                                        alloc,
                                         app.toolRegistry(agent),
                                         session_call,
                                     ) catch |err| blk: {
@@ -1611,14 +1610,14 @@ pub fn Bindings(comptime App: type) type {
             });
         }
 
-        fn agentPushSessionNotice(ctx: *anyopaque, text: []const u8) !void {
+        fn agentPushSessionNotice(ctx: *anyopaque, topic: []const u8, text: []const u8) !void {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
             if (comptime @hasDecl(@TypeOf(agent.session), "claimContextNotice")) {
                 if (!try agent.session.claimContextNotice(std.heap.c_allocator, text)) return;
             }
             try app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
-                .topic = "effort",
+                .topic = topic,
                 .tone = .neutral,
                 .body = text,
             });
@@ -1897,65 +1896,31 @@ pub fn Bindings(comptime App: type) type {
                 provider_runtime.supported(App) and
                 @hasDecl(App, "modelCompletions"))
             {
-                // The Ctrl+P picker or a card's picker owns the borrowed
-                // composer while a draft is stashed; seeding the inline
-                // "/model " flow there would overwrite the catalog query or
-                // the effort and fast stages.
+                // A card's picker owns the borrowed composer while a draft is
+                // stashed; seeding the inline "/model " flow there would
+                // overwrite its query or the effort and fast stages. A Ctrl+P
+                // picker already picks main's model for main's own worker.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
                 // the one on screen (`tests/tla/subagent/ViewWaits.tla`
-                // ActionReachesOwner).
+                // ActionReachesOwner). A Ctrl+P picker gives its draft back
+                // first, as it does for a card's "Change model".
                 if (comptime @hasField(App, "model_choice_target")) {
-                    if (agent.role == .subagent) app.model_choice_target = agent;
+                    if (agent.role == .subagent) {
+                        return input_completion_runtime.CompletionRuntime(App).openModelPickerForAgent(app, agent, "worker_model_picker");
+                    }
                 }
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
-                closeComposerMenusForWorker(app, "worker_model_picker");
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
                 app.input_runtime.stashModelPickerDraft();
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
-        }
-
-        /// A worker's model picker or key prompt takes the composer, so every
-        /// menu that holds the composer as its query (`catalogMenuOwnsComposer`
-        /// in `input_paste_runtime.zig`) closes first: one left open would
-        /// take Enter, Esc, and Ctrl+C ahead of it. `/effort`, `/usage`, and
-        /// the agent list give back the draft they set aside, so their query
-        /// is never kept as the draft. The other menus set nothing aside, so
-        /// the composer keeps its text: a shortcut bound to `/help` opens help
-        /// over the person's draft.
-        fn closeComposerMenusForWorker(app: *App, reason: []const u8) void {
-            const InputRuntime = @TypeOf(app.input_runtime);
-            if (comptime @hasDecl(InputRuntime, "cancelEffortMenu")) _ = app.input_runtime.cancelEffortMenu(app.alloc, reason);
-            if (comptime @hasField(InputRuntime, "usage_menu")) app_commands.Handlers(App).closeUsageMenu(app, reason);
-            if (comptime @hasField(InputRuntime, "help_menu")) app.input_runtime.help_menu.close();
-            if (comptime @hasField(InputRuntime, "settings_menu")) app.input_runtime.settings_menu.close();
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) app.model_cache.closeMenu();
-            }
-            if (comptime @hasDecl(App, "mcpHostMenuKey")) {
-                if (app.mcp.hostMenuActive()) app.mcp.closeHostMenu();
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) app.skills.closeMenu();
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                // The session picker is the composer's agent's. A hidden
-                // subagent's events run with that subagent as the screen's
-                // owner (`visitScreen`), so `screenAgentOf` would name it.
-                const composer_agent: *AppAgent = if (comptime @hasField(App, "agent_on_screen"))
-                    (if (app.agent_on_screen) |child| &child.agent else &app.main_agent)
-                else
-                    agents.screenAgentOf(app);
-                if (composer_agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, composer_agent);
-                }
-            }
-            if (comptime @hasDecl(App, "openAgentsMenu")) _ = app_agents_runtime.Runtime(App).closeMenu(app);
         }
 
         fn workerBridgeOpenGoogleApiKeyPicker(ctx: *anyopaque) !void {
@@ -1965,11 +1930,20 @@ pub fn Bindings(comptime App: type) type {
                 @hasField(App, "auth") and
                 provider_picker_runtime.supported(App))
             {
+                const reason = "worker_google_api_key_prompt";
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.card_model_picker_draft != null) return;
+                    if (app.input_runtime.model_picker_draft != null) {
+                        // Main's own Ctrl+P picker already serves main's
+                        // worker. A hidden subagent's prompt takes the
+                        // composer, so the Ctrl+P flow gives its draft back.
+                        if (agent.role != .subagent) return;
+                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
+                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+                    }
                 }
-                closeComposerMenusForWorker(app, "worker_google_api_key_prompt");
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
@@ -2360,19 +2334,23 @@ const FakeShell = struct {
     }
 };
 
+const FakeAgent = struct {
+    role: agents.Role = .instance,
+    change_tracker: change_tracker_mod.ChangeTracker = .{},
+    total_input_tokens: u64 = 0,
+    total_output_tokens: u64 = 0,
+    total_web_search_requests: u64 = 0,
+    session: FakeSession = .{},
+    worker: FakeWorker = .{},
+};
+
 const FakeApp = struct {
     alloc: std.mem.Allocator,
     input_runtime: core_input_runtime.Runtime = .{},
     selected_model: std.ArrayList(u8) = .empty,
     model_completion_values: []const []const u8 = &.{},
-    main_agent: struct {
-        change_tracker: change_tracker_mod.ChangeTracker = .{},
-        total_input_tokens: u64 = 0,
-        total_output_tokens: u64 = 0,
-        total_web_search_requests: u64 = 0,
-        session: FakeSession = .{},
-        worker: FakeWorker = .{},
-    } = .{},
+    main_agent: FakeAgent = .{},
+    model_choice_target: ?*FakeAgent = null,
     shell: FakeShell = .{},
     terminal: struct {
         alternate_screen_owner: enum { none, active } = .none,
@@ -3293,6 +3271,22 @@ test "subagent status renderer honors session and parent workspace toggles" {
     try std.testing.expectEqualStrings("gpt-5.5 · high", renderer.render(&buf, status));
 }
 
+test "a session notice keeps the topic its caller gives" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+
+    const deps = Bindings(FakeApp).agentRuntimeDeps(&app, (&app).agent());
+    try deps.push_session_notice.?(deps.ctx, "served model", "requested model \"gpt-4o\", but the server answered with \"llama3\"");
+    try deps.push_session_notice.?(deps.ctx, "effort", "Effort is not sent.");
+
+    try std.testing.expectEqual(@as(usize, 2), app.agent().worker.events.items.len);
+    const served = app.agent().worker.events.items[0].semantic_notice;
+    try std.testing.expectEqualStrings("served model", served.topic);
+    try std.testing.expectEqual(types.NoticeTone.neutral, served.tone);
+    const effort = app.agent().worker.events.items[1].semantic_notice;
+    try std.testing.expectEqualStrings("effort", effort.topic);
+}
+
 test "agent context and system notices share semantic transport with distinct fields" {
     var app = FakeApp.init(std.testing.allocator);
     defer app.deinit();
@@ -3464,6 +3458,33 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     // The borrowed composer stays empty for the catalog menu's query box.
     try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.input_runtime.model_picker_draft != null);
+    try std.testing.expect(app.model_choice_target == null);
+}
+
+test "worker bridge model picker callback over a Ctrl+P picker serves a subagent and gives the draft back first" {
+    const current_model = "anthropic/claude-opus-4.8";
+    const completions = [_][]const u8{
+        "provider/model-0",
+        current_model,
+    };
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    app.model_completion_values = &completions;
+    try app.selected_model.appendSlice(app.alloc, current_model);
+    app.agent().role = .subagent;
+    try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
+    app.input_runtime.model_picker_draft = composer_stash.State.capture(
+        app.input_runtime.composerStashView(),
+    );
+    try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
+    const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
+
+    try deps.open_model_picker(deps.ctx);
+
+    try std.testing.expect(app.model_choice_target == app.agent());
+    try std.testing.expect(app.input_runtime.model_picker_draft == null);
+    try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {

@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import time
 import unittest
 import warnings
+import weakref
 
 
 DEFAULT_MODULE_PATH = pathlib.Path(__file__).with_name("mcp_tools_ready.py")
@@ -153,8 +155,22 @@ def poll_process_gone(pid: int, deadline_s: float = CHILD_DEATH_DEADLINE_S) -> b
         time.sleep(CHILD_DEATH_POLL_INTERVAL_S)
 
 
-def write_fake_fx_script(path: pathlib.Path, *, zero_timestamps: bool = False) -> None:
+def write_fake_fx_script(
+    path: pathlib.Path,
+    *,
+    zero_timestamps: bool = False,
+    foreign_record: pathlib.Path | None = None,
+) -> None:
     ts = "0" if zero_timestamps else "10"
+    # With foreign_record, the fake fx makes a foreign /tmp folder while run_one runs
+    # and writes its path there, so the test can check and remove it.
+    foreign = ""
+    if foreign_record is not None:
+        foreign = (
+            "import tempfile\n"
+            f"pathlib.Path({str(foreign_record)!r}).write_text("
+            "tempfile.mkdtemp(prefix='fx-mcp-ready-foreign-', dir='/tmp'))\n"
+        )
     script = f"""#!{sys.executable}
 import json, os, pathlib, sys, urllib.request
 
@@ -167,6 +183,7 @@ mcp_cfg = json.loads((pathlib.Path(os.environ["HOME"]) / ".fx" / "mcp.json").rea
 urllib.request.urlopen(models).read()
 req1 = urllib.request.Request(chat, data=b'{{"step":1}}', method="POST")
 urllib.request.urlopen(req1).read()
+{foreign}
 
 for srv in mcp_cfg.get("mcp", {{}}).values():
     wire = pathlib.Path(srv["environment"]["FX_MCP_WIRE_LOG"])
@@ -310,7 +327,8 @@ class McpToolsReadyTests(unittest.TestCase):
             fake_bin.chmod(0o755)
             fixture = root / "noop.mjs"
             fixture.write_text("")
-            before_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
+            run_base = root / "runs"
+            run_base.mkdir()
 
             ready_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             ready_srv.bind(str(ready_sock_path))
@@ -319,14 +337,15 @@ class McpToolsReadyTests(unittest.TestCase):
 
             orig_communicate = subprocess.Popen.communicate
             grandchild_conn: socket.socket | None = None
-            target_proc: subprocess.Popen | None = None
+            target_proc_ref: weakref.ref[subprocess.Popen] | None = None
             started: float | None = None
             drain_finished: float | None = None
 
             def await_grandchild_then_communicate(proc_self, input=None, timeout=None):
-                nonlocal grandchild_conn, target_proc, started, drain_finished
-                if target_proc is None and timeout is not None:
-                    target_proc = proc_self
+                nonlocal grandchild_conn, target_proc_ref, started, drain_finished
+                if target_proc_ref is None and timeout is not None:
+                    # Keep only a weakref so the wrapper never extends Popen's lifetime past run_one().
+                    target_proc_ref = weakref.ref(proc_self)
                     conn, _ = ready_srv.accept()
                     grandchild_conn = conn
                     if not conn.recv(1):
@@ -335,7 +354,7 @@ class McpToolsReadyTests(unittest.TestCase):
                 try:
                     return orig_communicate(proc_self, input=input, timeout=timeout)
                 finally:
-                    if proc_self is target_proc:
+                    if target_proc_ref is not None and proc_self is target_proc_ref():
                         drain_finished = time.monotonic()
 
             kwargs = {}
@@ -345,7 +364,9 @@ class McpToolsReadyTests(unittest.TestCase):
             subprocess.Popen.communicate = await_grandchild_then_communicate
             try:
                 with self.assertRaises(subprocess.TimeoutExpired):
-                    mcp_tools_ready.run_one(str(fake_bin), 1, fixture, sys.executable, **kwargs)
+                    mcp_tools_ready.run_one(
+                        str(fake_bin), 1, fixture, sys.executable, base_dir=run_base, **kwargs
+                    )
                 self.assertIsNotNone(started)
                 self.assertIsNotNone(drain_finished)
                 assert started is not None and drain_finished is not None
@@ -363,8 +384,7 @@ class McpToolsReadyTests(unittest.TestCase):
                     poll_process_gone(grandchild_pid),
                     f"grandchild {grandchild_pid} still alive after timeout",
                 )
-                after_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
-                self.assertEqual(after_dirs - before_dirs, set())
+                self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
             finally:
                 subprocess.Popen.communicate = orig_communicate
                 if grandchild_conn is not None:
@@ -394,7 +414,8 @@ class McpToolsReadyTests(unittest.TestCase):
             fake_bin.chmod(0o755)
             fixture = root / "noop.mjs"
             fixture.write_text("")
-            before_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
+            run_base = root / "runs"
+            run_base.mkdir()
 
             ready_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             ready_srv.bind(str(ready_sock_path))
@@ -416,7 +437,9 @@ class McpToolsReadyTests(unittest.TestCase):
             subprocess.Popen.communicate = interrupting_communicate
             try:
                 with self.assertRaises(KeyboardInterrupt):
-                    mcp_tools_ready.run_one(str(fake_bin), 1, fixture, sys.executable)
+                    mcp_tools_ready.run_one(
+                        str(fake_bin), 1, fixture, sys.executable, base_dir=run_base
+                    )
                 self.assertTrue(grandchild_pid_file.exists())
                 grandchild_pid = int(grandchild_pid_file.read_text().strip())
                 self.assertIsNotNone(grandchild_conn)
@@ -429,8 +452,7 @@ class McpToolsReadyTests(unittest.TestCase):
                     poll_process_gone(grandchild_pid),
                     f"grandchild {grandchild_pid} still alive after KeyboardInterrupt cleanup",
                 )
-                after_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
-                self.assertEqual(after_dirs - before_dirs, set())
+                self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
             finally:
                 subprocess.Popen.communicate = orig_communicate
                 if grandchild_conn is not None:
@@ -460,7 +482,8 @@ class McpToolsReadyTests(unittest.TestCase):
             fake_bin.chmod(0o755)
             fixture = root / "noop.mjs"
             fixture.write_text("")
-            before_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
+            run_base = root / "runs"
+            run_base.mkdir()
 
             ready_srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
             ready_srv.bind(str(ready_sock_path))
@@ -468,14 +491,15 @@ class McpToolsReadyTests(unittest.TestCase):
             ready_srv.settimeout(OWNER_READY_DEADLINE_S)
 
             orig_communicate = subprocess.Popen.communicate
-            target_proc: subprocess.Popen | None = None
+            target_proc_ref: weakref.ref[subprocess.Popen] | None = None
             started: float | None = None
             drain_finished: float | None = None
 
             def await_setsid_then_communicate(proc_self, input=None, timeout=None):
-                nonlocal target_proc, started, drain_finished
-                if target_proc is None and timeout is not None:
-                    target_proc = proc_self
+                nonlocal target_proc_ref, started, drain_finished
+                if target_proc_ref is None and timeout is not None:
+                    # Keep only a weakref so gc.collect() inside catch_warnings collects any leaked pipe.
+                    target_proc_ref = weakref.ref(proc_self)
                     conn, _ = ready_srv.accept()
                     try:
                         if not conn.recv(1):
@@ -486,7 +510,7 @@ class McpToolsReadyTests(unittest.TestCase):
                 try:
                     return orig_communicate(proc_self, input=input, timeout=timeout)
                 finally:
-                    if proc_self is target_proc:
+                    if target_proc_ref is not None and proc_self is target_proc_ref():
                         drain_finished = time.monotonic()
 
             timeout_s = 0.3
@@ -495,7 +519,14 @@ class McpToolsReadyTests(unittest.TestCase):
                 with warnings.catch_warnings(record=True) as caught:
                     warnings.simplefilter("always", ResourceWarning)
                     with self.assertRaises(subprocess.TimeoutExpired):
-                        mcp_tools_ready.run_one(str(fake_bin), 1, fixture, sys.executable, timeout_s=timeout_s)
+                        mcp_tools_ready.run_one(
+                            str(fake_bin),
+                            1,
+                            fixture,
+                            sys.executable,
+                            timeout_s=timeout_s,
+                            base_dir=run_base,
+                        )
                     gc.collect()
                 self.assertIsNotNone(started)
                 self.assertIsNotNone(drain_finished)
@@ -513,8 +544,7 @@ class McpToolsReadyTests(unittest.TestCase):
                     elapsed,
                     timeout_s + mcp_tools_ready.PROC_DRAIN_WAIT_S + SETSID_DRAIN_SLACK_S,
                 )
-                after_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
-                self.assertEqual(after_dirs - before_dirs, set())
+                self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
             finally:
                 subprocess.Popen.communicate = orig_communicate
                 ready_srv.close()
@@ -525,44 +555,112 @@ class McpToolsReadyTests(unittest.TestCase):
                         pass
 
     def test_keep_trace_keeps_dir_on_success_and_removes_on_failure(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = pathlib.Path(tmp)
+            run_base = root / "runs"
+            run_base.mkdir()
             fake_fx = root / "fake_fx.py"
             write_fake_fx_script(fake_fx, zero_timestamps=False)
             fixture = root / "noop.mjs"
             fixture.write_text("")
 
-            before_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
-            res = mcp_tools_ready.run_one(str(fake_fx), 1, fixture, sys.executable, keep_trace=True)
+            res = mcp_tools_ready.run_one(
+                str(fake_fx), 1, fixture, sys.executable, keep_trace=True, base_dir=run_base
+            )
             kept_root = pathlib.Path(res["root"])
+            self.assertEqual(kept_root.parent, run_base)
             try:
                 self.assertTrue(kept_root.is_dir())
                 self.assertTrue((kept_root / "trace.log").is_file())
             finally:
-                if kept_root.exists():
-                    for p in sorted(kept_root.rglob("*"), reverse=True):
-                        if p.is_file() or p.is_symlink():
-                            p.unlink()
-                        elif p.is_dir():
-                            p.rmdir()
-                    kept_root.rmdir()
+                shutil.rmtree(kept_root, ignore_errors=True)
 
             with self.assertRaises(FileNotFoundError):
-                mcp_tools_ready.run_one(str(root / "missing-fx"), 1, fixture, sys.executable, keep_trace=True)
-            after_dirs = set(pathlib.Path("/tmp").glob("fx-mcp-ready-*"))
-            self.assertEqual(after_dirs - before_dirs, set())
+                mcp_tools_ready.run_one(
+                    str(root / "missing-fx"),
+                    1,
+                    fixture,
+                    sys.executable,
+                    keep_trace=True,
+                    base_dir=run_base,
+                )
+            self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
 
     def test_owner_connect_delta_ms_is_zero_when_both_timestamps_are_zero(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
             root = pathlib.Path(tmp)
+            run_base = root / "runs"
+            run_base.mkdir()
             fake_fx = root / "fake_fx_zero.py"
             write_fake_fx_script(fake_fx, zero_timestamps=True)
             fixture = root / "noop.mjs"
             fixture.write_text("")
 
-            res = mcp_tools_ready.run_one(str(fake_fx), 1, fixture, sys.executable)
+            res = mcp_tools_ready.run_one(
+                str(fake_fx), 1, fixture, sys.executable, base_dir=run_base
+            )
             self.assertIsNotNone(res["owner_connect_delta_ms"])
             self.assertEqual(res["owner_connect_delta_ms"], 0)
+            self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
+
+    def test_foreign_tmp_dir_during_run_does_not_fail_leak_check(self) -> None:
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            root = pathlib.Path(tmp)
+            run_base = root / "runs"
+            run_base.mkdir()
+            fake_fx = root / "fake_fx.py"
+            foreign_record = root / "foreign-path"
+            write_fake_fx_script(fake_fx, zero_timestamps=False, foreign_record=foreign_record)
+            fixture = root / "noop.mjs"
+            fixture.write_text("")
+
+            try:
+                mcp_tools_ready.run_one(
+                    str(fake_fx), 1, fixture, sys.executable, base_dir=run_base
+                )
+                foreign_dir = pathlib.Path(foreign_record.read_text())
+                self.assertTrue(foreign_dir.is_dir())
+                self.assertEqual(list(run_base.glob("fx-mcp-ready-*")), [])
+            finally:
+                if foreign_record.exists():
+                    shutil.rmtree(foreign_record.read_text(), ignore_errors=True)
+
+    def test_owner_pids_for_finds_an_owner_whose_fx_home_has_a_space(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fx_home = root / "run with space" / "home" / ".fx"
+            other_home = root / "run with space" / "home" / ".fx2"
+            spaced_sibling = root / "run with space" / "home" / ".fx 2"
+            fx_home.mkdir(parents=True)
+            other_home.mkdir(parents=True)
+            spaced_sibling.mkdir(parents=True)
+
+            proc, _ = spawn_fake_owner(fx_home)[:2]
+            other, _ = spawn_fake_owner(other_home)[:2]
+            sibling, _ = spawn_fake_owner(spaced_sibling)[:2]
+            try:
+                pids = mcp_tools_ready.owner_pids_for(fx_home)
+                self.assertIn(proc.pid, pids)
+                self.assertNotIn(other.pid, pids)
+                self.assertNotIn(sibling.pid, pids)
+                self.assertIn(proc.pid, mcp_tools_ready.owner_pids_for(os.fsencode(fx_home)))
+            finally:
+                for owner in (proc, other, sibling):
+                    if owner.poll() is None:
+                        owner.kill()
+                        owner.wait()
+
+    def test_run_one_rejects_a_missing_base_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prev_cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                with self.assertRaises(TypeError):
+                    mcp_tools_ready.run_one("fx", 1, root / "noop.mjs", sys.executable, base_dir=None)
+                self.assertFalse((root / "None").exists())
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

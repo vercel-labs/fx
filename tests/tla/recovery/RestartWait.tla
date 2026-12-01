@@ -25,6 +25,16 @@
 (* cannot stop runs to its end (End), which no fairness forces, and the    *)
 (* restart waits for it. The person's ways out are Cancel and Esc.         *)
 (*                                                                         *)
+(* A parent's turn messages its subagents. The host keeps a message for a *)
+(* busy subagent until its next work (host.pending), and opens a worker    *)
+(* for a subagent this process has not opened yet, which no one has asked *)
+(* to stop. While the restart waits, no subagent takes a message           *)
+(* (tool_host.zig admitManagedWork). While a message waits, for the        *)
+(* subagent on screen too (app_agents_runtime.zig queuedWorkElsewhere),    *)
+(* Ctrl+G asks no turn to stop and waits for idle (CtrlGBusy), and neither *)
+(* that wait nor the automatic restart exits: the restart would drop the   *)
+(* message with the process.                                               *)
+(*                                                                         *)
 (* Faults turns on the rough world: a turn ends on its own, the record     *)
 (* save before the hold fails and the turn goes on, and Esc. Bug plants    *)
 (* one defect; each config names the rule that must catch it.              *)
@@ -34,14 +44,17 @@ EXTENDS Naturals
 CONSTANTS
     Agents,     \* the agents Ctrl+G asks to stop, such as {"main", "inst", "sub"}
     Subagents,  \* the agents that are subagents, a subset of Agents, such as {"sub"}
+    Unopened,   \* the subagents with no worker in this process yet, such as {"fresh"}
     Faults,     \* TRUE: turns end, saves fail, and the person presses Esc
     Bug         \* "none", or the name of one planted defect
 
 Bugs == {"none", "stop_at_boundary", "hold_ignores_flag",
          "cancel_while_releasing", "release_early",
-         "subagents_not_asked", "cancel_skips_subagents", "auto_ignores_draft"}
+         "subagents_not_asked", "cancel_skips_subagents", "auto_ignores_draft",
+         "screen_mail_ignored", "admits_during_wait"}
 
 ASSUME /\ Subagents \subseteq Agents
+       /\ Unopened \subseteq Subagents
        /\ Faults \in BOOLEAN
        /\ Bug \in Bugs
 
@@ -60,9 +73,12 @@ VARIABLES
     released,   \* each worker's release (yield_released)
     passed,     \* the agents whose turn went past a step boundary unasked while the restart waited
     draft,      \* whether any composer/stashed draft, deferred session input, paste, image, pending send, or menu/picker holds Idle
-    autoStarted \* whether the automatic idle trigger started the restart
+    autoStarted, \* whether the automatic idle trigger started the restart
+    open,       \* the agents with a worker in this process
+    mail,       \* the subagents with a parent's message waiting in the host
+    screen      \* the agent on screen
 
-vars == <<wait, st, asked, released, passed, draft, autoStarted>>
+vars == <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 TypeOK ==
     /\ wait \in Waits
@@ -72,6 +88,9 @@ TypeOK ==
     /\ passed \in SUBSET Agents
     /\ draft \in BOOLEAN
     /\ autoStarted \in BOOLEAN
+    /\ open \subseteq Agents
+    /\ mail \subseteq Subagents
+    /\ screen \in Agents
 
 None == [a \in Agents |-> FALSE]
 All  == [a \in Agents |-> TRUE]
@@ -84,22 +103,25 @@ Init ==
     /\ passed = {}
     /\ draft = FALSE
     /\ autoStarted = FALSE
+    /\ open = Agents \ Unopened
+    /\ mail = {}
+    /\ screen \in Agents
 
 -----------------------------------------------------------------------------
 (* The agents' workers.                                                    *)
 
 \* A prompt or queued work starts a turn. A worker asked to stop holds it.
 Start(a) ==
-    /\ wait # "exited" /\ st[a] = "idle" /\ ~asked[a]
+    /\ wait # "exited" /\ a \in open /\ st[a] = "idle" /\ ~asked[a]
     /\ st' = [st EXCEPT ![a] = "run"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* The turn ends on its own: its answer, or a provider that never stops
 \* between steps.
 End(a) ==
     /\ Faults /\ st[a] = "run"
     /\ st' = [st EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* The turn reaches a step boundary and reads the stop request there. An
 \* asked turn saves its record and checks (Hold). Planted defect
@@ -111,9 +133,9 @@ Boundary(a) ==
     /\ st[a] = "run" /\ (asked[a] \/ wait \in {"waiting", "releasing"})
     /\ IF asked[a]
        THEN /\ st' = [st EXCEPT ![a] = IF Bug = "stop_at_boundary" THEN "stopped" ELSE "check"]
-            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
        ELSE /\ passed' = passed \cup {a}
-            /\ UNCHANGED <<wait, st, asked, released, draft, autoStarted>>
+            /\ UNCHANGED <<wait, st, asked, released, draft, autoStarted, open, mail, screen>>
 
 \* The clean record and the marker are saved, and the turn holds, unless a
 \* cancel cleared the request after the read: then it goes on. Planted
@@ -121,50 +143,93 @@ Boundary(a) ==
 Hold(a) ==
     /\ st[a] = "check"
     /\ st' = [st EXCEPT ![a] = IF asked[a] \/ Bug = "hold_ignores_flag" THEN "held" ELSE "run"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* The clean record does not land: the turn goes on, and its next boundary
 \* asks again (request_recovery.zig closeForYield).
 SaveFails(a) ==
     /\ Faults /\ st[a] = "check"
     /\ st' = [st EXCEPT ![a] = "run"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* A released turn returns from its hold: it stops for the restart.
 Return(a) ==
     /\ st[a] = "held" /\ released[a]
     /\ st' = [st EXCEPT ![a] = "stopped"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* Esc twice, or /quit: the turn ends cancelled, wherever it is.
 Esc(a) ==
     /\ Faults /\ st[a] \in {"run", "check", "held"}
     /\ st' = [st EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* The person types or clears a draft in the composer while idle, or while a
 \* restart put off by a prompt waits for idle.
 TypeDraft ==
     /\ wait \in {"none", "when_idle"} /\ ~draft
     /\ draft' = TRUE
-    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted>>
+    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted, open, mail, screen>>
 
 ClearDraft ==
     /\ wait \in {"none", "when_idle"} /\ draft
     /\ draft' = FALSE
-    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted>>
+    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted, open, mail, screen>>
+
+\* The restart waits: the main loop asked the agents to stop and has not
+\* exited or cancelled. The host reads it as main's own stop request.
+RestartWaits == wait \in {"waiting", "releasing"}
+
+\* A parent's turn messages subagent s. While the restart waits the host
+\* refuses it. Otherwise a subagent with no worker gets one, which no one
+\* asked to stop, and starts the work; an idle one starts it; a busy one
+\* keeps it waiting in the host for its next work. Planted defect
+\* admits_during_wait: the host admits it while the restart waits.
+Send(s) ==
+    /\ wait # "exited"
+    /\ \E p \in Agents \ Subagents : st[p] = "run"
+    /\ ~RestartWaits \/ Bug = "admits_during_wait"
+    /\ IF s \notin open
+       THEN /\ open' = open \cup {s}
+            /\ st' = [st EXCEPT ![s] = "run"]
+            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, mail, screen>>
+       ELSE IF st[s] = "idle" /\ ~asked[s]
+       THEN /\ st' = [st EXCEPT ![s] = "run"]
+            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen>>
+       ELSE /\ mail' = mail \cup {s}
+            /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, screen>>
+
+\* A waiting message starts its subagent's next work once the subagent is
+\* idle. A worker asked to stop holds it.
+Deliver(s) ==
+    /\ wait # "exited" /\ s \in mail /\ st[s] = "idle" /\ ~asked[s]
+    /\ st' = [st EXCEPT ![s] = "run"]
+    /\ mail' = mail \ {s}
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, screen>>
+
+\* The person shows another agent's screen.
+Switch(a) ==
+    /\ wait # "exited" /\ screen # a
+    /\ screen' = a
+    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail>>
+
+\* No message waits that the restart would drop. Planted defect
+\* screen_mail_ignored: the check skips the subagent on screen.
+NoMailWaits ==
+    IF Bug = "screen_mail_ignored" THEN mail \subseteq {screen} ELSE mail = {}
 
 -----------------------------------------------------------------------------
 (* The main loop.                                                          *)
 
-\* Ctrl+G with a turn running: every agent is asked to stop, subagents
-\* included. Planted defect subagents_not_asked: only the agents that are
-\* not subagents are asked.
+\* Ctrl+G with a turn running and nothing in the way, no waiting message
+\* among it: every open agent is asked to stop, subagents included. Planted defect subagents_not_asked:
+\* only the agents that are not subagents are asked.
 CtrlG ==
     /\ wait = "none" /\ \E a \in Agents : st[a] = "run"
+    /\ NoMailWaits
     /\ wait' = "waiting"
-    /\ asked' = IF Bug = "subagents_not_asked" THEN [a \in Agents |-> a \notin Subagents] ELSE All
-    /\ UNCHANGED <<st, released, passed, draft, autoStarted>>
+    /\ asked' = [a \in Agents |-> a \in open /\ (Bug # "subagents_not_asked" \/ a \notin Subagents)]
+    /\ UNCHANGED <<st, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* When fx is idle and an update is ready, fx restarts by itself on the
 \* same exit path. Planted defect auto_ignores_draft: the automatic trigger
@@ -178,9 +243,10 @@ AutoRestart ==
     /\ wait = "none"
     /\ \A a \in Agents : st[a] = "idle"
     /\ (~draft \/ Bug = "auto_ignores_draft")
+    /\ NoMailWaits
     /\ wait' = "exited"
     /\ autoStarted' = TRUE
-    /\ UNCHANGED <<st, asked, released, passed, draft>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, open, mail, screen>>
 
 \* A tick once every turn holds or has ended: the held turns are released.
 \* Planted defect release_early: it releases while a turn still runs.
@@ -189,14 +255,14 @@ Release ==
     /\ \A a \in Agents : st[a] \in {"idle", "held"} \/ Bug = "release_early"
     /\ wait' = "releasing"
     /\ released' = All
-    /\ UNCHANGED <<st, asked, passed, draft, autoStarted>>
+    /\ UNCHANGED <<st, asked, passed, draft, autoStarted, open, mail, screen>>
 
 \* A tick once no turn runs: fx exits for the relaunch.
 Exit ==
     /\ wait = "releasing"
     /\ \A a \in Agents : st[a] \in {"idle", "stopped"}
     /\ wait' = "exited"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* A second Ctrl+G while the restart waits cancels it: the requests clear
 \* and each held turn goes on. Planted defect cancel_while_releasing: it
@@ -211,7 +277,7 @@ Cancel ==
     /\ st' = [a \in Agents |->
                  IF st[a] = "held" /\ ~(Bug = "cancel_skips_subagents" /\ a \in Subagents)
                  THEN "run" ELSE st[a]]
-    /\ UNCHANGED <<passed, draft, autoStarted>>
+    /\ UNCHANGED <<passed, draft, autoStarted, open, mail, screen>>
 
 \* fx has exited.
 Done ==
@@ -231,7 +297,7 @@ Submit ==
     /\ asked' = None
     /\ released' = None
     /\ st' = [a \in Agents |-> IF st[a] = "held" THEN "run" ELSE st[a]]
-    /\ UNCHANGED <<passed, draft, autoStarted>>
+    /\ UNCHANGED <<passed, draft, autoStarted, open, mail, screen>>
 
 \* Planted defect, fx before prompts went out at once: the turns stay asked
 \* and held, so the prompt waits behind them. A config plants it with
@@ -239,44 +305,67 @@ Submit ==
 SubmitKeepsAsks ==
     /\ wait = "waiting"
     /\ wait' = "when_idle"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* A tick once no turn runs and no draft holds Idle after a Submit: fx
 \* exits for the relaunch. In fx the tick also waits for subagents, open
 \* menus, and anything Ctrl+G refuses for, the same rule as AutoRestart
-\* (app_upgrade_runtime.zig idleForRestart, nothingWaitsOnPerson).
+\* (app_upgrade_runtime.zig idleForRestart, nothingWaitsOnPerson), and a
+\* waiting message is one of them (queuedWorkElsewhere).
 IdleExit ==
     /\ wait = "when_idle"
     /\ ~draft
     /\ \A a \in Agents : st[a] = "idle"
+    /\ NoMailWaits
     /\ wait' = "exited"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* Planted defect: fx exits while a turn still runs. A config plants it
 \* with IdleExit <- IdleExitEarly.
 IdleExitEarly ==
     /\ wait = "when_idle"
     /\ wait' = "exited"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen>>
+
+\* Ctrl+G while stopping now would lose or cut off work: queued prompts, a
+\* draft, a sent prompt, an answer an agent waits for, or an open view. It
+\* never refuses: no turn is asked to stop, and fx restarts at the next idle
+\* moment (app_upgrade_runtime.zig restartBlocked). Which work is in the way
+\* is outside this model, so the action can happen at any time.
+CtrlGBusy ==
+    /\ wait = "none"
+    /\ wait' = "when_idle"
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen>>
+
+\* Planted defect: a busy Ctrl+G still asks the turns to stop, so queued or
+\* typed work waits behind held turns. A config plants it with
+\* CtrlGBusy <- CtrlGBusyAsks.
+CtrlGBusyAsks ==
+    /\ wait = "none"
+    /\ wait' = "when_idle"
+    /\ asked' = All
+    /\ UNCHANGED <<st, released, passed, draft, autoStarted, open, mail, screen>>
 
 \* Ctrl+G while the restart waits for idle cancels it.
 CancelWhenIdle ==
     /\ wait = "when_idle"
     /\ wait' = "none"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen>>
 
 Next ==
     \/ \E a \in Agents :
           \/ Start(a) \/ End(a) \/ Boundary(a) \/ Hold(a) \/ SaveFails(a)
-          \/ Return(a) \/ Esc(a)
+          \/ Return(a) \/ Esc(a) \/ Switch(a)
+    \/ \E s \in Subagents : Send(s) \/ Deliver(s)
     \/ TypeDraft \/ ClearDraft
     \/ CtrlG \/ AutoRestart \/ Release \/ Exit \/ Cancel \/ Done
-    \/ Submit \/ IdleExit \/ CancelWhenIdle
+    \/ Submit \/ IdleExit \/ CancelWhenIdle \/ CtrlGBusy
 
-\* fx's own steps happen; the person's (Start, Esc, CtrlG, Cancel) and a
-\* turn's own end may not.
+\* fx's own steps happen, a waiting message's start among them; the
+\* person's (Start, Esc, CtrlG, Cancel) and a turn's own end may not.
 Fairness ==
     /\ \A a \in Agents : WF_vars(Boundary(a)) /\ SF_vars(Hold(a)) /\ WF_vars(Return(a))
+    /\ \A s \in Subagents : WF_vars(Deliver(s))
     /\ WF_vars(Release) /\ WF_vars(Exit) /\ WF_vars(IdleExit)
 
 Spec == Init /\ [][Next]_vars /\ Fairness
@@ -309,6 +398,10 @@ ExitOnlyWhenStopped ==
 \* An automatic restart never starts while a turn runs or a draft exists.
 AutoRestartOnlyWhenIdle ==
     autoStarted => (~draft /\ \A a \in Agents : st[a] \in {"idle", "stopped"})
+
+\* fx never exits while a parent's message waits for a subagent: the
+\* message lives only in this process.
+NoMailLostAtExit == wait = "exited" => mail = {}
 
 \* A waiting restart ends: fx restarts, the person cancels it, or a prompt
 \* puts it off until idle.

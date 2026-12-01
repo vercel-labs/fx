@@ -142,8 +142,7 @@ pub fn dupeCompletedPersistedToolCalls(
 /// Display-only projection: masks secret-shaped spans and returns an owned
 /// copy. Persisted history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, text) catch
-        return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
     return @constCast(masked);
 }
@@ -218,7 +217,10 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const object = parsed.value.object;
@@ -665,9 +667,10 @@ pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
-) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
-        return maskTextForDisplay(alloc, arguments_json);
+) Allocator.Error![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return maskTextForDisplay(alloc, arguments_json),
     };
     defer parsed.deinit();
 
@@ -676,8 +679,10 @@ pub fn redactToolArgumentsJson(
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false);
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
 }
 
 fn writeRedactedJsonValue(
@@ -742,7 +747,7 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = text_utils.maskSecrets(alloc, text) catch return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
     try std.json.Stringify.value(masked, .{}, writer);
 }
@@ -844,9 +849,7 @@ pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, value) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
+    const masked = try text_utils.maskSecrets(alloc, value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
     defer alloc.free(@constCast(masked));
 
@@ -1035,6 +1038,111 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
         "[REDACTED]",
         parsed.value.object.get("client_secret").?.string,
     );
+}
+
+test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const arguments_json =
+        \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
+    ;
+    const Sweep = struct {
+        fn run(alloc: Allocator, raw: []const u8) !void {
+            const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+            defer alloc.free(redacted);
+            try std.testing.expect(std.mem.find(u8, redacted, "secret-value-123456") == null);
+            try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{arguments_json});
+
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try Sweep.run(count_probe.allocator(), arguments_json);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (Sweep.run(single.allocator(), arguments_json)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
+
+    const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
+    defer std.testing.allocator.free(malformed);
+    try std.testing.expectEqualStrings("{not json", malformed);
+}
+
+test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
+    const call = ToolCall{
+        .id = "c1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"notes.txt\"}",
+    };
+    const Sweep = struct {
+        fn run(alloc: Allocator, tc: ToolCall) !void {
+            var files: std.ArrayList(types.FileEvidence) = .empty;
+            defer {
+                for (files.items) |file| freeTransientFileEvidence(alloc, file);
+                files.deinit(alloc);
+            }
+            try appendFileEvidenceForTool(alloc, &files, tc, .success, null);
+            try std.testing.expectEqual(@as(usize, 1), files.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{call});
+
+    var bad_files: std.ArrayList(types.FileEvidence) = .empty;
+    defer bad_files.deinit(std.testing.allocator);
+    try appendFileEvidenceForTool(std.testing.allocator, &bad_files, .{
+        .id = "c2",
+        .name = "read_file",
+        .arguments_json = "{bad json",
+    }, .success, null);
+    try std.testing.expectEqual(@as(usize, 0), bad_files.items.len);
 }
 
 test "durable execution memory pseudonymizes sensitive call ids consistently" {

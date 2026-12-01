@@ -3472,6 +3472,124 @@ test "a GPT-6 turn keeps the session's first effort on the request, adds an upda
     try expectSavedEffort(&hooks, "low", "low");
 }
 
+/// A GPT-6 session that asked for high, then for low and sent that update.
+fn highThenLowHistory() [2]HistoryTurn {
+    var lowered = turnThatAsked(types.ReasoningEffort.literal("low"));
+    lowered.assistant.execution.effort_update = types.ReasoningEffort.literal("low");
+    return .{ turnThatAsked(types.ReasoningEffort.literal("high")), lowered };
+}
+
+test "a GPT-6 turn at the default effort looks up the efforts the model lists, so it keeps the anchor and the saved update and sends medium (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    // What a host that loaded no catalog knows: the context window, no efforts.
+    const available = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    const resolved = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &available;
+    hooks.capability_overrides = &resolved;
+    var history = highThenLowHistory();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .auto;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, gateway.request_bodies.items[0], "reasoningEffortUpdate"));
+    const effort_update_medium = "{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEffortUpdate\":\"medium\"}}}";
+    const order = [_][]const u8{ effort_update_low, "earlier answer", effort_update_medium, "user prompt" };
+    try expectBodyContainsInOrder(&gateway, 0, &order);
+    try expectSavedEffort(&hooks, "auto", "medium");
+}
+
+test "a GPT-6 turn whose model still lists no efforts after the lookup traces the saved effort state its request leaves out (D106, R3.8)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "effort-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+    const model = "openai/gpt-6.1-sol";
+    // The catalog failed or does not list the model: no efforts either way.
+    const unlisted = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &unlisted;
+    hooks.capability_overrides = &unlisted;
+    var history = highThenLowHistory();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .auto;
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    debug_trace.shutdown();
+
+    // The request goes as before: no anchor, no update.
+    try std.testing.expectEqual(@as(usize, 1), hooks.capability_queries.items.len);
+    try expectBodyNotContains(&gateway, 0, "\"reasoning\"");
+    try expectBodyNotContains(&gateway, 0, "reasoningEffortUpdate");
+    try expectSavedEffort(&hooks, "auto", null);
+    const trace = try readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "effort state left out model=openai/gpt-6.1-sol anchor=high saved_updates=1 reason=") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "effort state left out"));
+}
+
+test "a GPT-6 turn with no saved effort state traces nothing when the model lists no efforts" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "effort-trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "agent");
+
+    const model = "openai/gpt-6.1-sol";
+    const unlisted = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000 } }};
+    const completions = [_]FakeCompletion{.{ .content = "Done" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &unlisted;
+    hooks.capability_overrides = &unlisted;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = .auto;
+    var job = fixture.job();
+    job.model = @constCast(model);
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFile(alloc, trace_path, 65536);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "effort state left out") == null);
+}
+
 /// The 400 the AI Gateway returns when it sends a GPT-6 request on to a
 /// fallback provider that takes no effort update messages, as it did live.
 const effort_update_refusal =
@@ -3638,6 +3756,109 @@ test "a GPT-6 session saved with bound turns kept after fx's summary writes a ne
     try std.testing.expectEqual(@as(usize, 2), hooks.history_turns.items.len);
     try std.testing.expectEqual(HistoryTurn.compacted_summary, std.meta.activeTag(hooks.history_turns.items[0]));
     try expectSavedEffort(&hooks, "low", null);
+}
+
+/// Six finished GPT-6 turns that started the session at high, so a
+/// compaction has older turns to cut. The second asked for xhigh and saved
+/// its update, so the compacted part holds one update message.
+fn turnsAtHigh() [6]HistoryTurn {
+    var turns: [6]HistoryTurn = @splat(turnThatAsked(types.ReasoningEffort.literal("high")));
+    turns[1].assistant.execution.turn_effort = types.ReasoningEffort.literal("xhigh");
+    turns[1].assistant.execution.effort_update = types.ReasoningEffort.literal("xhigh");
+    return turns;
+}
+
+const openai_compaction_block = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]";
+
+/// The provider compaction request is request `index`, names the session's
+/// first effort, and its saved block says so too (D106).
+fn expectCompactionNamesAnchor(gateway: *FakeGateway, hooks: *const FakeAgentRuntimeDeps, index: usize, comptime anchor: []const u8) !void {
+    try expectBodyContains(gateway, index, "\"compactionTrigger\":true");
+    try expectBodyContains(gateway, index, "\"reasoning\":\"" ++ anchor ++ "\"");
+    var saved: ?[]const u8 = null;
+    for (hooks.history_turns.items) |turn| switch (turn) {
+        .compacted_summary => |summary| saved = summary.summary,
+        else => {},
+    };
+    try std.testing.expect(std.mem.find(u8, saved.?, "\"reasoning_anchor\":\"" ++ anchor ++ "\"") != null);
+}
+
+test "a GPT-6 compaction during the lower-effort resend after a cut reply names the session's first effort it saves (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    // The cut reply reports a nearly full window, so the resend compacts.
+    const completions = [_]FakeCompletion{
+        .{ .finish_reason = .length, .usage = .{ .input_tokens = 390_000 } },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    var history = turnsAtHigh();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = types.ReasoningEffort.literal("medium");
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoning\":\"high\"");
+    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
+    // The compacted part goes as the agent's requests sent it, update included.
+    try expectBodyContains(&gateway, 1, "\"reasoningEffortUpdate\":\"xhigh\"");
+    // The block leads the resend, and the resend itself keeps its lowered effort and sends no update (FXC-1415).
+    try expectBodyContains(&gateway, 2, "cmp_1");
+    try expectBodyNotContains(&gateway, 2, "\"reasoning\":\"high\"");
+    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
+}
+
+test "a GPT-6 compaction while a request goes again without its refused updates names the session's first effort it saves, with no update (D106)" {
+    const alloc = std.testing.allocator;
+    const model = "openai/gpt-6.1-sol";
+    const overrides = [_]ModelCapabilityOverride{.{ .model = model, .capabilities = .{ .context_window = 400_000, .reasoning_efforts = .fromSlice(&gpt6_efforts) } }};
+    const completions = [_]FakeCompletion{
+        .{ .status = .bad_request, .err_body = effort_update_refusal },
+        .{ .content = "Compacted.", .provider_state_json = openai_compaction_block },
+        .{ .content = "Done" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    gateway.allow_compaction_reply_tail = true;
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.available_capability_overrides = &overrides;
+    hooks.capability_overrides = &overrides;
+    // A /compact arrives while the refused request is sent again.
+    hooks.compact_on_retrying = true;
+    var history = turnsAtHigh();
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.effort = types.ReasoningEffort.literal("medium");
+    var job = fixture.job();
+    job.model = @constCast(model);
+    job.history = &history;
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "\"reasoningEffortUpdate\":\"medium\"");
+    try expectCompactionNamesAnchor(&gateway, &hooks, 1, "high");
+    // The fallback refused updates, so the compaction request sends none,
+    // as the compaction's own resend does (text_completion.zig compactWithProvider).
+    try expectBodyNotContains(&gateway, 1, "reasoningEffortUpdate");
+    // The block leads the resend, and the resend itself names the step's own effort with no update.
+    try expectBodyContains(&gateway, 2, "cmp_1");
+    try expectBodyContains(&gateway, 2, "\"reasoning\":\"medium\"");
+    try expectBodyNotContains(&gateway, 2, "reasoningEffortUpdate");
 }
 
 test "a Claude turn sends its own effort on the request, with no update, and saves none" {
@@ -5370,6 +5591,7 @@ test "processQueuedPrompt traces why stale controls are omitted" {
         "Effort stale-tier is not available for provider/no-live-controls, so it is not sent.",
         hooks.session_notices.items[0],
     );
+    try std.testing.expectEqualStrings("effort", hooks.session_notice_topics.items[0]);
 
     // A reachable catalog that simply lacks fast metadata stays quiet; the
     // notice is reserved for a catalog that failed outright.
@@ -6293,6 +6515,41 @@ test "explicit skill loads publish one interactive summary without extra tool ca
     try std.testing.expectEqual(@as(usize, 4), gateway.request_bodies.items.len);
     try std.testing.expectEqual(@as(usize, 1), hooks.executed_names.items.len);
     try std.testing.expectEqualStrings("read_file", hooks.executed_names.items[0]);
+}
+
+test "a custom connection's reply naming another model reaches the session notice path" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Plain answer", .served_model = "llama3" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = model_provider.parse("local") orelse return error.TestUnexpectedResult;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.session_notices.items.len);
+    try std.testing.expectEqualStrings(
+        "requested model \"anthropic/claude-opus-4.6\", but the server answered with \"llama3\"",
+        hooks.session_notices.items[0],
+    );
+    try std.testing.expectEqualStrings("served model", hooks.session_notice_topics.items[0]);
+    try std.testing.expectEqualStrings("llama3", hooks.model_calls.items[0].served_model.?);
+}
+
+test "a gateway reply naming another model shows no session notice" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "Plain answer", .served_model = "llama3" }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 0), hooks.session_notices.items.len);
+    try std.testing.expect(hooks.model_calls.items[0].served_model == null);
 }
 
 test "processQueuedPrompt shows and saves one call record per settled provider request" {
@@ -10139,7 +10396,7 @@ test "processQueuedPrompt keeps ending a rejected request at once when the host 
     try std.testing.expectEqual(std.http.Status.bad_request, hooks.http_status.?);
 }
 
-const no_plan_message = "Your Google account needs an active Google AI Pro or Google AI Ultra subscription to use your plan in fx.";
+const no_plan_message = "Your Google account needs an active Google AI Ultra subscription to use your plan in fx.";
 
 /// Runs a request whose provider answers that the account must change, on a
 /// host that can ask and presses Enter at any wait. Returns how many
@@ -13174,4 +13431,40 @@ test "google_subscription 401 refreshes once with account id and replays; a seco
         try std.testing.expectEqualStrings("Sign in with Google again: run fx login google.", hooks.http_detail.?);
         try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
     }
+}
+
+test "processQueuedPrompt clears google_sign_in_required across resend retry so subsequent HTTP error keeps its detail" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid token\"}}" },
+        .{ .status = .internal_server_error, .retry_after_seconds = 1, .err_body = "{\"error\":{\"message\":\"Backend exploded\"}}" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.credential_refresh_error = error.GoogleSignInRequired;
+
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    hooks.continue_on_need_user = &continue_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    config.recovery_retry_budget_ms = 100;
+
+    var job = fixture.job();
+    job.provider = .google;
+    job.model = @constCast("gemini-4-hydrogen");
+    job.api_key = @constCast("ya29.initial");
+    job.credential_source = .google_subscription;
+    job.account_id = @constCast("sub-google-1");
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.request_models.items.len);
+    try std.testing.expectEqual(std.http.Status.internal_server_error, hooks.http_status.?);
+    try std.testing.expect(hooks.http_detail != null);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Backend exploded") != null);
+    try std.testing.expect(std.mem.find(u8, hooks.http_detail.?, "Sign in with Google again") == null);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }

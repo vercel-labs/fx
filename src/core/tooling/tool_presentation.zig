@@ -4,6 +4,7 @@ const command_policy = @import("command_policy.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const tool_args = @import("tool_args.zig");
@@ -72,7 +73,7 @@ pub fn subagentAction(
     state: SubagentActionState,
 ) Allocator.Error!?SubagentAction {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
     const outer = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| return switch (err) {
@@ -160,9 +161,9 @@ const action_words = std.StaticStringMap(ActionWords).initComptime(.{
 /// none. Null for any other call.
 pub const SubagentRoster = enum { working, open };
 
-pub fn subagentRoster(alloc: Allocator, call: ToolCall) Allocator.Error!?SubagentRoster {
+pub fn subagentRoster(call: ToolCall) Allocator.Error!?SubagentRoster {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
     const outer = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch |err| return switch (err) {
@@ -352,6 +353,49 @@ fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8,
     return null;
 }
 
+/// `{"path":"notes.txt","note":...}` with a 32 KiB note, so a parse of the
+/// arguments is far larger than any line a row shows. The caller frees it.
+fn largeReadArguments(alloc: Allocator) ![]u8 {
+    var args: std.Io.Writer.Allocating = .init(alloc);
+    errdefer args.deinit();
+    try args.writer.writeAll("{\"path\":\"notes.txt\",\"note\":\"");
+    for (0..32 * 1024 / "a line\\n".len) |_| try args.writer.writeAll("a line\\n");
+    try args.writer.writeAll("\"}");
+    return args.toOwnedSlice();
+}
+
+test "a row's line leaves only itself in the caller's arena, not the parse of the call" {
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const arguments = try largeReadArguments(std.testing.allocator);
+    defer std.testing.allocator.free(arguments);
+    const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments };
+    const Helper = enum { plain_action, short_target, source_label, permission_label };
+    for (std.enums.values(Helper)) |helper| {
+        var turn: testing_allocator.TurnArena = .init();
+        defer turn.deinit();
+        const line: []const u8 = switch (helper) {
+            .plain_action => try formatPlainAction(turn.allocator(), .{ .tool_registry = registry, .call = read }),
+            .short_target => try formatShortSafeTarget(turn.allocator(), .{ .tool_registry = registry, .call = read }),
+            .source_label => (try savedOutputSourceLabel(turn.allocator(), registry, "", read)).?,
+            .permission_label => try formatPermissionLabel(turn.allocator(), registry, read),
+        };
+        try std.testing.expect(std.mem.find(u8, line, "notes.txt") != null);
+        try std.testing.expect(turn.requested_bytes < 4096);
+    }
+
+    var message: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer message.deinit();
+    try message.writer.writeAll("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"");
+    for (0..32 * 1024 / "a line\\n".len) |_| try message.writer.writeAll("a line\\n");
+    try message.writer.writeAll("\"}");
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const action = (try subagentAction(turn.allocator(), .{ .id = "s", .name = "subagent", .arguments_json = message.written() }, .active)).?;
+    try std.testing.expectEqualStrings("reviewer working", action.label);
+    try std.testing.expect(std.mem.startsWith(u8, action.detail, "· a line"));
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 test "a streaming toolbox call names its action once its whole value arrives" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { json: []const u8, action: ?[]const u8 }{
@@ -513,7 +557,6 @@ test "a finished wait or status row names the subagents its saved result lists" 
 }
 
 test "only a wait and a status that names no agent concern every subagent" {
-    const alloc = std.testing.allocator;
     const cases = [_]struct { name: []const u8 = "subagent", args: []const u8, roster: ?SubagentRoster }{
         .{ .args = "{\"action\":\"wait\"}", .roster = .working },
         .{ .args = "{\"request\":{\"action\":\"wait\",\"agent\":\"tester\"}}", .roster = .working },
@@ -527,7 +570,7 @@ test "only a wait and a status that names no agent concern every subagent" {
         .{ .name = "shell", .args = "{\"action\":\"wait\"}", .roster = null },
     };
     for (cases) |case| {
-        try std.testing.expectEqual(case.roster, try subagentRoster(alloc, .{ .id = "c", .name = case.name, .arguments_json = case.args }));
+        try std.testing.expectEqual(case.roster, try subagentRoster(.{ .id = "c", .name = case.name, .arguments_json = case.args }));
     }
 }
 
@@ -570,7 +613,7 @@ test "an empty field the decoder reads as absent leaves every subagent row as it
                 try std.testing.expectEqualStrings(a.detail, b.detail);
             }
         }
-        try std.testing.expectEqual(try subagentRoster(alloc, without), try subagentRoster(alloc, empty));
+        try std.testing.expectEqual(try subagentRoster(without), try subagentRoster(empty));
         // The line a saved result gives its row after a resume.
         const line_without = try subagentStatusLine(alloc, without, saved_result);
         defer if (line_without) |value| alloc.free(value);
@@ -618,31 +661,32 @@ pub fn subagentPreview(alloc: Allocator, raw: []const u8) Allocator.Error![]u8 {
 
 pub fn subagentStatusLine(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error!?[]u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, output, .{}) catch |err| return switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const scratch = scratch_state.allocator();
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch, output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => null,
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
+    if (result != .object) return null;
     // A wait, or a status that names no agent, names the subagents its
     // result lists, so the row reads the same live and after a resume.
-    if (try subagentRoster(alloc, call) != null) {
-        if (try resultRoster(alloc, parsed.value.object)) |names| {
-            defer alloc.free(names);
+    if (try subagentRoster(call) != null) {
+        if (try resultRoster(scratch, result.object)) |names| {
             var named = call;
             named.resolved_display_target = names;
             return formatSubagentPlainAction(alloc, named, .completed);
         }
     }
-    if (tool_args.optionalStringArg(parsed.value.object, "delivery")) |value| {
+    if (tool_args.optionalStringArg(result.object, "delivery")) |value| {
         const delivery = std.meta.stringToEnum(types.SteeringDelivery, value) orelse return null;
-        const ok = parsed.value.object.get("ok") orelse return null;
+        const ok = result.object.get("ok") orelse return null;
         if (ok != .bool or ok.bool != (delivery != .not_applied)) return null;
         return formatSubagentPlainAction(alloc, call, .{ .feedback = delivery });
     }
-    const pending = parsed.value.object.get("pending") orelse return null;
+    const pending = result.object.get("pending") orelse return null;
     if (pending != .bool or !pending.bool) return null;
-    const ok = parsed.value.object.get("ok") orelse return null;
+    const ok = result.object.get("ok") orelse return null;
     if (ok != .bool or !ok.bool) return null;
     return formatSubagentPlainAction(alloc, call, .pending);
 }
@@ -664,17 +708,18 @@ fn resultRoster(alloc: Allocator, result: std.json.ObjectMap) Allocator.Error!?[
 }
 
 /// Only structured child terminal failures change the failure label.
-pub fn subagentFailureLabel(alloc: Allocator, call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
+pub fn subagentFailureLabel(call: ToolCall, output: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.eql(u8, call.name, "subagent")) return "Failed";
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, output, .{}) catch |err| return switch (err) {
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
+    defer mem_utils.deinit_arena(scratch_state);
+    const result = std.json.parseFromSliceLeaky(std.json.Value, scratch_state.allocator(), output, .{}) catch |err| return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => "Failed",
     };
-    defer parsed.deinit();
-    if (parsed.value != .object) return "Failed";
-    const ok = parsed.value.object.get("ok") orelse return "Failed";
+    if (result != .object) return "Failed";
+    const ok = result.object.get("ok") orelse return "Failed";
     if (ok != .bool or ok.bool) return "Failed";
-    const code = tool_args.optionalStringArg(parsed.value.object, "error_code") orelse return "Failed";
+    const code = tool_args.optionalStringArg(result.object, "error_code") orelse return "Failed";
     if (std.mem.eql(u8, code, "child_busy")) return "Busy";
     for ([_][]const u8{ "feedback_capacity", "operation_conflict", "override_after_create" }) |rejection| {
         if (std.mem.eql(u8, code, rejection)) return "Message not sent to";
@@ -735,13 +780,12 @@ test "subagent rows project request identity state and bounded safe previews" {
 }
 
 test "subagent failure labels trust structured terminal codes only" {
-    const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "child", .name = "subagent", .arguments_json = "{}" };
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_interrupted\"}"));
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_cancelled\"}"));
-    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_lost\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_interrupted\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_cancelled\"}"));
+    try std.testing.expectEqualStrings("Interrupted", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_lost\"}"));
     for ([_][]const u8{ "child_interrupted", "{", "<tool_result_preview>child_interrupted</tool_result_preview>", "{\"ok\":true,\"error_code\":\"child_interrupted\"}", "{\"ok\":false,\"error_code\":\"child_failed\"}" }) |output| {
-        try std.testing.expectEqualStrings("Failed", try subagentFailureLabel(alloc, call, output));
+        try std.testing.expectEqualStrings("Failed", try subagentFailureLabel(call, output));
     }
 }
 
@@ -759,11 +803,10 @@ test "subagent receipts describe message delivery rather than child completion" 
     }
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"delivery\":\"queued\"}")) == null);
     try std.testing.expect((try subagentStatusLine(alloc, call, "{\"ok\":false,\"pending\":true}")) == null);
-    try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(alloc, call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
+    try std.testing.expectEqualStrings("Busy", try subagentFailureLabel(call, "{\"ok\":false,\"error_code\":\"child_busy\"}"));
 }
 
 test "a refusal's sentence for the model leaves its row's label as its code made it" {
-    const alloc = std.testing.allocator;
     const call: ToolCall = .{ .id = "refused", .name = "subagent", .arguments_json = "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"check this\"}}" };
     for ([_]struct { output: []const u8, label: []const u8 }{
         .{ .output = "{\"ok\":false,\"result\":\"The subagent is busy, and instructions can only be set while it is idle. Send the message again without instructions, or wait for its report and then send it with them.\",\"error_code\":\"child_busy\"}", .label = "Busy" },
@@ -771,7 +814,7 @@ test "a refusal's sentence for the model leaves its row's label as its code made
         .{ .output = "{\"ok\":false,\"result\":\"No open subagent is named \\\"ghost\\\". You have no open subagents.\",\"error_code\":\"child_unavailable\"}", .label = "Failed" },
         .{ .output = "{\"ok\":false,\"result\":\"The subagent already has 64 of your messages waiting. Call wait for its report, then send this one again.\",\"error_code\":\"queue_full\"}", .label = "Failed" },
     }) |case| {
-        try std.testing.expectEqualStrings(case.label, try subagentFailureLabel(alloc, call, case.output));
+        try std.testing.expectEqualStrings(case.label, try subagentFailureLabel(call, case.output));
     }
 }
 
@@ -901,7 +944,7 @@ pub fn formatRunCommandPermissionLabel(
     alloc: Allocator,
     command: []const u8,
 ) ![]const u8 {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
     const encoded = try text_utils.encodeTerminalSafe(
@@ -943,7 +986,7 @@ pub fn formatRunCommandActivity(
     workspace_root: []const u8,
     call: ToolCall,
 ) !?RunCommandActivity {
-    var scratch_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
 
@@ -1002,7 +1045,7 @@ fn resolveTerminalDisplayTargetFromRows(
     rows: []const terminal_ui_projection.Row,
     max_encoded_bytes: usize,
 ) !?[]const u8 {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const session_id = terminalDisplayTargetSessionId(
         scratch_state.allocator(),
@@ -1095,7 +1138,7 @@ pub fn resolveTerminalDisplayTargetBounded(
     call: ToolCall,
     max_encoded_bytes: usize,
 ) !?[]const u8 {
-    var scratch_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const session_id = terminalDisplayTargetSessionId(
         scratch_state.allocator(),
@@ -1130,13 +1173,12 @@ pub fn resolveTerminalDisplayTargetBounded(
 /// stop) will use on its settled status line, or null when the call does not
 /// present a session target. Borrows registry storage; no free needed.
 pub fn terminalSessionCompletedActionLabel(
-    alloc: Allocator,
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) !?[]const u8 {
     const spec = registry.lookup(call.name) orelse return null;
     if (spec.executor_kind != .terminal) return null;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const args = tool_args.parseToolArgsObject(scratch_state.allocator(), call.arguments_json) catch return null;
     const presentation = tool_dispatch.presentationForArgs(spec.*, args);
@@ -1194,7 +1236,7 @@ pub fn bridgeCallRowSummary(alloc: Allocator, tool: []const u8, outcome: types.B
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
-    var shown_state = std.heap.ArenaAllocator.init(alloc);
+    var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
     // A toolbox run of a built-in tool reads as a direct call of that tool.
     const call = try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call;
@@ -1223,7 +1265,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
         return alloc.print("{s} {f}", .{ action_label, text_utils.terminalSafe(activity.detail) });
     }
 
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
 
@@ -1257,7 +1299,7 @@ pub fn formatPlainAction(alloc: Allocator, input: ToolActionInput) ![]const u8 {
 /// Returns the short, terminal-safe target string shown in a tool call's header
 /// (or empty string when the call has none). The caller owns the returned slice.
 pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const u8 {
-    var shown_state = std.heap.ArenaAllocator.init(alloc);
+    var shown_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer shown_state.deinit();
     const call = try toolbox.shownBuiltinRun(shown_state.allocator(), input.tool_registry, input.call) orelse input.call;
     if (input.tool_registry.lookup(call.name) != null) {
@@ -1274,7 +1316,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
         return activity.detail;
     }
 
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
 
@@ -1346,7 +1388,7 @@ pub fn savedOutputSourceLabel(
         if (isProviderSearchAlias(call.name)) return null;
         return try encodeSourceLabel(alloc, call.name);
     };
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const args = tool_args.parseToolArgsObject(scratch_state.allocator(), call.arguments_json) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1368,7 +1410,7 @@ fn encodeSourceLabel(alloc: Allocator, raw: []const u8) ![]const u8 {
 
 /// The caller owns the returned allocation and must free it with `alloc`.
 pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry, call: ToolCall) ![]const u8 {
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    var scratch_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
     defer mem_utils.deinit_arena(scratch_state);
     const scratch = scratch_state.allocator();
 
@@ -2048,7 +2090,6 @@ test "terminal display target bounded variant keeps the launch command up to the
 }
 
 test "terminal session completed action label matches the interact and stop presentations" {
-    const alloc = std.testing.allocator;
     const observe = ToolCall{
         .id = "observe",
         .name = "shell",
@@ -2056,7 +2097,7 @@ test "terminal session completed action label matches the interact and stop pres
     };
     try std.testing.expectEqualStrings(
         "Observed",
-        (try terminalSessionCompletedActionLabel(alloc, test_tool_registry, observe)).?,
+        (try terminalSessionCompletedActionLabel(test_tool_registry, observe)).?,
     );
 
     const send = ToolCall{
@@ -2066,7 +2107,7 @@ test "terminal session completed action label matches the interact and stop pres
     };
     try std.testing.expectEqualStrings(
         "Sent input to",
-        (try terminalSessionCompletedActionLabel(alloc, test_tool_registry, send)).?,
+        (try terminalSessionCompletedActionLabel(test_tool_registry, send)).?,
     );
 
     const stop = ToolCall{
@@ -2076,7 +2117,7 @@ test "terminal session completed action label matches the interact and stop pres
     };
     try std.testing.expectEqualStrings(
         "Stopped",
-        (try terminalSessionCompletedActionLabel(alloc, test_tool_registry, stop)).?,
+        (try terminalSessionCompletedActionLabel(test_tool_registry, stop)).?,
     );
 
     const run = ToolCall{
@@ -2084,14 +2125,14 @@ test "terminal session completed action label matches the interact and stop pres
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}",
     };
-    try std.testing.expect(try terminalSessionCompletedActionLabel(alloc, test_tool_registry, run) == null);
+    try std.testing.expect(try terminalSessionCompletedActionLabel(test_tool_registry, run) == null);
 
     const read = ToolCall{
         .id = "read",
         .name = "read_file",
         .arguments_json = "{\"path\":\"note.txt\"}",
     };
-    try std.testing.expect(try terminalSessionCompletedActionLabel(alloc, test_tool_registry, read) == null);
+    try std.testing.expect(try terminalSessionCompletedActionLabel(test_tool_registry, read) == null);
 }
 
 test "terminal display target is call-local across a cold inspect projection update" {

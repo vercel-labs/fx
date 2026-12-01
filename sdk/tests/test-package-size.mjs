@@ -21,6 +21,10 @@
 // get MCP through sdk/mcp.js, and the TLS client that engine needs; the
 // addon's model requests go through the host's fetch.
 //
+// It also checks that they leave out fx's own native features: terminals,
+// the subagent runtime, the skill loader, workspace capture, and command
+// planning and execution. libfx hosts bring their own tools.
+//
 //   node sdk/tests/test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print]
 //
 // --print prints the measured sizes as budgets JSON instead of checking them.
@@ -29,6 +33,7 @@ import { spawnSync } from "node:child_process";
 import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { nativeDirArgument, nativeTarballs } from "./native-package.mjs";
 
@@ -48,18 +53,41 @@ for (const { text, source } of fullKernelOnly) {
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text that only the full kernel uses`);
 }
 const withFullKernel = [];
-// A text with a source must still be in that file, as above. The TLS text is
-// the label of the TLS 1.3 key schedule in Zig's standard library.
+// `zig env` prints ZON, and its lib_dir holds Zig's standard library.
+function zigLibDirectory() {
+  const env = spawnSync("zig", ["env"], { encoding: "utf8" });
+  assert.ok(!env.error, `zig env could not run (${env.error?.message}); the TLS marker check reads Zig's standard library, so put zig on PATH`);
+  assert.equal(env.status, 0, `zig env failed: ${env.stderr}`);
+  const match = /\.lib_dir = "([^"]+)"/.exec(env.stdout);
+  assert.ok(match, `zig env printed no lib_dir: ${env.stdout}`);
+  return match[1];
+}
+// The TLS text is the label of the TLS 1.3 client key schedule, which the
+// addon's TLS client gets from Zig's standard library.
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 const leftOutOfLibfx = [
-  { text: "Mcp-Session-Id", source: "src/mcp/protocol/http_headers.zig" },
-  { text: "c hs traffic", source: null },
+  { text: "Mcp-Session-Id", source: resolve(repoRoot, "src/mcp/protocol/http_headers.zig") },
+  { text: "c hs traffic", source: join(zigLibDirectory(), "std/crypto/tls/Client.zig") },
 ];
 for (const { text, source } of leftOutOfLibfx) {
-  if (!source) continue;
-  const code = await readFile(new URL(`../../${source}`, import.meta.url), "utf8");
+  const code = await readFile(source, "utf8");
   assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text from that area`);
 }
 const withLeftOut = [];
+const nativeFeatureTexts = [
+  { text: "the login shell could not start", source: "src/core/terminal/shell_snapshot.zig" },
+  { text: "UnsupportedTerminalSchema", source: "src/core/terminal/store.zig" },
+  { text: "Runtime context: your subagents. Each keeps its own conversation until you close it.", source: "src/core/subagent/tool_host.zig" },
+  { text: "Skills provide task instructions. Use named skills and clearly matching skills before substantive work.", source: "src/core/skills/skill_runtime.zig" },
+  { text: "UnsupportedIndex", source: "src/core/workspace/capture_store.zig" },
+  { text: "fx did not run this command: the shell startup files changed after it was approved. Request it again to ask for approval.", source: "src/core/execution/command_runner.zig" },
+  { text: "--decorate=short", source: "src/core/shell_command/command_effect.zig" },
+];
+for (const { text, source } of nativeFeatureTexts) {
+  const code = await readFile(new URL(`../../${source}`, import.meta.url), "utf8");
+  assert.ok(code.includes(text), `${source} no longer contains "${text}"; use other text from that area`);
+}
+const withNativeFeatures = [];
 
 async function unpackedBytes(dir) {
   let total = 0;
@@ -90,6 +118,7 @@ try {
   const coreWasm = await readFile(join(libfx.dir, "fx-core.wasm"));
   for (const { text } of fullKernelOnly) if (coreWasm.includes(text)) withFullKernel.push(`fx-core.wasm: "${text}"`);
   for (const { text } of leftOutOfLibfx) if (coreWasm.includes(text)) withLeftOut.push(`fx-core.wasm: "${text}"`);
+  for (const { text } of nativeFeatureTexts) if (coreWasm.includes(text)) withNativeFeatures.push(`fx-core.wasm: "${text}"`);
 } finally {
   await rm(libfx.dir, { recursive: true, force: true });
 }
@@ -132,6 +161,7 @@ for (const [name, path] of Object.entries(nativeTarballs(nativeDir))) {
   for (const text of toolDescriptions) if (addon.includes(text)) withTools.push(`${name}: "${text}"`);
   for (const { text } of fullKernelOnly) if (addon.includes(text)) withFullKernel.push(`${name}: "${text}"`);
   for (const { text } of leftOutOfLibfx) if (addon.includes(text)) withLeftOut.push(`${name}: "${text}"`);
+  for (const { text } of nativeFeatureTexts) if (addon.includes(text)) withNativeFeatures.push(`${name}: "${text}"`);
   if (addon.includes("FX_TRACE_SCOPES")) withTrace.push(name);
   await rm(platform.dir, { recursive: true, force: true });
 }
@@ -140,6 +170,7 @@ assert.deepEqual(withTrace, [], `a native addon contains the trace log's environ
 assert.deepEqual(withTools, [], `a native addon contains fx's built-in tools; build it with builtin_tools false:\n${withTools.join("\n")}`);
 assert.deepEqual(withFullKernel, [], `libfx holds code that only the full ACP kernel runs; build it with libfx_kernel true:\n${withFullKernel.join("\n")}`);
 assert.deepEqual(withLeftOut, [], `libfx holds fx's own MCP engine or TLS client, which it never runs; gate them on the libfx kernel:\n${withLeftOut.join("\n")}`);
+assert.deepEqual(withNativeFeatures, [], `libfx holds fx's own native features, which it never runs; gate them on the libfx kernel:\n${withNativeFeatures.join("\n")}`);
 
 if (process.argv.includes("--print")) {
   console.log(JSON.stringify(measured, null, 2));

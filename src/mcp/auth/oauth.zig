@@ -338,8 +338,13 @@ fn printable(text: []const u8) bool {
 
 /// The errors that refuse a refresh for good: RFC 6749 §5.2's for a grant or
 /// client the server no longer accepts, and Slack's for a dead refresh token.
-const refresh_refusals = [_][]const u8{ "invalid_grant", "invalid_client", "unauthorized_client", "invalid_refresh_token" };
-const longest_refusal = "invalid_refresh_token".len;
+pub const refresh_refusals = [_][]const u8{ "invalid_grant", "invalid_client", "unauthorized_client", "invalid_refresh_token" };
+/// The length of the longest of them, which a code written with escapes can't fit into less than six times over.
+const longest_refusal = blk: {
+    var longest: usize = 0;
+    for (refresh_refusals) |refusal| longest = @max(longest, refusal.len);
+    break :blk longest;
+};
 
 /// A refresh the token endpoint refused for good: its HTTP status and the
 /// error it named. `code` is one of `refresh_refusals`, never the server's
@@ -502,6 +507,13 @@ test "registration, and the client authentication it leads to" {
     try testing.expectEqual(Method.none, chooseMethod(null, false, "[\"client_secret_basic\"]"));
     try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, null));
     try testing.expectEqual(Method.client_secret_post, chooseMethod(null, true, "[\"none\",\"client_secret_post\"]"));
+    // A method the server writes with an escape is listed all the same; one with a broken escape lists nothing.
+    try testing.expectEqual(Method.client_secret_post, chooseMethod(null, true, "[\"none\",\"client_secret_p\\u006fst\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u006fst\",\"client_secret_b\\u0061sic\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u006fst\",\"client_secret_basic\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"n\\u006fne\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u00zzst\"]"));
+    try testing.expectEqual(Method.none, chooseMethod(null, false, "[\"client_secret_p\\u006fst\"]"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_secret\":\"s\"}"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"private_key_jwt\"}"));
 }
@@ -638,10 +650,66 @@ test "a refresh answer refuses it only for a grant, client or token the server w
     // What it names is fx's own copy of the code, with the status: the
     // server's bytes never travel further.
     const body = "{\"error\":\"invalid_grant\",\"error_description\":\"Bearer at-secret\"}";
-    const refusal = refreshRefusal(400, body).?;
+    const refusal = refreshRefusal(400, body) orelse return error.TestExpectedRefusal;
     try testing.expectEqual(@as(u16, 400), refusal.status);
     try testing.expectEqualStrings("invalid_grant", refusal.code);
     try testing.expect(@intFromPtr(refusal.code.ptr) < @intFromPtr(body.ptr) or @intFromPtr(refusal.code.ptr) >= @intFromPtr(body.ptr) + body.len);
+}
+
+/// The code of a refusal the answer must be, so that a miss fails the test instead of aborting it.
+fn refusedWith(status: u16, raw: []const u8) ![]const u8 {
+    const refusal = refreshRefusal(status, raw) orelse return error.TestExpectedRefusal;
+    return refusal.code;
+}
+
+/// The method a registration names, which it must name.
+fn registeredMethod(a: Allocator, raw: []const u8) !Method {
+    return (try parseRegistration(a, raw)).method orelse error.TestExpectedMethod;
+}
+
+/// A JSON string token that spells `text` with an escape for every byte, six bytes each.
+fn allEscaped(a: Allocator, text: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeByte('"');
+    for (text) |byte| try out.writer.print("\\u{x:0>4}", .{byte});
+    try out.writer.writeByte('"');
+    return try out.toOwnedSlice();
+}
+
+test "a control byte or DEL in an error code is no code to show, and the bytes either side of them are" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const status_words = "its token endpoint answered HTTP 400";
+    // 0x7f and 0x1f are refused; 0x20 and 0x7e are kept, so neither edge of the rule moves.
+    try testing.expectEqualStrings(status_words, try tokenFailure(a, 400, "{\"error\":\"bad\\u007f\"}"));
+    try testing.expectEqualStrings(status_words, try tokenFailure(a, 400, "{\"error\":\"\\u007fbad\"}"));
+    try testing.expectEqualStrings(status_words, try tokenFailure(a, 400, "{\"error\":\"bad\\u001f\"}"));
+    try testing.expectEqualStrings("bad x", try tokenFailure(a, 400, "{\"error\":\"bad\\u0020x\"}"));
+    try testing.expectEqualStrings("bad~", try tokenFailure(a, 400, "{\"error\":\"bad\\u007e\"}"));
+}
+
+test "a refusal is seen up to the longest code written as escapes, and not past it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The cut-off is `longest_refusal` six-byte escapes and the two quotes: 128 bytes today.
+    var longest: usize = 0;
+    for (refresh_refusals) |refusal| longest = @max(longest, refusal.len);
+    try testing.expectEqual(longest, longest_refusal);
+    try testing.expectEqual(@as(usize, 128), longest_refusal * 6 + 2);
+    for (refresh_refusals) |refusal| {
+        const body = try a.print("{{\"error\":{s}}}", .{try allEscaped(a, refusal)});
+        try testing.expectEqualStrings(refusal, try refusedWith(400, body));
+    }
+    // The longest one, with an escape for each byte, is exactly 128 bytes long: seen.
+    const edge = try allEscaped(a, "invalid_refresh_token");
+    try testing.expectEqual(longest_refusal * 6 + 2, edge.len);
+    try testing.expectEqualStrings("invalid_refresh_token", try refusedWith(400, try a.print("{{\"error\":{s}}}", .{edge})));
+    // One byte more is 129 bytes: a code too long to be any of them, so the tokens stay.
+    const past = try a.print("\"{s}x\"", .{edge[1 .. edge.len - 1]});
+    try testing.expectEqual(longest_refusal * 6 + 3, past.len);
+    try testing.expect(refreshRefusal(400, try a.print("{{\"error\":{s}}}", .{past})) == null);
 }
 
 test "an error code, and a registration's method, written with JSON escapes are read as they spell" {
@@ -649,9 +717,9 @@ test "an error code, and a registration's method, written with JSON escapes are 
     defer arena.deinit();
     const a = arena.allocator();
     // A refresh the server refuses for good is seen as one however `error` is written.
-    try testing.expectEqualStrings("invalid_grant", refreshRefusal(400, "{\"error\":\"invalid_\\u0067rant\"}").?.code);
-    try testing.expectEqualStrings("invalid_refresh_token", refreshRefusal(200, "{\"ok\":false,\"error\":\"\\u0069nvalid_refresh_t\\u006fken\"}").?.code);
-    try testing.expectEqualStrings("invalid_client", refreshRefusal(401, "{\"er\\u0072or\":\"invalid_\\u0063lient\"}").?.code);
+    try testing.expectEqualStrings("invalid_grant", try refusedWith(400, "{\"error\":\"invalid_\\u0067rant\"}"));
+    try testing.expectEqualStrings("invalid_refresh_token", try refusedWith(200, "{\"ok\":false,\"error\":\"\\u0069nvalid_refresh_t\\u006fken\"}"));
+    try testing.expectEqualStrings("invalid_client", try refusedWith(401, "{\"er\\u0072or\":\"invalid_\\u0063lient\"}"));
     // Spelling is no part of the rule: an escaped code that is not a refusal, one that is too long to be one, a
     // bad escape and a lone surrogate keep the tokens.
     try testing.expect(refreshRefusal(400, "{\"error\":\"invalid_\\u0067rant!\"}") == null);
@@ -672,8 +740,8 @@ test "an error code, and a registration's method, written with JSON escapes are 
     try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"bad\\u001b[31m\"}"));
     try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"a\\nb\"}"));
     // The method a registration names may be written with an escape too, and a wrong one is still refused.
-    try testing.expectEqual(Method.none, (try parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"n\\u006fne\"}")).method.?);
-    try testing.expectEqual(Method.client_secret_basic, (try parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"client_secret_\\u0062asic\"}")).method.?);
+    try testing.expectEqual(Method.none, try registeredMethod(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"n\\u006fne\"}"));
+    try testing.expectEqual(Method.client_secret_basic, try registeredMethod(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"client_secret_\\u0062asic\"}"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"private_\\u006bey_jwt\"}"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":7}"));
 }

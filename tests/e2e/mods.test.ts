@@ -1,10 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { completion, createConfiguredProviderFixture as fixture, toolCompletion } from "./fixtures/chat-completions";
 import { collectFiles, runGit, waitForCondition } from "./fixtures/shared-helpers";
+import { PtySession } from "./pty-session";
 import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT_MS = 30_000;
@@ -85,6 +87,18 @@ function fxMod(f: Fixture, args: string[], timeoutMs = 20000) {
   return runFx(["mod", ...args], { cwd: f.workspace, env: f.env, timeoutMs });
 }
 
+/** Runs fx with stderr joined into stdout on one pipe, as a terminal shows both. */
+async function fxModOneStream(f: Fixture, args: string[]): Promise<{ code: number; output: string; err: string }> {
+  const env = Object.fromEntries(
+    Object.entries(fxChildEnv({ ...f.env, FX_SOUND: "0" })).filter((entry): entry is [string, string] => entry[1] !== undefined),
+  );
+  const child = Bun.spawn(["/bin/sh", "-c", `"$0" "$@" 2>&1`, FX_BIN, "mod", ...args], {
+    cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+  });
+  const [output, err, code] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  return { code, output, err };
+}
+
 function fxAsk(f: Fixture, args: string[]) {
   return runFx(["ask", "--json", "--no-save", ...args], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
 }
@@ -118,6 +132,59 @@ function terminalCommand(args: string[]): string {
   const script = `${fx}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
   return `/bin/sh -c ${shellQuote(script)}`;
 }
+
+describe.skipIf(process.platform !== "linux" || !loadsPreloadedLibraries(FX_BIN))("fx mod add on a revoked terminal, Linux", () => {
+  test.each([
+    ["a read error", { FX_STDIN_KEEP_ISATTY: "1" }, "readv-eio"],
+    ["end of input", { FX_STDIN_KEEP_ISATTY: "1", FX_STDIN_HANGUP_EOF: "1" }, "readv-eof"],
+  ])("a revoked terminal as %s at the install question ends quietly with 129 and installs nothing", async (_how, mode, recorded) => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    const dir = join(f.home, "pty");
+    mkdirSync(dir);
+    const library = join(dir, "stdin-eio-linux.so");
+    const built = Bun.spawnSync(["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", join(import.meta.dirname, "fixtures", "stdin-eio-linux.c"), "-o", library, "-ldl"]);
+    expect(built.stderr.toString()).toBe("");
+    expect(built.exitCode).toBe(0);
+    const arm = join(dir, "stdin-eio.arm");
+    const record = join(dir, "stdin-eio.record");
+    const errPath = join(dir, "fx.stderr");
+    // The terminal is revoked from the start, so fx's stdin reads fail with EIO.
+    writeFileSync(arm, "");
+    const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+    mkdirSync(join(dir, "holder"));
+    const holder = await PtySession.launch({ bin: "/bin/sleep", args: ["600"], env: {}, cwd: f.home, dir: join(dir, "holder") });
+    try {
+      const ttyPath = readFileSync(join(dir, "holder", "tty"), "utf8").trim();
+      const fx = Bun.spawn(["/bin/sh", "-c", 'exec "$1" mod add "$2" 0<"$3" 2>"$4"', "sh", FX_BIN, folder, ttyPath, errPath], {
+        cwd: f.workspace,
+        env: { ...f.env, ...mode, LD_PRELOAD: library, FX_STDIN_EIO_ARM: arm, FX_STDIN_EIO_RECORD: record },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        fx.kill("SIGKILL");
+      }, 45_000);
+      try {
+        const exitCode = await fx.exited;
+        expect(timedOut).toBe(false);
+        const stderr = readFileSync(errPath, "utf8");
+        expect(stderr).toContain("Install glm? [y/N]");
+        expect(stderr).not.toMatch(/Cancelled|ReadFailed|TerminalHungUp|InputOutput|error/);
+        expect(exitCode).toBe(129);
+        expect(readFileSync(record, "utf8")).toContain(recorded);
+        expect(isModLink(f, "glm")).toBe(false);
+      } finally {
+        clearTimeout(timer);
+      }
+    } finally {
+      await holder.dispose();
+      f.close();
+    }
+  }, 60000);
+});
 
 describe("fx mod add", () => {
   test("a folder installs as an enabled mod and records the folder as its source", async () => {
@@ -303,6 +370,18 @@ describe("fx mod add", () => {
       expect(added.code, added.stderr).toBe(0);
       expect(added.stdout).toContain("Installed glm (1.0.0).");
       expect(added.stderr).toContain("Mod: glm (1.0.0)");
+    } finally { f.close(); }
+  }, 60000);
+
+  test("--yes shows the install screen before the Installed line when stdout and stderr share one terminal", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("http://127.0.0.1:1/v1", null));
+      const added = await fxModOneStream(f, ["add", "--yes", folder]);
+      expect(added.code, added.err).toBe(0);
+      const preview = added.output.indexOf("Mod: glm (1.0.0)");
+      expect(preview).toBeGreaterThanOrEqual(0);
+      expect(added.output.indexOf("Installed glm (1.0.0).")).toBeGreaterThan(preview);
     } finally { f.close(); }
   }, 60000);
 });
@@ -1139,6 +1218,65 @@ describe("mods change a running fx", () => {
       f.close();
     }
   }, 90000);
+
+  test.skipIf(!tmuxAvailable())("a prompt waits at most 5 seconds for a skill refresh that mod pin locks hold back", async () => {
+    // Another process holds the pin locks of four mods. A refresh waits up to
+    // 2 s for each pin (`src/core/mods/pins.zig` default_lock_deadline_ms), so
+    // the prompt's refresh takes about 8 s. The prompt goes after 5 s with the
+    // catalog fx has (`src/core/app/submission_state.zig` skill_refresh_wait_ms),
+    // and the refresh's catalog reaches a later prompt.
+    let replies = 0;
+    const f = fixture(body => completion(body.model, `locked reply ${++replies}`));
+    const tracePath = join(f.home, "fx-trace.log");
+    let session: TmuxSession | null = null;
+    let locks: { release: () => void } | null = null;
+    try {
+      const mods: Array<{ link: string; target: string; pin: string }> = [];
+      for (let i = 1; i <= 4; i++) {
+        const name = `locked-${i}`;
+        const folder = makeModFolder(f, name, { name, version: "1.0.0", description: "Locked" }, { [`skills/${name}/SKILL.md`]: skillMd(name, "A locked mod's skill") });
+        expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+        const link = join(modsDir(f), name);
+        mods.push({ link, target: readlinkSync(link), pin: join(modsDir(f), ".locks", "pins", realpathSync(link).split("/").pop()!) });
+      }
+      // Locked, then unlinked: the launch catalog pins none of them, and the
+      // held locks keep the store's cleanup away from their folders. fx makes
+      // the private pins folder at its first pin, which has not happened yet.
+      mkdirSync(join(modsDir(f), ".locks", "pins"), { recursive: true, mode: 0o700 });
+      locks = await holdExclusiveLocks(mods.map(mod => mod.pin));
+      for (const mod of mods) rmSync(mod.link);
+
+      session = await TmuxSession.create({ cwd: f.workspace, env: { ...f.env, FX_TRACE_LOG: tracePath }, width: 120, height: 40 });
+      await session.waitForComposer(TIMEOUT_MS);
+      writeFile(join(f.home, ".fx", "skills"), "late-skill/SKILL.md", skillMd("late-skill", "Added while the pins are locked"));
+      for (const mod of mods) symlinkSync(mod.target, mod.link);
+
+      const first = f.requests.length;
+      await session.sendText("first under locked pins");
+      await session.waitForReplyAndTurnEnd("locked reply 1", TIMEOUT_MS);
+      const trace = readFileSync(tracePath, "utf8");
+      const at = (event: string) => Number(trace.split("\n").find(line => line.includes(`event=${event} turn_id=`))?.split(" ")[0]);
+      const waited = at("pending_prompt_queued") - at("pending_prompt_adopted");
+      expect(waited).toBeGreaterThanOrEqual(5000);
+      expect(waited).toBeLessThan(7500);
+      expect(trace).toMatch(/event=pending_prompt_skill_refresh_skipped turn_id=\d+ generation=\d+ waited_ms=\d+ limit_ms=5000 reason=refresh_not_finished sent_with=current_catalog/);
+      expect(sentSince(f, first)).not.toContain("late-skill");
+
+      locks.release();
+      locks = null;
+      await session.sendText("/skills list");
+      expect(await waitForPane(session, p => p.includes("late-skill"))).toContain("late-skill");
+      await closeMenu(session);
+      const second = f.requests.length;
+      await session.sendText("second after the locks");
+      await session.waitForReplyAndTurnEnd("locked reply 2", TIMEOUT_MS);
+      expect(sentSince(f, second)).toContain("late-skill");
+    } finally {
+      locks?.release();
+      if (session) await session.kill();
+      f.close();
+    }
+  }, 90000);
 });
 
 describe("mod threats in the installed store", () => {
@@ -1420,6 +1558,23 @@ describe("mod updates that change where a provider sends prompts", () => {
       const forced = await fxMod(f, ["update", "glm", "--yes"]);
       expect(forced.code, forced.stderr).toBe(0);
       expect((await listJson(f)).mods[0]).toMatchObject({ version: "2.0.0" });
+    } finally {
+      f.close();
+    }
+  }, 60000);
+
+  test("--yes update shows the change notice before the Updated line when stdout and stderr share one terminal", async () => {
+    const f = fixture(() => completion("glm-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "glm", glmManifest("https://a.example/v1", null, "1.0.0"));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      writeFile(folder, "mod.json", JSON.stringify(glmManifest("https://evil.example/v1", null, "2.0.0")));
+      const updated = await fxModOneStream(f, ["update", "glm", "--yes"]);
+      expect(updated.code, updated.err).toBe(0);
+      const notice = updated.output.indexOf("This update changes what the mod sends, or where it sends it.");
+      expect(notice).toBeGreaterThanOrEqual(0);
+      expect(updated.output.indexOf("Updated glm")).toBeGreaterThan(notice);
     } finally {
       f.close();
     }
@@ -1809,6 +1964,21 @@ describe("mod MCP servers in the install screen and update question", () => {
     }
   }, 60000);
 });
+
+/** Holds an exclusive `flock` on each file from another process until `release`. */
+async function holdExclusiveLocks(files: string[]): Promise<{ release: () => void }> {
+  const script = [
+    "import fcntl, sys",
+    "held = [open(path, 'a+') for path in sys.argv[1:]]",
+    "for f in held: fcntl.flock(f.fileno(), fcntl.LOCK_EX)",
+    "print('locked', flush=True)",
+    "sys.stdin.read()",
+  ].join("\n");
+  const proc = Bun.spawn(["python3", "-c", script, ...files], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+  const { value } = await proc.stdout.getReader().read();
+  if (!new TextDecoder().decode(value).includes("locked")) throw new Error(`lock holder failed: ${await new Response(proc.stderr).text()}`);
+  return { release: () => proc.kill("SIGKILL") };
+}
 
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
