@@ -52,7 +52,7 @@ tmuxTest("direct native-clear recovery resets the view and replays the held draf
   const old_marker = "PRE_NATIVE_CLEAR_MARKER_8213";
 
   session = await TmuxSession.create({
-    cmd: `sh -c "printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}"`,
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
     width: 100,
     height: 30,
     stderrPath: stderr_path,
@@ -145,7 +145,7 @@ tmuxTest("direct healthy screens retain an ordinary burst without resetting", as
   const old_marker = "PRE_NATIVE_MATCH_MARKER_4051";
 
   session = await TmuxSession.create({
-    cmd: `sh -c "printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}"`,
+    cmd: `sh -c ${shellQuote(`printf '${old_marker}\\n'; exec ${shellQuote(FX_BIN)}`)}`,
     width: 100,
     height: 30,
     stderrPath: stderr_path,
