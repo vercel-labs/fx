@@ -704,28 +704,19 @@ fn loadFilesystemRule(
             return .{ .omitted = .symlink };
         };
         defer parent_dir.close(io_mod.getIo());
-        break :blk parent_dir.openFile(io_mod.getIo(), target_name, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        }) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
+        break :blk io_mod.openExistingReadOnlyRegularFile(parent_dir, target_name, .no_follow) catch {
             return .{ .omitted = .symlink };
         };
-    } else std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-    }) catch |err| {
+    } else io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| {
         return switch (err) {
             error.FileNotFound, error.NotDir => .missing,
-            error.SymLinkLoop => .{ .omitted = .symlink },
-            error.IsDir => .{ .omitted = .non_regular },
+            error.DurablePathUnsafe => .{ .omitted = .non_regular },
             else => .{ .omitted = .unreadable },
         };
     };
     defer file.close(io_mod.getIo());
 
     const opened_stat = file.stat(io_mod.getIo()) catch return .{ .omitted = .unreadable };
-    if (opened_stat.kind != .file) return .{ .omitted = if (stat.kind == .sym_link) .symlink else .non_regular };
     const observed_bytes = std.math.cast(usize, opened_stat.size) orelse return .{ .omitted = .oversized };
     if (observed_bytes > context_limits.emergency_ceiling_bytes) return .{ .omitted = .oversized };
 
@@ -3641,6 +3632,63 @@ test "FXC-2533: git info refuses a FIFO commondir or config at once" {
         try std.testing.expectEqualStrings("main", got.branch.?);
         try std.testing.expect(got.remote == null);
     }
+}
+
+test "FXC-2591: a rules file linked to a FIFO is omitted at once instead of waiting for a writer" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_limit = (context_limits.Values{}).project_instruction_file_bytes;
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ work, "rules.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+    try tmp.dir.symLink(io_mod.getIo(), "rules.fifo", "work/AGENTS.md", .{ .is_directory = false });
+    const rules = try std.Io.Dir.path.join(alloc, &.{ work, "AGENTS.md" });
+    defer alloc.free(rules);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(RuleLoad{ .omitted = .symlink }, loaded);
+}
+
+test "FXC-2591: a rules file that is itself a FIFO is omitted at once" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const rule_limit = (context_limits.Values{}).project_instruction_file_bytes;
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "work");
+    const work = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "work");
+    defer alloc.free(work);
+    const rules = try std.Io.Dir.path.joinZ(alloc, &.{ work, "AGENTS.md" });
+    defer alloc.free(rules);
+    try testing_fifo.makeFifo(rules.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(rules.ptr);
+    defer guard.finish();
+
+    const loaded = try loadFilesystemRule(arena, rules, rule_limit, null);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectEqual(RuleLoad{ .omitted = .non_regular }, loaded);
 }
 
 test "turn context reports the shell tool's login shell" {

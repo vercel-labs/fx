@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -2989,41 +2990,6 @@ test "FXC-2288_U1: preimage read of a target swapped for a FIFO after the stat f
     try std.testing.expect(!released_by_helper.load(.seq_cst));
 }
 
-/// Opens a FIFO for writing once a bound has passed, so a test that reads it
-/// cannot hang. The writer opens without waiting, so it succeeds only when a
-/// reader is already blocked on the FIFO. `fired` reports that the code under
-/// test did not return within the bound.
-const FifoWriterGuard = struct {
-    const bound_ms = 2000;
-
-    done: std.Io.Event = .unset,
-    fired: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    thread: std.Thread = undefined,
-
-    fn start(self: *FifoWriterGuard, fifo: [*:0]const u8) !void {
-        self.thread = try std.Thread.spawn(.{}, run, .{ self, fifo });
-    }
-
-    fn finish(self: *FifoWriterGuard) void {
-        self.done.set(io_mod.getIo());
-        self.thread.join();
-    }
-
-    fn run(self: *FifoWriterGuard, fifo: [*:0]const u8) void {
-        self.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
-            .clock = .awake,
-            .raw = .fromMilliseconds(bound_ms),
-        } }) catch |err| switch (err) {
-            error.Timeout => {
-                self.fired.store(true, .seq_cst);
-                const fd = std.c.open(fifo, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, @as(c_uint, 0));
-                if (fd >= 0) _ = std.c.close(fd);
-            },
-            else => {},
-        };
-    }
-};
-
 /// Replaces the file `name` in `tmp` with a FIFO. Returns its absolute path,
 /// owned by `alloc`.
 fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8) ![:0]u8 {
@@ -3035,10 +3001,7 @@ fn replaceWithFifo(alloc: Allocator, tmp: *std.testing.TmpDir, name: []const u8)
     const path_z = try alloc.allocSentinel(u8, path.len, 0);
     errdefer alloc.free(path_z);
     @memcpy(path_z, path);
-    const fifo_c = struct {
-        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-    };
-    if (fifo_c.mkfifo(path_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    try testing_fifo.makeFifo(path_z.ptr);
     return path_z;
 }
 
@@ -3052,7 +3015,7 @@ test "FXC-2428: validateTargetEntry refuses a target swapped for a FIFO without 
 
     const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
     defer alloc.free(fifo_z);
-    var guard: FifoWriterGuard = .{};
+    var guard: testing_fifo.WriterGuard = .{};
     try guard.start(fifo_z.ptr);
     defer guard.finish();
 
@@ -3072,7 +3035,7 @@ test "FXC-2428: observedFileIdentity reads a target swapped for a FIFO as absent
 
     const fifo_z = try replaceWithFifo(alloc, &tmp, "target.txt");
     defer alloc.free(fifo_z);
-    var guard: FifoWriterGuard = .{};
+    var guard: testing_fifo.WriterGuard = .{};
     try guard.start(fifo_z.ptr);
     defer guard.finish();
 
