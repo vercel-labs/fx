@@ -11561,7 +11561,9 @@ fn processQueuedPromptLoop(
                 &stop_state.terminal_materializing,
                 "http_error",
             )) return;
-            if (endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
+            // A turn that a needed account change ends is saved as failed on every host, as before; a host with
+            // a session log also saves any other failure of a turn already on disk.
+            if (failure.needs_account_change or endsSavedTurnAsFailed(finalization, request_recovery.isClosed())) {
                 try runtime_interruption.persistFailedTurnOnce(
                     deps,
                     finalization,

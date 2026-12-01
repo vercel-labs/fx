@@ -10454,7 +10454,6 @@ fn expectOneFailedTurn(hooks: *const FakeAgentRuntimeDeps) !void {
 test "processQueuedPrompt saves the turn as failed when the account must change" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
-    hooks.enable_session_log = true;
 
     try std.testing.expectEqual(@as(usize, 1), try runAccountChangeFailure(&hooks, .root));
     try expectOneFailedTurn(&hooks);
@@ -10464,7 +10463,6 @@ test "processQueuedPrompt saves the turn as failed when the account must change"
 test "processQueuedPrompt saves the turn a retry left open as failed when the account must change" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
-    hooks.enable_session_log = true;
 
     try std.testing.expectEqual(@as(usize, 2), try runAccountChangeCompletions(&hooks, .root, &.{
         .{ .status = .service_unavailable },
