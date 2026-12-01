@@ -3474,15 +3474,17 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         .internal_endpoint => "its sign-in server points at an internal address fx won't contact",
         .metadata_not_json => "its sign-in metadata isn't JSON",
     };
-    // Every byte the terminal-safe encoding turns into a space, so the words never end in " )".
-    var said = std.mem.trimEnd(u8, message orelse return what, "." ++ std.ascii.whitespace);
-    if (said.len == 0) return what;
+    // Dots and every byte the terminal-safe encoding turns into a space, cut
+    // again after the 300-byte cut, so the words never end in " )".
+    const ends = "." ++ std.ascii.whitespace;
+    var said = std.mem.trimEnd(u8, message orelse return what, ends);
     // At most 300 bytes of it, never inside a character.
     if (said.len > 300) {
         var end: usize = 300;
         while (end > 0 and said[end] & 0xC0 == 0x80) end -= 1;
-        said = said[0..end];
+        said = std.mem.trimEnd(u8, said[0..end], ends);
     }
+    if (said.len == 0) return what;
     return std.mem.print(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
@@ -3587,6 +3589,12 @@ test "a failed sign-in says why in words, with the server's own" {
     try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0b."));
     try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0c."));
     try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, "\x0b"));
+    // The 300-byte cut can end on a space too.
+    const kept = text_utils.repeat("a", 299);
+    inline for (.{ " ", "\x0b" }) |space| {
+        try std.testing.expectEqualStrings("it didn't accept the sign-in (" ++ kept ++ ")", signInFailure(&buffer, .redemption, kept ++ space ++ "more words"));
+    }
+    try std.testing.expectEqualStrings("it didn't accept the sign-in", signInFailure(&buffer, .redemption, text_utils.repeat(" ", 300) ++ "x"));
     try std.testing.expectEqualStrings("the answer that came back wasn't for this sign-in", signInFailure(&buffer, .mismatch, null));
     const long = text_utils.repeat("\xc3\xa9", 200);
     const said = signInFailure(&buffer, .redemption, long);
