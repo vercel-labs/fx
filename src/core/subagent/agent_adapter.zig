@@ -116,6 +116,7 @@ const Context = struct {
         result.subagent_caller_id = self.turn.child_id;
         result.session_child_capability = self.turn.childCapability() catch null;
         result.interactive = false;
+        result.questions_go_to_parent = true;
         result.remote_setup_allowed = false;
         result.output_chunk_ctx = self;
         result.on_output_chunk = pushLiveOutputChunk;
@@ -418,8 +419,9 @@ pub fn childSystemPrompt(
         "{s}\n\n<subagent_role>\nYou are the subagent \"{s}\", started by \"{s}\". When work it gives you " ++
             "ends, your output reaches it on its own as your report. To message it sooner, for example when the " ++
             "user asks you to tell {s} something, call the subagent tool with action \"message\" and agent " ++
-            "\"parent\", if you have that tool.\n</subagent_role>",
-        .{ base_prompt, role.name, role.parent, role.parent },
+            "\"parent\", if you have that tool. Your questions go to {s}, never the user: ask_user_question sends " ++
+            "them to it, and its answer comes back as a message.\n</subagent_role>",
+        .{ base_prompt, role.name, role.parent, role.parent, role.parent },
     );
     if (overlay.len == 0) return with_role;
     return alloc.print(
@@ -500,6 +502,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
@@ -856,6 +859,11 @@ fn validateToolCall(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !ag
     return tool_runtime.validateToolCall(context.toolContext(), arena, call);
 }
 
+fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: types.ToolCall) !agent_runtime.ToolCallValidationTexts {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_runtime.validateToolCallTexts(context.toolContext(), arena, call);
+}
+
 /// An MCP tool the child's request didn't send, for a toolbox run that carries
 /// it: the child runs it as its own direct call, under its MCP access.
 fn resolveUnselectedMcpTool(raw: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
@@ -1168,7 +1176,8 @@ test "a child's system prompt names it and who started it, then wraps the run's 
     const expected_role = "<subagent_role>\nYou are the subagent \"reviewer\", started by \"main\". When work it " ++
         "gives you ends, your output reaches it on its own as your report. To message it sooner, for example when " ++
         "the user asks you to tell main something, call the subagent tool with action \"message\" and agent " ++
-        "\"parent\", if you have that tool.\n</subagent_role>";
+        "\"parent\", if you have that tool. Your questions go to main, never the user: ask_user_question sends " ++
+        "them to it, and its answer comes back as a message.\n</subagent_role>";
     try std.testing.expectEqualStrings(
         "base prompt\n\n" ++ expected_role,
         try childSystemPrompt(arena.allocator(), null, "base prompt", role, ""),

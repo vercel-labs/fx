@@ -153,12 +153,15 @@ fn closerMain() void {
 }
 
 /// A terminal that hangs up is a closed window too, and fx often sees the
-/// hang-up before SIGHUP. With a turn running, fx closes here as `closerMain`
-/// does: it saves the request in flight marked clean and ends by SIGHUP, so
-/// the turn stays open and the next launch resumes it
-/// (`tests/tla/recovery/Resume.tla` Close). A graceful shutdown would cancel
-/// the turn as Esc does, and nothing would send it again. Returns only when
-/// no turn is running.
+/// hang-up before SIGHUP. With any agent's turn running, main's, another
+/// instance's, or a subagent's, fx closes here as `closerMain` does: it saves
+/// every request in flight marked clean and ends by SIGHUP. Each turn stays
+/// open, and the next launch resumes main's and each instance's turn
+/// (`tests/tla/recovery/Resume.tla` Close, `tests/tla/tui_close/HangupClose.tla`
+/// RunningResumes); a subagent's work ends interrupted, and its report goes to
+/// main. A graceful shutdown would cancel those turns as Esc does, and nothing
+/// would send them again.
+/// Returns only when no turn is running.
 pub fn closeOnHangup(turn_running: bool) void {
     if (!turn_running) {
         // The terminal's hang-up never reached a sign-in helper or git in a

@@ -7,10 +7,130 @@ import subprocess
 import tempfile
 import unittest
 
+from scripts.tests.workflow_text import top_level_block, workflow_files, workflow_jobs
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "detect-macos-need.sh"
 PLATFORM_LIST = "tests/e2e/macos-platform-tests.json"
+# Every workflow that a pull request `labeled` event starts, with the label that
+# starts its check. A new label-triggered workflow is added here on purpose.
+LABEL_WORKFLOW_LABELS = {
+    "macos-label.yml": "ci:macos",
+    "tla-configured-provider.yml": "ci:tla-configured-provider",
+    "tla-mcp-call.yml": "ci:tla-mcp-call",
+    "tla-mods.yml": "ci:tla-mods",
+}
+
+
+def _types_value(rest: str, following: list[str]) -> set[str]:
+    rest = re.sub(r"\s+#.*$", "", rest).strip()
+    if rest.startswith("["):
+        if not rest.endswith("]"):
+            raise AssertionError(f"types list is not closed: {rest!r}")
+        return {item.strip().strip("'\"") for item in rest[1:-1].split(",") if item.strip()}
+    if rest:
+        raise AssertionError(f"types must be a list, got {rest!r}")
+    items: set[str] = set()
+    for line in following:
+        if line.startswith("      - "):
+            items.add(re.sub(r"\s+#.*$", "", line[len("      - ") :]).strip().strip("'\""))
+        elif line.strip() and not line.lstrip().startswith("#"):
+            break
+    return items
+
+
+def _workflow_triggers(text: str) -> dict[str, set[str]]:
+    """Map each trigger under `on:` to the types it lists, empty when it lists
+    none. Only a block mapping is read; any other shape raises, so a trigger
+    cannot hide from the check."""
+    if re.search(r"(?m)^on:[ \t]*[^ \t#\n]", text):
+        raise AssertionError("on: must be a block mapping")
+    lines = top_level_block(text, "on").splitlines()
+    triggers: dict[str, set[str]] = {}
+    current: str | None = None
+    for index, line in enumerate(lines):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        trigger = re.fullmatch(r"  ([A-Za-z_]+):[ \t]*(?:#.*)?", line)
+        if trigger:
+            current = trigger.group(1)
+            triggers[current] = set()
+        elif line.startswith("    types:") and current is not None:
+            triggers[current] = _types_value(line[len("    types:") :], lines[index + 1 :])
+    if not triggers:
+        raise AssertionError("on: lists no triggers")
+    return triggers
+
+
+def _job_if(body: str, job: str) -> str | None:
+    """The `if:` of one job body, which is the text after its header. Reads a
+    plain, quoted, or folded or literal block value."""
+    lines = body.splitlines()
+    found = [index for index, line in enumerate(lines) if re.match(r"    if:(?:[ \t]|$)", line)]
+    if len(found) > 1:
+        raise AssertionError(f"{job} has {len(found)} if: lines")
+    if not found:
+        return None
+    index = found[0]
+    value = lines[index][len("    if:") :].strip()
+    if value[:1] in (">", "|"):
+        parts: list[str] = []
+        for line in lines[index + 1 :]:
+            if not line.strip():
+                continue
+            if not line.startswith("      "):
+                break
+            parts.append(line.strip())
+        return " ".join(parts)
+    if value[:1] in ("'", '"'):
+        if len(value) < 2 or value[-1] != value[0]:
+            raise AssertionError(f"{job} if: quote is not closed: {value!r}")
+        return value[1:-1]
+    return re.sub(r"\s+#.*$", "", value)
+
+
+def _label_event_cases(label: str) -> dict[str, dict[str, object]]:
+    repo = "vercel-labs/fx"
+    labeled = {
+        "event_name": "pull_request",
+        "action": "labeled",
+        "label": label,
+        "pr_number": "42",
+        "ref": "refs/pull/42/merge",
+        "run_id": "9100",
+        "head_repo": repo,
+        "repository": repo,
+        "labels": [label],
+    }
+    return {
+        "labeled on an open PR": {**labeled, "state": "open"},
+        "labeled on a closed PR": {**labeled, "state": "closed"},
+        "push": {
+            "event_name": "push",
+            "action": None,
+            "label": None,
+            "pr_number": None,
+            "ref": "refs/heads/main",
+            "run_id": "9101",
+            "head_repo": repo,
+            "repository": repo,
+            "labels": [],
+            "state": "open",
+        },
+        "workflow_dispatch": {
+            "event_name": "workflow_dispatch",
+            "action": None,
+            "label": None,
+            "pr_number": None,
+            "ref": "refs/heads/fazxes/example",
+            "run_id": "9102",
+            "head_repo": repo,
+            "repository": repo,
+            "labels": [],
+            "state": "open",
+        },
+    }
 
 
 class DetectMacosNeedTests(unittest.TestCase):
@@ -406,9 +526,9 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                         raise AssertionError(f"unterminated string in {expr!r}")
                     tokens.append(("STR", expr[i + 1 : j]))
                     i = j + 1
-                elif ch.isalnum() or ch in "._":
+                elif ch.isalnum() or ch in "._*":
                     j = i + 1
-                    while j < len(expr) and (expr[j].isalnum() or expr[j] in "._"):
+                    while j < len(expr) and (expr[j].isalnum() or expr[j] in "._*"):
                         j += 1
                     tokens.append(("IDENT", expr[i:j]))
                     i = j
@@ -441,6 +561,8 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                     "github.repository": case.get("repository"),
                     "github.ref": case["ref"],
                     "github.run_id": case["run_id"],
+                    "github.event_name": case.get("event_name", "pull_request"),
+                    "github.event.pull_request.labels.*.name": case.get("labels", []),
                 }
                 if name not in mapping:
                     raise AssertionError(f"unsupported identifier {name!r} in {expr!r}")
@@ -511,6 +633,10 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
                             if branch_calls is not None:
                                 branch_calls.add("always")
                             return True
+                        if name == "contains":
+                            if len(args) != 2:
+                                raise AssertionError(f"contains takes 2 arguments in {expr!r}")
+                            return args[1] in (args[0] or [])
                         if name == "format":
                             out = str(args[0])
                             for idx, arg in enumerate(args[1:]):
@@ -674,26 +800,136 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
         self.assertIn("-R \"$GITHUB_REPOSITORY\"", dispatch_text)
         self.assertIn("--ref \"$HEAD_REF\"", dispatch_text)
 
+    @staticmethod
+    def _label_workflow_texts() -> dict[str, str]:
+        folder = REPO_ROOT / ".github" / "workflows"
+        return {path.name: path.read_text(encoding="utf-8") for path in workflow_files(folder)}
+
+    @classmethod
+    def _label_guard_problems(cls, texts: dict[str, str]) -> tuple[list[str], list[str]]:
+        """Check every label-triggered workflow in `texts` (file name to text).
+        Return the names checked and every problem found, so a mutated text can
+        be compared with the real one."""
+        checked: list[str] = []
+        problems: list[str] = []
+        for name in sorted(texts):
+            triggers = _workflow_triggers(texts[name])
+            pull_request_types = triggers.get("pull_request", set()) | triggers.get("pull_request_target", set())
+            if "labeled" not in pull_request_types:
+                continue
+            checked.append(name)
+            label = LABEL_WORKFLOW_LABELS.get(name)
+            if label is None:
+                problems.append(f"{name} is label-triggered but not in LABEL_WORKFLOW_LABELS")
+                continue
+            cases = _label_event_cases(label)
+            for job_id, body in workflow_jobs(texts[name]).items():
+                if re.search(r"(?m)^    needs:", body):
+                    raise AssertionError(f"{name} {job_id}: needs: is not modeled")
+                condition = _job_if(body, f"{name} {job_id}")
+                for event, case in cases.items():
+                    if event in ("push", "workflow_dispatch") and event not in triggers:
+                        continue
+                    want = event != "labeled on a closed PR"
+                    got = True if condition is None else cls._eval_job_if(condition, case)
+                    if got != want:
+                        problems.append(f"{name} {job_id}: {event} must {'run' if want else 'not run'}")
+        for name in sorted(set(LABEL_WORKFLOW_LABELS) - set(checked)):
+            problems.append(f"{name} is in LABEL_WORKFLOW_LABELS but has no label trigger")
+        return checked, problems
+
+    def _label_mutations(self, texts: dict[str, str]) -> dict[str, dict[str, str]]:
+        # Each edit replaces the first match, which is the `model` job in
+        # tla-mods.yml, and fails when the text it needs is missing.
+        def edit(name: str, *pairs: tuple[str, str]) -> str:
+            text = texts[name]
+            for old, new in pairs:
+                self.assertIn(old, text, f"{name}: {old!r}")
+                text = text.replace(old, new, 1)
+            return text
+
+        open_guard = "(github.event.pull_request.state == 'open' &&"
+        return {
+            "M1 open guard dropped": {
+                **texts,
+                "tla-mods.yml": edit("tla-mods.yml", (open_guard + "\n      contains", "(\n      contains")),
+            },
+            "M2 && flipped to || after the open guard": {
+                **texts,
+                "tla-mods.yml": edit("tla-mods.yml", (open_guard, "(github.event.pull_request.state == 'open' ||")),
+            },
+            "M3 open guard negated": {
+                **texts,
+                "tla-mods.yml": edit(
+                    "tla-mods.yml",
+                    ("github.event.pull_request.state == 'open'", "!(github.event.pull_request.state == 'open')"),
+                ),
+            },
+            "M4 open guard only in a comment on name:": {
+                **texts,
+                "tla-mods.yml": edit(
+                    "tla-mods.yml",
+                    ("    name: TLA+ mod store model\n", "    name: TLA+ mod store model # github.event.pull_request.state == 'open'\n"),
+                    (open_guard, "("),
+                ),
+            },
+            "M5 block-sequence types, no open guard": {
+                **texts,
+                "tla-mcp-call.yml": edit(
+                    "tla-mcp-call.yml",
+                    ("    types: [opened, synchronize, reopened, labeled]\n", "    types:\n      - opened\n      - synchronize\n      - reopened\n      - labeled\n"),
+                    (open_guard + "\n", "(\n"),
+                ),
+            },
+            "M6 .yaml copy with no open guard": {
+                **texts,
+                "tla-mcp-call-copy.yaml": edit("tla-mcp-call.yml", (open_guard + "\n", "(\n")),
+            },
+            "M7 push and workflow_dispatch branch dropped": {
+                **texts,
+                "tla-mcp-call.yml": edit("tla-mcp-call.yml", ("      github.event_name != 'pull_request' ||\n", "")),
+            },
+        }
+
     def test_f2_every_label_triggered_workflow_runs_only_for_open_pull_requests(self) -> None:
         # A label added to a closed or merged pull request must not start a run.
-        workflows = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
-        labeled = re.compile(r"^    types: \[[^\]]*\blabeled\b[^\]]*\]$", re.M)
-        checked = []
-        for path in sorted(workflows.glob("*.yml")):
-            text = path.read_text()
-            if not labeled.search(text):
-                continue
-            lines = text.splitlines()
-            jobs_at = lines.index("jobs:")
-            job_ids = [m.group(1) for line in lines[jobs_at + 1 :] if (m := re.match(r"^  ([A-Za-z0-9_-]+):$", line))]
-            self.assertTrue(job_ids, path.name)
-            for job_id in job_ids:
-                job_text = "\n".join(self._job_lines(lines, job_id)).split("    steps:", 1)[0]
-                with self.subTest(workflow=path.name, job=job_id):
-                    self.assertIn("github.event.pull_request.state == 'open'", job_text)
-            checked.append(path.name)
-        self.assertIn("macos-label.yml", checked)
-        self.assertIn("tla-mods.yml", checked)
+        checked, problems = self._label_guard_problems(self._label_workflow_texts())
+        self.assertEqual(sorted(LABEL_WORKFLOW_LABELS), sorted(checked))
+        self.assertEqual([], problems)
+
+    def test_f2_label_guard_catches_every_review_mutation(self) -> None:
+        texts = self._label_workflow_texts()
+        _, base_problems = self._label_guard_problems(texts)
+        mutations = self._label_mutations(texts)
+        self.assertEqual(7, len(mutations))
+        for mutation, mutated in mutations.items():
+            with self.subTest(mutation=mutation):
+                _, problems = self._label_guard_problems(mutated)
+                self.assertTrue(set(problems) - set(base_problems), problems)
+
+    def test_f2_label_guard_fails_loudly_on_an_expression_it_cannot_evaluate(self) -> None:
+        texts = self._label_workflow_texts()
+        texts["tla-mcp-call.yml"] = texts["tla-mcp-call.yml"].replace(
+            "(github.event.pull_request.state == 'open' &&", "(startsWith(github.ref, 'refs/') &&", 1
+        )
+        with self.assertRaises(AssertionError):
+            self._label_guard_problems(texts)
+
+    def test_f2_label_guard_reads_every_if_and_types_form(self) -> None:
+        self.assertEqual("github.event_name == 'push'", _job_if("    if: github.event_name == 'push'\n    runs-on: x\n", "j"))
+        self.assertEqual("github.event_name == 'push'", _job_if("    if: \"github.event_name == 'push'\"\n", "j"))
+        self.assertEqual("a || b", _job_if("    if: >-\n      a ||\n      b\n    runs-on: x\n", "j"))
+        self.assertIsNone(_job_if("    runs-on: x\n", "j"))
+        self.assertEqual(
+            {"pull_request": {"opened", "labeled"}, "push": set()},
+            _workflow_triggers("on:\n  pull_request:\n    types:\n      - opened\n      - labeled\n  push:\n    branches: [main]\n"),
+        )
+        self.assertEqual(
+            {"pull_request": {"opened", "labeled"}},
+            _workflow_triggers("on:\n  pull_request:\n    types: [opened, labeled] # note\n"),
+        )
+        with self.assertRaises(AssertionError):
+            _workflow_triggers("on: [push]\n")
 
     def test_g_eval_gha_value_discards_dead_branch_always_in_parens_and_args(self) -> None:
         opened = self.CASES[0]

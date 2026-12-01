@@ -382,24 +382,29 @@ fn checkShortcutMap(shortcuts: std.json.Value) bool {
     return true;
 }
 
-/// The hint for the `experimental` group: every switch in `Writable`, so a new
-/// one shows here without a second list.
-const experimental_hint = blk: {
-    var names: []const []const u8 = &.{};
-    for (@typeInfo(Writable).@"enum".field_names) |name| {
-        if (std.mem.startsWith(u8, name, "experimental.")) names = names ++ .{name};
-    }
-    var text: []const u8 = "set ";
-    for (names, 0..) |name, index| {
-        if (index > 0) text = text ++ if (index + 1 < names.len) ", " else if (names.len > 2) ", or " else " or ";
-        text = text ++ name;
-    }
-    break :blk text;
-};
+/// "set a, b, or c" for every key in `Writable` under `group`, such as
+/// `sound`, so a switch added to `Writable` shows in its group's hint without
+/// a second list.
+fn groupHint(comptime group: []const u8) []const u8 {
+    return comptime blk: {
+        var names: []const []const u8 = &.{};
+        for (@typeInfo(Writable).@"enum".field_names) |name| {
+            if (std.mem.startsWith(u8, name, group ++ ".")) names = names ++ .{name};
+        }
+        if (names.len == 0) @compileError("fx config sets no key under " ++ group);
+        var text: []const u8 = "set ";
+        for (names, 0..) |name, index| {
+            if (index > 0) text = text ++ if (index + 1 < names.len) ", " else if (names.len > 2) ", or " else " or ";
+            text = text ++ name;
+        }
+        const hint = text;
+        break :blk hint;
+    };
+}
 
 /// What to use instead of `fx config` for a setting it doesn't change.
 fn ownerHint(key: []const u8) []const u8 {
-    if (std.mem.eql(u8, key, "experimental")) return experimental_hint;
+    if (std.mem.eql(u8, key, "experimental")) return groupHint("experimental");
     const head = key[0 .. std.mem.findScalar(u8, key, '.') orelse key.len];
     const hints = [_]struct { keys: []const []const u8, hint: []const u8 }{
         .{ .keys = &.{ "model", "models", "codex_model", "grok_model" }, .hint = "use /model in a session" },
@@ -414,9 +419,9 @@ fn ownerHint(key: []const u8) []const u8 {
         .{ .keys = &.{"context_limits"}, .hint = profile_paths.displayText("use --context-limit for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{"provider_order"}, .hint = profile_paths.displayText("use --provider-order for one run, or edit ~/.fx/settings.json") },
         .{ .keys = &.{ "yolo_acknowledged", "fast_mode_model_bound", "skill_match_fuzzy" }, .hint = "fx manages it" },
-        .{ .keys = &.{"status_line"}, .hint = "set status_line.context, status_line.session, or status_line.workspace" },
-        .{ .keys = &.{"sound"}, .hint = "set sound.turn_end, sound.attention_required, or sound.max" },
-        .{ .keys = &.{"prompt_history"}, .hint = "set prompt_history.enabled" },
+        .{ .keys = &.{"status_line"}, .hint = groupHint("status_line") },
+        .{ .keys = &.{"sound"}, .hint = groupHint("sound") },
+        .{ .keys = &.{"prompt_history"}, .hint = groupHint("prompt_history") },
         .{ .keys = &.{"tool_placement"}, .hint = "set tool_placement.<tool> to toolbox or direct, for one of " ++ config_runtime.tool_placement.movable_list },
         .{ .keys = &.{"shortcuts"}, .hint = "set shortcuts.<chord> to a command such as /fast or a model preset, or unset it" },
     };
@@ -1066,6 +1071,15 @@ test "experimental.sandbox_execution resolves from settings.json as the boolean 
         }
         try std.testing.expect(found);
     }
+}
+
+test "a group's hint names every key fx config sets in it" {
+    try std.testing.expectEqualStrings("set experimental.hooks, experimental.monitor, or experimental.sandbox_execution", ownerHint("experimental"));
+    try std.testing.expectEqualStrings("set status_line.context, status_line.session, or status_line.workspace", ownerHint("status_line"));
+    try std.testing.expectEqualStrings("set sound.attention_required, sound.max, or sound.turn_end", ownerHint("sound"));
+    try std.testing.expectEqualStrings("set prompt_history.enabled", ownerHint("prompt_history"));
+    // A key under a group that fx config doesn't set keeps the general hint.
+    try std.testing.expect(std.mem.find(u8, ownerHint("experimental.workspace_capture"), "edit") != null);
 }
 
 test "config set explains a bad value or a key it doesn't change" {

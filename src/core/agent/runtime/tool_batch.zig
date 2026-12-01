@@ -328,6 +328,7 @@ pub fn assembleParallelToolResults(
                 original_call,
                 safe_tool_output,
                 null,
+                null,
             );
         } else if (!parallel_status_terminalized[original_index]) {
             _ = try provisional_statuses.finishExecutedCall(
