@@ -2152,3 +2152,94 @@ test "the model's view of a tool result stays within its cap and drops only text
         }) ++ @import("fuzz_corpus").mcp_model_view.*),
     });
 }
+
+/// The first slice is a text. The second picks the cap, from its first two
+/// bytes, and from its third whether the answer has the text as a text item,
+/// what structured content it has, and whether it is an error.
+fn fuzzCommandData(_: void, smith: *std.testing.Smith) !void {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var raw: [2048]u8 = undefined;
+    const text = raw[0..smith.slice(&raw)];
+    var picks: [3]u8 = @splat(0);
+    _ = smith.slice(&picks);
+    const cap_bytes = fuzz_min_cap_bytes + @as(usize, std.mem.readInt(u16, picks[0..2], .little));
+    const content_json = if (picks[2] & 1 != 0)
+        try arena.print("[{{\"type\":\"text\",\"text\":{f}}}]", .{std.json.fmt(text, .{})})
+    else
+        "[]";
+    // Structured content is one JSON value, as the engine hands it over: the
+    // text as it is when it is one.
+    const structured_json: ?[]const u8 = switch ((picks[2] >> 1) % 3) {
+        0 => null,
+        1 => if (try std.json.validate(arena, text)) text else "{\"a\":1}",
+        else => "{\"a\":1}",
+    };
+    const is_error = picks[2] & 8 != 0;
+    const is_error_json = if (is_error) "true" else "false";
+    const response = if (structured_json) |structured|
+        try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"structuredContent\":{s},\"isError\":{s}}}}}", .{ content_json, structured, is_error_json })
+    else
+        try arena.print("{{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{{\"content\":{s},\"isError\":{s}}}}}", .{ content_json, is_error_json });
+
+    const alloc = std.testing.allocator;
+    var envelope = try extract(alloc, .{ .server_name = "server", .tool_name = "mcp__server__tool", .response = response, .max_tool_result_bytes = cap_bytes, .protocol = .modern, .view = .as_sent });
+    defer envelope.deinit(alloc);
+    var data = try commandData(alloc, .{ .server_name = "server", .tool_name = "mcp__server__tool", .content_json = content_json, .structured_json = structured_json, .is_error = is_error, .max_bytes = cap_bytes });
+    defer data.deinit(alloc);
+
+    // The same answer is refused for the same reason, and otherwise gives the
+    // data of the envelope that holds every content item, within the cap.
+    try std.testing.expectEqual(envelope.status, data.status);
+    if (data.status == .protocol_failure) return std.testing.expectEqualStrings(envelope.model_output, data.model_output);
+    try std.testing.expectEqualStrings(try fuzz_envelope_data(arena, envelope.model_output), data.model_output);
+    try std.testing.expect(data.model_output.len <= cap_bytes);
+}
+
+/// The data of an `as_sent` envelope, with numbers as written: what
+/// `commandData` gives for the same answer. A cut envelope gives its text.
+fn fuzz_envelope_data(arena: Allocator, envelope: []const u8) ![]const u8 {
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{ .parse_numbers = false });
+    const result = parsed.object.get("result").?;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    if (result.object.get("structuredContent")) |structured| {
+        if (wrappedResultText(structured)) |wrapped| {
+            try writeTextLine(&out.writer, wrapped);
+            return out.written();
+        }
+        if (structured != .null) {
+            try std.json.Stringify.value(structured, .{}, &out.writer);
+            try out.writer.writeByte('\n');
+            return out.written();
+        }
+    }
+    for (result.object.get("content").?.array.items) |item| {
+        const item_text = item.object.get("text") orelse continue;
+        if (item_text == .string) try writeTextLine(&out.writer, item_text.string);
+    }
+    if (out.written().len > 0) return out.written();
+    try std.json.Stringify.value(result, .{}, &out.writer);
+    try out.writer.writeByte('\n');
+    return out.written();
+}
+
+test "a command's data is the data of the envelope that holds every content item, within its cap, on fuzzed answers" {
+    try std.testing.fuzz({}, fuzzCommandData, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{\"a\":1}",
+            "null",
+            "1.10",
+            "{\"n\":1.10,\"neg\":-0.0,\"big\":12345678901234567890}",
+            "{\"result\":\"plain\"}",
+            "{\"a\":1,\"a\":2}",
+            "a\x00b",
+            "x\xffy",
+            "{ \"b\" : [ 1 , { } ] ,\n \"a\" : \"say \\\"hi\\\"\" }",
+            text_utils.repeat("[", 127) ++ text_utils.repeat("]", 127),
+            text_utils.repeat("[", 128) ++ text_utils.repeat("]", 128),
+            text_utils.repeat("q", 2000),
+        }) ++ @import("fuzz_corpus").mcp_command_data.*),
+    });
+}
