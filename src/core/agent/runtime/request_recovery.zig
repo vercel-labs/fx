@@ -150,7 +150,8 @@ pub const RequestRecovery = struct {
     /// The host's status line holds a module status right now.
     host_showing: bool = false,
     /// The latest send is one the module made on its own after a failure:
-    /// at the end of a wait, or at once for a blocked or refused reply.
+    /// at the end of a wait, or at once for a blocked or refused reply. A
+    /// sign-in wait's own resend is not: the request still waits for the user.
     own_resend: bool = false,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
@@ -748,10 +749,12 @@ pub const RequestRecovery = struct {
             self.attempts +|= 1;
             self.send = send;
             self.responded = false;
-            self.own_resend = self.attempts > 1 and switch (value) {
+            // The same answer the failed call's live line had from the hook,
+            // so a replay shows what fx showed (`failure_noted`).
+            self.own_resend = switch (value) {
                 .tick, .failed => true,
                 else => false,
-            };
+            } and recovery.nextAutomaticTry(&self.state) != null;
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
             debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
@@ -1447,6 +1450,12 @@ test "only a send the module makes on its own after a failure counts as its own 
     // The user's answer sends it again, which is no resend of fx's own.
     _ = try request.failed(.{ .kind = .rejected });
     _ = (try request.userContinue()).?;
+    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+    // Nor is the resend a wait for a sign-in makes on its own: the request
+    // still waits for the user, as its status line says.
+    _ = try request.failed(.{ .kind = .sign_in });
+    _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
+    try std.testing.expect(try request.event(.tick) != null);
     try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
 }
 
