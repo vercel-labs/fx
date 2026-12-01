@@ -181,6 +181,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => {},
         }
     }

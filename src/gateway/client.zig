@@ -25,7 +25,7 @@ const json_depth = @import("../core/shared/json_depth.zig");
 const host_stream_provider = @import("host_stream_provider.zig");
 const open_job = @import("../core/shared/open_job.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
-const url_authority = @import("../core/shared/url_authority.zig");
+const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 const host_transport_testing = @import("host_transport_testing.zig");
 
@@ -908,14 +908,15 @@ test "gateway JSON transport preserves non-success HTTP status" {
 }
 
 pub fn gatewayBaseUrl() []const u8 {
-    const override = io_mod.getenv("FX_GATEWAY_BASE_URL") orelse return default_gateway_base_url;
-    // The base URL carries the bearer token; only a loopback HTTP override is
-    // trusted for local testing.
-    if (!isLoopbackHttpUrl(override)) {
-        debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: not loopback http", .{});
-        return default_gateway_base_url;
-    }
-    return override;
+    // A refused value falls back to the default gateway; startup names it.
+    return switch (gateway_base_url.decide(io_mod.getenv(gateway_base_url.env_name))) {
+        .accepted => |url| url,
+        .unset => default_gateway_base_url,
+        .refused => |refusal| {
+            debug_trace.logf("stream", "ignoring FX_GATEWAY_BASE_URL: {s}", .{@tagName(refusal)});
+            return default_gateway_base_url;
+        },
+    };
 }
 
 pub fn generationBaseUrl() []const u8 {
@@ -3738,22 +3739,10 @@ fn selectE2eGatewayUrl(override_url: ?[]const u8, default_url: []const u8) ![]co
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
-    const uri = std.Uri.parse(url) catch return false;
-    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
-        uri.user != null or
-        uri.password != null or
-        uri.port == null)
-    {
-        return false;
-    }
-
-    const host_component = uri.host orelse return false;
-    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-    const host = host_component.toRaw(&host_buf) catch return false;
-    return std.mem.eql(u8, host, "127.0.0.1") or
-        std.ascii.eqlIgnoreCase(host, "localhost") or
-        std.mem.eql(u8, host, "[::1]");
+    return switch (gateway_base_url.decide(url)) {
+        .accepted => true,
+        .unset, .refused => false,
+    };
 }
 
 const HeaderMatch = struct {

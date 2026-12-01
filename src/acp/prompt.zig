@@ -4865,6 +4865,23 @@ pub fn sendSettingsHookNotices(
     }
 }
 
+/// Shows the refused `FX_GATEWAY_BASE_URL` warning once per process, on the first session that starts. A client without
+/// `session.notices` gets nothing: agent text outside a turn would show as a stray message.
+pub fn sendGatewayBaseUrlWarning(state: *server.ServerState, session_id: []const u8) void {
+    if (comptime host_target.is_wasm) return;
+    const text = state.gateway_base_url_warning orelse return;
+    state.gateway_base_url_warning = null;
+    defer state.alloc.free(text);
+    if (!state.client_notices) {
+        debug_trace.logf("acp", "kept gateway warning off ACP: client has no notices: bytes={d}", .{text.len});
+        return;
+    }
+    var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
+    ctx.sendNotice(.warning, text) catch |err| {
+        debug_trace.logf("acp", "dropped gateway warning for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
+}
+
 /// ACP sends a notice as plain text, so the topic is not shown.
 fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
     return pushContextNotice(raw_ctx, text);

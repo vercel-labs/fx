@@ -1,0 +1,202 @@
+//! What `FX_GATEWAY_BASE_URL` means: unset, accepted, or refused with a reason. Every reader of the variable asks
+//! `decide`. The startup warning names the value and the reason through `warningText`. Pure: `decide` allocates
+//! nothing, and `warningText` allocates only the text it returns.
+
+const std = @import("std");
+const text_utils = @import("text_utils.zig");
+const url_authority = @import("url_authority.zig");
+
+const Allocator = std.mem.Allocator;
+
+pub const env_name = "FX_GATEWAY_BASE_URL";
+
+/// The most bytes of the value the warning shows before `…`.
+pub const max_shown_bytes = 200;
+
+pub const Refusal = enum {
+    invalid_url,
+    not_http,
+    has_credentials,
+    no_port,
+    host_not_loopback,
+
+    fn reason(self: Refusal) []const u8 {
+        return switch (self) {
+            .invalid_url => "it is not a valid URL",
+            .not_http => "it is not an http:// address",
+            .has_credentials => "it has a user name or password",
+            .no_port => "it has no port",
+            .host_not_loopback => "its host is not a loopback address",
+        };
+    }
+};
+
+pub const Decision = union(enum) {
+    unset,
+    accepted: []const u8,
+    refused: Refusal,
+};
+
+/// An empty or all-space value is unset. An accepted value is returned exactly as given, never trimmed.
+pub fn decide(value: ?[]const u8) Decision {
+    const raw = value orelse return .unset;
+    if (std.mem.trim(u8, raw, " \t\r\n").len == 0) return .unset;
+    if (refusalOf(raw)) |refusal| return .{ .refused = refusal };
+    return .{ .accepted = raw };
+}
+
+/// The first rule `url` breaks, or null when it is a loopback http URL with a port. The gateway client trusts a
+/// base URL only when this is null, because the base URL carries the bearer token.
+fn refusalOf(url: []const u8) ?Refusal {
+    if (url_authority.bracketedAuthorityIsBad(url)) return .invalid_url;
+    const uri = std.Uri.parse(url) catch return .invalid_url;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return .not_http;
+    if (uri.user != null or uri.password != null) return .has_credentials;
+    if (uri.port == null) return .no_port;
+    const host_component = uri.host orelse return .invalid_url;
+    var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+    const host = host_component.toRaw(&host_buf) catch return .invalid_url;
+    if (isLoopbackHost(host)) return null;
+    return .host_not_loopback;
+}
+
+fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or
+        std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "[::1]");
+}
+
+/// The one-line warning for a refused value. The value is shown with its credentials, query, and fragment
+/// redacted, its control and invalid bytes escaped, and at most `max_shown_bytes` bytes. Caller owns the result.
+pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{OutOfMemory}![]u8 {
+    var redacted: std.ArrayList(u8) = .empty;
+    defer redacted.deinit(alloc);
+    try appendRedacted(alloc, &redacted, value);
+
+    const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(redacted.items)});
+    defer alloc.free(shown);
+
+    const cut = cutAtCharBoundary(shown, max_shown_bytes);
+    const ellipsis: []const u8 = if (cut < shown.len) "…" else "";
+    return alloc.print(
+        "{s}={s}{s} is ignored: {s}. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        .{ env_name, shown[0..cut], ellipsis, refusal.reason() },
+    );
+}
+
+/// The value with its user name and password, and its query and fragment, replaced by `[redacted]`. The rule works on
+/// plain text, so a value that does not parse as a URL is redacted the same way.
+fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
+    const scheme_end = if (std.mem.find(u8, value, "://")) |at| at + "://".len else 0;
+    const authority_len = std.mem.findAny(u8, value[scheme_end..], "/?#") orelse value.len - scheme_end;
+    const authority = value[scheme_end .. scheme_end + authority_len];
+    const rest = value[scheme_end + authority_len ..];
+
+    try out.appendSlice(alloc, value[0..scheme_end]);
+    if (std.mem.findScalarLast(u8, authority, '@')) |at| {
+        try out.appendSlice(alloc, "[redacted]@");
+        try out.appendSlice(alloc, authority[at + 1 ..]);
+    } else {
+        try out.appendSlice(alloc, authority);
+    }
+
+    const separator = std.mem.findAny(u8, rest, "?#") orelse {
+        try out.appendSlice(alloc, rest);
+        return;
+    };
+    try out.appendSlice(alloc, rest[0..separator]);
+    if (rest[separator] == '?') {
+        try out.appendSlice(alloc, "?[redacted]");
+        if (std.mem.findScalar(u8, rest[separator..], '#') != null) try out.appendSlice(alloc, "#[redacted]");
+    } else {
+        try out.appendSlice(alloc, "#[redacted]");
+    }
+}
+
+/// The longest prefix of `text` that is at most `max` bytes and ends on a UTF-8 character boundary. `text` is valid
+/// UTF-8, because `appendTerminalSafeText` escapes every invalid byte.
+fn cutAtCharBoundary(text: []const u8, max: usize) usize {
+    if (text.len <= max) return text.len;
+    var end = max;
+    while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
+    return end;
+}
+
+fn tagOf(decision: Decision) std.meta.Tag(Decision) {
+    return std.meta.activeTag(decision);
+}
+
+test "decide treats a missing, empty, or blank value as unset" {
+    try std.testing.expectEqual(std.meta.Tag(Decision).unset, tagOf(decide(null)));
+    try std.testing.expectEqual(std.meta.Tag(Decision).unset, tagOf(decide("")));
+    try std.testing.expectEqual(std.meta.Tag(Decision).unset, tagOf(decide(" \t\r\n")));
+}
+
+test "decide accepts a loopback http URL with a port, unchanged" {
+    for ([_][]const u8{ "http://127.0.0.1:8080", "http://localhost:9", "http://[::1]:9" }) |url| {
+        switch (decide(url)) {
+            .accepted => |accepted| try std.testing.expectEqualStrings(url, accepted),
+            else => return error.TestExpectedAccepted,
+        }
+    }
+}
+
+test "decide names the reason for each refused value" {
+    const cases = [_]struct { value: []const u8, refusal: Refusal }{
+        .{ .value = "not a url", .refusal = .invalid_url },
+        .{ .value = "https://example.com/v1", .refusal = .not_http },
+        .{ .value = "http://user:pw@127.0.0.1:8080", .refusal = .has_credentials },
+        .{ .value = "http://127.0.0.1/v1", .refusal = .no_port },
+        .{ .value = "http://example.com:8080", .refusal = .host_not_loopback },
+    };
+    for (cases) |case| {
+        switch (decide(case.value)) {
+            .refused => |refusal| try std.testing.expectEqual(case.refusal, refusal),
+            else => return error.TestExpectedRefused,
+        }
+    }
+}
+
+test "warningText redacts credentials, the query, and the fragment" {
+    const alloc = std.testing.allocator;
+    const text = try warningText(alloc, "http://user:pa@ss@127.0.0.1:8080/v1?token=abc#frag", .has_credentials);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080/v1?[redacted]#[redacted] is ignored: it has a user name or password. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        text,
+    );
+
+    const plain = try warningText(alloc, "user:secret@host?x", .invalid_url);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "secret") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "[redacted]@host?[redacted]") != null);
+}
+
+test "warningText escapes control and invalid bytes, and stays on one line" {
+    const alloc = std.testing.allocator;
+    const text = try warningText(alloc, "https://example.com/\x1b[31m\nx\xff", .not_http);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, '\n') == null);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    try std.testing.expect(std.mem.find(u8, text, "example.com/") != null);
+}
+
+test "warningText caps a long value at 200 bytes on a character boundary" {
+    const alloc = std.testing.allocator;
+    var value: std.ArrayList(u8) = .empty;
+    defer value.deinit(alloc);
+    try value.appendSlice(alloc, "http://");
+    for (0..500) |_| try value.appendSlice(alloc, "é");
+
+    const text = try warningText(alloc, value.items, .host_not_loopback);
+    defer alloc.free(text);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    const start = "FX_GATEWAY_BASE_URL=".len;
+    const end = std.mem.find(u8, text, " is ignored:") orelse return error.TestExpectedReason;
+    const shown = text[start..end];
+    // "http://" is 7 bytes; the 2-byte characters after it fill 192 bytes of the cap, and the 200th byte is
+    // a continuation byte, so the cut falls back to 199 bytes before the ellipsis.
+    try std.testing.expectEqual(@as(usize, 199 + "…".len), shown.len);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "…"));
+}

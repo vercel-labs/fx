@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
+const gateway_base_url = @import("../shared/gateway_base_url.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
@@ -275,6 +276,7 @@ pub const ConfigDiagnosticCause = enum {
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
+    refused_gateway_base_url,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -286,6 +288,11 @@ pub const ConfigDiagnostic = struct {
 
     pub fn reportAtStartup(self: ConfigDiagnostic) bool {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
+    }
+
+    /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
+    pub fn isWarning(self: ConfigDiagnostic) bool {
+        return self.cause == .refused_gateway_base_url;
     }
 
     /// A one-line note for the user instead of a configuration issue.
@@ -1134,6 +1141,10 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             errdefer alloc.free(text);
             try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
         }
+        if (try refusedGatewayBaseUrlWarning(alloc)) |text| {
+            errdefer alloc.free(text);
+            try diagnostics.append(alloc, .{ .layer = .user, .cause = .refused_gateway_base_url, .message = text });
+        }
     }
 
     return .{
@@ -1146,6 +1157,15 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         .prompt_history_store_allowed = prompt_history_store_allowed,
         .additional_directories = additional_directories,
         .additional_directory_sources = additional_directory_sources,
+    };
+}
+
+/// The startup warning for a refused `FX_GATEWAY_BASE_URL`, or null when the variable is unset or accepted.
+fn refusedGatewayBaseUrlWarning(alloc: Allocator) error{OutOfMemory}!?[]u8 {
+    const value = io_mod.getenv(gateway_base_url.env_name);
+    return switch (gateway_base_url.decide(value)) {
+        .refused => |refusal| try gateway_base_url.warningText(alloc, value.?, refusal),
+        .unset, .accepted => null,
     };
 }
 
@@ -6070,6 +6090,13 @@ fn installFixtureMod(
     try writeFixtureFile(tmp.dir, mf_rel, mod_json);
     const outcome = try mods.add(alloc, mods_root, mod_name, src_abs);
     try std.testing.expectEqual(mods.Outcome.ok, outcome);
+}
+
+test "only a refused gateway base URL is a warning diagnostic" {
+    const warning: ConfigDiagnostic = .{ .layer = .user, .cause = .refused_gateway_base_url };
+    const proxy: ConfigDiagnostic = .{ .layer = .user, .cause = .unsupported_proxy };
+    try std.testing.expect(warning.isWarning());
+    try std.testing.expect(!proxy.isWarning());
 }
 
 fn hasDiagnosticContaining(diagnostics: []const ConfigDiagnostic, needle: []const u8) bool {

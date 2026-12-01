@@ -5188,6 +5188,63 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // A refused FX_GATEWAY_BASE_URL is named once per process: a warning notice on the first session, none on the next.
+  async function acpGatewayWarningLines(
+    root: ReturnType<typeof createIsolatedRoot>,
+    env: Record<string, string | undefined>,
+  ): Promise<string[]> {
+    const client = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+      for (const id of [2, 3]) {
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, id)) as any;
+        expect(created.error).toBeUndefined();
+      }
+      return client.rawLines.filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    } finally {
+      await client.close();
+    }
+  }
+
+  test("ACP sends the refused FX_GATEWAY_BASE_URL warning once, as a warning notice on the first session", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-warning-");
+    const gateway = startFakeGateway([]);
+    try {
+      const lines = await acpGatewayWarningLines(root, {
+        ...fakeGatewayEnv(root, gateway),
+        FX_GATEWAY_BASE_URL: "https://example.com/v1",
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      });
+      expect(lines).toHaveLength(1);
+      const update = JSON.parse(lines[0]!).params.update;
+      expect(update.sessionUpdate).toBe("notice");
+      expect(update.severity).toBe("warning");
+      expect(update.title).toBe(
+        "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP shows no gateway warning for a loopback FX_GATEWAY_BASE_URL", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-quiet-");
+    const gateway = startFakeGateway([]);
+    try {
+      const lines = await acpGatewayWarningLines(root, {
+        ...fakeGatewayEnv(root, gateway),
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      });
+      expect(lines).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   // An editor's MCP server is always loaded, so its tools are advertised to the
   // model on every turn, not found through toolbox. Full access ignores a deny
   // rule on one of them, as on every MCP path; ask and auto leave it out.
