@@ -270,6 +270,10 @@ pub const FakeGateway = struct {
     /// which ends on a reply; the compaction option is what it asks for.
     /// Only tests that answer one with a block may accept it.
     allow_compaction_reply_tail: bool = false,
+    /// False builds each request as the custom connections and the direct
+    /// routes do, without looking at the cancel; the Gateway's own build
+    /// returns `error.Cancelled` once the cancel is set.
+    build_sees_cancel: bool = true,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -294,7 +298,14 @@ pub const FakeGateway = struct {
         var result = builtin_gateway.agent_stream_provider;
         result.context = self;
         result.stream_fn = fakeGatewayStream;
+        if (!self.build_sees_cancel) result.build_request_fn = buildIgnoringCancel;
         return result;
+    }
+
+    fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        var unchecked = request;
+        unchecked.budget = null;
+        return builtin_gateway.buildAgentRequest(alloc, unchecked);
     }
 
     fn stream(
@@ -753,6 +764,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
     prompt_image_saves: usize = 0,
+    /// Returned by `save_prompt_images` after it counts the save, as a host
+    /// whose save fails returns it; null saves.
+    prompt_image_save_error: ?anyerror = null,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
     /// The host marks a yielded turn; false is a host that saves no session.
@@ -1171,6 +1185,7 @@ pub const FakeAgentRuntimeDeps = struct {
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.prompt_image_saves += 1;
+        if (self.prompt_image_save_error) |err| return err;
     }
 
     fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {

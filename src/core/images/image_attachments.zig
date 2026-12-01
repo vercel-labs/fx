@@ -772,6 +772,7 @@ fn streamSourceToFile(
         hasher.update(transfer_buffer[0..n]);
         try destination.writeStreamingAll(io_mod.getIo(), transfer_buffer[0..n]);
         written += n;
+        if (n < transfer_buffer.len) break;
     }
     try budget.check();
     try destination.sync(io_mod.getIo());
@@ -1411,10 +1412,10 @@ const ImageFile = struct {
     fn open(source: ImageFile) !std.Io.File {
         if (!source.blob) return openSnapshotFileNoFollow(source.path);
         if (!std.Io.Dir.path.isAbsolute(source.path)) return error.ImageSnapshotPathUnsafe;
-        return std.Io.Dir.openFileAbsolute(io_mod.getIo(), source.path, .{
-            .allow_directory = false,
-            .follow_symlinks = false,
-        }) catch |err| return unsafeSnapshotPathError(err);
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), source.path, .no_follow) catch |err| switch (err) {
+            error.DurablePathUnsafe => error.ImageSnapshotPathUnsafe,
+            else => unsafeSnapshotPathError(err),
+        };
     }
 };
 
@@ -1518,6 +1519,11 @@ pub fn loadVerifiedSnapshot(
         if (n > max_image_bytes - bytes.items.len) return error.ImageTooLarge;
         try bytes.appendSlice(alloc, transfer_buf[0..n]);
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) {
+            // The loop top's budget check would run before the read that shows the end; this check takes its place.
+            try budget.check();
+            break;
+        }
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -1575,6 +1581,7 @@ fn verifySnapshotFileErr(
         }
         total_read += n;
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) break;
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -2373,7 +2380,6 @@ fn readImageHeaderBytes(path: []const u8, out: []u8) ![]const u8 {
     defer file.close(zio);
 
     const stat = try file.stat(zio);
-    if (stat.kind != .file) return error.NotRegularFile;
     if (stat.size > max_image_bytes) return error.ImageTooLarge;
     return readImageHeaderFromFile(&file, @intCast(stat.size), out);
 }
@@ -2914,6 +2920,51 @@ test "expandPlaceholdersWithBadges maps cursor through badge expansion" {
         defer out.deinit();
         const r = try expandPlaceholdersWithBadges(alloc, &out.writer, "[Image #1]X", &images, 11);
         try std.testing.expectEqual(@as(?usize, out.written().len), r.cursor_out);
+    }
+}
+
+test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
+    const alloc = std.testing.allocator;
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    const media_type = detectMediaTypeFromBytes(png_magic) orelse return error.TestUnexpectedResult;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "empty.png", .data = "" });
+    var empty = try tmp.dir.openFile(io_mod.getIo(), "empty.png", .{});
+    defer empty.close(io_mod.getIo());
+    try std.testing.expectError(
+        error.UnsupportedImageType,
+        streamSourceToFile(&empty, tmp.dir, "empty-snapshot.tmp", transfer_buffer_bytes * 3, .{}),
+    );
+
+    const bytes = try alloc.alloc(u8, transfer_buffer_bytes + 1);
+    defer alloc.free(bytes);
+    @memset(bytes, 'p');
+    @memcpy(bytes[0..png_magic.len], png_magic);
+    const sizes = [_]usize{ transfer_buffer_bytes - 1, transfer_buffer_bytes, transfer_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.png", .data = bytes[0..size] });
+        var source = try tmp.dir.openFile(io_mod.getIo(), "source.png", .{});
+        defer source.close(io_mod.getIo());
+        const dest_name = try alloc.print("snapshot-{d}.tmp", .{size});
+        defer alloc.free(dest_name);
+        const metadata = try streamSourceToFile(&source, tmp.dir, dest_name, transfer_buffer_bytes * 3, .{});
+        try std.testing.expectEqual(size, metadata.size_bytes);
+        try std.testing.expectEqualStrings(media_type, metadata.media_type);
+
+        var hasher = Sha256.init(.{});
+        hasher.update(bytes[0..size]);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const expected_hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&expected_hex, metadata.digest_hex[0..]);
+
+        const dest_path = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
+        defer alloc.free(dest_path);
+        try verifySnapshotFileErr(dest_path, &expected_hex, media_type);
     }
 }
 
@@ -4084,6 +4135,31 @@ test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, 
     }
 }
 
+test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blocking" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "blob.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const blob: ImageFile = .{ .path = fifo, .blob = true };
+    const opened = blob.open();
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (opened) |file| {
+        var blob_file = file;
+        blob_file.close(io_mod.getIo());
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.ImageSnapshotPathUnsafe, err);
+}
+
 test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -4108,7 +4184,7 @@ test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses 
         if (loaded) |attachment| {
             types.freeImageAttachment(alloc, attachment);
             return error.TestUnexpectedResult;
-        } else |_| {}
+        } else |err| try std.testing.expectEqual(error.NotRegularFile, err);
     }
 }
 
@@ -5181,8 +5257,6 @@ test "an image saved as a blob is only its handle, and readers load the blob, ev
     try std.testing.expectError(error.ImageSnapshotCorrupt, loadVerifiedSnapshot(alloc, handle, .{}));
 }
 
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-
 test "eb03: verifySnapshotFile rejects a FIFO without blocking" {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -5192,7 +5266,7 @@ test "eb03: verifySnapshotFile rejects a FIFO without blocking" {
     defer alloc.free(root);
     const fifo_path = try alloc.printSentinel("{s}/snap.fifo", .{root}, 0);
     defer alloc.free(fifo_path);
-    try std.testing.expectEqual(@as(c_int, 0), mkfifo(fifo_path.ptr, 0o600));
+    try testing_fifo.makeFifo(fifo_path.ptr);
     const fake_sha: [snapshot_digest_hex_len]u8 = @splat('0');
     try std.testing.expect(!verifySnapshotFile(fifo_path, &fake_sha, "image/png"));
 }

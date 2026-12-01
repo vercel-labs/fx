@@ -113,12 +113,6 @@ fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
 /// is set) was admitted, so its tool went away since, and its result says so
 /// in toolbox's words. A direct call gets the generic text. Either way the
 /// name is the model's, so the result writes it as visible text.
-pub fn unsupportedOutput(alloc: Allocator, name: []const u8, carried_by: ?[]const u8) Allocator.Error![]u8 {
-    const texts = try unsupportedOutputTexts(alloc, name, carried_by);
-    if (texts.display) |d| alloc.free(d);
-    return texts.model;
-}
-
 pub fn unsupportedOutputTexts(
     alloc: Allocator,
     name: []const u8,
@@ -175,7 +169,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
         .{ .name = "a\xffb", .shown = "Unsupported tool: a\xffb", .visible = false },
     };
     for (cases) |case| {
-        const shown = try unsupportedOutput(arena, case.name, null);
+        const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
         std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
             std.debug.print("name: {f}\n", .{std.zig.fmtString(case.name)});
             return failure;
@@ -187,11 +181,11 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     const prefix = "Unsupported tool: ";
     const long = try arena.alloc(u8, 100_000);
     @memset(long, 'a');
-    const long_shown = try unsupportedOutput(arena, long, null);
+    const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
     try std.testing.expectEqualStrings(long, long_shown[prefix.len..]);
     @memset(long, 0x1b);
-    const escaped_shown = try unsupportedOutput(arena, long, null);
+    const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
     try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
     for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
@@ -221,7 +215,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
 
     const prefix = "Unsupported tool: ";
-    const shown = try unsupportedOutput(arena, name, null);
+    const shown = (try unsupportedOutputTexts(arena, name, null)).model;
     try std.testing.expect(std.mem.startsWith(u8, shown, prefix));
     const encoded = shown[prefix.len..];
     for (encoded) |byte| {

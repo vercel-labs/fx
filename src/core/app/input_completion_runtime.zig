@@ -16,7 +16,6 @@ const token_pass_team = @import("../gateway/token_pass_team.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const session_commands = @import("../session/session_commands.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const text_utils = @import("../shared/text_utils.zig");
 const file_index = @import("../workspace/file_index.zig");
 const app_workspace_runtime = @import("app_workspace_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
@@ -1485,13 +1484,7 @@ pub fn CompletionRuntime(comptime App: type) type {
                 // A Ctrl+P flow gives its draft back first, so the draft set
                 // aside below is the person's and not the catalog's query. A
                 // card picker already open keeps the draft it set aside.
-                const InputRuntime = @TypeOf(app.input_runtime);
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    // The catalog's query was cleared and traced above.
-                    if (app.input_runtime.model_picker_draft != null) {
-                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
-                    }
-                }
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
                 app.input_runtime.stashModelPickerDraft();
             }
             try openCurrentModelPicker(app);

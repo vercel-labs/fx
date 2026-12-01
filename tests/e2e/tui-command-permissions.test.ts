@@ -447,7 +447,7 @@ finally:
     if tty_fd is not None:
         os.close(tty_fd)
 
-pending_path = state_path + ".pending"
+pending_path = state_path + "." + str(os.getpid()) + ".pending"
 with open(pending_path, "w", encoding="utf-8") as handle:
     json.dump(state, handle, sort_keys=True)
     handle.flush()
