@@ -738,6 +738,10 @@ test "a source record decodes or is refused on fuzzed bytes, and its fields obey
     });
 }
 
+test "every saved input of the mod_source_record fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mod_source_record);
+}
+
 fn fuzzRecord(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

@@ -3,12 +3,14 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
 const paste_blocks = @import("../../core/input/pasted_blocks.zig");
+const paste_framing = @import("../../core/input/paste_framing.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const native_clear_probe_runtime = @import("native_clear_probe.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
+const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
 const mode_rearm = @import("../terminal/mode_rearm.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
@@ -62,7 +64,9 @@ pub const shortcutFromControlByte = shortcuts.fromControlByte;
 pub fn approvalActionFromByte(byte: u8) ?approval_decision.Action {
     return switch (byte) {
         3 => .deny,
-        '\r', '\n' => .submit,
+        // Enter is 0x0d in the raw terminal. 0x0a is Ctrl+J (raw, and Kitty's
+        // remapped to it), an edit key that decides nothing.
+        '\r' => .submit,
         '\t' => .tab,
         0x7F, 0x08 => .backspace,
         '1'...'3' => .{ .number = byte - '1' },
@@ -146,7 +150,8 @@ fn questionActionFromByte(
 ) ?question_prompt.Action {
     return switch (byte) {
         3 => .cancel,
-        '\r', '\n' => .submit,
+        // Only Enter (0x0d) submits; Ctrl+J (0x0a) answers nothing.
+        '\r' => .submit,
         '\t' => .next_entry,
         0x7F, 0x08 => if (freeform_selected) .backspace else null,
         '1'...'9' => if (freeform_selected)
@@ -275,6 +280,10 @@ test "question bytes translate to typed prompt actions" {
         question_prompt.Action.submit,
         questionActionFromByte('\r', false).?,
     );
+    // Only Enter submits: Ctrl+J (raw 0x0a, and Kitty's, which arrives as
+    // the same byte) is no Enter, so it answers nothing.
+    try std.testing.expectEqual(@as(?question_prompt.Action, null), questionActionFromByte('\n', false));
+    try std.testing.expectEqual(@as(?question_prompt.Action, null), questionActionFromByte('\n', true));
     try std.testing.expectEqual(
         question_prompt.Action.next_entry,
         questionActionFromByte('\t', false).?,
@@ -384,6 +393,8 @@ test "terminal reply ownership precedes active paste transport" {
 test "approval bytes translate to typed decision actions" {
     try std.testing.expectEqual(approval_decision.Action.deny, approvalActionFromByte(3).?);
     try std.testing.expectEqual(approval_decision.Action.submit, approvalActionFromByte('\r').?);
+    // Ctrl+J is no Enter, so it decides nothing.
+    try std.testing.expectEqual(@as(?approval_decision.Action, null), approvalActionFromByte('\n'));
     try std.testing.expectEqual(approval_decision.Action.tab, approvalActionFromByte('\t').?);
     try std.testing.expectEqual(approval_decision.Action.backspace, approvalActionFromByte(0x7F).?);
     try std.testing.expectEqual(
@@ -587,6 +598,19 @@ pub const DeferredSessionInput = union(enum) {
     delivery_epoch,
 };
 
+pub const PendingClipboardTextTarget = struct {
+    owner: paste_framing.Owner,
+    buffer_limit: usize,
+    max_input_len: usize,
+};
+
+pub const PendingClipboardRead = union(enum) {
+    none,
+    ctrl_v_image,
+    paste_event_image,
+    paste_event_text: PendingClipboardTextTarget,
+};
+
 pub const Runtime = struct {
     terminal_cursor_probe: cursor_probe.Parser = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
@@ -594,6 +618,18 @@ pub const Runtime = struct {
     /// it, the terminal sends a paste as typed keys, and each line break in
     /// the paste presses Enter.
     bracketed_paste_rearm: mode_rearm.Schedule = .{},
+    /// Session-scoped toggle for kitty paste events (DEC mode 5522). Turned
+    /// off if the terminal denies clipboard access (`EPERM`) for a paste event.
+    paste_events_enabled: bool = true,
+    /// Set once the terminal has sent a paste-event listing, which proves it
+    /// has mode 5522 on. Ctrl+V on a local Linux session asks the terminal
+    /// for an image only after this is set.
+    paste_events_seen: bool = false,
+    /// Origin and target of the open OSC 5522 read, owned with the reader.
+    pending_clipboard_read: PendingClipboardRead = .none,
+    /// Reads a clipboard image from the terminal when fx cannot read the
+    /// clipboard itself, such as over SSH.
+    terminal_clipboard_reader: clipboard_protocol.Reader = .{},
     deferred_terminal_input_source: ?DeferredTerminalInputSource = null,
     deferred_session_input: std.ArrayList(DeferredSessionInput) = .empty,
     deferred_session_input_index: usize = 0,
@@ -601,11 +637,18 @@ pub const Runtime = struct {
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
 
+    /// True while the terminal has shown paste-event support and fx has not
+    /// turned paste events off after a denial.
+    pub fn pasteEventsProven(self: *const Runtime) bool {
+        return self.paste_events_seen and self.paste_events_enabled;
+    }
+
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         const dropped = self.discardDeferredSessionInput();
         if (dropped > 0) debug_trace.logf("input", "deferred session input dropped bytes={d} reason=shutdown", .{dropped});
         self.deferred_session_input.deinit(alloc);
         self.native_clear_probe.deinit(alloc);
+        self.terminal_clipboard_reader.deinit(alloc);
     }
 
     pub fn hasDeferredSessionInput(self: *const Runtime) bool {

@@ -41,7 +41,9 @@ const durabilityTag = Symbol.for("libfx.durability");
 // call's chunks in any order, so `ui.write` gives it one chunk at a time.
 const writeUiInOrder = Symbol.for("libfx.durability.writeUiInOrder");
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Whole buffers only. A streaming reader makes its own TextDecoder, so a
+// character cut between two chunks never meets another stream's bytes.
+const wholeDecoder = new TextDecoder();
 
 // The core's rule for turn and input ids, which messages become.
 const idPattern = /^[A-Za-z0-9._-]{1,128}$/;
@@ -104,7 +106,7 @@ const toBase64 = (bytes) => {
     letters[at + 2] = two ? base64Letters[(group >> 6) & 63] : 61;
     letters[at + 3] = 61;
   }
-  return decoder.decode(letters);
+  return wholeDecoder.decode(letters);
 };
 const fromBase64 = (text) => {
   if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text);
@@ -242,6 +244,27 @@ async function createBackend(durability) {
 // The workers holding a session in this process, across every agent in it,
 // so a lease this process took is judged by whether its worker still runs.
 const liveHolders = (globalThis[Symbol.for("libfx.liveHolders")] ??= new Set());
+
+// The steer readers of the turns running in this process, by store and
+// session. A steer stored here waits for each to read the log, so a tool that
+// returns at once still sends its request with the steer in it.
+const runningSteerReaders = (globalThis[Symbol.for("libfx.runningSteerReaders")] ??= new Map());
+
+function registerSteerReader(store, sessionId, read) {
+  const key = JSON.stringify([store, sessionId]);
+  const readers = runningSteerReaders.get(key) ?? new Set();
+  readers.add(read);
+  runningSteerReaders.set(key, readers);
+  return () => {
+    readers.delete(read);
+    if (readers.size === 0 && runningSteerReaders.get(key) === readers) runningSteerReaders.delete(key);
+  };
+}
+
+async function readRunningSteers(store, sessionId) {
+  const readers = runningSteerReaders.get(JSON.stringify([store, sessionId]));
+  if (readers) await Promise.all([...readers].map((read) => read()));
+}
 
 // Times a turn's engine may stop under it before the turn is cancelled, or
 // ends with an error when it never started; and further times it may stop
@@ -672,15 +695,22 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
           read(from) {
             let index = from;
             let wake = null;
+            let cancelled = false;
             const notify = () => wake?.();
             return new ReadableStream({
               start() { session.uiWaiters.add(notify); },
               async pull(controller) {
-                while (index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
+                while (!cancelled && index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
                 wake = null;
+                // A cancel wakes the wait: the pull ends, and reads nothing more.
+                if (cancelled) return;
                 controller.enqueue(encoder.encode(`${session.ui[index++]}\n`));
               },
-              cancel() { session.uiWaiters.delete(notify); notify(); },
+              cancel() {
+                cancelled = true;
+                session.uiWaiters.delete(notify);
+                notify();
+              },
             });
           },
         },
@@ -777,7 +807,7 @@ function logEntryOf(event) {
   if (event?.eventType !== "step_created" || event.eventData?.stepName !== logStep) return null;
   const input = event.eventData.input;
   if (!(input instanceof Uint8Array)) return null;
-  try { return JSON.parse(decoder.decode(input)); } catch { return null; }
+  try { return JSON.parse(wholeDecoder.decode(input)); } catch { return null; }
 }
 
 const missingRun = (error) => error?.status === 404 || /not found|does not exist|ENOENT/i.test(String(error?.message ?? ""));
@@ -1458,6 +1488,11 @@ function createWorldBackend(world, durability) {
                     // first prompt, so it is looked for often at first.
                     delay = missing && Date.now() - opened < missingStreamFastMs ? missingStreamPollMs : Math.min(delay * 2, 1000);
                   }
+                }
+                // A cancel that came while the read opened found no reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
                 }
                 const { value, done } = await reader.read();
                 if (done) controller.close();
@@ -2455,7 +2490,7 @@ class SessionWorker {
     // message's own input, landing past `since`.
     const applied = new Set(state.inputKeys);
     let since = String(state.maxCursor);
-    let polling = false;
+    let polling = null;
     let again = false;
     let stopped = false;
     // A text steer joins the turn. Any other ends it at its next safe point
@@ -2474,25 +2509,41 @@ class SessionWorker {
       if (!joinable(steer.input)) endTurn();
       else if (!ending) void turn.steer(steer.input, steer.messageId).catch(() => {});
     };
-    const apply = async () => {
-      if (stopped) return;
-      if (polling) { again = true; return; }
-      polling = true;
+    const readOnce = async () => {
+      const entries = await log.readSince(since);
+      for (const { cursor, entry } of entries) {
+        if (Number(cursor) > Number(since)) since = cursor;
+        if (entry?.k !== "input" || applied.has(entry.key)) continue;
+        applied.add(entry.key);
+        if (entry.type === "steer") steerTurn(entry);
+        else if (entry.type === "cancel" && (entry.target === undefined || entry.target === messageId)) turn.cancel();
+      }
+    };
+    const readLog = async () => {
       try {
         do {
           again = false;
-          const entries = await log.readSince(since);
-          for (const { cursor, entry } of entries) {
-            if (Number(cursor) > Number(since)) since = cursor;
-            if (entry?.k !== "input" || applied.has(entry.key)) continue;
-            applied.add(entry.key);
-            if (entry.type === "steer") steerTurn(entry);
-            else if (entry.type === "cancel" && (entry.target === undefined || entry.target === messageId)) turn.cancel();
+          try {
+            await readOnce();
+          } catch {
+            // A failed read moves `since` past nothing it did not apply, so
+            // a later read finds the same inputs. That read runs at once when
+            // apply() was called during this one, and otherwise at the next
+            // poll or wakeup, so a log that keeps failing is not read in a
+            // tight loop.
           }
         } while (again && !stopped);
-      } catch {} finally {
-        polling = false;
+      } finally {
+        polling = null;
       }
+    };
+    // Resolves once a read that began after this call has ended. When that
+    // read failed, what it missed stays in the log for the next one.
+    const apply = () => {
+      if (stopped) return Promise.resolve();
+      if (polling) { again = true; return polling; }
+      polling = Promise.resolve().then(readLog);
+      return polling;
     };
     for (const steer of state.steers) {
       applied.add(steer.key);
@@ -2502,6 +2553,7 @@ class SessionWorker {
     // An open turn whose engine kept stopping is cancelled the way a user
     // would, so the prompts behind it can run.
     if (state.cancelOpen || (state.stuck && state.openTurn?.id === messageId)) turn.cancel();
+    const unregisterReader = registerSteerReader(this.backend.store, this.sessionId, apply);
     const unwatch = log.watch?.(() => { void apply(); });
     const timer = this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
     void apply();
@@ -2517,6 +2569,7 @@ class SessionWorker {
       result = { stopReason: "error", error: errorSummary(error) };
     } finally {
       stopped = true;
+      unregisterReader();
       unwatch?.();
       if (timer) clearInterval(timer);
     }
@@ -2562,6 +2615,7 @@ async function uiRankerAt(log, count) {
   const shows = uiRanker();
   if (count === 0) return shows;
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   try {
@@ -2605,6 +2659,7 @@ async function turnEndIn(log, messageId, count) {
   if (count === 0) return null;
   const shows = uiRanker();
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   let found = null;
@@ -2693,6 +2748,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
           finish({ messageId, stopReason: "unknown", usage: {} });
         }, endWithinMs);
       }
+      const decoder = new TextDecoder();
       let buffered = "";
       let cursor = from;
       for (;;) {
@@ -3085,6 +3141,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             }
           }
           await created.queue.send(queued, { idempotencyKey });
+          if (message.type === "steer") await readRunningSteers(created.store, sessionId);
           seeded = true;
         } finally {
           if (worker) letGo(worker, sessionId);
@@ -3282,14 +3339,21 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stream(cursor = 0) {
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
+          // The read of the cursor's own line while open() has it, so a cancel
+          // can reach it, and whether the stream was cancelled.
+          let opening = null;
+          let cancelled = false;
+          let decoder = new TextDecoder();
           let buffered = "";
           let next = 0;
           let shows = uiRanker();
           // Opens the read: at the cursor's own line, which sets the rank,
           // or from the start when it carries none.
           const open = async (ui) => {
+            if (cancelled) return null;
             if (cursor === 0) return ui.read(0).getReader();
             const at = ui.read(cursor - 1).getReader();
+            opening = at;
             let first = "";
             for (;;) {
               const index = first.indexOf("\n");
@@ -3300,13 +3364,22 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 shows = uiRanker(epoch);
                 buffered = first.slice(index + 1);
                 next = cursor;
+                opening = null;
                 return at;
               }
               const { value, done } = await at.read();
-              if (done) return at;
+              if (cancelled) return null;
+              if (done) {
+                opening = null;
+                return at;
+              }
               first += decoder.decode(value, { stream: true });
             }
+            opening = null;
             void at.cancel().catch(() => {});
+            // The first read may have stopped inside a character after that
+            // line; its bytes must not run into the start of the new read.
+            decoder = new TextDecoder();
             return ui.read(0).getReader();
           };
           return new ReadableStream({
@@ -3314,6 +3387,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (!reader) {
                 const { created, id: sessionId } = await resolved;
                 reader = await open((await created.session(sessionId)).ui);
+                if (!reader) return;
+                // A cancel that came as open() returned found neither reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
               }
               for (;;) {
                 const index = buffered.indexOf("\n");
@@ -3335,7 +3414,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 buffered += decoder.decode(value, { stream: true });
               }
             },
-            cancel() { void reader?.cancel().catch(() => {}); },
+            cancel() {
+              cancelled = true;
+              void reader?.cancel().catch(() => {});
+              void opening?.cancel().catch(() => {});
+              opening = null;
+            },
           });
         },
         /**

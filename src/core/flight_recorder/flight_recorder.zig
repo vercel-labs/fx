@@ -199,11 +199,6 @@ test "two threads emit 10000 events each across small segments without loss" {
         .max_session_bytes = 64 * 1024 * 1024,
         .sync_interval_ms = 20,
     });
-    // Wait until seg0 is active so startup buffer does not drop small-segment overflows.
-    while (rec.inner.current.load(.acquire) == null) {
-        try std.Thread.yield();
-    }
-
     const Worker = struct {
         fn run(r: *Recorder, tid: u32) void {
             var buf: [payload_len]u8 = undefined;
@@ -221,11 +216,24 @@ test "two threads emit 10000 events each across small segments without loss" {
         }
     };
 
-    const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
-    const t2 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 2 });
-    t1.join();
-    t2.join();
-    rec.stop();
+    // The recorder's writer runs until this block ends: the workers join first,
+    // then it stops once, on every path, before the folder is removed or an
+    // assertion fails. Nothing below uses `rec`.
+    {
+        defer rec.stop();
+        // Wait until seg0 is active so startup buffer does not drop small-segment overflows.
+        while (rec.inner.current.load(.acquire) == null) {
+            try std.Thread.yield();
+        }
+        // Both workers join once when this block ends, so a failing step below
+        // cannot join one twice.
+        {
+            const t1 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 1 });
+            defer t1.join();
+            const t2 = try std.Thread.spawn(.{}, Worker.run, .{ rec, 2 });
+            defer t2.join();
+        }
+    }
 
     var seen_1 = try testing.allocator.alloc(bool, events_per_thread);
     defer testing.allocator.free(seen_1);
@@ -436,10 +444,6 @@ test "four producers stress tiny segments and fast sealing" {
         .max_session_bytes = 128 * 1024 * 1024,
         .sync_interval_ms = 1,
     });
-    while (rec.inner.current.load(.acquire) == null) {
-        try std.Thread.yield();
-    }
-
     const thread_count = 4;
     const emits_per_thread = 50_000;
 
@@ -456,11 +460,25 @@ test "four producers stress tiny segments and fast sealing" {
     };
 
     var threads: [thread_count]std.Thread = undefined;
-    for (&threads, 0..) |*t, idx| {
-        t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, @as(u32, @intCast(idx)) });
+    // The recorder's writer runs until this block ends: the workers join first,
+    // then it stops once, on every path, before the folder is removed or an
+    // assertion fails. Nothing below uses `rec`.
+    {
+        defer rec.stop();
+        while (rec.inner.current.load(.acquire) == null) {
+            try std.Thread.yield();
+        }
+        // Every worker joins once when this block ends, so a failing step below
+        // cannot join one twice.
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |t| t.join();
+            for (&threads, 0..) |*t, idx| {
+                t.* = try std.Thread.spawn(.{}, Worker.run, .{ rec, @as(u32, @intCast(idx)) });
+                started += 1;
+            }
+        }
     }
-    for (&threads) |*t| t.join();
-    rec.stop();
 
     var seen: [thread_count][]bool = undefined;
     for (&seen) |*s| {
@@ -704,6 +722,7 @@ fn accountedEvents(dir: std.Io.Dir) !u64 {
     while (try it.next(testing.io)) |entry| {
         const parsed = segment.parseSegmentName(entry.name) orelse continue;
         if (summary.skips(parsed.instance, parsed.index)) continue;
+        if (segment.regularFileStat(dir, testing.io, entry.name, entry.kind) == null) continue;
         const bytes = try readFileBytes(testing.allocator, dir, testing.io, entry.name);
         defer testing.allocator.free(bytes);
         var res = try read(testing.allocator, bytes);
@@ -933,27 +952,26 @@ test "a switch paused before its next store still lets the recorder prepare the 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
-    // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
-    try waitForTicks(rec, 1);
+    // The recorder stops once, and the worker is let go and joined once,
+    // on every way out of these blocks.
+    const stats = blk: {
+        defer rec.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        // The first tick may still be finishing its seal and sync steps, so wait for it to end before the paused tick.
+        try waitForTicks(rec, 1);
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            try tickAndWait(rec);
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    errdefer {
-        pause.released.store(true, .release);
-        worker.join();
-        rec.stop();
-    }
-    try waitForFlag(&pause.paused);
-    try tickAndWait(rec);
-
-    const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
-    const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
-    try testing.expect(next != current);
-
-    pause.released.store(true, .release);
-    worker.join();
-    const stats = rec.stats();
-    rec.stop();
+            const current = rec.inner.current.load(.acquire) orelse return error.NoCurrentSegment;
+            const next = rec.inner.next.load(.acquire) orelse return error.NoNextSegment;
+            try testing.expect(next != current);
+        }
+        break :blk rec.stats();
+    };
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(@as(u64, switch_pause_events), totals.frames + totals.dropped + stats.startup_dropped);
@@ -973,23 +991,28 @@ test "stopping while a switch is paused before its next store keeps the current 
         .on_switch_gap_for_test = SwitchPause.holdFirstSwitch,
         .test_ctx = &pause,
     });
-    while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+    defer testing.allocator.destroy(rec);
+    // The recorder is stopped once, by the stopper thread or here, and each
+    // thread is let go and joined once, on every way out of these blocks.
+    {
+        var stopper: ?std.Thread = null;
+        defer if (stopper) |thread| thread.join() else rec.inner.stop();
+        while (rec.inner.next.load(.acquire) == null) try std.Thread.yield();
+        {
+            const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
+            defer worker.join();
+            defer pause.released.store(true, .release);
+            try waitForFlag(&pause.paused);
+            for (0..switch_pause_main_events) |_| {
+                rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
+            }
 
-    const worker = try std.Thread.spawn(.{}, EmitWorker.run, .{ rec, switch_pause_events });
-    try waitForFlag(&pause.paused);
-    for (0..switch_pause_main_events) |_| {
-        rec.emit(1, 2, "0123456789abcdef0123456789abcdef");
+            // The stop takes `next` out, then waits for the paused switch to finish with its segment.
+            stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
+            while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
+        }
     }
-
-    // The stop takes `next` out, then waits for the paused switch to finish with its segment.
-    const stopper = try std.Thread.spawn(.{}, stopWriter, .{&rec.inner});
-    while (rec.inner.next.load(.acquire) != null) try std.Thread.yield();
-    pause.released.store(true, .release);
-    worker.join();
-    stopper.join();
-
     const stats = rec.stats();
-    testing.allocator.destroy(rec);
 
     const totals = try totalSegments(tmp.dir);
     try testing.expectEqual(
@@ -1210,9 +1233,18 @@ test "stop while producers still emit before segment 0 keeps every event counted
         }
     };
     var threads: [2]std.Thread = undefined;
-    for (&threads) |*t| t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
-    rec.inner.stop();
-    for (threads) |t| t.join();
+    {
+        // The recorder stops once while the producers still emit, and each
+        // started producer is joined once after it, on every way out of this
+        // block.
+        var started: usize = 0;
+        defer for (threads[0..started]) |t| t.join();
+        defer rec.inner.stop();
+        for (&threads) |*t| {
+            t.* = try std.Thread.spawn(.{}, Producer.run, .{&rec});
+            started += 1;
+        }
+    }
 
     try testing.expectEqual(2 * per_thread, rec.stats().startup_dropped);
 }
@@ -1381,11 +1413,14 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
         .sync_interval_ms = 5000,
     });
     try waitForTicks(rec, 1);
-    // A directory where the summary goes: the next pass cannot read it.
+    // A directory with a file in it where the summary goes: the next pass cannot read it, and cannot replace it, since
+    // an empty directory is removed and replaced. The file is removed later, so the directory can be removed too.
     try tmp.dir.createDir(testing.io, gaps.file_name, .default_dir);
+    try test_support.writeFile(tmp.dir, testing.io, gaps.file_name ++ "/inside.txt", "keep");
     try tickAndWait(rec);
     const failed_closed = rec.inner.over_cap.load(.acquire);
     const failures = rec.stats().evict_failures;
+    try tmp.dir.deleteFile(testing.io, gaps.file_name ++ "/inside.txt");
     try tmp.dir.deleteDir(testing.io, gaps.file_name);
     try tickAndWait(rec);
     const cleared = !rec.inner.over_cap.load(.acquire);
@@ -1398,7 +1433,78 @@ test "a summary that cannot be read fails the pass closed, and a later pass clea
     try testing.expectEqual(@as(u64, 30), try accountedEvents(tmp.dir));
 }
 
-var fifo_start_state: test_support.Outcome = .{};
+test "an empty directory at gaps.json stays while a directory blocks its temporary file, and the count survives" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5a03,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    // An empty directory where the summary goes, and a directory at its temporary name, so every write fails.
+    try tmp.dir.createDir(testing.io, gaps.file_name, .default_dir);
+    try tmp.dir.createDir(testing.io, gaps.file_name ++ ".tmp", .default_dir);
+    try tickAndWait(rec);
+    try tickAndWait(rec);
+    const kept_dir = if (tmp.dir.statFile(testing.io, gaps.file_name, .{ .follow_symlinks = false })) |stat| stat.kind == .directory else |_| false;
+    const still_over_cap = rec.inner.over_cap.load(.acquire);
+
+    try tmp.dir.deleteDir(testing.io, gaps.file_name ++ ".tmp");
+    try tickAndWait(rec);
+    rec.stop();
+
+    try testing.expect(kept_dir);
+    try testing.expect(still_over_cap);
+    var summary = try gaps.Summary.load(testing.allocator, tmp.dir, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), summary.unreadable_summaries);
+}
+
+test "a summary the pass cannot open for a permission reason fails the pass closed, and the file is kept" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var written: gaps.Summary = .{ .unreadable_summaries = 1 };
+    defer written.deinit(testing.allocator);
+    try written.write(testing.allocator, tmp.dir, testing.io);
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x5a04,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    try waitForTicks(rec, 1);
+    var file = try tmp.dir.openFile(testing.io, gaps.file_name, .{});
+    const size_before = (try file.stat(testing.io)).size;
+    try file.setPermissions(testing.io, .fromMode(0));
+    file.close(testing.io);
+    // Root and CAP_DAC_OVERRIDE ignore mode bits, so the refused case cannot be built there.
+    const refused = try test_support.fileModeRefuses(tmp.dir, testing.io, gaps.file_name);
+    if (!refused) {
+        rec.stop();
+        return error.SkipZigTest;
+    }
+    try tickAndWait(rec);
+    const failed_closed = rec.inner.over_cap.load(.acquire);
+    const failures = rec.stats().evict_failures;
+    rec.stop();
+
+    try testing.expect(failed_closed);
+    try testing.expect(failures >= 1);
+    const stat = try tmp.dir.statFile(testing.io, gaps.file_name, .{ .follow_symlinks = false });
+    try testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    try testing.expectEqual(size_before, stat.size);
+}
+
+/// How a worker in these tests ended: its recorder ran under the cap or over it, or one of its steps failed.
+const WorkerOutcome = enum { ok, over_cap, start_failed, wait_failed, tick_failed };
+
+var fifo_start_state: test_support.Outcome(WorkerOutcome) = .{};
 var fifo_started: ?*Recorder = null;
 
 fn startIntoState(folder: std.Io.Dir, io: std.Io) void {
@@ -1410,11 +1516,11 @@ fn startIntoState(folder: std.Io.Dir, io: std.Io) void {
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     }) catch {
-        fifo_start_state.finish(io, 2);
+        fifo_start_state.finish(io, .start_failed);
         return;
     };
     fifo_started = rec;
-    fifo_start_state.finish(io, 1);
+    fifo_start_state.finish(io, .ok);
 }
 
 test "a FIFO named gaps.json does not stop the recorder from starting, and the first tick replaces it" {
@@ -1425,7 +1531,7 @@ test "a FIFO named gaps.json does not stop the recorder from starting, and the f
     // Start runs on a worker so that a start which waits for a writer fails the test instead of hanging it.
     const worker = try std.Thread.spawn(.{}, startIntoState, .{ tmp.dir, testing.io });
     worker.detach();
-    try testing.expectEqual(@as(u8, 1), try fifo_start_state.wait(testing.io, 5000));
+    try testing.expectEqual(WorkerOutcome.ok, try fifo_start_state.wait(testing.io, 5000));
 
     const rec = fifo_started.?;
     try waitForTicks(rec, 1);
@@ -1437,7 +1543,7 @@ test "a FIFO named gaps.json does not stop the recorder from starting, and the f
     try testing.expectEqual(std.Io.File.Kind.file, (try tmp.dir.statFile(testing.io, gaps.file_name, .{})).kind);
 }
 
-var fifo_evict_state: test_support.Outcome = .{};
+var fifo_evict_state: test_support.Outcome(WorkerOutcome) = .{};
 var fifo_evict_over_cap: bool = false;
 var fifo_evict_failures: u64 = 0;
 
@@ -1450,15 +1556,166 @@ fn evictIntoState(folder: std.Io.Dir, io: std.Io) void {
         .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
         .sync_interval_ms = 5000,
     }) catch {
-        fifo_evict_state.finish(io, 2);
+        fifo_evict_state.finish(io, .start_failed);
         return;
     };
-    waitForTicks(rec, 1) catch unreachable;
-    tickAndWait(rec) catch unreachable;
+    waitForTicks(rec, 1) catch {
+        rec.stop();
+        fifo_evict_state.finish(io, .wait_failed);
+        return;
+    };
+    tickAndWait(rec) catch {
+        rec.stop();
+        fifo_evict_state.finish(io, .tick_failed);
+        return;
+    };
     fifo_evict_over_cap = rec.inner.over_cap.load(.acquire);
     fifo_evict_failures = rec.stats().evict_failures;
     rec.stop();
-    fifo_evict_state.finish(io, 1);
+    fifo_evict_state.finish(io, .ok);
+}
+
+test "links, sockets, and directories named like segments stay untouched through eviction" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{ .iterate = true });
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+
+    // A watermark for instance 0x5f01 through segment 2 makes eviction look at each name below.
+    var summary: gaps.Summary = .{};
+    defer summary.deinit(testing.allocator);
+    try summary.addEvicted(testing.allocator, 0x5f01, 0, .{ .events = 1, .frames = 1 });
+    try summary.addEvicted(testing.allocator, 0x5f01, 1, .{ .events = 1, .frames = 1 });
+    try summary.addEvicted(testing.allocator, 0x5f01, 2, .{ .events = 1, .frames = 1 });
+    try summary.write(testing.allocator, folder, testing.io);
+    try folder.symLink(testing.io, "../victim.txt", "0000000000005f01-00000000.seg", .{});
+    try folder.symLink(testing.io, "../missing.txt", "0000000000005f01-00000001.seg", .{});
+    try test_support.makeSocket(folder, testing.io, "0000000000005f01-00000002.seg");
+    try folder.createDir(testing.io, "0000000000005f02-00000000.open", .default_dir);
+
+    const worker = try std.Thread.spawn(.{}, evictIntoState, .{ folder, testing.io });
+    worker.detach();
+    try testing.expectEqual(WorkerOutcome.ok, try fifo_evict_state.wait(testing.io, 5000));
+    try testing.expect(!fifo_evict_over_cap);
+    try testing.expectEqual(@as(u64, 0), fifo_evict_failures);
+
+    try testing.expectEqual(std.Io.File.Kind.sym_link, (try folder.statFile(testing.io, "0000000000005f01-00000000.seg", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(std.Io.File.Kind.sym_link, (try folder.statFile(testing.io, "0000000000005f01-00000001.seg", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(std.Io.File.Kind.unix_domain_socket, (try folder.statFile(testing.io, "0000000000005f01-00000002.seg", .{ .follow_symlinks = false })).kind);
+    try testing.expectEqual(std.Io.File.Kind.directory, (try folder.statFile(testing.io, "0000000000005f02-00000000.open", .{ .follow_symlinks = false })).kind);
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_VICTIM_DATA");
+}
+
+const HostileSummary = enum { link_outside, link_loop, link_dangling, socket, fifo, empty_dir, full_dir };
+const hostile_victim_bytes = "{\"version\":1,\"segments\":9,\"events\":777}";
+var hostile_outcomes = [_]test_support.Outcome(WorkerOutcome){ .{}, .{}, .{}, .{}, .{}, .{}, .{} };
+
+/// Starts a recorder on `folder` and waits for its first tick. The outcome is `ok` when the tick ran under the cap,
+/// `over_cap` when the pass ended over it, `start_failed` when the start failed, and `wait_failed` when waiting failed.
+fn startAndTickInto(folder: std.Io.Dir, io: std.Io, outcome: *test_support.Outcome(WorkerOutcome)) void {
+    const rec = Recorder.start(testing.allocator, .{
+        .folder = folder,
+        .io = io,
+        .instance = 0x5e01,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = cap_test_max_segments * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    }) catch {
+        outcome.finish(io, .start_failed);
+        return;
+    };
+    waitForTicks(rec, 1) catch {
+        rec.stop();
+        outcome.finish(io, .wait_failed);
+        return;
+    };
+    const over_cap = rec.inner.over_cap.load(.acquire);
+    rec.stop();
+    outcome.finish(io, if (over_cap) .over_cap else .ok);
+}
+
+fn placeHostileSummary(kind: HostileSummary, folder: std.Io.Dir, io: std.Io) !void {
+    switch (kind) {
+        .link_outside => try folder.symLink(io, "../victim.txt", gaps.file_name, .{}),
+        .link_loop => try folder.symLink(io, gaps.file_name, gaps.file_name, .{}),
+        .link_dangling => try folder.symLink(io, "../missing.txt", gaps.file_name, .{}),
+        .socket => try test_support.makeSocket(folder, io, gaps.file_name),
+        .fifo => try test_support.makeFifo(folder, gaps.file_name),
+        .empty_dir => try folder.createDir(io, gaps.file_name, .default_dir),
+        .full_dir => {
+            try folder.createDir(io, gaps.file_name, .default_dir);
+            var inner = try folder.openDir(io, gaps.file_name, .{});
+            defer inner.close(io);
+            try test_support.writeFile(inner, io, "inside.txt", "keep");
+        },
+    }
+}
+
+/// Places a hostile `gaps.json` in a folder beside a file outside it, starts a recorder, and expects the first tick
+/// to replace the hostile entry with a summary that counts it as unreadable.
+fn expectHostileSummaryReplaced(kind: HostileSummary) !void {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{ .iterate = true });
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", hostile_victim_bytes);
+    try placeHostileSummary(kind, folder, testing.io);
+
+    const outcome = &hostile_outcomes[@backingInt(kind)];
+    const worker = try std.Thread.spawn(.{}, startAndTickInto, .{ folder, testing.io, outcome });
+    worker.detach();
+    try testing.expectEqual(WorkerOutcome.ok, try outcome.wait(testing.io, 5000));
+
+    try testing.expectEqual(std.Io.File.Kind.file, (try folder.statFile(testing.io, gaps.file_name, .{ .follow_symlinks = false })).kind);
+    var summary = try gaps.Summary.load(testing.allocator, folder, testing.io);
+    defer summary.deinit(testing.allocator);
+    try testing.expectEqual(@as(u64, 1), summary.unreadable_summaries);
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", hostile_victim_bytes);
+}
+
+test "a gaps.json that links outside the folder is replaced, and the file it names is never read or changed" {
+    try expectHostileSummaryReplaced(.link_outside);
+}
+
+test "a looping gaps.json link is replaced by a summary that counts it as unreadable" {
+    try expectHostileSummaryReplaced(.link_loop);
+}
+
+test "a dangling gaps.json link is replaced, and is not taken for an absent summary" {
+    try expectHostileSummaryReplaced(.link_dangling);
+}
+
+test "a socket named gaps.json is replaced, and the recorder still starts" {
+    try expectHostileSummaryReplaced(.socket);
+}
+
+test "an empty directory named gaps.json is removed, and a summary replaces it" {
+    try expectHostileSummaryReplaced(.empty_dir);
+}
+
+test "a FIFO named gaps.json is replaced by a summary that counts it as unreadable" {
+    try expectHostileSummaryReplaced(.fifo);
+}
+
+test "a directory named gaps.json with files in it stays, and the pass fails closed over the cap" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{ .iterate = true });
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", hostile_victim_bytes);
+    try placeHostileSummary(.full_dir, folder, testing.io);
+
+    const outcome = &hostile_outcomes[@backingInt(HostileSummary.full_dir)];
+    const worker = try std.Thread.spawn(.{}, startAndTickInto, .{ folder, testing.io, outcome });
+    worker.detach();
+    try testing.expectEqual(WorkerOutcome.over_cap, try outcome.wait(testing.io, 5000));
+
+    try testing.expectEqual(std.Io.File.Kind.directory, (try folder.statFile(testing.io, gaps.file_name, .{ .follow_symlinks = false })).kind);
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", hostile_victim_bytes);
 }
 
 test "a FIFO named like a sealed or an open segment is skipped by eviction, and never blocks the recorder" {
@@ -1485,7 +1742,7 @@ test "a FIFO named like a sealed or an open segment is skipped by eviction, and 
 
     const worker = try std.Thread.spawn(.{}, evictIntoState, .{ tmp.dir, testing.io });
     worker.detach();
-    try testing.expectEqual(@as(u8, 1), try fifo_evict_state.wait(testing.io, 5000));
+    try testing.expectEqual(WorkerOutcome.ok, try fifo_evict_state.wait(testing.io, 5000));
     try testing.expect(!fifo_evict_over_cap);
     try testing.expectEqual(@as(u64, 0), fifo_evict_failures);
     try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000005d01-00000000.seg", .{ .follow_symlinks = false })).kind);
@@ -1528,9 +1785,16 @@ test "a directory or symlink named like a watermarked segment is never removed, 
 }
 
 test "a summary from a newer format is refused at start, and its bytes stay as they were" {
+    try expectNewerSummaryRefusedAtStart("{\"version\":2,\"segments\":7,\"layout\":\"columnar\"}");
+}
+
+test "a summary whose version is above u64 max is refused at start as newer, and its bytes stay as they were" {
+    try expectNewerSummaryRefusedAtStart("{\"version\":18446744073709551616,\"segments\":7}");
+}
+
+fn expectNewerSummaryRefusedAtStart(newer: []const u8) !void {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const newer = "{\"version\":2,\"segments\":7,\"layout\":\"columnar\"}";
     {
         var file = try tmp.dir.createFile(testing.io, gaps.file_name, .{
             .truncate = true,
@@ -1563,6 +1827,112 @@ test "a summary from a newer format is refused at start, and its bytes stay as t
     var entries: usize = 0;
     while (try it.next(testing.io)) |_| entries += 1;
     try testing.expectEqual(@as(usize, 1), entries);
+}
+
+test "a FIFO planted at a sealed name is kept, the seal is counted as failed, and the open file reads back its frames" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try test_support.makeFifo(tmp.dir, "0000000000007301-00000000.seg");
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x7301,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = 64 * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    const payload = "0123456789abcdef0123456789abcdef";
+    try waitForTicks(rec, 1);
+    for (0..seal_test_events) |i| {
+        rec.emit(1, 1, payload);
+        if (i % seal_test_tick_every == 0) try tickAndWait(rec);
+    }
+    var extra_ticks: usize = 0;
+    while (rec.stats().seal_failures == 0 and extra_ticks < seal_test_max_extra_ticks) : (extra_ticks += 1) {
+        try tickAndWait(rec);
+    }
+    const failures = rec.stats().seal_failures;
+    rec.stop();
+
+    try testing.expect(failures >= 1);
+    try testing.expectEqual(std.Io.File.Kind.named_pipe, (try tmp.dir.statFile(testing.io, "0000000000007301-00000000.seg", .{ .follow_symlinks = false })).kind);
+    const open_bytes = try readFileBytes(testing.allocator, tmp.dir, testing.io, "0000000000007301-00000000.open");
+    defer testing.allocator.free(open_bytes);
+    var res = try read(testing.allocator, open_bytes);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res.frames.items.len > 0);
+    try testing.expectEqual(seal_test_events, try accountedEvents(tmp.dir));
+}
+
+test "a directory planted at a sealed name is kept, the seal is counted as failed, and the open file reads back its frames" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "0000000000007303-00000000.seg", .default_dir);
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = tmp.dir,
+        .io = testing.io,
+        .instance = 0x7303,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = 64 * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    const payload = "0123456789abcdef0123456789abcdef";
+    try waitForTicks(rec, 1);
+    for (0..seal_test_events) |i| {
+        rec.emit(1, 1, payload);
+        if (i % seal_test_tick_every == 0) try tickAndWait(rec);
+    }
+    var extra_ticks: usize = 0;
+    while (rec.stats().seal_failures == 0 and extra_ticks < seal_test_max_extra_ticks) : (extra_ticks += 1) {
+        try tickAndWait(rec);
+    }
+    const failures = rec.stats().seal_failures;
+    rec.stop();
+
+    try testing.expect(failures >= 1);
+    try testing.expectEqual(std.Io.File.Kind.directory, (try tmp.dir.statFile(testing.io, "0000000000007303-00000000.seg", .{ .follow_symlinks = false })).kind);
+    const open_bytes = try readFileBytes(testing.allocator, tmp.dir, testing.io, "0000000000007303-00000000.open");
+    defer testing.allocator.free(open_bytes);
+    var res = try read(testing.allocator, open_bytes);
+    defer res.deinit(testing.allocator);
+    try testing.expect(res.frames.items.len > 0);
+    try testing.expectEqual(seal_test_events, try accountedEvents(tmp.dir));
+}
+
+test "a link planted at a sealed name is kept, the seal is counted as failed, and the file it names is never changed" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(testing.io, "folder", .default_dir);
+    var folder = try tmp.dir.openDir(testing.io, "folder", .{ .iterate = true });
+    defer folder.close(testing.io);
+    try test_support.writeFile(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
+    try folder.symLink(testing.io, "../victim.txt", "0000000000007302-00000000.seg", .{});
+    const rec = try Recorder.start(testing.allocator, .{
+        .folder = folder,
+        .io = testing.io,
+        .instance = 0x7302,
+        .segment_bytes = cap_test_segment_bytes,
+        .max_session_bytes = 64 * cap_test_segment_bytes,
+        .sync_interval_ms = 5000,
+    });
+    const payload = "0123456789abcdef0123456789abcdef";
+    try waitForTicks(rec, 1);
+    for (0..seal_test_events) |i| {
+        rec.emit(1, 1, payload);
+        if (i % seal_test_tick_every == 0) try tickAndWait(rec);
+    }
+    var extra_ticks: usize = 0;
+    while (rec.stats().seal_failures == 0 and extra_ticks < seal_test_max_extra_ticks) : (extra_ticks += 1) {
+        try tickAndWait(rec);
+    }
+    const failures = rec.stats().seal_failures;
+    rec.stop();
+
+    try testing.expect(failures >= 1);
+    try testing.expectEqual(std.Io.File.Kind.sym_link, (try folder.statFile(testing.io, "0000000000007302-00000000.seg", .{ .follow_symlinks = false })).kind);
+    try test_support.expectFileBytes(tmp.dir, testing.io, "victim.txt", "SECRET_SEG_VICTIM");
+    _ = try folder.statFile(testing.io, "0000000000007302-00000000.open", .{});
+    try testing.expectEqual(seal_test_events, try accountedEvents(folder));
 }
 
 test "stale .open files of dead instances do not wedge the cap" {

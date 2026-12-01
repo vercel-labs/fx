@@ -2,11 +2,14 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_lifecycle = @import("app_lifecycle.zig");
+const startup_state = @import("../config/startup_state.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const app_input_runtime = @import("app_input_runtime.zig");
+const app_instances_runtime = @import("app_instances_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
 const app_render_runtime = @import("app_render_runtime.zig");
-const app_runtime_setup = @import("app_runtime_setup.zig");
+const skill_loading = @import("../skills/skill_loading.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -22,11 +25,11 @@ const record_tape = @import("../workspace/record_tape.zig");
 const statusline_identity = @import("../workspace/statusline_identity.zig");
 const shared_io = @import("../shared/io.zig");
 const mcp_host = @import("../mcp_host/host.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const permissions = @import("../permissions/permissions.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
 const types = @import("../shared/types.zig");
-const worker_runtime = @import("../agent/worker_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const core_input_runtime = @import("../input/runtime.zig");
@@ -120,7 +123,7 @@ pub const CapabilityProviders = struct {
 
 fn BootstrapDeps(comptime App: type) type {
     return struct {
-        const BootstrapInteractiveAppFn = *const fn (app_lifecycle.BootstrapConfig) anyerror!app_lifecycle.StartupState;
+        const BootstrapInteractiveAppFn = *const fn (app_lifecycle.BootstrapConfig) anyerror!startup_state.StartupState;
         const ConfigureSessionPreferencesFn = *const fn (
             *App,
             model_provider.ProviderId,
@@ -141,7 +144,7 @@ fn BootstrapDeps(comptime App: type) type {
             Allocator,
             []const u8,
             skill_contract.RootPolicy,
-        ) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills;
+        ) skill_loading.LoadSkillsError!skill_loading.LoadedSkills;
         const WelcomeMessageFn = *const fn (Allocator) anyerror![]u8;
         const BeginFreshPersistedSessionFn = *const fn (*App) anyerror!void;
         const EnableSessionStoresFn = *const fn (*App) void;
@@ -211,7 +214,7 @@ pub fn Runtime(comptime App: type) type {
                 .configure_session_preferences = configureSessionPreferencesDefault,
                 .initialize_persistence = initializePersistenceDefault,
                 .load_mcp_host = capability_providers.load_mcp_host,
-                .load_skills = app_runtime_setup.loadSkills,
+                .load_skills = skill_loading.loadSkills,
                 .skill_root_policy = capability_providers.skill_root_policy,
                 .welcome_message = welcomeMessageDefault,
                 .begin_fresh_persisted_session = beginFreshPersistedSessionDefault,
@@ -220,7 +223,7 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        fn bootstrapInteractiveAppDefault(cfg: app_lifecycle.BootstrapConfig) !app_lifecycle.StartupState {
+        fn bootstrapInteractiveAppDefault(cfg: app_lifecycle.BootstrapConfig) !startup_state.StartupState {
             return app_lifecycle.bootstrapInteractiveApp(cfg);
         }
 
@@ -294,7 +297,7 @@ pub fn Runtime(comptime App: type) type {
         /// false when the host loads skills inline.
         fn beginStartupSkillsLoad(app: *App) !bool {
             if (comptime host_target.is_wasm or !@hasDecl(App, "requestSkillsRefresh")) return false;
-            const dir = (try app_runtime_setup.resolveManagedSkillsDir(std.heap.c_allocator)) orelse return false;
+            const dir = (try skill_loading.resolveManagedSkillsDir(std.heap.c_allocator)) orelse return false;
             // An empty catalog records the managed directory the refresh scans.
             app.skills.replaceLoaded(std.heap.c_allocator, dir, &.{}, &.{}) catch |err| {
                 std.heap.c_allocator.free(dir);
@@ -325,7 +328,7 @@ pub fn Runtime(comptime App: type) type {
         /// first frame does not wait for it. Resumed sessions, and launches
         /// whose worker cannot start, resolve it inline as before. Returns
         /// whether the credential is still pending.
-        fn beginDeferredCredential(app: *App, startup: *app_lifecycle.StartupState) !bool {
+        fn beginDeferredCredential(app: *App, startup: *startup_state.StartupState) !bool {
             const request = startup.deferred_credential orelse return false;
             startup.deferred_credential = null;
             if (comptime @hasDecl(@TypeOf(app.auth), "beginStartupCredentialLoad")) {
@@ -560,6 +563,9 @@ pub fn Runtime(comptime App: type) type {
                 launch_overrides.fast,
                 launch_overrides.provider,
             );
+            if (comptime @hasField(App, "token_pass_check")) {
+                app.token_pass_check.start_model_source = startup.model_source;
+            }
             // Every later instance starts from what the first did.
             if (comptime @hasField(App, "instances")) {
                 try app.instances.seed.capturePreferences(
@@ -605,9 +611,11 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !host_target.is_wasm and @hasField(App, "sandbox_policy")) {
                 if (startup.sandbox_execution) app.sandbox_policy = sandbox_policy.loadForProcess(app.alloc);
             }
+            if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled = startup.monitor;
             app.fast_mode = startup.fast_mode;
             app.input_runtime.slash_menu_categories = startup.slash_menu_categories;
             app.shell.collapse_tool_calls = startup.collapse_tool_calls;
+            ui_render.setMessageBackground(startup.message_background);
             app.shell.file_link_root = app.workspace_root;
             app.auto_upgrade_enabled = startup.auto_upgrade;
             app.rex_resume_rule_enabled = startup.rex_resume_rule;
@@ -618,6 +626,7 @@ pub fn Runtime(comptime App: type) type {
                 if (launch_overrides.effort_from_profile) app.instances.seed.agent_effort = persisted_effort;
             }
             if (comptime @hasField(App, "review_model")) app.review_model = startup.takeReviewModel();
+            if (comptime @hasField(App, "theme_source")) app.theme_source = startup.takeThemeSource();
             app.shell.setCommandOutputRenderPolicy(
                 app_render_runtime.Runtime(App).shellStyles(),
             );
@@ -640,6 +649,16 @@ pub fn Runtime(comptime App: type) type {
                     startup.notification_max,
                 );
             }
+            if (comptime @hasField(App, "user_hooks") and !host_target.is_wasm) {
+                app.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+                    .enabled = startup.experimental_hooks,
+                    .home = shared_io.homeDir(),
+                    .workspace_root = app.workspace_root,
+                }) catch |err| blk: {
+                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                    break :blk null;
+                };
+            }
             try deps.initialize_persistence(
                 app,
                 app.requested_resume != null,
@@ -657,7 +676,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 errdefer loaded.deinit(std.heap.c_allocator);
                 skill_runtime.traceDiagnostics("interactive_startup", loaded.diagnostics);
-                try app.skills.replaceLoaded(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics);
+                try app.skills.replaceLoadedWithMods(std.heap.c_allocator, loaded.dir, loaded.skills, loaded.diagnostics, loaded.mod_pins);
                 loaded = .{};
             }
 
@@ -806,10 +825,11 @@ const TestCapture = struct {
     title_len: usize = 0,
     bootstrap_error: ?anyerror = null,
     bootstrap_init_backing_before_error: bool = false,
-    load_skills_error: ?app_runtime_setup.LoadSkillsError = null,
+    load_skills_error: ?skill_loading.LoadSkillsError = null,
     emit_skill_diagnostic: bool = false,
     emit_config_diagnostics: bool = false,
     startup_with_credential: bool = true,
+    initial_model_source: config_runtime.ModelSource = .process_override,
     onboarding_skipped: bool = true,
     early_notice_palette_initialized: bool = false,
     events: [16][]const u8 = undefined,
@@ -870,10 +890,11 @@ const TestApp = struct {
     auto_upgrade_enabled: bool = true,
     rex_resume_rule_enabled: bool = true,
     upgrader: auto_upgrade.AutoUpgrade = .{},
-    main_agent: struct {
-        effort: types.ReasoningEffort = .auto,
-        worker: worker_runtime.WorkerRuntime = .{},
+    main_agent: agents.Agent = .{},
+    instances: struct {
+        seed: app_instances_runtime.Seed = .{},
     } = .{},
+    token_pass_check: token_pass_check.State = .{},
     permission_state: app_permission_runtime.State = .{},
     statusline_context: bool = false,
     statusline_session: bool = false,
@@ -896,9 +917,13 @@ const TestApp = struct {
             self.workspace_root = &.{};
         }
         self.auth.deinit(self.alloc);
+        self.token_pass_check.deinit();
+        self.instances.seed.deinit(self.alloc);
         self.workspace_identity.deinit(self.alloc);
         self.selected_model.deinit(self.alloc);
         self.permission_engine.deinit(self.alloc);
+        self.agent().session.deinit(self.alloc);
+        self.agent().session_persistence.deinit(self.alloc);
         self.agent().worker.deinit(std.heap.c_allocator);
         self.skills.deinit(std.heap.c_allocator);
         self.input_runtime.deinit(self.alloc);
@@ -967,7 +992,7 @@ fn testDeps() BootstrapDeps(TestApp) {
     };
 }
 
-fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !app_lifecycle.StartupState {
+fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_state.StartupState {
     const capture = active_capture.?;
     capture.bootstrap_calls += 1;
     capture.footer_rows = cfg.footer_rows;
@@ -996,8 +1021,8 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !app_lifec
 
 var active_app_for_pointer_check: ?*TestApp = null;
 
-fn makeStartupState(alloc: Allocator) !app_lifecycle.StartupState {
-    var state = app_lifecycle.StartupState{ .agent_step_limit = 19 };
+fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
+    var state = startup_state.StartupState{ .agent_step_limit = 19 };
     state.max_tool_result_bytes = 131072;
     state.first_call_tool_choice = .none;
     state.workspace_root = try alloc.dupe(u8, "/workspace");
@@ -1019,7 +1044,7 @@ fn makeStartupState(alloc: Allocator) !app_lifecycle.StartupState {
     errdefer alloc.free(state.selected_model);
     state.configured_model = try alloc.dupe(u8, "configured-model");
     errdefer alloc.free(state.configured_model);
-    state.model_source = .process_override;
+    state.model_source = active_capture.?.initial_model_source;
     state.permission_mode = .auto;
     state.context_enabled = false;
     state.fast_mode = true;
@@ -1053,7 +1078,7 @@ fn loadSkillsForTest(
     alloc: Allocator,
     workspace_root: []const u8,
     root_policy: skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills {
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills {
     active_capture.?.recordEvent("load_skills");
     active_capture.?.load_skills_workspace = workspace_root;
     active_capture.?.load_skills_workspace_root_count = root_policy.workspace_roots.len;
@@ -1565,4 +1590,23 @@ test "app_bootstrap_runtime reserves welcome rows only for fresh launches" {
         try runBootstrapForTest(&app, &capture);
         try std.testing.expectEqual(@as(u16, 0), capture.startup_min_body_rows);
     }
+}
+
+test "app_bootstrap_runtime keeps launch profile model for main agent while keeping instance seed compiled_default" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(alloc);
+    capture.initial_model_source = .compiled_default;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    try runBootstrapWithOverridesForTest(&app, &capture, .{
+        .model = "profile-model",
+        .model_from_profile = true,
+    });
+
+    try std.testing.expectEqual(config_runtime.ModelSource.process_override, app.token_pass_check.start_model_source);
+    try std.testing.expectEqualStrings("profile-model", app.selected_model.items);
+    try std.testing.expectEqual(config_runtime.ModelSource.compiled_default, app.instances.seed.model_source);
+    try std.testing.expectEqualStrings("model-x", app.instances.seed.selected_model);
+    try std.testing.expectEqual(@as(?[]const u8, null), app.instances.seed.launchDefaults().model_override);
 }

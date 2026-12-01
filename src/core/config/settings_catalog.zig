@@ -29,6 +29,7 @@ pub const SettingId = enum {
     statusline_workspace,
     slash_menu_categories,
     collapse_tool_calls,
+    message_background,
     session_titles,
     model,
     effort,
@@ -39,6 +40,9 @@ pub const SettingId = enum {
     prompt_history,
     rex_session_rename,
 };
+
+/// The ConfigChange source of an effort change, which the TUI and ACP both send.
+pub const effort_change_source = "effort";
 
 pub const Spec = struct {
     id: SettingId,
@@ -61,6 +65,7 @@ pub const Snapshot = struct {
     statusline_workspace: bool = false,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
+    message_background: bool = false,
     session_titles: bool = true,
     prompt_history: bool = true,
     rex_session_rename: bool = true,
@@ -78,6 +83,7 @@ pub const Snapshot = struct {
             .statusline_workspace => onOff(self.statusline_workspace),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
+            .message_background => onOff(self.message_background),
             .session_titles => onOff(self.session_titles),
             .prompt_history => onOff(self.prompt_history),
             .rex_session_rename => onOff(self.rex_session_rename),
@@ -260,6 +266,7 @@ const specs = [_]Spec{
     .{ .id = .statusline_workspace, .category = .interface, .label = "Status line workspace", .description = "Show the workspace path and Git branch in the status line" },
     .{ .id = .slash_menu_categories, .category = .interface, .label = "Slash menu categories", .description = "Show categories and skill sources in slash-command results" },
     .{ .id = .collapse_tool_calls, .category = .interface, .label = "Collapse tool calls", .description = "Show only a summary for each group of tool calls" },
+    .{ .id = .message_background, .category = .interface, .label = "Message background", .description = "Fill the background behind your sent messages" },
     .{ .id = .model, .category = .agent, .label = "Model", .description = "Choose the model used for new turns" },
     .{ .id = .effort, .category = .agent, .label = "Reasoning effort", .description = "Control how much reasoning the model applies" },
     .{ .id = .fast_mode, .category = .agent, .label = "Fast mode", .description = "Use faster inference when the model supports it" },
@@ -352,6 +359,7 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .statusline_workspace,
         .slash_menu_categories,
         .collapse_tool_calls,
+        .message_background,
         .session_titles,
         .prompt_history,
         .rex_session_rename,
@@ -415,8 +423,8 @@ test "settings catalog projects grouped searchable preferences" {
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 14), filteredCount(snapshot, .all, ""));
-    try std.testing.expectEqual(@as(usize, 5), filteredCount(snapshot, .interface, ""));
+    try std.testing.expectEqual(@as(usize, 15), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .interface, ""));
     try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
     try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));
@@ -479,6 +487,19 @@ test "settings catalog exposes collapse tool calls as an interface toggle" {
     const collapse = changeAt(&expanded, .collapse_tool_calls, 1).?;
     try std.testing.expectEqual(SettingId.collapse_tool_calls, collapse.setting);
     try std.testing.expectEqualStrings("on", collapse.value);
+}
+
+test "settings catalog exposes message background as an interface toggle that starts off" {
+    const defaults: Snapshot = .{};
+    const item = itemAt(defaults, .interface, "message background", 0).?;
+
+    try std.testing.expectEqual(SettingId.message_background, item.id);
+    try std.testing.expectEqualStrings("Message background", item.label);
+    try std.testing.expectEqualStrings("Fill the background behind your sent messages", item.description);
+    try std.testing.expectEqualStrings("off", item.value);
+    const turn_on = changeAt(&defaults, .message_background, 1).?;
+    try std.testing.expectEqual(SettingId.message_background, turn_on.setting);
+    try std.testing.expectEqualStrings("on", turn_on.value);
 }
 
 test "settings catalog exposes slash menu categories as an interface toggle" {

@@ -2,7 +2,6 @@ const std = @import("std");
 const profile_paths = @import("../shared/profile_paths.zig");
 const agents = @import("../agents/agents.zig");
 const builtin = @import("builtin");
-const app_lifecycle = @import("app_lifecycle.zig");
 const app_process_runtime = @import("app_process_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
@@ -431,6 +430,11 @@ fn runInteractiveWithDeps(comptime App: type, comptime cooperative: bool, app: *
     // signal never reaches this line.
     if (comptime !cooperative and @hasDecl(App, "clearProgramResume")) {
         if (relaunch_request == null) app.clearProgramResume();
+    }
+    // The same quit leaves no monitors to restart. An upgrade relaunch and a
+    // crash keep the record, so the resumed session can tell the agent.
+    if (comptime !cooperative and @hasDecl(App, "clearMonitorRecord")) {
+        if (relaunch_request == null) app.clearMonitorRecord();
     }
     var graceful_exit_sigint_guard = GracefulExitSigintGuard.install(
         !cooperative and relaunch_request == null,

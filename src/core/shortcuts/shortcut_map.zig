@@ -486,6 +486,10 @@ test "shortcut map parses or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the shortcut_map fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").shortcut_map);
+}
+
 /// Whatever bytes the profile holds, the map is refused or keeps its laws:
 /// each chord is canonical and appears once, and each action keeps its own
 /// rules for models and commands.

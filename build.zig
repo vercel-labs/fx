@@ -117,8 +117,13 @@ pub fn build(b: *std.Build) void {
     const run_step = b.step("run", "Run fx");
     run_step.dependOn(&run_cmd.step);
 
+    // CI splits fx's own unit tests into shards by name; scripts/unit_test_shards.py
+    // gives each shard its filters. Zig applies them at compile time, so a
+    // shard compiles only its own tests.
+    const test_filters = b.option([]const []const u8, "test-filter", "Only build and run unit tests whose names contain one of these") orelse &.{};
     const exe_tests = b.addTest(.{
         .root_module = exe.root_module,
+        .filters = test_filters,
     });
     const run_exe_tests = b.addRunArtifact(exe_tests);
     run_exe_tests.step.dependOn(b.getInstallStep());
@@ -171,6 +176,9 @@ pub fn build(b: *std.Build) void {
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
+
+    const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
+    test_fx_step.dependOn(&run_exe_tests.step);
 
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
@@ -248,6 +256,17 @@ pub fn build(b: *std.Build) void {
         "Build the flight recorder test lab executable",
     );
     flight_recorder_lab_step.dependOn(&install_flight_recorder_lab.step);
+
+    const flight_recorder_lab_tests = b.addTest(.{
+        .root_module = flight_recorder_lab.root_module,
+    });
+    const run_flight_recorder_lab_tests = b.addRunArtifact(flight_recorder_lab_tests);
+    test_step.dependOn(&run_flight_recorder_lab_tests.step);
+    const test_flight_recorder_lab_step = b.step(
+        "test-flight-recorder-lab",
+        "Run the flight recorder lab tests",
+    );
+    test_flight_recorder_lab_step.dependOn(&run_flight_recorder_lab_tests.step);
 
     const run_bench = b.addRunArtifact(file_index_bench);
     run_bench.step.dependOn(&install_bench.step);
@@ -450,7 +469,7 @@ fn addWasmArtifact(
     // `FX_TRACE*`; only the term surface runs the full app, and the SDK tests
     // turn tracing on there through `env:`.
     wasm_options.addOption(bool, "trace_log", surface == .term);
-    wasm_options.addOption(bool, "builtin_tools", true);
+    wasm_options.addOption(bool, "builtin_tools", surface == .term);
     wasm_options.addOption(bool, "libfx_kernel", surface == .core);
     // libfx has no Google plan sign-in, so it never carries the secret.
     wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
@@ -667,7 +686,7 @@ fn readGoogleOAuthClientSecret(b: *std.Build) []const u8 {
     const value = b.option(
         []const u8,
         "google-oauth-client-secret",
-        "fx's Google Desktop OAuth client secret, for Google AI Pro or Ultra plan sign-in",
+        "fx's Google Desktop OAuth client secret, for Google AI Ultra plan sign-in",
     ) orelse b.graph.environ_map.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") orelse readGoogleOAuthClientSecretFile(b);
     return std.mem.trim(u8, value, " \t\r\n");
 }
@@ -893,10 +912,13 @@ fn addFuzzStep(
     };
     for (binaries) |binary| {
         if (binary.filters.len == 0) continue;
+        // Zig 0.17.1's self-hosted x86_64 backend records no fuzz coverage
+        // (`pcs_len` 0), causing `--fuzz` to fail or panic in the build runner.
         const tests = b.addTest(.{
             .name = binary.name,
             .root_module = binary.root,
             .filters = binary.filters,
+            .use_llvm = true,
         });
         step.dependOn(&b.addRunArtifact(tests).step);
     }

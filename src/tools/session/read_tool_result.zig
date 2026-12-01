@@ -4,6 +4,8 @@ const command_replay_store = @import("../../core/session/command_replay_store.zi
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
@@ -177,8 +179,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         if (input.selector == .query or input.selector.range.start_byte != 1) return .{
             .failure = try ctx.allocator.dupe(u8, "Stored images are read as complete images. Use the handle without a query or byte offset."),
         };
-        const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| return .{
-            .failure = try formatReadFailure(ctx.allocator, input.handle, err),
+        const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| {
+            return formatReadFailureResult(ctx, input.handle, err);
         };
         errdefer @import("../../core/shared/types.zig").freeToolImages(ctx.allocator, images);
         return .{ .rich = .{
@@ -195,7 +197,7 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     }
 
     const output = readOutput(ctx, input) catch |err| {
-        return .{ .failure = try formatReadFailure(ctx.allocator, input.handle, err) };
+        return formatReadFailureResult(ctx, input.handle, err);
     };
     errdefer ctx.allocator.free(output);
     if (input.opens_record) if (ctx.session_child_capability) |capability| try reportOpenedRecord(ctx, capability, input.handle);
@@ -216,7 +218,7 @@ fn reportOpenedRecord(
     file: []const u8,
 ) Allocator.Error!void {
     if (ctx.tool_result_memory_sink == null) return;
-    var arena_state = std.heap.ArenaAllocator.init(ctx.allocator);
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const head = result_store.compactorStore(capability).read(arena, file, max_record_head_bytes) catch |err| switch (err) {
@@ -290,14 +292,21 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
     };
 }
 
-fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u8, err: anyerror) !tool_dispatch.ToolResult {
+    const safe_handle = model_context_encoding.scalar(handle);
     if (err == error.ResultHandleNotFound) {
-        return alloc.print(
-            "read_tool_result failed for handle {s}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
-            .{handle},
+        return tool_dispatch.failureWithScalar(
+            ctx,
+            "read_tool_result failed for handle {f}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
+            .{safe_handle},
         );
     }
-    return alloc.print("read_tool_result failed for handle {s}: {s}", .{ handle, @errorName(err) });
+    return tool_dispatch.failureWithScalar(ctx, "read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+}
+
+fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+    const res = try formatReadFailureResult(.{ .allocator = alloc }, handle, err);
+    return res.failure;
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -982,4 +991,65 @@ test "a reopened tool call record reports what the saved call did, and the model
         defer plain.deinit(alloc);
         try std.testing.expectEqualStrings(plain.success, reported.text);
     }
+}
+
+test "a reopened record's head is read and parsed in the scratch allocator and leaves only its target in the turn" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, dir, .tool_results, .writable);
+    defer capability.deinit();
+    // A 6 KiB note keeps the call's arguments inside the head the report reads.
+    const note = text_utils.repeat("a line\\n", 768);
+    var name: compactor.RecordFileBuffer = undefined;
+    const file = compactor.recordFile(&name, "T7").?;
+    var entry = try capability.atomicReplace(alloc, .tool_results, file, "T7 read_file: notes.txt\nCall ID: c7\n\nArguments:\n{\"path\":\"notes.txt\",\"note\":\"" ++ note ++ "\"}\n\nResult:\nnotes\n");
+    entry.deinit(alloc);
+
+    var memory: ?types.ToolResultMemory = null;
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try reportOpenedRecord(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .tool_result_memory_sink = &memory,
+    }, &capability, file);
+    const opened = (memory orelse return error.TestExpectedResultMemory).opened_record orelse return error.TestExpectedOpenedRecord;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.read, opened.kind);
+    try std.testing.expectEqualStrings("notes.txt", opened.target);
+    // The turn keeps the target. The head and its parse, each with the note,
+    // went back when the report returned.
+    try std.testing.expect(turn.requested_bytes < 1024);
+}
+
+test "read_tool_result formatReadFailure encodes control bytes and quotes and leaves plain handles unchanged" {
+    const alloc = std.testing.allocator;
+    const raw_handle = "bad\x1b[31m\x07\n\"handle";
+    const encoded_handle = "bad&#x1b;[31m&#x07;&#x0a;&quot;handle";
+
+    const not_found = try formatReadFailure(alloc, raw_handle, error.ResultHandleNotFound);
+    defer alloc.free(not_found);
+    try std.testing.expect(std.mem.startsWith(u8, not_found, "read_tool_result failed for handle "));
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '"') == null);
+    try std.testing.expect(std.mem.find(u8, not_found, encoded_handle) != null);
+
+    const other_err = try formatReadFailure(alloc, raw_handle, error.InvalidHandle);
+    defer alloc.free(other_err);
+    try std.testing.expectEqualStrings("read_tool_result failed for handle " ++ encoded_handle ++ ": InvalidHandle", other_err);
+
+    const plain_not_found = try formatReadFailure(alloc, "unknown-dogfood-handle", error.ResultHandleNotFound);
+    defer alloc.free(plain_not_found);
+    try std.testing.expectEqualStrings(
+        "read_tool_result failed for handle unknown-dogfood-handle: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
+        plain_not_found,
+    );
+
+    const plain_other = try formatReadFailure(alloc, "plain-handle-1", error.InvalidHandle);
+    defer alloc.free(plain_other);
+    try std.testing.expectEqualStrings("read_tool_result failed for handle plain-handle-1: InvalidHandle", plain_other);
 }

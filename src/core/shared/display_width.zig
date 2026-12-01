@@ -333,7 +333,9 @@ pub noinline fn decodeNextRune(text: []const u8, index: usize) DecodedRune {
 /// sequence through its final byte, an OSC string through its BEL or ST, an
 /// escape with intermediate bytes, such as ESC ( B, through its final byte or
 /// up to a byte that can end no escape, and any other escape through the byte
-/// after it. A sequence the text cuts off runs to the end of the text.
+/// after it, unless that byte is 0x80 or more: then the escape is only the
+/// ESC, and the character after it is left for the caller. A sequence the
+/// text cuts off runs to the end of the text.
 pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     if (index >= text.len or text[index] != 0x1b) return index;
     if (index + 1 >= text.len) return text.len;
@@ -363,7 +365,9 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
         return text.len;
     }
 
-    return @min(index + 2, text.len);
+    // A byte of 0x80 or more is a character's lead byte, never a two-byte
+    // escape's final byte, so the escape ends at its ESC.
+    return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
 }
 
 /// An escape sequence is ESC, then any intermediate bytes, then one final
@@ -508,6 +512,52 @@ fn findTrieChild(node_index: u32, codepoint: u21) ?u32 {
         }
     }
     return null;
+}
+
+fn isWordPieceWhitespace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
+}
+
+pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool) usize {
+    if (start >= bytes.len) return bytes.len;
+    var i = start;
+    var saw_visible = false;
+
+    while (i < bytes.len) {
+        const byte = bytes[i];
+        if (skip_ansi_escapes and byte == 0x1b) {
+            const end = ansiSequenceEnd(bytes, i);
+            i = if (end > i) end else i + 1;
+            continue;
+        }
+        if (isWordPieceWhitespace(byte)) break;
+        if (byte < 0x80) {
+            const unit = displayUnitAt(bytes, i);
+            if (unit.cell_width == 2) {
+                if (!saw_visible) i += unit.byte_len;
+                break;
+            }
+            saw_visible = true;
+            i += unit.byte_len;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(byte) catch {
+            saw_visible = true;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) return bytes.len;
+        const unit = displayUnitAt(bytes, i);
+        if (unit.cell_width == 2) {
+            if (!saw_visible) i += unit.byte_len;
+            break;
+        }
+        saw_visible = true;
+        i += @max(unit.byte_len, 1);
+    }
+
+    while (i < bytes.len and isWordPieceWhitespace(bytes[i])) : (i += 1) {}
+    return i;
 }
 
 test "RGI runtime lookup data stays within the measured size budget" {
@@ -672,6 +722,16 @@ test "ansiSequenceEnd preserves current CSI OSC and ESC boundaries" {
 
     const bare_escape = "\x1b";
     try std.testing.expectEqual(bare_escape.len, ansiSequenceEnd(bare_escape, 0));
+}
+
+test "ansiSequenceEnd ends a bare ESC before a multi-byte character at the ESC" {
+    // A byte of 0x80 or more is a character's lead byte, never the final byte
+    // of a two-byte escape, so the character after the ESC stays whole.
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xd0\xaf", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xe2\x82\xac", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xf0\x9f\x98\x80", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\x80", 0));
+    try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1bA\xd0\xaf", 0));
 }
 
 test "ansiSequenceEnd skips an escape with intermediate bytes through its final byte" {
@@ -925,4 +985,79 @@ fn isDisplayUnitBoundary(text: []const u8, target: usize) bool {
         index += unit.byte_len;
     }
     return index == target;
+}
+
+fn isValidUtf8Boundary(text: []const u8, target: usize) bool {
+    if (target == 0 or target == text.len) return true;
+    var index: usize = 0;
+    while (index < target) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch {
+            index += 1;
+            continue;
+        };
+        if (index + seq_len > text.len) {
+            for (text[index + 1 ..]) |b| {
+                if ((b & 0b1100_0000) != 0b1000_0000) {
+                    index += 1;
+                    break;
+                }
+            } else return false;
+            continue;
+        }
+        _ = decodeUtf8Sequence(text[index .. index + seq_len]) catch {
+            index += 1;
+            continue;
+        };
+        if (index + seq_len > target) return false;
+        index += seq_len;
+    }
+    return true;
+}
+
+test "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries" {
+    try std.testing.fuzz({}, fuzzNextWordPieceEnd, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "hello world\n",
+            "\x1b[31mstyled\x1b[0m text",
+            "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 ",
+            "a\u{1F44D}\u{1F3FD}b",
+            "caf\u{00E9} \u{754C} \u{1F469}\u{200D}\u{1F4BB}",
+            "\xff\xf0\x28\x8c\x28",
+            "tail\x1b[31",
+            "utf8\xe2\x82",
+            "\x9cQ \xf1\x1b\xf1\t\x84",
+        }) ++ @import("fuzz_corpus").next_word_piece_end.*),
+    });
+}
+
+fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [256]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, false));
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, true));
+
+    for ([_]bool{ false, true }) |skip_ansi| {
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const end = nextWordPieceEnd(text, pos, skip_ansi);
+            try std.testing.expect(end > pos and end <= text.len);
+            try std.testing.expect(isValidUtf8Boundary(text, end));
+            if (skip_ansi) {
+                var j = pos;
+                while (j < end) {
+                    if (text[j] == 0x1b) {
+                        const esc_end = ansiSequenceEnd(text, j);
+                        try std.testing.expect(esc_end <= end);
+                        j = if (esc_end > j) esc_end else j + 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            pos = end;
+        }
+    }
 }

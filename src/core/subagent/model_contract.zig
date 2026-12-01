@@ -5,7 +5,7 @@ const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const reports = @import("reports.zig");
 const child_state = @import("child_state.zig");
-const session_commands = @import("../session/session_commands.zig");
+const model_score = @import("model_score.zig");
 const tool_projection = @import("../tooling/tool_projection.zig");
 
 const Allocator = std.mem.Allocator;
@@ -53,7 +53,7 @@ pub fn matchCatalogModel(
     var confident_id: ?[]const u8 = null;
     var weak_best: i32 = 0;
     for (ids) |id| {
-        const score = session_commands.fuzzyModelScore(id, query);
+        const score = model_score.fuzzyModelScore(id, query);
         if (containsIgnoreCase(id, query)) {
             if (confident_id == null or score > confident_best) {
                 confident_best = score;
@@ -101,7 +101,7 @@ fn collectScoredMatches(
     for (ids) |id| {
         if (out.items.len == max_model_match_candidates) break;
         if (require_substring and !containsIgnoreCase(id, query)) continue;
-        if (session_commands.fuzzyModelScore(id, query) != target_score) continue;
+        if (model_score.fuzzyModelScore(id, query) != target_score) continue;
         try out.append(alloc, try alloc.dupe(u8, id));
     }
     return out.toOwnedSlice(alloc);
@@ -112,6 +112,7 @@ pub const Action = enum { message, wait, status, stop, close, approve, deny };
 /// The name a subagent gives its own parent in `message{agent}`. No child
 /// can be named it.
 pub const parent_agent = "parent";
+pub const max_message_bytes = domain.max_message_bytes;
 
 pub const MessageInput = struct {
     agent: []const u8,
@@ -525,30 +526,35 @@ pub fn feedbackResult(delivery: types.SteeringDelivery) Result {
     };
 }
 
-pub fn encodeResultAlloc(alloc: Allocator, result: Result) ![]u8 {
+pub fn encodeResultAlloc(alloc: Allocator, result: Result) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try out.writer.print("{{\"ok\":{s},\"result\":", .{
+    // An allocating writer fails only when it cannot grow.
+    encodeResultWriter(&out.writer, result) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Error!void {
+    try writer.print("{{\"ok\":{s},\"result\":", .{
         if (result.ok) "true" else "false",
     });
-    try writeOptionalString(&out.writer, result.result);
-    try out.writer.writeAll(",\"error_code\":");
+    try writeOptionalString(writer, result.result);
+    try writer.writeAll(",\"error_code\":");
     try writeOptionalString(
-        &out.writer,
+        writer,
         if (result.error_code) |code| code[0..@min(code.len, max_error_code_bytes)] else null,
     );
-    if (result.pending) try out.writer.writeAll(",\"pending\":true");
-    if (result.delivery) |delivery| try out.writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
+    if (result.pending) try writer.writeAll(",\"pending\":true");
+    if (result.delivery) |delivery| try writer.print(",\"delivery\":\"{s}\"", .{@tagName(delivery)});
     if (result.subagents) |names| if (names.len > 0) {
-        try out.writer.writeAll(",\"subagents\":[");
+        try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {
-            if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, &out.writer);
+            if (index > 0) try writer.writeByte(',');
+            try std.json.Stringify.value(name, .{}, writer);
         }
-        try out.writer.writeByte(']');
+        try writer.writeByte(']');
     };
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+    try writer.writeByte('}');
 }
 
 fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
@@ -885,4 +891,28 @@ test "a subagent request's profile is checked and changes its fingerprint only w
     try std.testing.expectEqualStrings("reviewer", profiled.override().profile.?);
     try std.testing.expectEqualStrings("reviewer", named.override().profile.?);
     try std.testing.expect(!std.mem.eql(u8, &requestFingerprint(plain), &requestFingerprint(profiled)));
+}
+
+test "FXC-1882: encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (encodeResultAlloc(failing.allocator(), .{
+            .ok = true,
+            .result = "done",
+            .error_code = "none",
+            .pending = true,
+            .delivery = .queued,
+            .subagents = &.{ "alpha", "beta" },
+        })) |encoded| {
+            alloc.free(encoded);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

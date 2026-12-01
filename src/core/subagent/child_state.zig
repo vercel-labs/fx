@@ -11,6 +11,7 @@ const session_child_store = @import("../session/session_child_store.zig");
 const session_store = @import("../session/session_store.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
@@ -746,7 +747,10 @@ pub const V2Children = struct {
             if (!foldedClosed(entry)) return null;
             var scratch = std.heap.ArenaAllocator.init(alloc);
             defer scratch.deinit();
-            const spawn = json_decode.parseFromSliceLeaky(SpawnData, scratch.allocator(), entry.spawn_data orelse return null, .{ .ignore_unknown_fields = true }) catch return null;
+            const spawn = json_decode.parseFromSliceLeaky(SpawnData, scratch.allocator(), entry.spawn_data orelse return null, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return null,
+            };
             return if (spawn.agent) |name| try alloc.dupe(u8, name) else null;
         }
         return null;
@@ -932,9 +936,10 @@ fn withMembers(arena: Allocator, json: []const u8, members: []const u8) ![]const
     return std.mem.concat(arena, u8, &.{ json[0 .. json.len - 1], ",", members[1 .. members.len - 1], "}" });
 }
 
-fn stringifyOmittingNulls(arena: Allocator, value: anytype) ![]const u8 {
+fn stringifyOmittingNulls(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer);
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(value, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -1122,10 +1127,13 @@ pub fn foldedClosed(entry: session_adapter.Child) bool {
 /// Pure: the name folded child `entry` goes by, from its newest spawn's
 /// data, or null for a one-off, a name that is not an agent name, or data
 /// this fx can't read. The name is copied into `arena`.
-pub fn foldedName(arena: Allocator, entry: session_adapter.Child) ?[]const u8 {
+pub fn foldedName(arena: Allocator, entry: session_adapter.Child) Allocator.Error!?[]const u8 {
     const bytes = entry.spawn_data orelse return null;
     const Wire = struct { agent: ?[]const u8 = null };
-    const wire = json_decode.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+    const wire = json_decode.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     const name = wire.agent orelse return null;
     return if (domain.validAgentName(name)) name else null;
 }
@@ -1135,14 +1143,54 @@ test "a folded child's name is its spawn's agent, when it is an agent name" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var entry: session_adapter.Child = .{ .id = @constCast("c"), .work_id = @constCast("w"), .open = false, .outcome = .ok, .spawn_data = null, .finish_data = null, .seq = 1 };
-    try std.testing.expectEqual(@as(?[]const u8, null), foldedName(arena, entry));
+    try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
     entry.spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}");
-    try std.testing.expectEqualStrings("reviewer", foldedName(arena, entry).?);
+    try std.testing.expectEqualStrings("reviewer", (try foldedName(arena, entry)).?);
     // A one-off, a name fx never gives, and data it can't read have none.
     for ([_][]const u8{ "{\"fingerprint\":\"ab\"}", "{\"agent\":\"Bad Name\"}", "{\"agent\":\"a\\u001b[31m\"}", "not json", "{\"agent\":7}" }) |data| {
         entry.spawn_data = @constCast(data);
-        try std.testing.expectEqual(@as(?[]const u8, null), foldedName(arena, entry));
+        try std.testing.expectEqual(@as(?[]const u8, null), try foldedName(arena, entry));
     }
+}
+
+test "FXC-2206: foldedName returns OutOfMemory on parse OOM and null on malformed JSON" {
+    const alloc = testing_allocator.no_resize;
+    const entry: session_adapter.Child = .{
+        .id = @constCast("c"),
+        .work_id = @constCast("w"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = @constCast("{\"agent\":\"reviewer\",\"fingerprint\":\"ab\"}"),
+        .finish_data = null,
+        .seq = 1,
+    };
+
+    var fail_index: usize = 0;
+    var saw_oom = false;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var arena_state = std.heap.ArenaAllocator.init(failing.allocator());
+        defer arena_state.deinit();
+        const res: anyerror!?[]const u8 = foldedName(arena_state.allocator(), entry);
+        if (res) |maybe_name| {
+            if (maybe_name) |name| {
+                try std.testing.expectEqualStrings("reviewer", name);
+                break;
+            }
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+
+    var ok_arena = std.heap.ArenaAllocator.init(alloc);
+    defer ok_arena.deinit();
+    var bad_entry = entry;
+    bad_entry.spawn_data = @constCast("not json");
+    const bad_res: anyerror!?[]const u8 = foldedName(ok_arena.allocator(), bad_entry);
+    try std.testing.expectEqual(@as(?[]const u8, null), try bad_res);
 }
 
 /// Pure: the batch that closes idle child `child` for good in its parent's
@@ -1201,11 +1249,15 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
     var failure: ?[]const u8 = null;
     if (outcome == .failed) if (entry.finish_data) |raw| {
         const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-        const finish = json_decode.parseFromSliceLeaky(FinishData, arena, raw, options) catch FinishData{};
+        const finish = json_decode.parseFromSliceLeaky(FinishData, arena, raw, options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => FinishData{},
+        };
         failure = finish.failure;
     };
     var data: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(FinishData{ .failure = failure, .report = false }, .{ .emit_null_optional_fields = false }, &data.writer);
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(FinishData{ .failure = failure, .report = false }, .{ .emit_null_optional_fields = false }, &data.writer) catch return error.OutOfMemory;
     return .{
         .id = entry.id,
         .work_id = entry.work_id,
@@ -1217,10 +1269,11 @@ pub fn forkCopy(arena: Allocator, entry: session_adapter.Child) !session_adapter
 
 /// The data for a finish with `failure` and `report_owed`, or null when it
 /// has neither, so a finish that owes nothing is written as before.
-fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts) !?[]const u8 {
+fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: EndFacts) Allocator.Error!?[]const u8 {
     if (failure == null and !report_owed) return null;
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(
         FinishData{
             .failure = failure,
             .report = if (report_owed) true else null,
@@ -1229,7 +1282,7 @@ fn finishData(arena: Allocator, failure: ?[]const u8, report_owed: bool, end: En
         },
         .{ .emit_null_optional_fields = false },
         &out.writer,
-    );
+    ) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -1301,6 +1354,40 @@ test "a fork's copy of a child owes no report, keeps a failure, and ends open wo
     entry.outcome = null;
     copy = try forkCopy(arena, entry);
     try std.testing.expectEqual(session_adapter.ChildOutcome.cancelled, copy.outcome);
+    try std.testing.expectEqualStrings("{\"report\":false}", copy.finish_data.?);
+}
+
+test "forkCopy returns OutOfMemory instead of dropping failure when finish_data parse runs out of memory" {
+    const chunk64 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const long_failure = chunk64 ++ chunk64 ++ chunk64 ++ chunk64 ++ chunk64 ++
+        chunk64 ++ chunk64 ++ chunk64 ++ chunk64 ++ chunk64;
+    const entry: session_adapter.Child = .{
+        .id = @constCast("kid"),
+        .work_id = @constCast("w1"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = null,
+        .finish_data = @constCast("{\"failure\":\"\\n" ++ long_failure ++ "\",\"report\":true}"),
+        .seq = 9,
+    };
+    var buf: [512]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&buf);
+    try std.testing.expectError(error.OutOfMemory, forkCopy(fba.allocator(), entry));
+}
+
+test "forkCopy keeps empty FinishData for malformed finish_data JSON" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const entry: session_adapter.Child = .{
+        .id = @constCast("kid"),
+        .work_id = @constCast("w1"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = null,
+        .finish_data = @constCast("{not json"),
+        .seq = 9,
+    };
+    const copy = try forkCopy(arena_state.allocator(), entry);
     try std.testing.expectEqualStrings("{\"report\":false}", copy.finish_data.?);
 }
 
@@ -1604,9 +1691,15 @@ fn childFromFolded(alloc: Allocator, entry: session_adapter.Child) !Child {
     defer scratch.deinit();
     const sa = scratch.allocator();
     const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
-    const spawn = json_decode.parseFromSliceLeaky(SpawnData, sa, entry.spawn_data orelse return error.InvalidState, options) catch return error.InvalidState;
+    const spawn = json_decode.parseFromSliceLeaky(SpawnData, sa, entry.spawn_data orelse return error.InvalidState, options) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidState,
+    };
     const finish = if (entry.finish_data) |raw|
-        json_decode.parseFromSliceLeaky(FinishData, sa, raw, options) catch return error.InvalidState
+        json_decode.parseFromSliceLeaky(FinishData, sa, raw, options) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.InvalidState,
+        }
     else
         FinishData{};
     const last_outcome = fxOutcome(outcome);
@@ -1788,9 +1881,10 @@ fn activeId(child: Child) ?[]const u8 {
     return if (child.active) |active| active.id else null;
 }
 
-fn stringifyAlloc(arena: Allocator, value: anytype) ![]const u8 {
+fn stringifyAlloc(arena: Allocator, value: anytype) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    // An allocating writer fails only when it cannot grow.
+    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
     return out.written();
 }
 
@@ -2958,4 +3052,128 @@ test "a v2 child keeps the profile it started in after a reopen" {
     defer registry.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), registry.children.len);
     try std.testing.expectEqualStrings("reviewer", registry.children[0].profile.?);
+}
+
+test "FXC-1882: child_state JSON writers return OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    const folded: session_adapter.Child = .{
+        .id = @constCast("01J00000000000000000000001"),
+        .work_id = @constCast("work-1"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = null,
+        .finish_data = @constCast("{\"failure\":\"boom\"}"),
+        .seq = 1,
+    };
+    const cases = [_]enum { omitting_nulls, stringify_alloc, finish_data, fork_copy }{
+        .omitting_nulls,
+        .stringify_alloc,
+        .finish_data,
+        .fork_copy,
+    };
+    for (cases) |kind| {
+        var saw_oom = false;
+        var fail_index: usize = 0;
+        while (fail_index < 16) : (fail_index += 1) {
+            var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+            var arena_state = std.heap.ArenaAllocator.init(failing.allocator());
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const err: anyerror = switch (kind) {
+                .omitting_nulls => if (stringifyOmittingNulls(arena, .{ .agent = "alpha", .replaces = "work-0" })) |_| break else |e| e,
+                .stringify_alloc => if (stringifyAlloc(arena, .{ .agent = "alpha", .purpose = "work" })) |_| break else |e| e,
+                .finish_data => if (finishData(arena, "boom", true, .{ .started_by = .user, .cause = .fx_quit })) |_| break else |e| e,
+                .fork_copy => if (forkCopy(arena, folded)) |_| break else |e| e,
+            };
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+        try std.testing.expect(saw_oom);
+    }
+}
+
+test "FXC-2112: V2Children.closedName returns OutOfMemory on parse OOM and null on invalid spawn data" {
+    var tp: TestParent = undefined;
+    try tp.init(std.testing.allocator);
+    defer tp.deinit();
+
+    const good_id = "1786460757753-kid1";
+    const bad_id = "1786460757753-kid2";
+    const valid_spawn =
+        "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";
+    // session_manager validates child_spawned.data as JSON on write, so broken
+    // JSON syntax cannot reach closedName; "{}" exercises invalid SpawnData
+    // decoding (missing required fields).
+    try tp.parent.appendChildLines(&.{
+        .{ .spawned = .{ .child = good_id, .work_id = "w1", .data = valid_spawn } },
+        .{ .finished = .{ .child = good_id, .work_id = "w1", .outcome = .cancelled, .data = "{\"closed\":true}" } },
+        .{ .spawned = .{ .child = bad_id, .work_id = "w2", .data = "{}" } },
+        .{ .finished = .{ .child = bad_id, .work_id = "w2", .outcome = .cancelled, .data = "{\"closed\":true}" } },
+    });
+
+    const Check = struct {
+        fn run(a: Allocator, children: *V2Children, child_id: []const u8) !void {
+            const name = (try children.closedName(a, child_id)) orelse return error.TestUnexpectedResult;
+            defer a.free(name);
+            try std.testing.expectEqualStrings("reviewer", name);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{ &tp.children, good_id });
+
+    try std.testing.expectEqual(@as(?[]u8, null), try tp.children.closedName(std.testing.allocator, bad_id));
+}
+
+test "FXC-2112: childFromFolded returns OutOfMemory on parse OOM and InvalidState on malformed JSON" {
+    const alloc = testing_allocator.no_resize;
+    const valid_spawn =
+        "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\",\"purpose\":\"a\\nb\"}";
+    const plain_spawn =
+        "{\"agent\":\"reviewer\",\"fingerprint\":\"1111111111111111111111111111111111111111111111111111111111111111\"}";
+    const escaped_finish = "{\"failure\":\"c\\nd\"}";
+
+    const Check = struct {
+        fn run(a: Allocator, entry: session_adapter.Child) !void {
+            var child = try childFromFolded(a, entry);
+            child.deinit(a);
+        }
+    };
+
+    try std.testing.checkAllAllocationFailures(alloc, Check.run, .{session_adapter.Child{
+        .id = @constCast("1786460757753-kid1"),
+        .work_id = @constCast("w1"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = @constCast(valid_spawn),
+        .finish_data = @constCast(escaped_finish),
+        .seq = 1,
+    }});
+
+    try std.testing.checkAllAllocationFailures(alloc, Check.run, .{session_adapter.Child{
+        .id = @constCast("1786460757753-kid2"),
+        .work_id = @constCast("w2"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = @constCast(plain_spawn),
+        .finish_data = @constCast(escaped_finish),
+        .seq = 2,
+    }});
+
+    try std.testing.expectError(error.InvalidState, childFromFolded(alloc, .{
+        .id = @constCast("1786460757753-bad1"),
+        .work_id = @constCast("w3"),
+        .open = false,
+        .outcome = .ok,
+        .spawn_data = @constCast("{not json"),
+        .finish_data = null,
+        .seq = 3,
+    }));
+    try std.testing.expectError(error.InvalidState, childFromFolded(alloc, .{
+        .id = @constCast("1786460757753-bad2"),
+        .work_id = @constCast("w4"),
+        .open = false,
+        .outcome = .failed,
+        .spawn_data = @constCast(plain_spawn),
+        .finish_data = @constCast("{not json"),
+        .seq = 4,
+    }));
 }

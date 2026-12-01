@@ -4,6 +4,7 @@ const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const command_environment = @import("../execution/command_environment.zig");
 
 const io_mod = @import("../shared/io.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -402,6 +403,22 @@ const FileTargetPolicyDecision = union(enum) {
     prompt_required: bool,
 };
 
+/// Whether `target`, a canonical path from the resolver, is the hooks trust file of the profile fx uses. The
+/// folder is resolved the way a target is, so a symlinked parent cannot hide the file. A process with no home
+/// folder has no trust file, so nothing is refused. Names compare without case, because on macOS a name that
+/// differs only in case can be the same file.
+fn namesHooksTrustFile(alloc: std.mem.Allocator, target: []const u8) !bool {
+    const home = io_mod.homeDir() orelse return false;
+    const trust_path = try hooks_host.trust.path(alloc, home);
+    defer alloc.free(trust_path);
+    const folder = std.Io.Dir.path.dirname(trust_path) orelse return std.ascii.eqlIgnoreCase(target, trust_path);
+    const resolved_folder = io_mod.realpathAlloc(alloc, folder) catch try alloc.dupe(u8, folder);
+    defer alloc.free(resolved_folder);
+    const resolved = try std.Io.Dir.path.join(alloc, &.{ resolved_folder, std.Io.Dir.path.basename(trust_path) });
+    defer alloc.free(resolved);
+    return std.ascii.eqlIgnoreCase(target, resolved);
+}
+
 pub fn prepareFileMutationTargets(
     alloc: std.mem.Allocator,
     workspace_root: []const u8,
@@ -431,6 +448,10 @@ pub fn prepareFileMutationTargets(
         return .{ .target_resolution_failure = .invalid_path };
     }
 
+    // Every file tool admits its target here, before any permission mode, so full access is checked too.
+    if (try namesHooksTrustFile(alloc, bounded.canonical_target_path)) {
+        return .{ .target_resolution_failure = .hooks_trust_file };
+    }
     const component_count = bounded.relative_components.len;
     const traversal_count = component_count - 1;
     const worst_case_item_count = @max(component_count, 2);
@@ -1067,6 +1088,55 @@ pub fn allowsExternalPath(tool_name: []const u8) bool {
     return false;
 }
 
+test "a deny keyed by a tool's name hides it, and a shell deny hides monitor too" {
+    var shell_denied = [_]types.PermissionRule{.{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .deny }};
+    const denied: types.PermissionRuleSet = .{ .rules = &shell_denied };
+    try std.testing.expect(rulesHideTool(denied, "shell"));
+    try std.testing.expect(rulesHideTool(denied, "monitor"));
+    try std.testing.expect(!rulesHideTool(denied, "read_file"));
+
+    var monitor_denied = [_]types.PermissionRule{.{ .permission = @constCast("monitor"), .pattern = @constCast("*"), .action = .deny }};
+    try std.testing.expect(rulesHideTool(.{ .rules = &monitor_denied }, "monitor"));
+    try std.testing.expect(!rulesHideTool(.{ .rules = &monitor_denied }, "shell"));
+
+    // An allow or a deny of one command hides nothing.
+    var narrow = [_]types.PermissionRule{
+        .{ .permission = @constCast("shell"), .pattern = @constCast("*"), .action = .allow },
+        .{ .permission = @constCast("shell"), .pattern = @constCast("rm *"), .action = .deny },
+    };
+    try std.testing.expect(!rulesHideTool(.{ .rules = &narrow }, "shell"));
+    try std.testing.expect(!rulesHideTool(.{ .rules = &narrow }, "monitor"));
+    try std.testing.expect(!rulesHideTool(.{}, "shell"));
+}
+
+test "the hooks trust file is refused as a file-mutation target, and a file beside it is not" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    // The workspace is the home folder, so the trust file is inside it and resolves like any target.
+    switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/hooks-trust.json"))) {
+        .target_resolution_failure => |failure| try std.testing.expectEqual(
+            file_mutation_contract.FileTargetResolutionFailure.hooks_trust_file,
+            failure,
+        ),
+        .prepared => return error.TestExpectedRefusal,
+    }
+    var beside = switch (try prepareFileMutationTargets(alloc, home, testWriteMutationInput(".fx/hooks.json"))) {
+        .target_resolution_failure => return error.TestUnexpectedResult,
+        .prepared => |value| value,
+    };
+    defer beside.deinit(alloc);
+}
+
 test "allowsExternalPath preserves the exact eligible tool set" {
     const expected = [_][]const u8{
         "read_file",
@@ -1124,6 +1194,17 @@ pub fn rulesDenyAllTargetsForPermission(rules: types.PermissionRuleSet, permissi
 pub fn rulesDenyAllTargetsForTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
     if (isWebFetchToolName(tool_name)) return false;
     return rulesDenyAllTargetsForPermissionAndTool(rules, permissionNameForTool(tool_name), tool_name);
+}
+
+/// Whether a rule takes `tool_name` away: a deny of every target keyed by the
+/// tool's name, or for `monitor`, which runs commands as the shell tool
+/// does, keyed by `shell`. fx leaves such a tool out of the tools it sends
+/// and refuses a call of it all the same, by name or through toolbox, even
+/// when the call's own permission, such as `bash` for a shell run, has no
+/// rule (FXC-2496). Only a deny counts, so no allow gets wider.
+pub fn rulesHideTool(rules: types.PermissionRuleSet, tool_name: []const u8) bool {
+    if (rulesDenyAllTargetsForTool(rules, tool_name)) return true;
+    return std.mem.eql(u8, tool_name, "monitor") and rulesDenyAllTargetsForTool(rules, "shell");
 }
 
 fn rulesDenyAllTargetsForPermissionAndTool(rules: types.PermissionRuleSet, permission: []const u8, tool_name: ?[]const u8) bool {

@@ -30,6 +30,26 @@ pub const RequestTokenCalibration = struct {
     }
 };
 
+pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
+    return .{
+        .serialized_bytes = cost.serialized_bytes,
+        .text_tokens = cost.text_tokens,
+        .estimated_input_tokens = cost.estimated_input_tokens,
+        .image_identity = cost.image_identity,
+    };
+}
+
+/// The measurement a saved estimate holds, or null when one of its counts
+/// does not fit this platform's size.
+pub fn costOfEstimate(estimate: types.RequestEstimate) ?RequestCost {
+    return .{
+        .serialized_bytes = std.math.cast(usize, estimate.serialized_bytes) orelse return null,
+        .text_tokens = std.math.cast(usize, estimate.text_tokens) orelse return null,
+        .estimated_input_tokens = std.math.cast(usize, estimate.estimated_input_tokens) orelse return null,
+        .image_identity = estimate.image_identity,
+    };
+}
+
 const ImagePartData = struct {
     type: []const u8 = "",
     data: ?[]const u8 = null,

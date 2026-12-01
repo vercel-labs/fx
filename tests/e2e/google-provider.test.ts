@@ -1,7 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
+import {
+  functionCallReply,
+  isPermissionReviewRequest,
+  pendingCallSteps,
+  SKIP_THOUGHT_STEP,
+  unsignedFunctionCallError,
+  unsignedFunctionCallResponse,
+} from "./gemini-review-fake";
+import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { makePrivateCa } from "./fixtures/private-ca";
+import { waitForNewTraceReport } from "./trace-report";
 
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
@@ -235,7 +247,76 @@ function collectFilesRecursively(dir: string): string[] {
   return out;
 }
 
+/** A CONNECT proxy in front of a local TLS server, which can refuse the next
+ * tunnel with 407: the proxy a company network answers with when its
+ * credentials are wrong. */
+async function startRefusingConnectProxy(targetPort: number) {
+  const seen = { targets: [] as string[], refusals: 0 };
+  let refuseNext = false;
+  const sockets = new Set<Socket>();
+  const server = createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    sock.on("error", () => {});
+    let buf = Buffer.alloc(0);
+    const onHead = (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      const end = buf.indexOf("\r\n\r\n");
+      if (end < 0) return;
+      sock.off("data", onHead);
+      const head = buf.subarray(0, end + 4).toString("latin1");
+      const rest = buf.subarray(end + 4);
+      seen.targets.push(head.split("\r\n")[0] ?? "");
+      if (refuseNext) {
+        refuseNext = false;
+        seen.refusals += 1;
+        sock.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="fx"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+        return;
+      }
+      const up = netConnect(targetPort, "127.0.0.1", () => {
+        sock.write("HTTP/1.1 200 Connection established\r\n\r\n");
+        if (rest.length > 0) up.write(rest);
+        sock.pipe(up);
+        up.pipe(sock);
+      });
+      up.on("error", () => sock.destroy());
+      sock.on("close", () => up.destroy());
+    };
+    sock.on("data", onHead);
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as AddressInfo).port;
+  return {
+    port,
+    url: `http://127.0.0.1:${port}`,
+    seen,
+    refuseNextTunnel() { refuseNext = true; },
+    close: () => { for (const sock of sockets) sock.destroy(); server.close(); },
+  };
+}
+
 describe("Google provider (Gemini API key)", () => {
+  test("lists the live-only gemini-3.8-flash and asks it with no thinking level", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("Hello from 3.8 Flash!"));
+
+    const models = await runFx(
+      ["models", "--json"],
+      { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
+    );
+    expect(models.code).toBe(0);
+    expect(JSON.parse(models.stdout).ids).toContain("gemini-3.8-flash");
+
+    const ask = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(ask.code).toBe(0);
+    expect(ask.stdout).toContain("Hello from 3.8 Flash!");
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.body.model).toBe("gemini-3.8-flash");
+    expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
   test("streams text to stdout with required /v1beta/interactions headers and body shape", async () => {
     const f = createGeminiFixture(() => textTurnResponse("Hello from fake Gemini!"));
 
@@ -451,5 +532,193 @@ describe("Google provider (Gemini API key)", () => {
       expect(req.body?.generation_config?.thinking_level).not.toBe("minimal");
     }
     expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
+  test("auto-mode safety review asks gemini-3.8-flash with the skip thought step before the pending call", async () => {
+    const unsignedCalls: string[] = [];
+    let turn = 0;
+    const f = createGeminiFixture((req) => {
+      const unsigned = unsignedFunctionCallError(req.body);
+      if (unsigned) {
+        unsignedCalls.push(unsigned);
+        return unsignedFunctionCallResponse(unsigned);
+      }
+      if (isPermissionReviewRequest(req.body)) {
+        return functionCallReply({
+          model: req.body.model,
+          id: "int_review_1",
+          callId: "call_decision_1",
+          name: "permission_decision",
+          args: { decision: "clear", rationale: "The user asked for this file." },
+        });
+      }
+      turn += 1;
+      if (turn === 1) {
+        return thoughtAndToolCallResponse({
+          interactionId: "int_review_turn_1",
+          thoughtSignature: "sig-review-turn",
+          thoughtSummary: "Writing proof.txt as asked.",
+          callId: "call_shell_1",
+          toolName: "shell",
+          args: { action: "run", command: "sh -c 'echo reviewed > proof.txt'" },
+        });
+      }
+      return textTurnResponse("The review cleared the command.", { interactionId: "int_review_turn_2" });
+    });
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--permission-mode", "auto", "--no-save", "Create proof.txt"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    expect(unsignedCalls).toEqual([]);
+    expect(result.code).toBe(0);
+    expect(result.stdout).toContain("The review cleared the command.");
+    expect(readFileSync(join(f.workspace, "proof.txt"), "utf8").trim()).toBe("reviewed");
+
+    const reviews = f.requests.filter((req) => isPermissionReviewRequest(req.body));
+    expect(reviews).toHaveLength(1);
+    const review = reviews[0]!;
+    expect(review.path).toBe("/v1beta/interactions");
+    expect(review.headers.get("x-goog-api-key")).toBe(TEST_API_KEY);
+    expect(review.body.model).toBe("gemini-3.8-flash");
+    const { before, call } = pendingCallSteps(review.body);
+    expect(before).toEqual(SKIP_THOUGHT_STEP);
+    expect(call?.name).toBe("shell");
+  }, TIMEOUT);
+
+  test("a proxy that rejects the safety review's credentials holds the call without a retry", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("never reached"));
+    const caDir = mkdtempSync(join(f.root, "ca-"));
+    const pki = makePrivateCa(caDir, "DNS:generativelanguage.googleapis.com");
+    const proxyPassword = "fixture-407-proxy-secret";
+    const marker = join(f.workspace, "proof.txt");
+    const tracePath = join(f.root, "trace.log");
+    let reviewsReachedServer = 0;
+    let turns = 0;
+    let proxy: Awaited<ReturnType<typeof startRefusingConnectProxy>> | undefined;
+
+    // The real Gemini host name, answered by a local TLS server the proxy
+    // tunnels to: fx never resolves the name, so only the proxy can reach it.
+    const gemini = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      async fetch(request) {
+        const url = new URL(request.url);
+        if (request.method !== "POST" || url.pathname !== "/v1beta/interactions") return new Response("not found", { status: 404 });
+        const body = await request.json();
+        if (isPermissionReviewRequest(body)) {
+          reviewsReachedServer += 1;
+          return functionCallReply({
+            model: body.model ?? "gemini-3.8-flash",
+            id: `int_review_${reviewsReachedServer}`,
+            callId: `call_decision_${reviewsReachedServer}`,
+            name: "permission_decision",
+            args: { decision: "clear", rationale: "The user asked for this file." },
+          });
+        }
+        turns += 1;
+        if (turns === 1) {
+          // Refuse the tunnel the safety review opens next.
+          proxy!.refuseNextTunnel();
+          return functionCallReply({
+            model: MODEL,
+            id: "int_407_turn_1",
+            callId: "call_shell_407",
+            name: "shell",
+            signature: "sig-407-turn",
+            args: { action: "run", command: `sh -c 'echo reviewed > ${marker}'` },
+          });
+        }
+        return textTurnResponse("The review was unavailable, so the command was held.", { interactionId: `int_407_turn_${turns}` });
+      },
+    });
+    servers.push(gemini);
+    proxy = await startRefusingConnectProxy(gemini.port!);
+
+    try {
+      const result = await runFx(
+        ["ask", "--provider", "google", "--model", MODEL, "--permission-mode", "auto", "--no-save", "Create proof.txt"],
+        {
+          cwd: f.workspace,
+          env: {
+            ...f.env,
+            // No test base URL: fx targets the real Gemini host name, which
+            // only this run's proxy reaches, because it answers for it.
+            FX_TEST_GEMINI_BASE_URL: undefined,
+            // This run's proxy is the only one: another proxy name would win
+            // over `HTTPS_PROXY`, and a bypass would reach the real host.
+            https_proxy: undefined,
+            HTTP_PROXY: undefined,
+            http_proxy: undefined,
+            ALL_PROXY: undefined,
+            all_proxy: undefined,
+            NO_PROXY: undefined,
+            no_proxy: undefined,
+            HTTPS_PROXY: `http://proxyuser:${proxyPassword}@${proxy.url.slice("http://".length)}`,
+            SSL_CERT_FILE: pki.caPath,
+            FX_DEBUG_REVIEW_RECORD: "1",
+            FX_TRACE: "1",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission",
+          },
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      // Exactly one review attempt, and the proxy refused it once.
+      const records = readdirSync(join(f.fxHome, "review-records"))
+        .flatMap((name) => readFileSync(join(f.fxHome, "review-records", name), "utf8").split("\n"))
+        .filter((line) => line.trim().length > 0)
+        .map((line) => JSON.parse(line));
+      expect(records.map((record) => record.result)).toEqual(["permanent_failure"]);
+      expect(proxy.seen.refusals).toBe(1);
+      expect(proxy.seen.targets).toContain("CONNECT generativelanguage.googleapis.com:443 HTTP/1.1");
+      expect(reviewsReachedServer).toBe(0);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=auto_review_transport result=failed kind=rejected reason=transport_error error=ProxyAuthenticationRequired");
+      expect(trace).not.toContain("auto_review_transport_retry");
+      // Held, never run, and the proxy's password is nowhere.
+      expect(existsSync(marker)).toBe(false);
+      const shown = [result.stdout, result.stderr, trace, JSON.stringify(records)].join("\n");
+      expect(shown).not.toContain(proxyPassword);
+      expect(shown).not.toContain(Buffer.from(`proxyuser:${proxyPassword}`).toString("base64"));
+    } finally {
+      proxy.close();
+      rmSync(caDir, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI trace names google as each call's provider and keeps the gateway kind", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("GOOGLE_TRACE_OK"));
+    const stderrPath = join(f.root, "google-trace-stderr.log");
+    writeFileSync(stderrPath, "");
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google", TMPDIR: f.root },
+      stderrPath,
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Say the trace is fine.");
+      await session.waitForReplyAndTurnEnd("GOOGLE_TRACE_OK", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+
+      await session.sendText("/trace");
+      const report = await waitForNewTraceReport(f.root);
+      const calls = report.all("network_call").filter((call) => call.model === MODEL);
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) expect(call).toMatchObject({ kind: "gateway", provider: "google" });
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+    } finally {
+      await session.kill();
+    }
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
 });

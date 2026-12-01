@@ -120,7 +120,7 @@ function slowReads(s: Scene, pauseFor: (n: number) => number, only?: "load" | "s
           if (only) {
             // Stopped before it reads its stdin, then told apart by its argv.
             try { process.kill(pid, "SIGSTOP"); } catch { continue; }
-            const argv = spawnSync("ps", ["-o", "args=", "-p", String(pid)], { encoding: "utf8" }).stdout;
+            const argv = spawnSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], { encoding: "utf8" }).stdout;
             if (!argv.includes(` ${only} `)) {
               try { process.kill(pid, "SIGCONT"); } catch {}
               continue;

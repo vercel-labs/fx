@@ -265,12 +265,13 @@ pub const Task = struct {
             self,
             Task.cancelled,
         );
-        const measurement = full_transcript_screen.measureProjectionInterruptible(
+        const measurement = full_transcript_screen.measureProjectionForPageCacheInterruptible(
             alloc,
             &projection,
             if (self.source.capability) |*capability| capability else null,
             self.source.request.cols,
             &checkpoint,
+            self.source.presentation.bookmark_command_line,
         ) catch |err| {
             self.failure = err;
             self.done.store(true, .release);

@@ -325,6 +325,14 @@ fn write_user(
     try writer.writeAll("]}");
 }
 
+/// Gemini 3 and newer refuse a function call in history with no signed
+/// thought step before it (HTTP 400 "Function call is missing a
+/// thought_signature"). Calls Gemini did not make, such as another model's
+/// calls shown to the safety reviewer, have no signature, so they carry the
+/// placeholder Google documents for that case
+/// (aistudio.google.com/docs/thought-signatures, FAQ 1).
+const unsigned_calls_thought_step = "{\"type\":\"thought\",\"signature\":\"skip_thought_signature_validator\"}";
+
 fn write_assistant(
     writer: *std.Io.Writer,
     alloc: Allocator,
@@ -345,6 +353,10 @@ fn write_assistant(
         try writer.writeAll("{\"type\":\"model_output\",\"content\":[");
         try write_text_block(writer, text);
         try writer.writeAll("]}");
+    }
+    if (message.provider_replay == null and message.tool_calls.len != 0) {
+        try write_comma(writer, first);
+        try writer.writeAll(unsigned_calls_thought_step);
     }
     for (message.tool_calls) |call| {
         try write_comma(writer, first);
@@ -1268,6 +1280,76 @@ test "gemini interactions writes tools and tool_choice inside generation_config"
     var missing = test_request();
     missing.tool_choice = .required;
     try std.testing.expectError(error.RequiredToolMissing, build_request(alloc, missing, .{ .provider = .google }));
+}
+
+test "gemini interactions puts the skip signature before function calls Gemini did not sign" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "run pwd" },
+        .{
+            .role = .assistant,
+            .tool_calls = &.{
+                .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
+                .{ .id = "call_2", .name = "shell", .arguments_json = "{\"request\":{\"command\":\"pwd\"}}" },
+            },
+        },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "file text", .tool_result_status = .success },
+        .{ .role = .tool, .tool_call_id = "call_2", .tool_name = "shell", .content = "/tmp", .tool_result_status = .success },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "thought", "function_call", "function_call", "function_result", "function_result" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+    try std.testing.expectEqualStrings("skip_thought_signature_validator", steps[1].object.get("signature").?.string);
+    try std.testing.expectEqual(@as(usize, 2), steps[1].object.count());
+}
+
+test "gemini interactions adds no thought step to a text-only turn without replay" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    request.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{ .role = .assistant, .content = "Hello." },
+        .{ .role = .user, .content = "again" },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "model_output", "user_input" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+}
+
+test "gemini interactions drops another model's replay and puts the skip signature between its prose and calls" {
+    const alloc = std.testing.allocator;
+    var request = test_tool_request();
+    // A turn another model wrote before the session switched to Gemini: its
+    // replay cannot go to Google, so its calls have no signature.
+    const other_model_state = "[{\"type\":\"thought\",\"signature\":\"sig-from-other-model\"}]";
+    request.messages = &.{
+        .{ .role = .user, .content = "read a" },
+        .{
+            .role = .assistant,
+            .content = "Reading a first.",
+            .provider_replay = .{ .source = .{ .provider = .google, .model = "gemini-3.5-flash-lite" }, .parts_json = other_model_state },
+            .tool_calls = &.{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }},
+        },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "file text", .tool_result_status = .success },
+    };
+    var body = try build_parsed(alloc, request, .{ .provider = .google });
+    defer body.deinit();
+    try std.testing.expect(std.mem.find(u8, body.bytes, "sig-from-other-model") == null);
+    const steps = body.parsed.value.object.get("input").?.array.items;
+    const want = [_][]const u8{ "user_input", "model_output", "thought", "function_call", "function_result" };
+    try std.testing.expectEqual(want.len, steps.len);
+    for (want, steps) |kind, step| try std.testing.expectEqualStrings(kind, step.object.get("type").?.string);
+    try std.testing.expectEqualStrings("Reading a first.", steps[1].object.get("content").?.array.items[0].object.get("text").?.string);
+    try expect_keys(steps[2].object, &.{ "type", "signature" });
+    try std.testing.expectEqualStrings("skip_thought_signature_validator", steps[2].object.get("signature").?.string);
+    try std.testing.expectEqualStrings("call_1", steps[3].object.get("id").?.string);
 }
 
 test "gemini interactions serializes replay thoughts, model_output, function_call, and function_result in order" {

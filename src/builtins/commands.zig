@@ -24,10 +24,10 @@ const json_option = command_specs.OptionDoc{ .flag = "--json", .description = "E
 pub const json_only_options = [_]command_specs.OptionDoc{json_option};
 
 const login_providers = [_]command_specs.SubcommandDoc{
-    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)", .options = &login_options },
+    .{ .usage = "vercel", .description = "Vercel AI Gateway (the default when fx can't ask in a terminal)", .options = &login_options },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-    .{ .usage = "google", .description = "Sign in with Google (AI Pro or Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
+    .{ .usage = "google", .description = "Sign in with Google (AI Ultra), or paste a Gemini API key with --api-key", .options = &google_login_options },
 };
 
 pub const login_options = [_]command_specs.OptionDoc{
@@ -46,7 +46,7 @@ const logout_providers = [_]command_specs.SubcommandDoc{
     .{ .usage = "vercel", .description = "Vercel AI Gateway (the default)" },
     .{ .usage = "codex", .description = "ChatGPT subscription" },
     .{ .usage = "grok", .description = "Grok subscription" },
-    .{ .usage = "google", .description = "Google AI Pro or Ultra plan, or Gemini API key", .options = &google_logout_options },
+    .{ .usage = "google", .description = "Google AI Ultra plan or Gemini API key", .options = &google_logout_options },
 };
 
 pub const sessions_options = [_]command_specs.OptionDoc{
@@ -156,6 +156,44 @@ pub const replay_options = [_]command_specs.OptionDoc{
     json_option,
 };
 
+/// `fx hook` options for list, show, enable, and disable: `--json` only.
+pub const hook_options = [_]command_specs.OptionDoc{json_option};
+
+/// `--all` for `fx hook trust`: every hook that waits for trust.
+const hook_all_option = command_specs.OptionDoc{ .flag = "--all", .description = "Trust every hook that waits for trust" };
+
+/// `fx hook trust` options.
+const hook_trust_options = [_]command_specs.OptionDoc{ json_option, hook_all_option };
+
+/// `--match <value>` for `fx hook test`: the tool name, trigger, or other value hooks match on.
+const hook_match_option = command_specs.OptionDoc{ .flag = "--match <value>", .description = "Tool name, trigger, or other value the hooks match on" };
+
+/// `--input <json>` for `fx hook test`: a JSON object whose keys become the event's fields.
+const hook_input_option = command_specs.OptionDoc{ .flag = "--input <json>", .description = "JSON object whose keys become the event's fields" };
+
+/// `fx hook test` options.
+const hook_test_options = [_]command_specs.OptionDoc{ hook_match_option, hook_input_option, json_option };
+
+/// `--limit <n>` for `fx hook log`: how many recent runs to show.
+const hook_limit_option = command_specs.OptionDoc{ .flag = "--limit <n>", .description = "Most recent runs to show, at least 1 (default 20)" };
+
+/// `fx hook log` options.
+const hook_log_options = [_]command_specs.OptionDoc{ hook_limit_option, json_option };
+
+/// Every flag the `fx hook` parser reads. Each subcommand offers only its own.
+pub const hook_parse_options = [_]command_specs.OptionDoc{ json_option, hook_all_option, hook_match_option, hook_input_option, hook_limit_option };
+
+/// `fx hook` subcommands. `ls` names the list action and is not listed.
+const hook_subcommands = [_]command_specs.SubcommandDoc{
+    .{ .usage = "list", .description = "List the hooks for this workspace and whether each runs", .options = &hook_options },
+    .{ .usage = "show ID", .description = "Show one hook: its event, matcher, command, file, and trust", .options = &hook_options },
+    .{ .usage = "trust ID", .description = "Trust a hook so it runs; --all trusts every hook waiting for trust", .options = &hook_trust_options },
+    .{ .usage = "enable ID", .description = "Let a disabled hook run again in this workspace", .options = &hook_options },
+    .{ .usage = "disable ID", .description = "Stop a hook from running in this workspace", .options = &hook_options },
+    .{ .usage = "test EVENT", .description = "Run the matching hooks for an event on a sample input, trusted or not, and show what they answered; the hook commands really run", .options = &hook_test_options },
+    .{ .usage = "log", .description = "Show the most recent hook runs: the event, how many hooks ran, and what they decided", .options = &hook_log_options },
+};
+
 /// `fx mcp list` options; `fx mcp --help` shows them in its usage line.
 const mcp_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List configured servers; never connects", .options = &mcp_list_options },
@@ -211,7 +249,7 @@ pub const mcp_approve_options = [_]command_specs.OptionDoc{
 };
 
 pub const mod_add_options = [_]command_specs.OptionDoc{
-    .{ .flag = "--yes", .description = "Skip the install confirmation prompt" },
+    .{ .flag = "--yes", .description = "Skip the install or update confirmation prompt" },
 };
 pub const mod_list_options = [_]command_specs.OptionDoc{json_option};
 pub const mod_show_options = [_]command_specs.OptionDoc{json_option};
@@ -223,7 +261,7 @@ const mod_subcommands = [_]command_specs.SubcommandDoc{
     .{ .usage = "list", .description = "List installed mods", .options = &mod_list_options },
     .{ .usage = "show NAME", .description = "Show details for an installed mod", .options = &mod_show_options },
     .{ .usage = "add SOURCE", .description = "Install a mod from a folder or git URL[@ref]", .options = &mod_add_options },
-    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod" },
+    .{ .usage = "update [NAME]", .description = "Update one mod, or every installed mod", .options = &mod_add_options },
     .{ .usage = "enable NAME", .description = "Enable an installed mod (alias: on)" },
     .{ .usage = "disable NAME", .description = "Disable an installed mod (alias: off)" },
     .{ .usage = "remove NAME", .description = "Remove an installed mod" },
@@ -380,6 +418,14 @@ pub const top_level_specs = [_]TopLevelSpec{
         // `fx mcp -h` is the verbs' own help (`mcp_host/verbs.zig` writeUsage).
         .summary = "Manage MCP servers without opening the interactive shell",
         .subcommands = &mcp_subcommands,
+    },
+    .{
+        .kind = .hook,
+        .token = "hook",
+        .aliases = &.{"hooks"},
+        .usage = "hook <command> ...",
+        .summary = "List, show, trust, enable, and disable hooks without opening the interactive shell",
+        .subcommands = &hook_subcommands,
     },
     .{
         .kind = .mod,
@@ -572,6 +618,7 @@ pub const top_level_help_groups = [_]TopLevelHelpGroup{
         .{ .kind = .status, .usage = "status" },
         .{ .kind = .doctor, .usage = "doctor" },
         .{ .kind = .mcp, .usage = "mcp <command> ..." },
+        .{ .kind = .hook, .usage = "hook <command> ..." },
         .{ .kind = .mod, .usage = "mod|mods <command> ..." },
         .{ .kind = .slack, .usage = "slack <install|status|refresh>" },
         .{ .kind = .permissions, .usage = "permissions" },
@@ -795,6 +842,7 @@ pub const slash_specs = [_]SlashSpec{
     .{ .kind = .allowlist, .command = "/allowlist", .help_entry = "/allowlist [view [effective|workspace|global]|[workspace|global] add|remove|reset ...]", .completion_description = "manage trusted commands, tools, and URLs", .presentation_category = .security, .show_in_welcome = true, .has_args = true, .accepts_payload = true },
     .{ .kind = .undo, .command = "/undo", .help_entry = "/undo", .completion_description = "undo the latest tracked file operation", .presentation_category = .session },
     .{ .kind = .mcp, .command = "/mcp", .help_entry = "/mcp [list|show|add|remove|login|logout|approve|reject]", .completion_description = "manage MCP servers and their logins", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
+    .{ .kind = .hook, .command = "/hook", .aliases = &.{"/hooks"}, .help_entry = "/hook [list|show|trust|enable|disable|test|log]", .completion_description = "list, trust, and test hooks", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .mods, .command = "/mods", .help_entry = "/mods [list|show|add|update|enable|disable|remove]", .completion_description = "install and manage mods", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .skills, .command = "/skills", .help_entry = "/skills [list|add|install|show|create|remove|path] [name|url|path] ($ opens skill search)", .completion_description = "browse and manage skills", .presentation_category = .extensions, .has_args = true, .accepts_payload = true },
     .{ .kind = .copy, .command = "/copy", .help_entry = "/copy", .completion_description = "copy the last assistant response", .presentation_category = .session },
@@ -911,6 +959,7 @@ test "built-in slash commands register exact active order" {
         "/allowlist",
         "/undo",
         "/mcp",
+        "/hook",
         "/mods",
         "/skills",
         "/copy",

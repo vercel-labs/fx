@@ -187,9 +187,89 @@ export function hasEmptyComposer(pane: string): boolean {
   return pane.split("\n").some(isEmptyComposerLine);
 }
 
-/** The pane shows no running turn: its live "Generating (" status row is gone. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. */
+const LIVE_TURN_STATUS_ROW =
+  /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+// Fixed-prefix recovery statuses from `src/core/recovery/recovery.zig`.
+const LIVE_TURN_RECOVERY_ROWS = [
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+];
+
+// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/footer/render_input.zig).
+const MAX_STATUS_ROW_LINES = 3;
+// A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
+const STEERING_BANNER_LINE = /^┋(?: |$)/;
+// Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
+const LIVE_CAUSE_ROW_ENDINGS = [
+  /· next try in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
+  /· retrying \(try \d+\)/,
+];
+// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
+// Rows that end the turn: the expired-wait diagnostic and the stopped row.
+const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
+
+function statusRowAboveComposer(pane: string): string[] {
+  const lines = pane.split("\n");
+  let composerTop = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (isComposerLine(lines[i]!)) {
+      composerTop = i;
+      while (composerTop > 0 && isComposerLine(lines[composerTop - 1]!)) {
+        composerTop -= 1;
+      }
+      break;
+    }
+  }
+  let end = composerTop - 1;
+  while (end >= 0) {
+    while (end >= 0 && lines[end]!.trim().length === 0) {
+      end -= 1;
+    }
+    if (end < 0) return [];
+    let start = end;
+    while (start > 0 && lines[start - 1]!.trim().length > 0) {
+      start -= 1;
+    }
+    let rowEnd = end;
+    while (rowEnd >= start && STEERING_BANNER_LINE.test(lines[rowEnd]!)) {
+      rowEnd -= 1;
+    }
+    if (rowEnd < start) {
+      end = start - 1;
+      continue;
+    }
+    if (rowEnd - start + 1 > MAX_STATUS_ROW_LINES) return [];
+    return lines.slice(start, rowEnd + 1);
+  }
+  return [];
+}
+
+function isLiveCauseStatusRow(row: string[]): boolean {
+  const first = row[0];
+  if (first === undefined || !/^(?:⚠ |• |  )/.test(first)) return false;
+  // fx breaks a wrapped row at a space, or inside a word wider than the row, so read each break both ways.
+  let joined = [first];
+  for (const line of row.slice(1)) {
+    const continuation = line.replace(/^  /, "");
+    joined = joined.flatMap((text) => [`${text} ${continuation}`, text + continuation]);
+  }
+  if (joined.some((text) => TERMINAL_CAUSE_ROW.test(text))) return false;
+  return joined.some(
+    (text) => LIVE_EXPIRED_WAIT_START.test(text) || LIVE_CAUSE_ROW_ENDINGS.some((ending) => ending.test(text)),
+  );
+}
+
+/** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
 export function turnSettled(pane: string): boolean {
-  return !pane.includes("Generating (");
+  if (
+    LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
+  ) {
+    return false;
+  }
+  return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -773,12 +853,32 @@ export class TmuxSession {
   readonly name: string;
   private readonly socketName?: string;
   private readonly exitStatusPath: string;
+  private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string) {
+  private constructor(name: string, exitStatusPath: string, socketName?: string, stderrPath?: string) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
     this.socketName = socketName;
+    this.stderrPath = stderrPath;
+  }
+
+  /** Why a wait saw nothing: when the session is gone, the program's exit status and the end of its stderr. */
+  private endedNote(): string {
+    if (this.isAlive()) return "";
+    let status = "not recorded";
+    try {
+      status = readFileSync(this.exitStatusPath, "utf8").trim() || status;
+    } catch {}
+    let stderrTail = "";
+    if (this.stderrPath) {
+      try {
+        const stderr = readFileSync(this.stderrPath);
+        stderrTail = stderr.subarray(Math.max(0, stderr.length - 2000)).toString("utf8");
+      } catch {}
+    }
+    return `\nThe tmux session has ended; its program's exit status: ${status}.` +
+      (this.stderrPath ? `\nIts stderr (last 2000 bytes):\n${stderrTail}` : "");
   }
 
   static async create(opts?: {
@@ -795,7 +895,7 @@ export class TmuxSession {
     socketName?: string;
   }): Promise<TmuxSession> {
     const {
-      cmd = FX_BIN,
+      cmd = shellQuote(FX_BIN),
       cwd = REPO_ROOT,
       env: requestedEnv = {},
       width = 120,
@@ -1014,7 +1114,7 @@ export class TmuxSession {
       rmSync(exitStatusPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName);
+    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName, stderrPath);
     liveSessions.add(session);
     try {
       for (const key of CREDENTIAL_ENV_KEYS) {
@@ -1477,7 +1577,15 @@ export class TmuxSession {
     let lastObserved: { row: number; col: number } | null = null;
     let stableMatches = 0;
     while (Date.now() - start < timeoutMs) {
-      const position = this.cursorPosition();
+      let position: { row: number; col: number };
+      try {
+        position = this.cursorPosition();
+      } catch (err) {
+        // tmux cannot read the cursor of a session that has ended; say why.
+        const note = this.endedNote();
+        if (!note) throw err;
+        throw new Error(`Cannot read the cursor in ${this.name}; last=${JSON.stringify(lastObserved)}${note}`);
+      }
       lastObserved = position;
       const key = `${position.row}:${position.col}`;
       if (predicate(position)) {
@@ -1491,7 +1599,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}`,
+      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}${this.endedNote()}`,
     );
   }
 
@@ -1508,7 +1616,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1530,7 +1638,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}`,
+      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}${this.endedNote()}`,
     );
   }
 
@@ -1583,7 +1691,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1613,7 +1721,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}`,
+      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}${this.endedNote()}`,
     );
   }
 
@@ -1698,7 +1806,7 @@ export async function killLiveTmuxSessions(): Promise<void> {
   for (const session of [...liveSessions]) await session.kill();
 }
 
-function shellQuote(value: string): string {
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
@@ -1713,4 +1821,12 @@ export function tmuxAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+export function lastComposerLine(pane: string): string | undefined {
+  const barLines = pane
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.startsWith("┃"));
+  return barLines.at(-1);
 }

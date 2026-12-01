@@ -210,6 +210,21 @@ pub fn failureOf(start: Parser) ?Failure {
     return null;
 }
 
+/// Whether `--json` appears as a real option in `start`, skipping option
+/// values and stopping at `--`.
+pub fn hasJsonFlag(start: Parser) bool {
+    var parser = start;
+    while (true) {
+        const item = (parser.next() catch continue) orelse break;
+        const match = switch (item) {
+            .positional => continue,
+            .option => |option| option,
+        };
+        if (std.mem.eql(u8, flagName(parser.docs[match.index]), "--json")) return true;
+    }
+    return false;
+}
+
 /// The whole numbers a flag takes when its placeholder names a range, such as
 /// `--limit <1-100>`; null for any other placeholder.
 pub fn valueRange(doc: OptionDoc) ?struct { min: u64, max: u64 } {

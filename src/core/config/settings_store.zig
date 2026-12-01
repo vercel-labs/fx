@@ -1,6 +1,7 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const types = @import("../shared/types.zig");
@@ -118,6 +119,7 @@ pub const UserSettingsPatch = struct {
     notification_turn_end: ?bool = null,
     notification_attention_required: ?bool = null,
     notification_max: ?bool = null,
+    experimental_hooks: ?bool = null,
     /// `light`, `dark`, or a theme file name under ~/.fx/themes.
     theme: ?[]const u8 = null,
     /// `sandbox_team` and `sandbox_project`, Vercel names the remote runner copies to.
@@ -132,8 +134,11 @@ pub const UserSettingsPatch = struct {
     context: ?bool = null,
     cache_warming: ?bool = null,
     rex_session_rename: ?bool = null,
+    message_background: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
+    /// `experimental.monitor`, the profile-only switch for the monitor tool.
+    experimental_monitor: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -162,6 +167,7 @@ pub const UserSettingsPatch = struct {
             self.notification_turn_end == null and
             self.notification_attention_required == null and
             self.notification_max == null and
+            self.experimental_hooks == null and
             self.theme == null and
             self.sandbox_team == null and
             self.sandbox_project == null and
@@ -174,7 +180,9 @@ pub const UserSettingsPatch = struct {
             self.context == null and
             self.cache_warming == null and
             self.rex_session_rename == null and
+            self.message_background == null and
             self.experimental_sandbox_execution == null and
+            self.experimental_monitor == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1300,6 +1308,22 @@ test "collapse tool calls user patch writes the profile preference" {
     try std.testing.expect(root.object.get("collapse_tool_calls").?.bool);
 }
 
+test "message background user patch writes the profile preference" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), "{}", .{});
+    defer parsed.deinit();
+    var root = parsed.value;
+
+    const on = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = true });
+    try std.testing.expect(on.changed);
+    try std.testing.expect(root.object.get("message_background").?.bool);
+    const off = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = false });
+    try std.testing.expect(off.changed);
+    try std.testing.expect(!root.object.get("message_background").?.bool);
+}
+
 test "provider patch writes one bounded provider model collection" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1410,6 +1434,17 @@ fn applyUserPatchToRoot(
         application.changed = try putBool(arena, &prompt_history.object, "enabled", enabled) or application.changed;
     }
 
+    if (patch.experimental_hooks) |enabled| {
+        var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+            if (value.* != .object) return error.InvalidSettingsFormat;
+            break :blk value;
+        } else blk: {
+            try root.object.put(arena, "experimental", .{ .object = .empty });
+            break :blk root.object.getPtr("experimental").?;
+        };
+        application.changed = try putBool(arena, &experimental.object, "hooks", enabled) or application.changed;
+    }
+
     if (patch.experimental_sandbox_execution) |enabled| {
         var experimental = if (root.object.getPtr("experimental")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1419,6 +1454,20 @@ fn applyUserPatchToRoot(
             break :blk root.object.getPtr("experimental").?;
         };
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
+    }
+
+    // The browser build has no monitor tool, so it writes no such setting.
+    if (comptime !host_target.is_wasm) {
+        if (patch.experimental_monitor) |enabled| {
+            var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+                if (value.* != .object) return error.InvalidSettingsFormat;
+                break :blk value;
+            } else blk: {
+                try root.object.put(arena, "experimental", .{ .object = .empty });
+                break :blk root.object.getPtr("experimental").?;
+            };
+            application.changed = try putBool(arena, &experimental.object, "monitor", enabled) or application.changed;
+        }
     }
 
     if (patch.statusline_item) |item_patch| {
@@ -1453,6 +1502,7 @@ fn applyUserPatchToRoot(
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
     if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
+    if (patch.message_background) |value| application.changed = try putBool(arena, &root.object, "message_background", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1629,7 +1679,7 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [14]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,
@@ -1643,6 +1693,7 @@ fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
         if (patch.rex_session_rename != null) "rex_session_rename" else null,
+        if (patch.message_background != null) "message_background" else null,
         patch.remove,
     };
 }
@@ -2614,6 +2665,7 @@ test "user patch writes user preferences at top level" {
         .statusline_item = .{ .item = .context, .enabled = true },
         .notification_turn_end = true,
         .notification_attention_required = false,
+        .experimental_hooks = true,
     });
     defer outcome.deinit(alloc);
 
@@ -2634,6 +2686,7 @@ test "user patch writes user preferences at top level" {
     try std.testing.expect(std.mem.find(u8, bytes, "\"prompt_history\":{\"enabled\":false}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"status_line\":{\"context\":true}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"sound\":{\"turn_end\":true,\"attention_required\":false}") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, "\"experimental\":{\"hooks\":true}") != null);
     try std.testing.expect(std.mem.find(u8, bytes, "statusLine") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "notifications") == null);
     try std.testing.expect(std.mem.find(u8, bytes, "\"future\":{\"nested\":7}") != null);
@@ -2802,6 +2855,44 @@ test "notification user patch preserves sibling fields and valid workspace overr
     try std.testing.expectEqual(false, workspace_sound.get("turn_end").?.bool);
     try std.testing.expectEqual(false, workspace_sound.get("attention_required").?.bool);
     try std.testing.expectEqual(@as(i64, 8), workspace_sound.get("future").?.integer);
+}
+
+test "experimental user patch writes the switch and removes it on unset" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"future\":1}}\n");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    var outcome = try store.applyUserPatch(alloc, .{ .experimental_hooks = true });
+    defer outcome.deinit(alloc);
+    try std.testing.expect(outcome == .committed);
+    try std.testing.expectEqual(@as(usize, 0), outcome.committed.cleanup.fields_removed);
+
+    const bytes = try store.readPrimaryForTest(alloc);
+    defer alloc.free(bytes);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    defer parsed.deinit();
+    const experimental = parsed.value.object.get("experimental").?.object;
+    try std.testing.expectEqual(true, experimental.get("hooks").?.bool);
+    try std.testing.expectEqual(@as(i64, 1), experimental.get("future").?.integer);
+
+    var removed = try store.applyUserPatch(alloc, .{ .remove = "experimental.hooks" });
+    defer removed.deinit(alloc);
+    try std.testing.expect(removed == .committed);
+
+    const after = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after);
+    const after_parsed = try std.json.parseFromSlice(std.json.Value, alloc, after, .{});
+    defer after_parsed.deinit();
+    const after_experimental = after_parsed.value.object.get("experimental").?.object;
+    try std.testing.expect(after_experimental.get("hooks") == null);
+    try std.testing.expectEqual(@as(i64, 1), after_experimental.get("future").?.integer);
 }
 
 test "user patch snapshots and removes legacy workspace copies" {

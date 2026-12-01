@@ -190,7 +190,7 @@ pub fn parseRegistration(a: Allocator, raw: []const u8) error{ OutOfMemory, Malf
     wire.objectFields(raw, &.{ "client_id", "client_secret", "token_endpoint_auth_method" }, &f) catch return error.Malformed;
     var r: Registration = .{ .client_id = (try wire.decodeString(a, f[0] orelse return error.Malformed)) orelse return error.Malformed };
     if (f[1]) |v| r.client_secret = try wire.decodeString(a, v);
-    if (f[2]) |v| r.method = std.meta.stringToEnum(Method, wire.plainString(v) orelse "") orelse return error.Malformed;
+    if (f[2]) |v| r.method = std.meta.stringToEnum(Method, (try wire.decodeString(a, v)) orelse "") orelse return error.Malformed;
     return r;
 }
 
@@ -297,7 +297,7 @@ pub fn parseToken(a: Allocator, raw: []const u8) error{ OutOfMemory, Malformed }
     var f: [5]?[]const u8 = undefined;
     wire.objectFields(raw, &.{ "access_token", "token_type", "refresh_token", "expires_in", "scope" }, &f) catch return error.Malformed;
     const access = (try wire.decodeString(a, f[0] orelse return error.Malformed)) orelse return error.Malformed;
-    const kind = wire.plainString(f[1] orelse return error.Malformed) orelse return error.Malformed;
+    const kind = (try wire.decodeString(a, f[1] orelse return error.Malformed)) orelse return error.Malformed;
     if (!validToken(access) or unsendable(kind)) return error.Malformed;
     var t: Token = .{ .access = access };
     if (f[2]) |v| t.refresh = try wire.decodeString(a, v);
@@ -314,23 +314,41 @@ pub fn tokenFailure(a: Allocator, status: u16, raw: []const u8) Allocator.Error!
     var f: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(raw, &.{ "error", "error_description", "token_type", "access_token" }, &f)) true else |_| false;
     if (!json) f = .{ null, null, null, null };
-    if (f[0]) |raw_code| if (wire.plainString(raw_code)) |code| {
+    if (f[0]) |raw_code| if (try wire.decodeString(a, raw_code)) |code| if (code.len != 0 and printable(code)) {
         const text = if (f[1]) |v| try wire.decodeString(a, v) else null;
         return if (text) |t| a.print("{s}: {s}", .{ code, t }) else a.dupe(u8, code);
     };
     if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
     if (!json) return a.dupe(u8, "its token endpoint's answer isn't a JSON object");
-    const kind = wire.plainString(f[2] orelse return a.dupe(u8, "its token response has no token_type")) orelse
-        return a.dupe(u8, "its token response has no token_type");
+    const raw_kind = f[2] orelse return a.dupe(u8, "its token response has no token_type");
+    const kind = (try wire.decodeString(a, raw_kind)) orelse return a.dupe(u8, "its token_type isn't a string");
     if (unsendable(kind)) return a.print("its token is of type {s}, which can't be sent as a Bearer token", .{kind});
-    if (f[3]) |v| if (try wire.decodeString(a, v)) |access| if (access.len != 0 and !validToken(access))
-        return a.dupe(u8, "its token has characters OAuth doesn't allow");
+    if (f[3]) |v| {
+        const access = (try wire.decodeString(a, v)) orelse return a.dupe(u8, "its access_token isn't a string");
+        if (access.len != 0 and !validToken(access)) return a.dupe(u8, "its token has characters OAuth doesn't allow");
+    }
     return a.dupe(u8, "its token response has no access_token");
+}
+
+/// Whether a decoded error code is safe to show: an escape can spell a control byte, which a plain string never holds.
+fn printable(text: []const u8) bool {
+    for (text) |byte| if (byte < 0x20 or byte == 0x7f) return false;
+    return true;
 }
 
 /// The errors that refuse a refresh for good: RFC 6749 §5.2's for a grant or
 /// client the server no longer accepts, and Slack's for a dead refresh token.
-const refresh_refusals = [_][]const u8{ "invalid_grant", "invalid_client", "unauthorized_client", "invalid_refresh_token" };
+pub const refresh_refusals = [_][]const u8{ "invalid_grant", "invalid_client", "unauthorized_client", "invalid_refresh_token" };
+/// The length of the longest of them, which a code written with escapes can't fit into less than six times over.
+const longest_refusal = blk: {
+    var longest: usize = 0;
+    for (refresh_refusals) |refusal| longest = @max(longest, refusal.len);
+    break :blk longest;
+};
+/// The longest written form of that code: every byte as a six-byte escape, plus the two quotes.
+const longest_written_refusal = longest_refusal * 6 + 2;
+/// Room to decode any code up to `longest_written_refusal`, which is more than its decoded form needs.
+const refusal_buffer_len = 4 * longest_written_refusal;
 
 /// A refresh the token endpoint refused for good: its HTTP status and the
 /// error it named. `code` is one of `refresh_refusals`, never the server's
@@ -347,7 +365,12 @@ pub fn refreshRefusal(status: u16, raw: []const u8) ?Refusal {
     if (status != 200 and (status < 400 or status >= 500 or status == 429)) return null;
     var f: [1]?[]const u8 = undefined;
     wire.objectFields(raw, &.{"error"}, &f) catch return null;
-    const code = wire.plainString(f[0] orelse return null) orelse return null;
+    // The code may be written with escapes: decoded into a small stack buffer, since a longer one is none of them.
+    const written = f[0] orelse return null;
+    if (written.len > longest_written_refusal) return null;
+    var buffer: [refusal_buffer_len]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const code = (wire.decodeString(fixed.allocator(), written) catch return null) orelse return null;
     for (refresh_refusals) |refusal| if (std.mem.eql(u8, code, refusal)) return .{ .status = status, .code = refusal };
     return null;
 }
@@ -488,6 +511,13 @@ test "registration, and the client authentication it leads to" {
     try testing.expectEqual(Method.none, chooseMethod(null, false, "[\"client_secret_basic\"]"));
     try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, null));
     try testing.expectEqual(Method.client_secret_post, chooseMethod(null, true, "[\"none\",\"client_secret_post\"]"));
+    // A method the server writes with an escape is listed all the same; one with a broken escape lists nothing.
+    try testing.expectEqual(Method.client_secret_post, chooseMethod(null, true, "[\"none\",\"client_secret_p\\u006fst\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u006fst\",\"client_secret_b\\u0061sic\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u006fst\",\"client_secret_basic\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"n\\u006fne\"]"));
+    try testing.expectEqual(Method.client_secret_basic, chooseMethod(null, true, "[\"client_secret_p\\u00zzst\"]"));
+    try testing.expectEqual(Method.none, chooseMethod(null, false, "[\"client_secret_p\\u006fst\"]"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_secret\":\"s\"}"));
     try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"private_key_jwt\"}"));
 }
@@ -542,6 +572,61 @@ test "token responses: Bearer only, refresh and expiry optional" {
     try testing.expectEqualStrings("a b~", (try parseToken(a, "{\"access_token\":\"a b~\",\"token_type\":\"Bearer\"}")).access);
 }
 
+test "token_type written with a JSON escape is the string it spells" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "Be\\u0061rer", "\\u0062EARER", "\\u0075ser", "bearer" }) |kind| {
+        const raw = try a.print("{{\"access_token\":\"at\",\"token_type\":\"{s}\"}}", .{kind});
+        try testing.expectEqualStrings("at", (try parseToken(a, raw)).access);
+    }
+    // Spelled with an escape, a type that can't be sent is still refused, and named.
+    try testing.expectError(error.Malformed, parseToken(a, "{\"access_token\":\"at\",\"token_type\":\"DP\\u006fP\"}"));
+    try testing.expectEqualStrings(
+        "its token is of type DPoP, which can't be sent as a Bearer token",
+        try tokenFailure(a, 200, "{\"access_token\":\"at\",\"token_type\":\"DP\\u006fP\"}"),
+    );
+}
+
+test "a token_type that is not a string refuses the token, and the words say how" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const missing = "its token response has no token_type";
+    const not_string = "its token_type isn't a string";
+    const cases = [_]struct { kind: ?[]const u8, words: []const u8 }{
+        .{ .kind = null, .words = missing },
+        .{ .kind = "7", .words = not_string },
+        .{ .kind = "null", .words = not_string },
+        .{ .kind = "true", .words = not_string },
+        .{ .kind = "[\"Bearer\"]", .words = not_string },
+        .{ .kind = "{}", .words = not_string },
+    };
+    for (cases) |c| {
+        const raw = if (c.kind) |k|
+            try a.print("{{\"access_token\":\"at\",\"token_type\":{s}}}", .{k})
+        else
+            try a.dupe(u8, "{\"access_token\":\"at\"}");
+        try testing.expectError(error.Malformed, parseToken(a, raw));
+        try testing.expectEqualStrings(c.words, try tokenFailure(a, 200, raw));
+    }
+    // An escape that isn't JSON spoils the whole answer, which is said instead.
+    for ([_][]const u8{ "\\q", "\\ud800" }) |bad| {
+        const raw = try a.print("{{\"access_token\":\"at\",\"token_type\":\"{s}\"}}", .{bad});
+        try testing.expectError(error.Malformed, parseToken(a, raw));
+        try testing.expectEqualStrings("its token endpoint's answer isn't a JSON object", try tokenFailure(a, 200, raw));
+    }
+    // An unsendable type keeps its own words, and a good one with no token has none about the type.
+    try testing.expectEqualStrings(
+        "its token is of type N_A, which can't be sent as a Bearer token",
+        try tokenFailure(a, 200, "{\"access_token\":\"at\",\"token_type\":\"N_A\"}"),
+    );
+    try testing.expectEqualStrings(
+        "its token response has no access_token",
+        try tokenFailure(a, 200, "{\"token_type\":\"Be\\u0061rer\"}"),
+    );
+}
+
 test "a refresh answer refuses it only for a grant, client or token the server won't take, at 200 or a 4xx other than 429" {
     try testing.expect(refreshRefusal(400, "{\"error\":\"invalid_grant\"}") != null);
     try testing.expect(refreshRefusal(401, "{\"error\":\"invalid_client\"}") != null);
@@ -569,10 +654,164 @@ test "a refresh answer refuses it only for a grant, client or token the server w
     // What it names is fx's own copy of the code, with the status: the
     // server's bytes never travel further.
     const body = "{\"error\":\"invalid_grant\",\"error_description\":\"Bearer at-secret\"}";
-    const refusal = refreshRefusal(400, body).?;
+    const refusal = refreshRefusal(400, body) orelse return error.TestExpectedRefusal;
     try testing.expectEqual(@as(u16, 400), refusal.status);
     try testing.expectEqualStrings("invalid_grant", refusal.code);
     try testing.expect(@intFromPtr(refusal.code.ptr) < @intFromPtr(body.ptr) or @intFromPtr(refusal.code.ptr) >= @intFromPtr(body.ptr) + body.len);
+}
+
+/// The code of a refusal the answer must be, so that a miss fails the test instead of aborting it.
+fn refusedWith(status: u16, raw: []const u8) ![]const u8 {
+    const refusal = refreshRefusal(status, raw) orelse return error.TestExpectedRefusal;
+    return refusal.code;
+}
+
+/// The method a registration names, which it must name.
+fn registeredMethod(a: Allocator, raw: []const u8) !Method {
+    return (try parseRegistration(a, raw)).method orelse error.TestExpectedMethod;
+}
+
+/// A JSON string token that spells `text` with an escape for every byte, six bytes each.
+fn allEscaped(a: Allocator, text: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(a);
+    try out.writer.writeByte('"');
+    for (text) |byte| try out.writer.print("\\u{x:0>4}", .{byte});
+    try out.writer.writeByte('"');
+    return try out.toOwnedSlice();
+}
+
+test "a control byte or DEL in an error code is no code to show, and the bytes either side of them are" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const status_words = "its token endpoint answered HTTP 400";
+    // 0x7f and 0x1f are refused; 0x20 and 0x7e are kept, so neither edge of the rule moves.
+    try testing.expectEqualStrings(status_words, try tokenFailure(a, 400, "{\"error\":\"bad\\u007f\"}"));
+    try testing.expectEqualStrings(status_words, try tokenFailure(a, 400, "{\"error\":\"\\u007fbad\"}"));
+    try testing.expectEqualStrings(status_words, try tokenFailure(a, 400, "{\"error\":\"bad\\u001f\"}"));
+    try testing.expectEqualStrings("bad x", try tokenFailure(a, 400, "{\"error\":\"bad\\u0020x\"}"));
+    try testing.expectEqualStrings("bad~", try tokenFailure(a, 400, "{\"error\":\"bad\\u007e\"}"));
+}
+
+test "a refusal is seen up to the longest code written as escapes, and not past it" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The cut-off is `longest_refusal` six-byte escapes and the two quotes: 128 bytes today.
+    var longest: usize = 0;
+    for (refresh_refusals) |refusal| longest = @max(longest, refusal.len);
+    try testing.expectEqual(longest, longest_refusal);
+    try testing.expectEqual(@as(usize, 128), longest_written_refusal);
+    for (refresh_refusals) |refusal| {
+        const body = try a.print("{{\"error\":{s}}}", .{try allEscaped(a, refusal)});
+        try testing.expectEqualStrings(refusal, try refusedWith(400, body));
+    }
+    // The longest one, with an escape for each byte, is exactly 128 bytes long: seen.
+    const edge = try allEscaped(a, "invalid_refresh_token");
+    try testing.expectEqual(longest_written_refusal, edge.len);
+    try testing.expectEqualStrings("invalid_refresh_token", try refusedWith(400, try a.print("{{\"error\":{s}}}", .{edge})));
+    // One byte more is 129 bytes: a code too long to be any of them, so the tokens stay.
+    const past = try a.print("\"{s}x\"", .{edge[1 .. edge.len - 1]});
+    try testing.expectEqual(longest_written_refusal + 1, past.len);
+    try testing.expect(refreshRefusal(400, try a.print("{{\"error\":{s}}}", .{past})) == null);
+}
+
+/// Decodes a written code the way `refreshRefusal` does, into a buffer of its size: a decode that does not fit fails.
+fn decodeInRefusalBuffer(written: []const u8) !void {
+    var buffer: [refusal_buffer_len]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    try testing.expect((try wire.decodeString(fixed.allocator(), written)) != null);
+}
+
+test "refreshRefusal's buffer decodes every code written up to its cut-off" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (2..longest_written_refusal + 1) |len| {
+        var written: std.Io.Writer.Allocating = .init(a);
+        try written.writer.writeByte('"');
+        for (0..(len - 2) / 6) |_| try written.writer.writeAll("\\u0061");
+        for (0..(len - 2) % 6) |_| try written.writer.writeByte('a');
+        try written.writer.writeByte('"');
+        try testing.expectEqual(len, written.written().len);
+        try decodeInRefusalBuffer(written.written());
+    }
+    // One short escape and plain bytes for the rest decode to the most bytes at the cut-off, so the buffer must hold them.
+    var mixed: std.Io.Writer.Allocating = .init(a);
+    try mixed.writer.writeAll("\"\\\\");
+    for (0..longest_written_refusal - 4) |_| try mixed.writer.writeByte('a');
+    try mixed.writer.writeByte('"');
+    try testing.expectEqual(longest_written_refusal, mixed.written().len);
+    try decodeInRefusalBuffer(mixed.written());
+    for ([_][]const u8{ "\\n", "\\\\" }) |escape| {
+        var full: std.Io.Writer.Allocating = .init(a);
+        try full.writer.writeByte('"');
+        for (0..(longest_written_refusal - 2) / escape.len) |_| try full.writer.writeAll(escape);
+        try full.writer.writeByte('"');
+        try testing.expectEqual(longest_written_refusal, full.written().len);
+        try decodeInRefusalBuffer(full.written());
+    }
+}
+
+test "an error code, and a registration's method, written with JSON escapes are read as they spell" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A refresh the server refuses for good is seen as one however `error` is written.
+    try testing.expectEqualStrings("invalid_grant", try refusedWith(400, "{\"error\":\"invalid_\\u0067rant\"}"));
+    try testing.expectEqualStrings("invalid_refresh_token", try refusedWith(200, "{\"ok\":false,\"error\":\"\\u0069nvalid_refresh_t\\u006fken\"}"));
+    try testing.expectEqualStrings("invalid_client", try refusedWith(401, "{\"er\\u0072or\":\"invalid_\\u0063lient\"}"));
+    // Spelling is no part of the rule: an escaped code that is not a refusal, one that is too long to be one, a
+    // bad escape and a lone surrogate keep the tokens.
+    try testing.expect(refreshRefusal(400, "{\"error\":\"invalid_\\u0067rant!\"}") == null);
+    try testing.expect(refreshRefusal(400, "{\"error\":\"invalid_\\u0067ran\"}") == null);
+    try testing.expect(refreshRefusal(400, "{\"error\":\"invalid_\\q\"}") == null);
+    try testing.expect(refreshRefusal(400, "{\"error\":\"\\ud800\"}") == null);
+    var long: std.Io.Writer.Allocating = .init(a);
+    try long.writer.writeAll("{\"error\":\"");
+    for (0..40) |_| try long.writer.writeAll("\\u0069");
+    try long.writer.writeAll("\"}");
+    try testing.expect(refreshRefusal(400, long.written()) == null);
+    try testing.expect(refreshRefusal(429, "{\"error\":\"invalid_\\u0067rant\"}") == null);
+    // The code shown for a failed sign-in is the decoded one, with its description.
+    try testing.expectEqualStrings("invalid_grant", try tokenFailure(a, 400, "{\"error\":\"invalid_\\u0067rant\"}"));
+    try testing.expectEqualStrings("invalid_grant: expired", try tokenFailure(a, 400, "{\"error\":\"invalid_\\u0067rant\",\"error_description\":\"expired\"}"));
+    try testing.expectEqualStrings("invalid_code", try tokenFailure(a, 200, "{\"ok\":false,\"error\":\"invalid_c\\u006fde\"}"));
+    // An escape that spells a control byte is no code to show: the words stay the status's.
+    try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"bad\\u001b[31m\"}"));
+    try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"a\\nb\"}"));
+    // The method a registration names may be written with an escape too, and a wrong one is still refused.
+    try testing.expectEqual(Method.none, try registeredMethod(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"n\\u006fne\"}"));
+    try testing.expectEqual(Method.client_secret_basic, try registeredMethod(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"client_secret_\\u0062asic\"}"));
+    try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":\"private_\\u006bey_jwt\"}"));
+    try testing.expectError(error.Malformed, parseRegistration(a, "{\"client_id\":\"c\",\"token_endpoint_auth_method\":7}"));
+}
+
+test "a token answer whose access_token is not a string says so, and only a missing one is said to be missing" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "7", "null", "true", "[\"x\"]", "{}" }) |value| {
+        var buf: [96]u8 = undefined;
+        const body = try std.mem.print(&buf, "{{\"access_token\":{s},\"token_type\":\"Bearer\"}}", .{value});
+        try testing.expectEqualStrings("its access_token isn't a string", try tokenFailure(a, 200, body));
+    }
+    try testing.expectEqualStrings("its token response has no access_token", try tokenFailure(a, 200, "{\"token_type\":\"Bearer\"}"));
+    // An escaped one is a string, and the characters rule still applies to what it spells.
+    try testing.expectEqualStrings("its token has characters OAuth doesn't allow", try tokenFailure(a, 200, "{\"access_token\":\"a\\u0007b\",\"token_type\":\"Bearer\"}"));
+    try testing.expectEqualStrings("its token response has no access_token", try tokenFailure(a, 200, "{\"access_token\":\"\",\"token_type\":\"Bearer\"}"));
+}
+
+test "an empty error code is no code to show, at any status" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"\",\"error_description\":\"empty code desc\"}"));
+    try testing.expectEqualStrings("its token endpoint answered HTTP 400", try tokenFailure(a, 400, "{\"error\":\"\"}"));
+    // At 200 an empty code is as if there were none, so the words are those of an answer with no error field.
+    try testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{}"));
+    try testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{\"error\":\"\"}"));
+    try testing.expectEqualStrings("its token response has no token_type", try tokenFailure(a, 200, "{\"error\":\"\",\"error_description\":\"d\"}"));
 }
 
 test "scope sets as bits, with offline_access added once" {

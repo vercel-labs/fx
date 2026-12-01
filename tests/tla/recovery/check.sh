@@ -22,13 +22,15 @@
 #   filter-answer-keeps-count  the user's answer keeps the blocks' count  AnswerGivesResends
 #   budget-on-unbudgeted  a non-budgeted host ends on the retry budget     BudgetOnlyForBudgeted
 #   budget-never-ends   a budgeted host keeps retrying past its budget     BudgetEnds
+#   updates-return      a send after a wait carries the refused effort
+#                       updates again                                      DropsUpdatesOnce
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
 #
 #   unbounded-wait      a Retry-After past the 30-second cap               WaitBounded
 #   frozen-countdown    the countdown stops changing every second          StatusFresh
-#   no-handoff          a retry status left over a model thinking quietly  HandsOff
+#   handoff             a resend shown as plain thinking after two seconds RetryStaysUntilAnswer
 #
 # Resume.tla models the app around the module across process exits,
 # including the restart Ctrl+G makes for an upgrade.
@@ -47,12 +49,16 @@
 #   yield-unclean       an upgrade's restart saved as a death              NoFalseCrashQuestion
 #   yield-first         a turn stopped for a restart before it is logged   YieldContinues
 #   yield-unsaved       a stop whose save failed, left as a clean stop     NoFalseCrashQuestion
+#   note-turn           a resumed turn started as a new turn with no work  SameTurn
 #   cancel-strands      a cancelled restart leaves a held turn stopped     HeldOnlyWhileRestartWaits
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
+#   fail-open           a turn that failed for good left open              CancelNeverResumes
 #
 # RestartWait.tla models one process's main loop against the workers it
-# asks to stop, subagents included, for the restart, and the cancel.
+# asks to stop, subagents included, for the restart, and the cancel, with
+# the parent's messages to its subagents, which the host keeps for a busy
+# one and refuses while the restart waits.
 # restart-wait.cfg is the design and must pass, with its WaitEnds liveness;
 # restart-wait-current.cfg is fx before the cancel, whose turn stops for good
 # at its boundary (NoStopWhileCancellable); restart-wait-subagents-not-asked.cfg
@@ -66,6 +72,10 @@
 #   release-early       the release closes the cancel while a turn runs    NoUncancellableWait
 #   cancel-skips-subagents  a cancel leaves a held subagent held         HeldOnlyWhileRestartWaits
 #   auto-ignores-draft  the automatic restart fires with a draft open      AutoRestartOnlyWhenIdle
+#   screen-mail-ignored Ctrl+G skips a message waiting for the subagent on screen  NoMailLostAtExit
+#   admits-during-wait  a subagent not yet opened takes a message while the restart waits  NoTurnPassesBoundaryWhileWaiting
+#   queue-skips-wait    a message admitted before Ctrl+G queues during the wait  NoMailLostAtExit
+#   ctrlg-no-recheck    Ctrl+G waits for the turns though a message queued after its check  NoMailLostAtExit
 #
 # The two restart-wait-simulate-*.cfg run random behaviors with and
 # without faults.
@@ -95,7 +105,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'EOF'
@@ -119,10 +129,11 @@ Recovery recovery-mutation-asking-host-resends AskingHostWaits
 Recovery recovery-mutation-filter-answer-keeps-count AnswerGivesResends
 Recovery recovery-mutation-budget-on-unbudgeted BudgetOnlyForBudgeted
 Recovery recovery-mutation-budget-never-ends temporal
+Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
-RecoveryTimed recovery-mutation-no-handoff HandsOff
+RecoveryTimed recovery-mutation-handoff RetryStaysUntilAnswer
 RecoveryTimed recovery-mutation-poll-hot PollWaits
 RecoveryTimed recovery-mutation-never-poll PollBounded
 Resume resume -
@@ -139,17 +150,27 @@ Resume resume-mutation-no-lock OneWorker
 Resume resume-mutation-yield-unclean NoFalseCrashQuestion
 Resume resume-mutation-yield-first YieldContinues
 Resume resume-mutation-yield-unsaved NoFalseCrashQuestion
+Resume resume-mutation-note-turn SameTurn
 Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopAsks
+Resume resume-mutation-fail-open CancelNeverResumes
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
 RestartWait restart-wait-mutation-hold-ignores-flag HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-cancel-while-releasing NoStopWhileCancellable
+RestartWait restart-wait-idle -
+RestartWait restart-wait-mutation-submit-keeps-asks IdleWaitHoldsNothing
+RestartWait restart-wait-mutation-idle-exit-early ExitOnlyWhenStopped
+RestartWait restart-wait-mutation-busy-ctrl-g-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle
+RestartWait restart-wait-mutation-screen-mail-ignored NoMailLostAtExit
+RestartWait restart-wait-mutation-admits-during-wait NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-mutation-queue-skips-wait NoMailLostAtExit
+RestartWait restart-wait-mutation-ctrlg-no-recheck NoMailLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
