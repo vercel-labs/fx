@@ -5,7 +5,7 @@ const io = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const browser = @import("../auth/browser_callback.zig");
 const login_flow = @import("../auth/login_flow.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const transport_mod = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
 const output = @import("../output/output_contracts.zig");
@@ -103,7 +103,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
         // Checked before the message, so a hung-up terminal ends quietly with no output and no browser.
-        if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
         try std.Io.File.stderr().writeStreamingAll(io.getIo(), "Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {
             try std.Io.File.stderr().writeStreamingAll(io.getIo(), try alloc.print("Open on this computer: {s}\n", .{start_url}));
