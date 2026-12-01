@@ -13672,6 +13672,10 @@ test "a damaged argument with a closer of the wrong kind gives no field, and val
     const nested70 = comptime nestedArgument(70);
     try std.testing.expectEqualStrings("v", jsonField(arena, nested64, "k").?.string);
     try std.testing.expectEqualStrings("v", jsonField(arena, nested70, "k").?.string);
+    // An object after an array at the same level must not inherit the array's kind.
+    try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":[[1],{\"b\":1}],\"k\":\"v\"}", "k").?.string);
+    // The 64th level is still checked: this closer is the wrong kind for it.
+    try std.testing.expect(jsonField(arena, "{\"a\":" ++ text_utils.repeat("[", 64) ++ "}" ++ text_utils.repeat("]", 63) ++ ",\"k\":\"v\"}", "k") == null);
     // Only the outer 64 levels have their kinds checked. This closer sits at
     // level 69, so it is not caught, and the key reads "v" as head does.
     try std.testing.expectEqualStrings("v", jsonField(arena, "{\"a\":" ++ text_utils.repeat("[", 70) ++ "}" ++ text_utils.repeat("]", 69) ++ ",\"k\":\"v\"}", "k").?.string);
