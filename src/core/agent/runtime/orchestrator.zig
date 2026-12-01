@@ -10172,6 +10172,10 @@ fn processQueuedPromptLoop(
                     // all, once its send's record is saved again.
                     .go_on => try request_recovery.reopenAfterYield(),
                     .cancelled => {
+                        // The request never went out, so its token count
+                        // ends here; the step that the steering starts
+                        // opens its own.
+                        _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                         // As at every cancel, steering that waits goes on
                         // in place of the request that never went out.
                         if (try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) {
