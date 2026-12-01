@@ -133,11 +133,13 @@ class ZigImportsTests(unittest.TestCase):
             ["bash", "scripts/check-compactor-boundary.sh"], cwd=self.repo, capture_output=True, text=True, env=env
         )
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads a file whatever its mode")
     def test_a_boundary_check_fails_when_git_grep_cannot_read_a_file(self) -> None:
         self.write("src/locked.zig", 'const a = @import("a.zig");\n')
         self.add_compactor_check()
         (self.repo / "src" / "locked.zig").chmod(0)
+        if os.access(self.repo / "src" / "locked.zig", os.R_OK):
+            (self.repo / "src" / "locked.zig").chmod(0o644)
+            self.skipTest("this user reads a file whatever its mode, as root does")
         try:
             result = self.compactor_check()
         finally:
