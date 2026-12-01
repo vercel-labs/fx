@@ -937,29 +937,28 @@ test "an invalid UTF-8 paste with filtered control bytes traces every byte it br
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "paste dropped"));
 }
 
-test "a decoded paste whose copy fails past its first byte still counts every byte it brought" {
+test "a decoded paste whose copy fails after filtered bytes still counts every byte it brought" {
     // The filter drops the two control bytes, so the first allocation, and
     // the failure, come at the third byte.
-    {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-        var state: State = .{};
-        defer state.deinit(failing.allocator());
-        state.begin(.composer, std.math.maxInt(usize));
-        try std.testing.expectError(error.OutOfMemory, state.ingestDecodedSlice(failing.allocator(), "\x01\x02hello"));
-        try std.testing.expectEqual(@as(usize, 0), state.buffer.items.len);
-        try std.testing.expectEqual(@as(usize, 7), state.carried_bytes);
-    }
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    var state: State = .{};
+    defer state.deinit(failing.allocator());
+    state.begin(.composer, std.math.maxInt(usize));
+    try std.testing.expectError(error.OutOfMemory, state.ingestDecodedSlice(failing.allocator(), "\x01\x02hello"));
+    try std.testing.expectEqual(@as(usize, 0), state.buffer.items.len);
+    try std.testing.expectEqual(@as(usize, 7), state.carried_bytes);
+}
+
+test "a decoded paste whose buffer fails to grow partway still counts every byte it brought" {
     // The buffer's first block fills, and growing it fails partway through.
-    {
-        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
-        var state: State = .{};
-        defer state.deinit(failing.allocator());
-        state.begin(.composer, std.math.maxInt(usize));
-        const text: [4096]u8 = @splat('a');
-        try std.testing.expectError(error.OutOfMemory, state.ingestDecodedSlice(failing.allocator(), &text));
-        try std.testing.expect(state.buffer.items.len > 0 and state.buffer.items.len < text.len);
-        try std.testing.expectEqual(text.len, state.carried_bytes);
-    }
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+    var state: State = .{};
+    defer state.deinit(failing.allocator());
+    state.begin(.composer, std.math.maxInt(usize));
+    const text: [4096]u8 = @splat('a');
+    try std.testing.expectError(error.OutOfMemory, state.ingestDecodedSlice(failing.allocator(), &text));
+    try std.testing.expect(state.buffer.items.len > 0 and state.buffer.items.len < text.len);
+    try std.testing.expectEqual(text.len, state.carried_bytes);
 }
 
 test "deinit traces an active capture once" {

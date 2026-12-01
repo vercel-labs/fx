@@ -14580,7 +14580,7 @@ test "app_input_runtime clipboard text traces an allocation failure while copyin
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
 }
 
-test "app_input_runtime a sign-in code paste whose copy fails traces once with every byte and wipes its buffer" {
+test "app_input_runtime a sign-in code paste whose copy fails traces once with every byte and holds no code bytes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -14611,14 +14611,13 @@ test "app_input_runtime a sign-in code paste whose copy fails traces once with e
     debug_trace.shutdown();
 
     try std.testing.expectEqual(paste_framing.Owner.none, app.input_runtime.paste.owner);
-    try std.testing.expect(std.mem.allEqual(u8, app.input_runtime.paste.buffer.allocatedSlice(), 0));
+    // The code buffer takes its whole limit in its first allocation, which is
+    // the one that failed, so no code byte ever reached memory.
+    try std.testing.expectEqual(@as(usize, 0), app.input_runtime.paste.buffer.capacity);
     try std.testing.expectEqual(@as(usize, 0), app.auth.sign_in_code_input.items.len);
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
-    std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "authorization code paste dropped bytes=8 reason=finalize_failed error=OutOfMemory")) catch |err| {
-        std.debug.print("trace:\n{s}\n", .{trace});
-        return err;
-    };
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "authorization code paste dropped bytes=8 reason=finalize_failed error=OutOfMemory"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "paste dropped"));
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "abc123"));
 }
