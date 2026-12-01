@@ -22,12 +22,12 @@ function test(name, body) {
   cases.push({ name, body });
 }
 
-function run(bytes, fileName) {
+function run(bytes, fileName, { timeoutMs = 30_000 } = {}) {
   const path = join(dir, fileName);
   writeFileSync(path, bytes);
   return spawnSync(process.execPath, [script, path], {
     encoding: "utf8",
-    timeout: 30_000,
+    timeout: timeoutMs,
     // An empty value keeps the script from appending to a CI job summary.
     env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
   });
@@ -202,6 +202,29 @@ test("a WASM whose code section is cut short is refused with the unexpected-end 
   // The section declares 10 payload bytes, and the file holds 4.
   const file = Buffer.from([...WASM_HEADER, 10, 10, 1, 2, 0x00, 0x0b]);
   assertRefuses(run(file, "cut-short.wasm"), "unexpected end of data");
+});
+
+// A script that loops on a file never exits, so these cases stop it well
+// before the 30-second default: a timed-out run has no exit status.
+const LOOP_TIMEOUT_MS = 5_000;
+
+test("a WASM section size of 148 continuation bytes is refused, not read forever", () => {
+  // 148 bytes of 0x80 overflow the decoder's scale to Infinity, and the value
+  // to NaN, which no length check refuses.
+  const file = Buffer.from([...WASM_HEADER, 10, ...new Array(148).fill(0x80), 0x00]);
+  assertRefuses(run(file, "overlong-uleb.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 9 runs past 10 bytes");
+});
+
+test("a WASM LEB128 number longer than 10 bytes is refused", () => {
+  const file = Buffer.from([...WASM_HEADER, 10, ...new Array(10).fill(0x80), 0x01]);
+  assertRefuses(run(file, "eleven-byte-uleb.wasm", { timeoutMs: LOOP_TIMEOUT_MS }), "a LEB128 number at byte 9 runs past 10 bytes");
+});
+
+test("a sectionless ELF64 is refused with the no-.symtab message", () => {
+  // No section header table: e_shoff, e_shentsize, and e_shnum are all 0.
+  const file = Buffer.alloc(ELF_HEADER_BYTES);
+  file.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+  assertRefuses(run(file, "sectionless.elf"), "has no .symtab section (build with -Dlibfx-symbols=true)");
 });
 
 test("a WASM with a bad version is refused with the unsupported-version message", () => {
