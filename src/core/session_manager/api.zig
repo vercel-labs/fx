@@ -757,7 +757,7 @@ fn checkLanguage(gpa: std.mem.Allocator, raw: []const u8) AppendError!void {
 
 test "checkLanguage reports running out of memory, never a bad language" {
     const testing_allocator = @import("testing_allocator.zig");
-    try testing_allocator.expectOutOfMemoryReported(testing_allocator.no_resize, checkLanguage, .{"\"\\u0065n\""});
+    try testing_allocator.expectOutOfMemoryNotLost(testing_allocator.no_resize, checkLanguage, .{"\"\\u0065n\""});
 }
 
 const max_language_bytes = 24;

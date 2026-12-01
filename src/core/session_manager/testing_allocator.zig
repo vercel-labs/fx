@@ -34,7 +34,7 @@ fn free(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usi
 /// `std.testing.FailingAllocator` refuses every allocation from its index on,
 /// so code that drops `error.OutOfMemory` and then allocates again still
 /// returns it from the later `try`, and a sweep cannot see the loss. Here the
-/// later allocations succeed, so the loss shows as a success or another error.
+/// later allocations succeed, so the loss shows as another error or a wrong result.
 pub const FailOnce = struct {
     backing: std.mem.Allocator,
     fail_index: usize,
@@ -72,11 +72,14 @@ fn failOnceFree(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret
 }
 
 /// Calls `run(allocator, args...)` once for each allocation it makes, with
-/// only that allocation refused. Each of those calls must return
-/// `error.OutOfMemory`, and the call in which nothing is refused must succeed.
-/// Back it with `no_resize`, or with an arena over it for code that leaves
-/// its allocations to an arena.
-pub fn expectOutOfMemoryReported(backing: std.mem.Allocator, comptime run: anytype, args: anytype) !void {
+/// only that allocation refused. Each of those calls must end in
+/// `error.OutOfMemory` or succeed, and `run` checks that a success is still
+/// the right result: code may absorb a refusal with nothing lost, as
+/// `ArenaAllocator.reset` does, but never turn it into another error or a
+/// wrong result. The call in which nothing is refused must succeed. Back it
+/// with `no_resize`, or with an arena over it for code that leaves its
+/// allocations to an arena.
+pub fn expectOutOfMemoryNotLost(backing: std.mem.Allocator, comptime run: anytype, args: anytype) !void {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
         var failing: FailOnce = .{ .backing = backing, .fail_index = fail_index };
@@ -85,9 +88,7 @@ pub fn expectOutOfMemoryReported(backing: std.mem.Allocator, comptime run: anyty
             _ = try result;
             return;
         }
-        if (result) |_| {
-            return error.SwallowedOutOfMemoryError;
-        } else |err| {
+        if (result) |_| {} else |err| {
             if (err != error.OutOfMemory) return err;
         }
     }
@@ -95,14 +96,24 @@ pub fn expectOutOfMemoryReported(backing: std.mem.Allocator, comptime run: anyty
 
 test "a sweep that refuses one allocation at a time sees an error dropped before a later allocation" {
     const Case = struct {
-        fn dropsIt(gpa: std.mem.Allocator) error{OutOfMemory}!void {
-            const first = gpa.alloc(u8, 8) catch null;
-            defer if (first) |bytes| gpa.free(bytes);
+        /// Drops the error, keeps one item fewer, then allocates again.
+        fn dropsIt(gpa: std.mem.Allocator) error{ OutOfMemory, LostItem }!void {
+            var kept: usize = 0;
+            if (gpa.alloc(u8, 8)) |bytes| {
+                gpa.free(bytes);
+                kept += 1;
+            } else |_| {}
             gpa.free(try gpa.alloc(u8, 8));
+            if (kept != 1) return error.LostItem;
         }
         fn renamesIt(gpa: std.mem.Allocator) error{ OutOfMemory, Corrupt }!void {
             const first = gpa.alloc(u8, 8) catch return error.Corrupt;
             defer gpa.free(first);
+            gpa.free(try gpa.alloc(u8, 8));
+        }
+        /// Absorbs a refusal with nothing lost.
+        fn absorbsIt(gpa: std.mem.Allocator) error{OutOfMemory}!void {
+            if (gpa.alloc(u8, 64)) |spare| gpa.free(spare) else |_| {}
             gpa.free(try gpa.alloc(u8, 8));
         }
         fn reportsIt(gpa: std.mem.Allocator) error{OutOfMemory}!void {
@@ -111,7 +122,8 @@ test "a sweep that refuses one allocation at a time sees an error dropped before
             gpa.free(try gpa.alloc(u8, 8));
         }
     };
-    try std.testing.expectError(error.SwallowedOutOfMemoryError, expectOutOfMemoryReported(no_resize, Case.dropsIt, .{}));
-    try std.testing.expectError(error.Corrupt, expectOutOfMemoryReported(no_resize, Case.renamesIt, .{}));
-    try expectOutOfMemoryReported(no_resize, Case.reportsIt, .{});
+    try std.testing.expectError(error.LostItem, expectOutOfMemoryNotLost(no_resize, Case.dropsIt, .{}));
+    try std.testing.expectError(error.Corrupt, expectOutOfMemoryNotLost(no_resize, Case.renamesIt, .{}));
+    try expectOutOfMemoryNotLost(no_resize, Case.absorbsIt, .{});
+    try expectOutOfMemoryNotLost(no_resize, Case.reportsIt, .{});
 }

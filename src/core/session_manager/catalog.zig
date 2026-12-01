@@ -817,7 +817,7 @@ test "decodeRecord reports running out of memory, never an unreadable line" {
     for (payloads) |payload| {
         var line: std.ArrayList(u8) = .empty;
         try log_mod.appendFramed(arena.allocator(), &line, payload);
-        try testing_allocator.expectOutOfMemoryReported(arena.allocator(), Case.run, .{line.items});
+        try testing_allocator.expectOutOfMemoryNotLost(arena.allocator(), Case.run, .{line.items});
     }
 }
 
@@ -840,7 +840,7 @@ test "summaryFrom reports running out of memory while it reads the set workspace
     };
     var arena = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
     defer arena.deinit();
-    try testing_allocator.expectOutOfMemoryReported(arena.allocator(), Case.run, .{&summary});
+    try testing_allocator.expectOutOfMemoryNotLost(arena.allocator(), Case.run, .{&summary});
 }
 
 test "the live size is the share of folded lines still the newest of their id" {
