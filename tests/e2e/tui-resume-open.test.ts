@@ -8,7 +8,7 @@
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
@@ -62,7 +62,8 @@ function turnTerminalLight(session: TmuxSession): void {
 }
 
 function setup() {
-  const root = mkdtempSync(join(tmpdir(), "fx-resume-open-"));
+  // macOS temp folders are links (/var to /private/var); fx keys sessions by the resolved workspace.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-open-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(workspace, { recursive: true });
