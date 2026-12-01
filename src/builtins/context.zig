@@ -3912,6 +3912,27 @@ test "turn context names the provider, effort, and speed beside the model, escap
     });
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hostile, "</fx-turn-context>"));
 
+    const hostile_effort = try writeTurnContext(arena, "/tmp/workspace", "m", .{
+        .provider = "gateway",
+        .effort = "high\nfast_mode: false",
+        .fast_mode = true,
+        .ultrafast_mode = false,
+    });
+    try expectContains(hostile_effort, "effort: high&#x0a;fast_mode: false\nfast_mode: true\n");
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, hostile_effort, "\nfast_mode: "));
+
+    const host_with_selection = try buildTurnContextFragmentForHost(arena, "/native", .{
+        .root = "/workspace",
+        .cwd = "/workspace",
+        .home = "/home/visitor",
+    }, "openai/gpt-5.5", .{
+        .provider = "gateway",
+        .effort = "low",
+        .fast_mode = false,
+        .ultrafast_mode = true,
+    });
+    try expectContains(host_with_selection, "model: openai/gpt-5.5\nprovider: gateway\neffort: low\nfast_mode: false\nultrafast_mode: true\nhome_directory: /home/visitor");
+
     const without_selection = try buildTurnContextFragment(arena, "/tmp/workspace", "openai/gpt-5.5");
     try expectNotContains(without_selection, "provider:");
     try expectNotContains(without_selection, "fast_mode:");

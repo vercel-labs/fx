@@ -23,6 +23,7 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
@@ -43,7 +44,7 @@ pub const ActiveTurnSelection = struct {
         return .{
             .provider = provider,
             .effort = settings.effort,
-            .fast_mode = settings.fast_mode,
+            .fast_mode = model_capabilities.requestsFastMode(settings.fast_mode, settings.ultrafast_mode),
             .ultrafast_mode = settings.ultrafast_mode,
         };
     }
@@ -4669,6 +4670,21 @@ test "the active turn selection is a copy that ends with its turn, so the next t
     try std.testing.expect(next.ultrafast_mode);
     try std.testing.expect(next.provider == .codex);
     runtime.clearActiveTurnSelection();
+}
+
+test "a turn that keeps Fast on under Ultrafast names Fast off, as its requests send it" {
+    // A fast session resumed with --ultrafast keeps fast_mode set, so Fast comes back when Ultrafast turns off.
+    const resumed_with_ultrafast = ActiveTurnSelection.init(.gateway, .{
+        .effort = types.ReasoningEffort.literal("high"),
+        .fast_mode = true,
+        .ultrafast_mode = true,
+    });
+    try std.testing.expect(!resumed_with_ultrafast.fast_mode);
+    try std.testing.expect(resumed_with_ultrafast.ultrafast_mode);
+
+    const fast_only = ActiveTurnSelection.init(.gateway, .{ .fast_mode = true });
+    try std.testing.expect(fast_only.fast_mode);
+    try std.testing.expect(!fast_only.ultrafast_mode);
 }
 
 test "wait card: the continue selection is taken once, then gone" {

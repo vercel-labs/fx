@@ -498,6 +498,12 @@ pub fn withEffortUpdates(capabilities: Capabilities, options: ResolvedProviderOp
     return anchored;
 }
 
+/// Whether a turn's requests ask for Fast. Ultrafast replaces Fast while it is on, and the
+/// setting keeps Fast so that it comes back when Ultrafast turns off.
+pub fn requestsFastMode(fast_mode: bool, ultrafast_mode: bool) bool {
+    return fast_mode and !ultrafast_mode;
+}
+
 /// Ultrafast is an explicit, catalog-verified OpenAI Gateway opt-in. Unlike Fast,
 /// unsupported or unknown capabilities must not silently downgrade before sending.
 pub fn resolveUltrafastProviderOptions(
