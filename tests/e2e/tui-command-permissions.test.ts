@@ -3972,7 +3972,8 @@ describe("effect-aware command permissions", () => {
         TIMEOUT,
       );
       expect(existsSync(marker)).toBe(false);
-      await activeSession.sendKeys("Escape");
+      // "3. No" rejects the action, and the turn goes on.
+      await activeSession.sendKeys("3");
       await activeSession.waitForText("Reviewer unavailable handled normally.", TIMEOUT);
 
       expect(existsSync(marker)).toBe(false);
@@ -5181,6 +5182,9 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           env: gatewayEnv(root, gateway, {
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "permission",
+            // One wait fits this budget and the next does not, so the
+            // review sends twice.
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           }),
           timeoutMs: TIMEOUT,
         },
@@ -5197,7 +5201,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(trace.match(/event=auto_review_result/g)).toHaveLength(1);
       expect(trace).toContain("decision=unavailable");
       expect(trace).toContain(
-        "event=auto_review_transport result=transient_failure http_status=502",
+        "event=auto_review_transport result=failed kind=server http_status=502",
       );
       expect(trace).toContain("fallback_reason=transport_transient");
     },
