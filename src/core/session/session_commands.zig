@@ -1276,10 +1276,8 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
-        /// `picked` is the picked model's capabilities when the caller read them for this pick. Null reads them here, as a
-        /// held change does when it finishes later.
-        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !bool {
-            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+        /// `capabilities` is the picked model's, read once by `continuePickedModel`.
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
             const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
             var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
             setting.effort = effort;
@@ -1290,8 +1288,9 @@ pub fn Commands(comptime App: type) type {
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
         /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
         pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
-            if (try holdPickedSpeed(app, agent, pick, effort, picked)) return;
-            try startPickedModel(app, agent, pick, effort, picked);
+            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+            if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
+            try startPickedModel(app, agent, pick, effort, capabilities);
         }
 
         /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
@@ -3705,6 +3704,19 @@ test "session_commands selectModelFromPicker with a speed reads the picked model
     app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
 
     try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", .auto, true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands continuePickedModel reads the picked model's capabilities once when no hook asks" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    const pick: setting_change.PickedModel = .{ .model = "anthropic/claude-opus-4.6", .fast_mode = true, .ultrafast_mode = false };
+    try Commands(FakeApp).continuePickedModel(&app, (&app).agent(), pick, .auto, null);
 
     try std.testing.expect(app.fast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
