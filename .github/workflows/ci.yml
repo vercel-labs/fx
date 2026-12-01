@@ -979,6 +979,10 @@ jobs:
       - name: Test the code size report
         run: node sdk/tests/test-report-namespace-sizes.mjs
 
+      # The check below must refuse a file without the names it searches.
+      - name: Test the left-out code check
+        run: node sdk/tests/test-left-out-symbols-check.mjs
+
       # The function names in that build show code the shipped addon leaves
       # out, even after LLVM inlines it into a caller.
       - name: Check that the addon leaves out code libfx never runs
