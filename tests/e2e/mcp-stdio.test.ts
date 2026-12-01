@@ -6081,6 +6081,49 @@ describe("fx mcp call", () => {
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
+  // A JSON object nested `levels` deep: `{"a":` for each level but the innermost, which is `{}`.
+  const nestedJsonObject = (levels: number) => "{\"a\":".repeat(levels - 1) + "{}" + "}".repeat(levels - 1);
+  // Writes one request line straight to the bridge socket, with no client in between, and prints the reply.
+  const rawRequestScript = `import json, os, socket, sys
+depth = int(sys.argv[1])
+arguments = "{}"
+for _ in range(depth - 1):
+    arguments = '{"a":' + arguments + "}"
+line = '{"v":1,"token":"' + os.environ["FX_MCP_CALL_TOKEN"] + '","op":"call","tool":"${TOOL_NAME}","arguments":' + arguments + "}" + chr(10)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["FX_MCP_CALL_SOCKET"])
+sock.sendall(line.encode())
+sock.shutdown(socket.SHUT_WR)
+header = json.loads(sock.makefile("rb").read().split(chr(10).encode())[0])
+sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")))
+`;
+
+  test("arguments nested 129 levels exit 2, say why, send nothing, and the turn goes on", async () => {
+    const root = bridgeRoot("bridge-deep-arguments");
+    writeFileSync(join(root.workspace, "deep.json"), nestedJsonObject(129));
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat deep.json)"; echo "exit=$?"`);
+    expect(seen).toContain("fx mcp call: the arguments nest deeper than 128 levels.");
+    expect(seen).toContain("exit=2");
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test("a request line nested 300 levels gets the malformed refusal, and the turn goes on", async () => {
+    const root = bridgeRoot("bridge-raw-deep-line");
+    writeFileSync(join(root.workspace, "raw.py"), rawRequestScript);
+    const seen = await runBridgeCommand(root, "python3 raw.py 300; echo \" exit=$?\"");
+    expect(seen).toContain("status=refused reason=malformed exit=0");
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test("arguments nested 128 levels reach the server, and the call answers", async () => {
+    const root = bridgeRoot("bridge-deep-128");
+    writeFileSync(join(root.workspace, "deep.json"), `{"text":"hello","deep":${nestedJsonObject(127)}}`);
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat deep.json)" > out.txt 2> err.txt; echo "exit=$?"; cat err.txt; tail -c 18 out.txt`);
+    expect(seen).toContain("exit=0");
+    expect(seen).toContain("BRIDGE_TAIL:hello");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 90_000);
+
   test("a ninth call while eight are running exits 4, and it never reaches the server", async () => {
     const root = bridgeRoot("bridge-busy", {}, { mode: "stall_operation", operationTimeoutMs: 15_000 });
     const holders = Array.from({ length: 8 }, (_, index) =>
