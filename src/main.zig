@@ -955,6 +955,7 @@ const App = struct {
 
     pub fn rebindAfterInit(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.rebindAfterMove(self, agent);
+        self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
         // The WebAssembly terminal runs `/usage` fetches in its event loop,
         // which they pulse through the app while they wait.
         if (comptime host_target.is_wasm) {
@@ -3980,6 +3981,13 @@ const App = struct {
     /// picker and the open its row runs too (`closeQueryMenus`).
     pub fn closeQueryMenus(self: *App, agent: *agents.Agent, reason: []const u8) void {
         _ = app_commands.Handlers(App).closeQueryMenus(self, agent, reason);
+    }
+
+    /// The auth picker takes the footer and Enter on the instance on screen,
+    /// whichever request or command opened it.
+    fn closeQueryMenusForAuthPicker(context: *anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        self.closeQueryMenus(if (self.agent_on_screen) |child| &child.agent else &self.main_agent, "auth_picker_opened");
     }
 
     pub fn closeAgentsMenu(self: *App) void {
@@ -13083,6 +13091,57 @@ test "a typed query menu's query never becomes the draft when another surface re
                 try std.testing.expect(!app.skills.menu.active);
             }
             try std.testing.expectEqual(opener == .help_command, app.input_runtime.help_menu.active);
+        }
+    }
+}
+
+test "an auth picker that opens on its own closes the query menu under it, and the session picker's open" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { settings, model, mcp, session_picker };
+    // The pickers a background step opens from closed: onboarding once the
+    // launch credential settles, the picker an inventory refresh opens, and
+    // a provider switch's key field. A team list opens only inside an open
+    // picker (`collectTeamListFacts`).
+    const Opener = enum { onboarding, inventory, provider_key };
+    for (std.enums.values(Menu)) |menu| {
+        for (std.enums.values(Opener)) |opener| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            app.rebindAfterInit(&app.main_agent);
+            switch (menu) {
+                .settings => app.input_runtime.settings_menu.open(),
+                .model => app.model_cache.menu.active = true,
+                .mcp => app.mcp.openHostMenu(),
+                .session_picker => app.main_agent.session_persistence.session_picker.active = true,
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, "sound");
+
+            switch (opener) {
+                .onboarding => app.auth.openOnboardingPicker(alloc),
+                .inventory => app.auth.openPickerForProvider(alloc, .gateway),
+                .provider_key => app.auth.openGoogleApiKeyPicker(alloc),
+            }
+            errdefer std.debug.print("menu={t} opener={t} auth={} sessions={} settings={} model={} mcp={} query=\"{s}\"\n", .{
+                menu,
+                opener,
+                app.auth.pickerView().active,
+                app.main_agent.session_persistence.session_picker.active,
+                app.input_runtime.settings_menu.active,
+                app.model_cache.menu.active,
+                app.mcp.hostMenuActive(),
+                app.input_runtime.edit_state.input.items,
+            });
+            try std.testing.expect(app.auth.pickerView().active);
+            try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expect(!app.model_cache.menu.active);
+            try std.testing.expect(!app.mcp.hostMenuActive());
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
         }
     }
 }

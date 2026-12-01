@@ -2505,6 +2505,11 @@ pub const ProviderCredentialSelection = union(enum) {
     failed: credentials.LoadFailure,
 };
 
+pub const PickerOpening = struct {
+    context: *anyopaque,
+    run: *const fn (context: *anyopaque) void,
+};
+
 pub const Runtime = struct {
     const Self = @This();
 
@@ -2525,6 +2530,11 @@ pub const Runtime = struct {
     fx_login_status: credentials.FxLoginReadStatus = .not_attempted,
     onboarding_skipped: bool = false,
     picker_active: bool = false,
+    /// Runs each time the picker opens from closed, before it shows, so the
+    /// app closes what the picker takes the footer from: the menus that
+    /// search with the composer, the session picker and its open too. The
+    /// app sets it once it has its final address (`App.rebindAfterInit`).
+    picker_opening: ?PickerOpening = null,
     picker_selection: ?Choice = null,
     picker_include_skip: bool = false,
     picker_stage: PickerStage = .root,
@@ -2611,7 +2621,7 @@ pub const Runtime = struct {
         auth_mode: credentials.AuthMode,
     ) void {
         comptime {
-            if (@typeInfo(Self).@"struct".field_names.len != 43) {
+            if (@typeInfo(Self).@"struct".field_names.len != 44) {
                 @compileError("update Runtime.initInto for the changed field set");
             }
         }
@@ -2628,6 +2638,7 @@ pub const Runtime = struct {
         storage.fx_login_status = .not_attempted;
         storage.onboarding_skipped = false;
         storage.picker_active = false;
+        storage.picker_opening = null;
         storage.picker_selection = null;
         storage.picker_include_skip = false;
         storage.picker_stage = .root;
@@ -3178,6 +3189,14 @@ pub const Runtime = struct {
         }
     }
 
+    /// Every way the picker opens goes through here.
+    fn activatePicker(self: *Self) void {
+        if (!self.picker_active) {
+            if (self.picker_opening) |opening| opening.run(opening.context);
+        }
+        self.picker_active = true;
+    }
+
     pub fn openPicker(self: *Self, alloc: Allocator) void {
         self.openPickerForProvider(alloc, .gateway);
     }
@@ -3199,7 +3218,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_include_skip = include_skip;
         self.picker_stage = .root;
         self.picker_selection = self.pickerView().choiceAt(0);
@@ -3291,7 +3310,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_stage = .connections;
         self.picker_selection = self.pickerView().choiceAt(0);
     }
@@ -3304,7 +3323,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_include_skip = false;
         self.picker_stage = .provider;
         self.provider_picker_active = active_provider;
@@ -3389,7 +3408,7 @@ pub const Runtime = struct {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_stage = .api_key;
         self.picker_selection = null;
         self.api_key_returns_to_root = returns_to_root;
@@ -3468,7 +3487,7 @@ pub const Runtime = struct {
         if (!started) return false;
         self.exitApiKeyStage(alloc, .screen_replacement);
         self.clearTeamSelection(alloc);
-        self.picker_active = true;
+        self.activatePicker();
         self.picker_stage = .sign_in;
         self.picker_selection = null;
         self.sign_in_source = source;
@@ -3624,7 +3643,7 @@ pub const Runtime = struct {
         const target = deps.target;
         const action: AcquisitionAction = if (target == .google) .gemini_api_key else .setup;
         self.exitApiKeyStage(alloc, .saved);
-        self.picker_active = returns_to_root;
+        if (returns_to_root) self.activatePicker() else self.picker_active = false;
         if (!returns_to_root or self.picker_include_skip) {
             self.picker_stage = .root;
             self.picker_selection = if (returns_to_root) .{ .action = action } else null;
