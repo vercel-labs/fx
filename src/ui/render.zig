@@ -58,11 +58,26 @@ pub fn setTruecolorSupport(enabled: bool) void {
     truecolor_enabled = enabled;
 }
 
-// A configured light|dark pin (FX_THEME or the settings "theme" key) locks the
-// variant. Custom themes keep the live monitor so terminal mode flips
-// re-resolve the theme pair without a restart.
+/// A light|dark pin locks the variant. Startup records the pin that FX_THEME
+/// or the settings "theme" key chose, and `/theme` replaces it, so the record
+/// decides, not FX_THEME. Custom themes keep the live monitor so terminal
+/// mode flips re-resolve the theme pair without a restart.
 pub fn themeInputLocked() bool {
-    return explicitThemeOverride() != null or shared_theme.variantPinned();
+    return shared_theme.variantPinned();
+}
+
+test "a theme picked after an FX_THEME pin lets terminal mode updates in" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("FX_THEME", "dark");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    defer shared_theme.setSource(null, false);
+
+    shared_theme.setSource(null, true);
+    try std.testing.expect(themeInputLocked());
+    shared_theme.setSource("geist", false);
+    try std.testing.expect(!themeInputLocked());
 }
 
 pub fn truecolorIsEnabled() bool {
