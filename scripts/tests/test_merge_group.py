@@ -50,12 +50,13 @@ def job_condition(workflow: str, check: str) -> str:
 
 def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bool:
     """Evaluates the workflow's top-level `cancel-in-progress` for one event.
-    It reads `true`, `false`, or an expression over `github.event_name` and
-    `inputs.dev_gate` built from `!`, `&&`, `||`, `==`, `!=`, brackets, and
-    quoted strings, and compares strings without regard to case, as GitHub
-    does. It does not coerce types, so it refuses anything else: a `''`
-    escape, a `!` before an operator, a malformed expression, or a result that
-    is not a boolean."""
+    GitHub reads only `true`, `false`, or one `${{ }}` expression there. This
+    reads expressions over `github.event_name` and `inputs.dev_gate` built
+    from `!`, `&&`, `||`, `==`, `!=`, brackets, `true`, `false`, and quoted
+    strings, and compares strings without regard to case, as GitHub does.
+    It never coerces a type: `!`, `&&`, and `||` take booleans, `==` and
+    `!=` take two values of the same type and do not chain, and the result
+    must be a boolean. It raises AssertionError on anything else."""
     block = re.search(r"^concurrency:\n((?:[ \t].*\n|\n)*)", workflow, re.MULTILINE)
     if block is None:
         raise AssertionError("the workflow has no top-level concurrency")
@@ -63,31 +64,89 @@ def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bo
     if value is None:
         raise AssertionError("the workflow's concurrency has no cancel-in-progress")
     text = value.group(1).strip()
+    if text in ("true", "false"):
+        return text == "true"
     expression = re.fullmatch(r"\$\{\{(.*)\}\}", text)
-    source = expression.group(1) if expression else text
-    names = {"github.event_name": repr(event.lower()), "inputs.dev_gate": repr(dev_gate), "true": "True", "false": "False"}
-    tokens = re.findall(r"'(?:[^']|'')*'|[A-Za-z_][A-Za-z0-9_.]*|&&|\|\||==|!=|!|\(|\)|\S", source)
-    words = {"&&": " and ", "||": " or ", "!": " not ", "==": "==", "!=": "!=", "(": "(", ")": ")"}
-    python = []
-    for index, token in enumerate(tokens):
-        if token == "!" and (index + 1 == len(tokens) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.]*|\(|!", tokens[index + 1])):
-            raise AssertionError("cancel-in-progress puts ! before an operator, which this test does not read")
-        if token.startswith("'"):
-            if "''" in token[1:-1]:
-                raise AssertionError("cancel-in-progress has a '' escape, which this test does not read")
-            python.append(repr(token[1:-1].lower()))
-        elif token in words:
-            python.append(words[token])
-        elif token in names:
-            python.append(names[token])
-        else:
-            raise AssertionError(f"cancel-in-progress uses {token!r}, which this test does not read")
-    try:
-        result = eval("".join(python), {"__builtins__": {}}, {})
-    except (SyntaxError, NameError, TypeError) as error:
-        raise AssertionError(f"cancel-in-progress is not an expression this test reads: {text}") from error
+    if expression is None:
+        raise AssertionError(f"cancel-in-progress is neither true, false, nor one ${{{{ }}}} expression: {text}")
+    names = {"github.event_name": event.lower(), "inputs.dev_gate": dev_gate}
+    tokens = re.findall(r"'[^']*'|[A-Za-z_][A-Za-z0-9_.]*|&&|\|\||==|!=|!|\(|\)|\S", expression.group(1))
+    position = 0
+
+    def refuse(why: str) -> AssertionError:
+        return AssertionError(f"cancel-in-progress {why}, which this test does not read: {text}")
+
+    def peek() -> str | None:
+        return tokens[position] if position < len(tokens) else None
+
+    def take() -> str:
+        nonlocal position
+        if position >= len(tokens):
+            raise refuse("ends early")
+        position += 1
+        return tokens[position - 1]
+
+    def boolean(value: bool | str, operator: str) -> bool:
+        if not isinstance(value, bool):
+            raise refuse(f"gives {operator} a string")
+        return value
+
+    def either() -> bool | str:
+        left = both()
+        while peek() == "||":
+            take()
+            # Both sides are read, so a wrong type is refused even where
+            # GitHub would never look at it.
+            right = both()
+            left = boolean(left, "||") | boolean(right, "||")
+        return left
+
+    def both() -> bool | str:
+        left = negation()
+        while peek() == "&&":
+            take()
+            right = negation()
+            left = boolean(left, "&&") & boolean(right, "&&")
+        return left
+
+    def negation() -> bool | str:
+        if peek() == "!":
+            take()
+            return not boolean(negation(), "!")
+        return comparison()
+
+    def comparison() -> bool | str:
+        left = operand()
+        if peek() not in ("==", "!="):
+            return left
+        operator = take()
+        right = operand()
+        if type(left) is not type(right):
+            raise refuse("compares a boolean with a string")
+        if peek() in ("==", "!="):
+            raise refuse("chains comparisons")
+        return (left == right) == (operator == "==")
+
+    def operand() -> bool | str:
+        token = take()
+        if token == "(":
+            inside = either()
+            if take() != ")":
+                raise refuse("leaves a bracket open")
+            return inside
+        if token in ("true", "false"):
+            return token == "true"
+        if token in names:
+            return names[token]
+        if len(token) >= 2 and token.startswith("'") and token.endswith("'"):
+            return token[1:-1].lower()
+        raise refuse(f"has {token!r} where a value belongs")
+
+    result = either()
+    if position != len(tokens):
+        raise refuse(f"has {tokens[position]!r} after a complete expression")
     if not isinstance(result, bool):
-        raise AssertionError(f"cancel-in-progress does not give a boolean: {text}")
+        raise refuse("does not give a boolean")
     return result
 
 
@@ -149,6 +208,32 @@ class MergeGroupTests(unittest.TestCase):
             with self.subTest(unread):
                 with self.assertRaises(AssertionError):
                     cancels_in_progress(workflow(unread), "merge_group")
+
+    def test_the_cancel_reader_refuses_what_github_would_read_otherwise(self) -> None:
+        def workflow(value: str) -> str:
+            return f"concurrency:\n  group: g\n  cancel-in-progress: {value}\n\njobs:\n"
+        refused = {
+            # GitHub reads only true, false, or one ${{ }} expression here.
+            "bare expression": "github.event_name == 'merge_group'",
+            "bare compound": "!inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group')",
+            "unterminated quote, !=": "${{ github.event_name != ' }}",
+            "unterminated quote, ==": "${{ github.event_name == ' }}",
+            # It would coerce these types, so this reader does not guess.
+            "! on a string": "${{ !github.event_name }}",
+            "&& on a string": "${{ github.event_name && true }}",
+            "a string hidden by a short circuit": "${{ false && 'not_a_bool' }}",
+            "a boolean compared with a string": "${{ inputs.dev_gate == 'false' }}",
+            "a chained comparison": "${{ 'a' == 'b' == false }}",
+            "adjacent strings": "${{ 'a' 'b' == 'ab' }}",
+        }
+        for name, value in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(AssertionError):
+                    cancels_in_progress(workflow(value), "merge_group")
+        # The forms ci.yml uses still read the same.
+        self.assertTrue(cancels_in_progress(workflow("${{ !(inputs.dev_gate) && !(github.event_name != 'merge_group') }}"), "merge_group"))
+        self.assertTrue(cancels_in_progress(workflow("${{ inputs.dev_gate == false }}"), "merge_group"))
+        self.assertTrue(cancels_in_progress(workflow("${{ (github.event_name == 'push') == false }}"), "merge_group"))
 
 if __name__ == "__main__":
     unittest.main()
