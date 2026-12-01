@@ -4,6 +4,7 @@
 const std = @import("std");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_depth = @import("../../shared/json_depth.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
@@ -126,6 +127,19 @@ pub const TurnHooks = struct {
         fields: []const hooks_engine.Field,
         mode: types.PermissionMode,
     ) std.mem.Allocator.Error!?hooks_engine.Outcome {
+        return self.dispatchWithInputDepth(arena, name, match_value, fields, mode, json_depth.stringify_max_depth);
+    }
+
+    /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
+    fn dispatchWithInputDepth(
+        self: *const TurnHooks,
+        arena: std.mem.Allocator,
+        name: hooks_engine.EventName,
+        match_value: ?[]const u8,
+        fields: []const hooks_engine.Field,
+        mode: types.PermissionMode,
+        updated_input_max_depth: usize,
+    ) std.mem.Allocator.Error!?hooks_engine.Outcome {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
@@ -136,6 +150,7 @@ pub const TurnHooks = struct {
             .scope = self.scope(mode),
             .match_value = match_value,
             .fields = fields,
+            .updated_input_max_depth = updated_input_max_depth,
         };
         const maybe = try runtime.dispatch(arena, event, self.trust_required, self.cancel);
         if (maybe) |held| {
@@ -593,12 +608,7 @@ pub const TurnHooks = struct {
         }) orelse return .{};
 
         if (outcome.decision == .deny) {
-            const reason = outcome.reason orelse "no reason given";
-            const notice = arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this compaction.";
-            };
-            return .{ .blocked_notice = notice };
+            return .{ .blocked_notice = compactionStopNotice(arena, &outcome) };
         }
         return .{ .instructions = outcome.additional_context };
     }
@@ -736,7 +746,10 @@ pub const TurnHooks = struct {
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
         };
 
-        const outcome = (try self.dispatch(arena, .pre_tool_use, name, &fields, mode)) orelse return .{};
+        // A toolbox run wraps its input one level deeper, so the input it can take is one level shallower.
+        const carried = subject.* != null and subject.*.?.carried_by != null;
+        const updated_input_depth: usize = if (carried) json_depth.stringify_max_depth - 1 else json_depth.stringify_max_depth;
+        const outcome = (try self.dispatchWithInputDepth(arena, .pre_tool_use, name, &fields, mode, updated_input_depth)) orelse return .{};
 
         if (outcome.stop_reason) |stop_reason| {
             const reason = try arena.print("A hook ended the turn: {s}", .{stop_reason});
@@ -792,6 +805,32 @@ fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u
         if (text.len > 0) return arena.print("Hook {f} blocked {s}: {f}", .{ text_utils.terminalSafe(hook_id), tool, text_utils.terminalSafe(text) });
     }
     return arena.print("Hook {f} blocked {s}.", .{ text_utils.terminalSafe(hook_id), tool });
+}
+
+/// The notice for a compaction that a PreCompact deny stopped. A changed hook did not run, so it did not
+/// block anything: fx stopped the compaction, and the notice says how to trust the hook again. Any other
+/// deny came from a hook that ran. Allocated with `arena`.
+fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
+            break :blk "Compaction stopped: a hook changed since you trusted it.";
+        };
+    }
+    return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this compaction.";
+    };
+}
+
+/// Whether the hook that decided an outcome changed since it was trusted: its notice has kind `.changed` and its id.
+fn decidedByChangedHook(outcome: *const hooks_engine.Outcome) bool {
+    const decider = outcome.decided_by orelse return false;
+    for (outcome.notices) |notice| {
+        if (notice.kind == .changed and std.mem.eql(u8, notice.hook_id, decider)) return true;
+    }
+    return false;
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
@@ -1402,6 +1441,11 @@ fn toolboxWithArguments(arena: std.mem.Allocator, outer_json: []const u8, update
     };
     if (outer != .object) {
         debug_trace.logf("hooks", "could not rewrite toolbox arguments; the call runs with the hook's input", .{});
+        return outer_json;
+    }
+    // A carried call takes one level less than a direct call, so the wrapped arguments still fit Stringify.
+    if (json_depth.exceedsDepth(updated, json_depth.stringify_max_depth - 1)) {
+        debug_trace.logf("hooks", "could not rewrite toolbox arguments: the hook's input nests too deeply; the call runs with the hook's input", .{});
         return outer_json;
     }
     const updated_value = std.json.parseFromSliceLeaky(std.json.Value, arena, updated, .{}) catch |err| switch (err) {
@@ -2055,6 +2099,117 @@ test "a toolbox run takes the rewritten arguments" {
 
     const untouched = "not json";
     try std.testing.expectEqualStrings(untouched, try toolboxWithArguments(arena, untouched, "{\"command\":\"pwd\"}"));
+}
+
+/// `arrays` nested arrays, as the text of one value.
+fn nestedArrays(arena: std.mem.Allocator, arrays: usize) std.mem.Allocator.Error![]u8 {
+    const text = try arena.alloc(u8, arrays * 2);
+    @memset(text[0..arrays], '[');
+    @memset(text[arrays..], ']');
+    return text;
+}
+
+/// `{"a":` then `arrays` nested arrays and a closing brace. The object is one level, so `arrays` make `arrays + 1` levels.
+fn objectWithNestedArrays(arena: std.mem.Allocator, arrays: usize) ![]u8 {
+    return arena.print("{{\"a\":{s}}}", .{try nestedArrays(arena, arrays)});
+}
+
+test "a toolbox run keeps its arguments when a hook's input passes the stringify limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+
+    // 255 arrays make 256 levels, one past what a carried call takes. The fallback keeps the
+    // outer arguments. Before the guard, Stringify aborted here.
+    const too_deep = try objectWithNestedArrays(arena, 255);
+    try std.testing.expectEqualStrings(outer, try toolboxWithArguments(arena, outer, too_deep));
+
+    // 254 arrays make 255 levels, which the outer object wraps to the 256 that Stringify takes.
+    const rewritten = try toolboxWithArguments(arena, outer, try objectWithNestedArrays(arena, 254));
+    try std.testing.expect(!json_depth.exceedsDepth(rewritten, 256));
+    try std.testing.expect(json_depth.exceedsDepth(rewritten, 255));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, rewritten, .{});
+    try std.testing.expectEqualStrings("read_file", parsed.object.get("run").?.string);
+}
+
+/// A PreToolUse hook that cats an answer with an `updatedInput` of `arrays` nested arrays under `a`, and runs
+/// under `on_failure`. The answer goes in a file: a long command word trips the trust scan's stat of that word.
+fn updatedInputHookFile(arena: std.mem.Allocator, workspace: []const u8, arrays: usize, on_failure: []const u8) ![]u8 {
+    const answer_path = try arena.print("{s}/deep-answer.json", .{workspace});
+    const answer = try arena.print(
+        "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}",
+        .{try nestedArrays(arena, arrays)},
+    );
+    try io_mod.writeFileAtomic(arena, answer_path, answer);
+    return arena.print(
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat '{s}'\",\"on_failure\":\"{s}\"}}]}}]}}}}",
+        .{ answer_path, on_failure },
+    );
+}
+
+test "a hook's too deep updated input for a carried tool use keeps the call's input" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    // 255 arrays make 256 levels, one past what a carried call takes.
+    try writeHookFile(alloc, &fixture, try updatedInputHookFile(arena, fixture.workspace, 255, "proceed"));
+    runtime.refresh();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+    const inner = "{\"path\":\"note.txt\"}";
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
+    var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+
+    try std.testing.expectEqualStrings(outer, prepared.ready.arguments_json);
+    try std.testing.expectEqualStrings(inner, subject.?.arguments_json);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.find(u8, capture.hook_texts[0], "updatedInput nests too deeply") != null);
+}
+
+test "a block on failure denies a carried tool use whose hook input is too deep" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    try writeHookFile(alloc, &fixture, try updatedInputHookFile(arena, fixture.workspace, 255, "block"));
+    runtime.refresh();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+    const inner = "{\"path\":\"note.txt\"}";
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
+    var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+
+    switch (prepared) {
+        .blocked => {},
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expect(subject == null);
 }
 
 test "PreToolUse applies deny, allow, stop, and context" {
@@ -2838,6 +2993,46 @@ test "a PreToolUse deny notice names the hook and the tool, with the reason when
     try std.testing.expectEqualStrings("Hook guard blocked shell.", try denyNoticeText(arena, "guard", "shell", ""));
 }
 
+test "a compaction stopped by a changed hook says fx stopped it and how to trust it again" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its command or a file it runs changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.",
+        compactionStopNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &plain));
+
+    // A hook that ran and denied wins over a changed hook that did not run, so its own notice stays.
+    const ran_wins: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &ran_wins));
+}
+
 test "a ConfigChange hook that fails does not refuse, and its notice names the hook" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -3195,19 +3390,11 @@ test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never Wri
 test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
-    const actual = if (@typeInfo(@TypeOf(result)) == .error_union)
-        result
-    else
-        @as(std.mem.Allocator.Error!hooks_engine.Value, result);
-    try std.testing.expectError(error.OutOfMemory, actual);
+    try std.testing.expectError(error.OutOfMemory, result);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const invalid_raw = toolResponseValue(arena_state.allocator(), "plain text");
-    const invalid = if (@typeInfo(@TypeOf(invalid_raw)) == .error_union)
-        try invalid_raw
-    else
-        invalid_raw;
+    const invalid = try toolResponseValue(arena_state.allocator(), "plain text");
     switch (invalid) {
         .string => |s| try std.testing.expectEqualStrings("plain text", s),
         else => return error.TestUnexpectedResult,

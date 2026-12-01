@@ -18,6 +18,9 @@ pub const Feedback = struct {
     /// compaction runs right before the next message is sent, the one request
     /// fx can send to the provider exactly as before.
     scheduled: bool = false,
+    /// A PreCompact hook stopped the compaction, and its own notice already says why,
+    /// so the activity shows no text of its own and no row.
+    stopped_by_hook: bool = false,
 };
 
 pub fn failure(err: anyerror, stage: Stage, cancelled: bool) Feedback {
@@ -63,7 +66,7 @@ pub const Operation = struct {
         if (self.dismissed) return false;
         if (self.expires_at_ms) |expiry| if (now_ms >= expiry) return false;
         return switch (self.phase) {
-            .terminal => |feedback| feedback.outcome != .succeeded,
+            .terminal => |feedback| feedback.outcome != .succeeded and !feedback.stopped_by_hook,
             .preparing, .running, .stopping => true,
         };
     }

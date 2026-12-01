@@ -1,16 +1,19 @@
 #!/usr/bin/env node
-// Checks the sizes of the packages libfx publishes against
-// package-size-budgets.json. The budgets start about 10% above the sizes they
-// were set at; raise one only for a change that has to grow the package, and
-// say so in the change.
+// Checks the sizes of the packages libfx publishes. package-size-rules.mjs
+// judges them: each size must stay under its ceiling in
+// package-size-ceilings.json, which sits about 10% above the size it was set
+// at and changes only in a pull request of its own, and must not grow more
+// than 1% against the sizes measured on the base commit, unless the pull
+// request has the ci:size-growth label. CI uploads each push to main's sizes
+// (--sizes-out), and scripts/sdk-package-size-base.sh finds the base's.
 //
 // It also checks how each native addon was compiled (addNapiArtifact in
-// build.zig): each one leaves out unwind tables, which a budget's headroom
+// build.zig): each one leaves out unwind tables, which a ceiling's headroom
 // would not catch, and keeps frame pointers, which Apple's ABI requires.
 //
 // It also checks that each native addon leaves out fx's built-in tools, which
 // libfx agents never run (builtin_tools in build.zig). Their code would add
-// about 0.8 MB to an addon, less than a budget's headroom.
+// about 0.8 MB to an addon, less than a ceiling's headroom.
 //
 // It also checks that fx-core.wasm and each addon leave out text that only
 // the full ACP kernel, which `fx acp` runs, uses. libfx builds its kernel
@@ -26,21 +29,59 @@
 // planning and execution. libfx hosts bring their own tools.
 //
 //   node sdk/tests/test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print]
+//     [--event <name>] [--base <base.json>] [--growth-label]
+//     [--changed-files <file>] [--sizes-out <file>]
 //
-// --print prints the measured sizes as budgets JSON instead of checking them.
+// --print prints the measured sizes as JSON, in the shape of
+// package-size-ceilings.json, instead of checking them.
+// --event is the GitHub event name; without it the run judges as on push.
+// --base is the file sdk-package-size-base.sh writes: {commit, exact, sizes}.
+// --growth-label says the pull request has the ci:size-growth label.
+// --changed-files lists the pull request's files as `git diff --name-status`
+// prints them.
+// --sizes-out writes the measured sizes as JSON before they are judged.
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { nativeDirArgument, nativeTarballs } from "./native-package.mjs";
+import { judgePackageSizes } from "./package-size-rules.mjs";
 
+const usage = "usage: test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print] [--event <name>] [--base <base.json>] [--growth-label] [--changed-files <file>] [--sizes-out <file>]";
 const tarball = resolve(process.argv[2] ?? "");
 const nativeDir = nativeDirArgument();
-assert.ok(nativeDir, "usage: test-package-size.mjs <libfx.tgz> --native-dir <dir> [--print]");
-const budgets = JSON.parse(await readFile(new URL("./package-size-budgets.json", import.meta.url), "utf8"));
+assert.ok(nativeDir, usage);
+function optionValue(flag) {
+  const index = process.argv.indexOf(flag);
+  if (index < 0) return null;
+  const value = process.argv[index + 1];
+  assert.ok(value && !value.startsWith("--"), `${flag} needs a value; ${usage}`);
+  return value;
+}
+const event = optionValue("--event") ?? "push";
+const basePath = optionValue("--base");
+const changedFilesPath = optionValue("--changed-files");
+const sizesOutPath = optionValue("--sizes-out");
+const growthLabel = process.argv.includes("--growth-label");
+const ceilings = JSON.parse(await readFile(new URL("./package-size-ceilings.json", import.meta.url), "utf8"));
+let base = null;
+if (basePath !== null) {
+  base = JSON.parse(await readFile(basePath, "utf8"));
+  assert.ok(/^[0-9a-f]{40}$/.test(base.commit) && typeof base.exact === "boolean" && base.sizes && typeof base.sizes === "object", `${basePath} is not {commit, exact, sizes}`);
+}
+let changedFiles = null;
+if (changedFilesPath !== null) {
+  changedFiles = [];
+  for (const line of (await readFile(changedFilesPath, "utf8")).split("\n")) {
+    if (line === "") continue;
+    const [status, path] = line.split("\t");
+    assert.ok(status && path, `${changedFilesPath} has a line that is not "<status>\\t<path>": ${line}`);
+    changedFiles.push({ status, path });
+  }
+}
 // Each text must still be in its source file, so the check can't pass only
 // because a message was reworded.
 const fullKernelOnly = [
@@ -177,16 +218,12 @@ if (process.argv.includes("--print")) {
   process.exit(0);
 }
 
-const over = [];
-for (const [name, sizes] of Object.entries(measured)) {
-  const budget = budgets[name];
-  assert.ok(budget, `package-size-budgets.json has no budget for ${name}`);
-  for (const [metric, bytes] of Object.entries(sizes)) {
-    assert.ok(budget[metric], `package-size-budgets.json has no ${metric} budget for ${name}`);
-    const line = `${name} ${metric}: ${bytes} of ${budget[metric]} bytes (${Math.round(100 * bytes / budget[metric])}%)`;
-    console.log(line);
-    if (bytes > budget[metric]) over.push(line);
-  }
-}
-assert.deepEqual(over, [], `over budget. A .wasm over its budget may have skipped sdk/scripts/optimize-wasm.mjs:\n${over.join("\n")}`);
-console.log(`Package sizes passed: ${Object.keys(measured).length} files and packages within their budgets, every native addon has the expected code generation settings, and none contains fx's built-in tools`);
+if (sizesOutPath !== null) await writeFile(sizesOutPath, `${JSON.stringify(measured, null, 2)}\n`);
+
+const { lines, warnings, failures } = judgePackageSizes({ measured, ceilings, base, event, growthLabel, changedFiles });
+for (const line of lines) console.log(line);
+// GitHub reads these lines as annotations on the run.
+for (const warning of warnings) console.log(`::warning::${warning}`);
+for (const failure of failures) console.log(`::error::${failure}`);
+assert.deepEqual(failures, [], `the package sizes broke a rule in package-size-rules.mjs:\n${failures.join("\n")}`);
+console.log(`Package sizes passed: ${Object.keys(measured).length} files and packages within their ceilings and growth limits, every native addon has the expected code generation settings, and none contains fx's built-in tools`);

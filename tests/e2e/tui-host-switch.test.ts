@@ -18,9 +18,11 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
+import { parseCompleteJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -240,21 +242,14 @@ async function waitForPaneTitle(session: TmuxSession, done: (title: string) => b
   throw new Error(`pane title never matched; last saw ${JSON.stringify(title)}`);
 }
 
-// The complete lines of a session log's text. What follows the last newline is a line fx is still appending, so a
-// test that reads the log while fx runs leaves it out. (`logLines` in saved-sessions.ts reads a log the same way, but
-// it parses every line and refuses a superseded one, which these readers do not.)
-function completeLogLines(text: string): string[] {
-  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean);
-}
-
-// Every child line in the profile's saved session logs.
+// Every child line in the profile's saved session logs: the records whose kind starts with `child_`.
 function childLogLines(home: string): Array<{ kind?: string; work_id?: string; data?: { by?: string } }> {
   const sessions = join(home, ".fx", "sessions", "v2");
   if (!existsSync(sessions)) return [];
   return readdirSync(sessions).flatMap((id) => {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) return [];
-    return completeLogLines(readFileSync(log, "utf8")).filter((line) => line.includes('"child_')).map((line) => JSON.parse(line));
+    return parseCompleteJsonlLines<{ kind?: string; work_id?: string; data?: { by?: string } }>(readFileSync(log, "utf8")).filter((line) => line.kind?.startsWith("child_") === true);
   });
 }
 
@@ -372,7 +367,7 @@ function mainSessionLog(home: string): Array<{ kind?: string; type?: string; tur
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = completeLogLines(readFileSync(log, "utf8")).map((line) => JSON.parse(line));
+    const lines = parseCompleteJsonlLines<{ kind?: string; type?: string; turn?: number; data?: { text?: string } }>(readFileSync(log, "utf8"));
     if (lines.some((line) => line.kind === "child_spawned")) return lines;
   }
   return [];
@@ -639,7 +634,7 @@ async function withFx(
   switchTrace = env.FX_TRACE_LOG ?? join(home, "fx-trace.log");
   const launch = async (args = "") => {
     const session = await TmuxSession.create({
-      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : FX_BIN,
+      cmd: args ? `${JSON.stringify(FX_BIN)} ${args}` : shellQuote(FX_BIN),
       cwd: workspace,
       stderrPath,
       env: {
@@ -7579,6 +7574,75 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2n: a paste over the refused request card on an open /login sign-in never answers the card",
+    async () => {
+      const secondModel = "openai/gpt-5-mini";
+      const issuer = startFakeIssuer({ pendingDeviceSignIn: true });
+      const childWaits = held();
+      let childCalls = 0;
+      try {
+        await withFx(
+          async (body) => {
+            if (!isMainRequest(body)) {
+              childCalls += 1;
+              if (childCalls === 1) return childWaits.promise.then(refused);
+              return text("child_again", "WAIT_S2N_CHILD_DONE");
+            }
+            if (!body.includes('"main_s2n"')) {
+              return toolCall("main_s2n", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2N_CHILD" } });
+            }
+            return text("main_s2n_done", "WAIT_S2N_MAIN_DONE");
+          },
+          async (session) => {
+            await session.sendText("SWITCH_USER WAIT_S2N_TASK");
+            await session.waitForText("WAIT_S2N_MAIN_DONE", 30_000);
+            await session.sendText("/login");
+            await session.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex"), 10_000);
+            await session.sendKeys("Enter");
+            await session.waitForPane((pane) => pane.includes("oauth") && pane.includes("api-key"), 10_000);
+            await session.sendKeys("Enter");
+            await session.waitForPane((pane) => pane.includes("TEST-CODE"), 15_000);
+            childWaits.release();
+            const card = await session.waitForPane(
+              (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Stop refuser"),
+              30_000,
+            );
+            // Typed, this digit and Enter would stop the subagent. Pasted,
+            // they are text, which the card drops.
+            await session.pasteText(`${cardDigit(card, "Stop refuser")}\r`);
+            // The card still takes its own keys after the paste, so the
+            // paste answered nothing.
+            await session.sendKeys(cardDigit(card, "Change model"));
+            await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane), 15_000);
+            await session.sendKeys("Down");
+            await session.sendKeys("Enter");
+            await session.waitForPane((pane) => pane.includes(`refuser continues with ${secondModel}`), 25_000);
+            await until("the subagent's next request", () => childCalls >= 2, 30_000);
+            expect(await session.capturePane()).not.toContain("refuser was cancelled");
+          },
+          undefined,
+          false,
+          {
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          },
+          {
+            models: [
+              { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+              { id: secondModel, type: "language", tags: ["tool-use"] },
+            ],
+          },
+        );
+      } finally {
+        issuer.stop();
+      }
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2m: Change model over the /login key field closes it and gives back an empty composer, not its command line",
     async () => {
       const secondModel = "openai/gpt-5-mini";
@@ -8281,6 +8345,67 @@ describe("a subagent's wait shows in the view the person is on", () => {
             expect(parsed.status_line?.context).not.toBe(true);
           }
         },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FXC-2429: Down then Enter on a subagent's card over a hidden /statusline runs its choice 2, not 1, and leaves the setting",
+    async () => {
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) {
+              await childWaits.promise;
+              return refused();
+            }
+            return text("child_2429_retried", "FXC2429_CHILD_RETRIED");
+          }
+          if (!body.includes('"main_2429"')) {
+            return toolCall("main_2429", "subagent", { request: { action: "message", agent: "choicekeeper", message: "FXC2429_CHILD" } });
+          }
+          return text("main_2429_done", "FXC2429_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER FXC2429_TASK");
+          await session.waitForText("FXC2429_MAIN_DONE", 30_000);
+          await session.sendText("/statusline");
+          const before = await session.waitForPane(
+            (pane) => pane.includes("Context") && pane.includes("Workspace") && pane.includes("←→ change"),
+            15_000,
+          );
+          expect(before).toMatch(/Context\s+off/);
+
+          childWaits.release();
+          await session.waitForPane(
+            (pane) => pane.includes("choicekeeper: The provider rejected this request") && pane.includes("Stop choicekeeper"),
+            30_000,
+          );
+
+          await session.sendKeys("Down");
+          await session.waitForPane((pane) => /▸ 2 Sign in/.test(pane), 2_000);
+          await session.sendKeys("Enter");
+          await until(
+            "the card's answer to be Sign in",
+            () => traceText().includes("wait_card_answered") && traceText().includes("choice=sign_in"),
+            15_000,
+          );
+          expect(traceText()).not.toContain("choice=retry");
+          expect(childCalls).toBe(1);
+
+          const settingsPath = join(context.home, ".fx", "settings.json");
+          if (existsSync(settingsPath)) {
+            const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as { status_line?: { context?: boolean } };
+            expect(parsed.status_line?.context).not.toBe(true);
+          }
+        },
+        () => {},
+        false,
+        { FX_TRACE_SCOPES: "input,host" },
       );
     },
     TIMEOUT,

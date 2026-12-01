@@ -3,6 +3,7 @@
 //! are intentionally outside this module's contract.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const display_width = @import("../shared/display_width.zig");
 const contracts = @import("contracts.zig");
@@ -149,6 +150,9 @@ pub const Cell = struct {
     /// configured background, matching real terminals.
     style: Style = .{},
 };
+
+/// Bytes every grid has fed, so tests can bound the work a frame does.
+pub var test_fed_bytes: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {};
 
 pub const FeedStats = struct {
     max_row_touched: u16 = 0,
@@ -588,6 +592,7 @@ pub const Grid = struct {
     }
 
     fn feedBytes(self: *Grid, bytes: []const u8) !void {
+        if (builtin.is_test) test_fed_bytes += bytes.len;
         var remaining: []const u8 = bytes;
         while (remaining.len > 0) {
             if (!self.defer_sync_updates or !self.sync_active) {
@@ -1105,6 +1110,12 @@ pub const Grid = struct {
         return self.state == .normal and !self.sync_active;
     }
 
+    /// Whether the next byte starts a new sequence and is applied at once,
+    /// not held for the end of a synchronized update.
+    pub fn appliesNextByteAtOnce(self: Grid) bool {
+        return self.state == .normal and !(self.sync_active and self.defer_sync_updates);
+    }
+
     pub fn restorePresentationBoundary(
         self: *Grid,
         resume_bytes: []const u8,
@@ -1143,6 +1154,23 @@ pub const Grid = struct {
         }
         if (!presentation.eql(.{})) try out.writeAll("\x1b[0m");
         if (self.pending_wrap) try out.writeByte('\r');
+    }
+
+    /// Whether `self` and `other` show the same cells and hold the same
+    /// cursor, wrap state, and presentation.
+    pub fn sameVisibleState(self: Grid, other: Grid) bool {
+        if (self.rows != other.rows or self.cols != other.cols) return false;
+        if (self.cursor_row != other.cursor_row or self.cursor_col != other.cursor_col or
+            self.pending_wrap != other.pending_wrap or self.autowrap != other.autowrap or
+            !self.current_style.eql(other.current_style)) return false;
+        var row: u16 = 1;
+        while (row <= self.rows) : (row += 1) {
+            var col: u16 = 1;
+            while (col <= self.cols) : (col += 1) {
+                if (!cellsEqual(self, self.cellAt(row, col).?, other, other.cellAt(row, col).?)) return false;
+            }
+        }
+        return true;
     }
 
     pub fn copyPresentationStateFrom(self: *Grid, source: Grid) !void {

@@ -48,9 +48,11 @@ const picker_revalidate_floor_ms: i64 = 5_000;
 const failure_backoff_base_ms: i64 = 5_000;
 const failure_backoff_cap_ms: i64 = 5 * std.time.ms_per_min;
 
-/// How long a request waits for a failed catalog's retry before it goes out
-/// without the catalog's limits.
-const failed_catalog_retry_wait_ms: i64 = 2_000;
+/// How long a request waits for a catalog fetch in flight, the first load or
+/// a failed catalog's retry, before it goes out with fx's own limits for the
+/// model. A slow link can take far longer to load the catalog than a turn
+/// should wait for its first request.
+const catalog_fetch_wait_ms: i64 = 2_000;
 
 fn failureBackoffMs(failure_streak: u32) i64 {
     var delay = failure_backoff_base_ms;
@@ -510,7 +512,7 @@ pub const Runtime = struct {
     thread: ?std.Thread = null,
     state: ModelCacheState = .idle,
     /// A fetch is running. The first load sets `.loading`. A retry keeps
-    /// `.failed`, so a request waits only `failed_catalog_retry_wait_ms` for
+    /// `.failed`, so a request waits only `catalog_fetch_wait_ms` for
     /// it; `isLoading` reports the retry to the picker. A revalidation of a
     /// ready catalog leaves the state alone.
     fetch_in_flight: bool = false,
@@ -717,8 +719,8 @@ pub const Runtime = struct {
             self.mutex.unlock(io_mod.getIo());
             return false;
         }
-        // A first load blocks request resolution, and a failed catalog's retry
-        // holds it for at most `failed_catalog_retry_wait_ms`. A revalidation
+        // A first load, and a failed catalog's retry, holds request
+        // resolution for at most `catalog_fetch_wait_ms`. A revalidation
         // runs behind the state readers already see.
         const first_load = self.state == .idle;
         if (first_load) self.state = .loading;
@@ -966,7 +968,7 @@ pub const Runtime = struct {
         model: []const u8,
         cancel_flag: *std.atomic.Value(bool),
     ) model_capabilities.ResolveError!model_capabilities.Capabilities {
-        var retry_wait_until_ms: ?i64 = null;
+        var wait_until_ms: ?i64 = null;
         while (true) {
             self.finishThreadIfDone();
             self.mutex.lockUncancelable(io_mod.getIo());
@@ -987,45 +989,39 @@ pub const Runtime = struct {
                 }
                 return model_capabilities.resolveCapabilities(model, metadata);
             }
-            // A request waits a moment for a failed catalog's retry, such as
-            // the one a submitted prompt starts, so a retry that lands quickly
-            // gives this request its limits. A slow retry never holds it.
-            const retry_in_flight = state == .failed and self.fetch_in_flight;
+            // A request waits a moment for a fetch in flight, the first load
+            // or a failed catalog's retry such as the one a submitted prompt
+            // starts, so a fetch that lands quickly gives this request its
+            // limits. A slow fetch, as on a slow link, never holds it longer.
+            const fetch_pending = state == .loading or (state == .failed and self.fetch_in_flight);
             self.mutex.unlock(io_mod.getIo());
-            const wait_for_retry = retry_in_flight and wait: {
-                const now = model_catalog.clockMs();
-                const until = retry_wait_until_ms orelse now + failed_catalog_retry_wait_ms;
-                retry_wait_until_ms = until;
-                break :wait now < until;
-            };
-
-            switch (if (wait_for_retry) .loading else state) {
-                .loading => {
-                    if (cancel_flag.load(.seq_cst)) {
-                        debug_trace.logf(
-                            "gateway",
-                            "interactive model catalog lookup outcome=cancelled model={s}",
-                            .{model},
-                        );
-                        diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=cancelled model={s}", .{model});
-                        return error.Cancelled;
-                    }
-                    io_mod.sleep(std.time.ns_per_ms);
-                },
-                .failed, .idle => {
+            if (fetch_pending) {
+                if (cancel_flag.load(.seq_cst)) {
                     debug_trace.logf(
                         "gateway",
-                        "interactive model catalog lookup outcome={s} model={s}",
-                        .{ if (state == .failed) "cache_failed" else "cache_unavailable", model },
+                        "interactive model catalog lookup outcome=cancelled model={s}",
+                        .{model},
                     );
-                    diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{
-                        if (state == .failed) "cache_failed" else "cache_unavailable",
-                        model,
-                    });
-                    return model_capabilities.capabilitiesForModel(model);
-                },
-                .ready => unreachable,
+                    diagnostics.recordModelCatalogEvent(false, .lookup, "outcome=cancelled model={s}", .{model});
+                    return error.Cancelled;
+                }
+                const now = model_catalog.clockMs();
+                const until = wait_until_ms orelse now + catalog_fetch_wait_ms;
+                wait_until_ms = until;
+                if (now < until) {
+                    io_mod.sleep(std.time.ns_per_ms);
+                    continue;
+                }
             }
+            const outcome: []const u8 = switch (state) {
+                .loading => "first_load_too_slow",
+                .failed => "cache_failed",
+                .idle => "cache_unavailable",
+                .ready => unreachable,
+            };
+            debug_trace.logf("gateway", "interactive model catalog lookup outcome={s} model={s}", .{ outcome, model });
+            diagnostics.recordModelCatalogEvent(true, .lookup, "outcome={s} model={s}", .{ outcome, model });
+            return model_capabilities.capabilitiesForModel(model);
         }
     }
 
@@ -1708,7 +1704,7 @@ test "model cache retries a failed catalog behind the failed state so requests w
     var live = std.atomic.Value(bool).init(false);
     const started_ms = model_catalog.clockMs();
     const unresolved = try runtime.resolveForRequest("first", &live);
-    try std.testing.expect(model_catalog.clockMs() - started_ms >= failed_catalog_retry_wait_ms);
+    try std.testing.expect(model_catalog.clockMs() - started_ms >= catalog_fetch_wait_ms);
     try std.testing.expectEqual(@as(?u32, null), unresolved.max_output_tokens);
     try std.testing.expect(fetchInFlight(&runtime));
     try runtime.openMenu();
@@ -1720,6 +1716,39 @@ test "model cache retries a failed catalog behind the failed state so requests w
     try std.testing.expectEqual(ModelMenuLoadState.ready, runtime.menu.load_state);
     try std.testing.expectEqualStrings("first", runtime.catalogModelCompletion("first").?);
     try std.testing.expectEqual(@as(u32, 0), runtime.failure_streak);
+}
+
+test "a slow first catalog load holds a request only for the bound, then the catalog lands for later requests" {
+    const public: credentials.CatalogAccess = .{ .public_only = .no_credential };
+    var runtime = Runtime.init(std.testing.allocator, "/v1/models");
+    defer runtime.deinit();
+    var source = GatedCatalog{};
+    source.open.store(false, .seq_cst);
+    runtime.startWarmup(source.provider(), public, .activity);
+    try std.testing.expectEqual(ModelCacheState.loading, runtime.state);
+
+    // A set cancel flag fails any wait at once, so the error proves the
+    // request waits on the first load.
+    var cancelled = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Cancelled, runtime.resolveForRequest("first", &cancelled));
+    // On a slow link the first load can take longer than the turn should
+    // wait; the request goes with fx's own limits after the bound.
+    var live = std.atomic.Value(bool).init(false);
+    const started_ms = model_catalog.clockMs();
+    const unresolved = try runtime.resolveForRequest("first", &live);
+    const waited_ms = model_catalog.clockMs() - started_ms;
+    try std.testing.expect(waited_ms >= catalog_fetch_wait_ms);
+    try std.testing.expect(waited_ms < 10 * catalog_fetch_wait_ms);
+    try std.testing.expect(!unresolved.catalog_listed);
+    try std.testing.expect(fetchInFlight(&runtime));
+    try std.testing.expect(runtime.isLoading());
+
+    source.open.store(true, .seq_cst);
+    try waitForFetchToSettle(&runtime);
+    _ = try runtime.pollLoadTransition();
+    try std.testing.expectEqual(ModelCacheState.ready, runtime.state);
+    const resolved = try runtime.resolveForRequest("first", &live);
+    try std.testing.expect(resolved.catalog_listed);
 }
 
 test "model catalog loading follows each fetch: first load, failed retry, and background refresh" {
@@ -2909,6 +2938,25 @@ test "model menu keeps sanitized display name while selecting raw model id" {
     const selected = (try runtime.menu.selectedModelAlloc(alloc)).?;
     defer alloc.free(selected);
     try std.testing.expectEqualStrings("gemini-4-hydrogen", selected);
+}
+
+test "model menu shows no Ultrafast badge for a catalog entry adopted under a non-Gateway provider" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "openai/gpt-6-astra"),
+        .model_type = try alloc.dupe(u8, "language"),
+        .supports_ultrafast_mode = true,
+    });
+
+    var runtime = Runtime.init(alloc, "/v1/models");
+    defer runtime.deinit();
+    runtime.adoptOwnedCatalog(credentials.catalogAccessForCredential(.gemini_api_key, "AIza-key", null), &entries, false, .google);
+    try runtime.openMenu();
+
+    try std.testing.expectEqual(@as(usize, 1), runtime.menu.filteredItemCount());
+    try std.testing.expect(!runtime.menu.itemAt(0).?.capabilities.supports_ultrafast_mode);
 }
 
 test "model menu hides catalog display names and searches only ids when shows_display_names is false" {

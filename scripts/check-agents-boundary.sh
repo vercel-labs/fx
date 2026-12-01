@@ -8,20 +8,24 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+# shellcheck source=scripts/zig-imports.sh
+source scripts/zig-imports.sh
 
 folder="src/core/agents"
 
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
+outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig")"
 reaching_in="$({
-  git grep --untracked -n -E '@import\("([^"]*/)?agents/[a-z_]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true
+  saved_imports "$outside_imports" | grep -E '@import\("([^"]*/)?agents/[a-z_]+\.zig"\)' || true
 } | grep -v 'agents/agents\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/agents.zig may be imported from outside the agents folder:\n%s\n' "$folder" "$reaching_in" >&2
   exit 1
 fi
 
-screen_imports="$(git grep --untracked -n -E '@import\("([^"]*/)?(ui|terminal)/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' -- "$folder" || true)"
+inside_imports="$(zig_imports --untracked -- "$folder")"
+screen_imports="$(saved_imports "$inside_imports" | grep -E '@import\("([^"]*/)?(ui|terminal)/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' || true)"
 if [[ -n "$screen_imports" ]]; then
   printf 'An agent holds no screen or terminal state, so %s may not import src/ui, the terminal runtime, or main.zig:\n%s\n' "$folder" "$screen_imports" >&2
   exit 1
@@ -41,10 +45,11 @@ while IFS= read -r match; do
   target="$target_dir/$(basename "$relative")"
   [[ -f "$target" ]] || continue
   case "$target" in "$repo_root/$folder/"*) continue ;; esac
-  if grep -q -E '@import\("([^"]*/)?ui/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' "$target"; then
+  target_imports="$(zig_imports_in "$target")"
+  if saved_imports "$target_imports" | grep -E '@import\("([^"]*/)?ui/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' >/dev/null; then
     one_step+="${source_file} imports ${target#"$repo_root"/}, which imports src/ui or main.zig"$'\n'
   fi
-done < <(git grep --untracked -o -E '@import\("[^"]+\.zig"\)' -- "$folder")
+done < <(saved_imports "$inside_imports" | grep -E '@import\("[^"]+\.zig"\)$')
 if [[ -n "$one_step" ]]; then
   printf 'An agent reaches no screen through the files it imports:\n%s' "$one_step" >&2
   exit 1

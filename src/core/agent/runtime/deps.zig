@@ -353,6 +353,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// `append_turn_piece` writes to a session log, which keeps the turn
+    /// open until its end is written: a failure that ends the turn with no
+    /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
+    /// EndFail). False on a host whose store ends such a turn itself, as the
+    /// libfx journal does with `turn_progress_cleared`.
+    session_log_turns: bool = false,
     /// Marks the open turn as one that stopped between steps for its host,
     /// after its record was saved clean, so the next launch continues it as
     /// the same turn (`tests/tla/recovery/Resume.tla` Hold). Null on

@@ -9,7 +9,7 @@ import { completion, neverAnswers, stallsAfterFirstChunk, toolCompletion, create
 import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { holdChildAnswer, logLines, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, reviewedActionEvidence, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 
@@ -1692,7 +1692,7 @@ describe("automatic permission review on a custom connection", () => {
       f.settings.permission_mode = "auto";
       connection(f).reviewer_model = "review-model";
       f.save();
-      tui = await TmuxSession.create({ cmd: FX_BIN, cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
+      tui = await TmuxSession.create({ cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, TMPDIR: f.home }, stderrPath, width: 120, height: 40 });
       await tui.waitForComposer(30000);
       await tui.sendText("Run the Python snippet");
       await tui.waitForReplyAndTurnEnd("REVIEW_TRACE_DONE", 30000);
@@ -1882,6 +1882,48 @@ function makePrivateCa(dir: string, san = "IP:127.0.0.1") {
   return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
 }
 
+/** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
+function makeRsaPrivateCa(dir: string) {
+  const run = (args: string[]) => {
+    const result = Bun.spawnSync(["openssl", ...args], { cwd: dir, stderr: "pipe" });
+    if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
+  };
+  writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
+  run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
+  run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
+  return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
+}
+
+/** Writes the CA at `caPath` to `damagedPath` with its 2048-bit modulus length changed from 0x0101 to 0x0200: the same size, past the end of the key. */
+function damageRsaModulusLength(caPath: string, damagedPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  const at = der.indexOf(Buffer.from([0x02, 0x82, 0x01, 0x01, 0x00]));
+  if (at < 0) throw new Error("the CA has no 257-byte RSA modulus");
+  der[at + 2] = 0x02;
+  der[at + 3] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(damagedPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return damagedPath;
+}
+
+/** Writes the CA at `caPath` to `shortPath` with the high byte of its outer SEQUENCE length set to zero, so the length is shorter than its contents; every other byte is unchanged. */
+function shortenCaOuterLength(caPath: string, shortPath: string): string {
+  const der = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+  if (der[0] !== 0x30 || der[1] !== 0x82) throw new Error("the CA has no two-byte outer SEQUENCE length");
+  der[2] = 0x00;
+  const lines = der.toString("base64").match(/.{1,64}/g)?.join("\n") ?? "";
+  writeFileSync(shortPath, `-----BEGIN CERTIFICATE-----\n${lines}\n-----END CERTIFICATE-----\n`);
+  return shortPath;
+}
+
+/** Writes a PEM file of bad certificate blocks into `dir` and returns its path. */
+function writeBadPem(dir: string, text: string): string {
+  const path = join(dir, "bad.pem");
+  writeFileSync(path, text);
+  return path;
+}
+
 describe("custom connection behind a private CA", () => {
   test("reaches an HTTPS server only through the CA in SSL_CERT_FILE", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-private-ca-"));
@@ -1922,6 +1964,11 @@ describe("custom connection behind a private CA", () => {
   test.each([
     ["is missing", (dir: string) => join(dir, "missing.pem")],
     ["holds no certificate", (dir: string) => { writeFileSync(join(dir, "notes.pem"), "not a certificate\n"); return join(dir, "notes.pem"); }],
+    ["holds an empty certificate block", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate block of one byte", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a good certificate and then a one-byte block", (dir: string) => writeBadPem(dir, readFileSync(join(dir, "ca.pem"), "utf8") + "-----BEGIN CERTIFICATE-----\nMA==\n-----END CERTIFICATE-----\n")],
+    ["holds a short DER certificate", (dir: string) => writeBadPem(dir, "-----BEGIN CERTIFICATE-----\nMAUwAwIBAQ==\n-----END CERTIFICATE-----\n")],
+    ["holds a certificate whose outer length is too short", (dir: string) => shortenCaOuterLength(join(dir, "ca.pem"), join(dir, "short-outer.pem"))],
   ])("an SSL_CERT_FILE that %s fails the request once with its message", async (_what, makeFile) => {
     const dir = mkdtempSync(join(tmpdir(), "fx-bad-ca-"));
     const pki = makePrivateCa(dir);
@@ -1945,7 +1992,42 @@ describe("custom connection behind a private CA", () => {
       expect(run.timedOut).toBe(false);
       expect(run.code).toBe(1);
       expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
       expect(run.stdout + run.stderr).not.toContain("retrying");
+      expect(served).toEqual([]);
+    } finally {
+      tls.stop(true);
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 60000);
+
+  test("an SSL_CERT_FILE whose RSA root has a damaged modulus fails the request once with its message", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ca-"));
+    const pki = makeRsaPrivateCa(dir);
+    const damaged = damageRsaModulusLength(pki.caPath, join(dir, "damaged.pem"));
+    const served: string[] = [];
+    const tls = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      tls: { cert: pki.cert, key: pki.key },
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("unexpected request", { status: 500 });
+      },
+    });
+    const f = fixture();
+    f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+    f.save();
+    try {
+      // Before the fix, the handshake reads the damaged key and fx ends by a
+      // signal (SIGABRT, exit 134). After it, the file is refused at load.
+      const run = await runFx(["ask", "--no-save", "say hello"], { cwd: f.workspace, env: { ...f.env, SSL_CERT_FILE: damaged }, timeoutMs: 20000 });
+      expect(run.signal).toBeNull();
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(1);
+      expect(run.stderr).toContain("SSL_CERT_FILE is set but could not be read or has no certificate");
+      expect(run.stderr).not.toContain("panic");
       expect(served).toEqual([]);
     } finally {
       tls.stop(true);
@@ -2559,6 +2641,52 @@ describe("outbound proxy", () => {
       expect(f.requests).toHaveLength(1);
       expect(proxy.heads).toEqual([]);
     } finally { proxy.close(); f.close(); }
+  }, 60000);
+
+  // A loopback release server that redirects every request to `location`.
+  function redirectingReleases(location: string) {
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: () => new Response("", { status: 302, headers: { location } }),
+    });
+    return { url: `http://127.0.0.1:${server.port}`, close: () => server.stop(true) };
+  }
+
+  async function upgrade(f: ReturnType<typeof fixture>, env: Record<string, string | undefined>) {
+    return runFx(["upgrade", "--json"], { cwd: f.workspace, env: { ...f.env, ...noProxy, ...env }, timeoutMs: 30000 });
+  }
+
+  test("an upgrade redirect to another HTTPS host tunnels through HTTPS_PROXY", async () => {
+    const proxy = recordingProxy();
+    const releases = redirectingReleases("https://cdn.invalid/latest.txt");
+    const f = fixture();
+    try {
+      // The release server is loopback, so the first hop goes direct; the
+      // redirect's host is not, so its hop takes the proxy.
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTPS_PROXY: proxy.url });
+      expect(proxy.heads.map(firstLine)).toContain("CONNECT cdn.invalid:443 HTTP/1.1");
+    } finally { releases.close(); proxy.close(); f.close(); }
+  }, 60000);
+
+  test("an upgrade redirect to a loopback host goes direct, never through HTTP_PROXY", async () => {
+    const proxy = recordingProxy();
+    const served: string[] = [];
+    const target = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        served.push(new URL(request.url).pathname);
+        return new Response("not a version\n");
+      },
+    });
+    const releases = redirectingReleases(`http://127.0.0.1:${target.port}/latest.txt`);
+    const f = fixture();
+    try {
+      await upgrade(f, { FX_TEST_UPGRADE_BASE_URL: releases.url, HTTP_PROXY: `http://${user}:${password}@127.0.0.1:${proxy.port}` });
+      expect(served).toContain("/latest.txt");
+      expect(proxy.heads).toEqual([]);
+    } finally { releases.close(); target.stop(true); proxy.close(); f.close(); }
   }, 60000);
 
   test("a proxy password reaches no stdout, stderr, or trace line", async () => {

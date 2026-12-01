@@ -15,6 +15,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 
 // One fx process hosting several identical fx instances: each has its own
@@ -218,7 +219,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,
@@ -811,6 +812,27 @@ describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () =
       });
     },
     TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
+  test(
+    "only the first instance offers the monitor tool, since the loop runs only its monitors",
+    async () => {
+      const bodies = await withHost(echoMarker, { instances: 2, settings: { experimental: { monitor: true } } }, async ({ session }) => {
+        await promptMarker(session, "MONITOR_FIRST");
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await promptMarker(session, "MONITOR_SECOND");
+      });
+      // Title requests carry the marker too, but no tools.
+      const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
+      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
+    },
+    120_000,
   );
 });
 

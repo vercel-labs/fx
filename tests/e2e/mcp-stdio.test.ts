@@ -22,6 +22,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, arrayOf, escapedString, expectRawRetry, longNumber, longString, nested, objectOf, rawForm, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
@@ -4196,7 +4197,9 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
 
   test("a round whose two keys are one name once decoded is refused, and nothing goes back", async () => {
     const keys = ['"k"', '"\\u006b"'];
-    const root = createRoot("ask-raw-same-name", MODERN_FIXTURE, { mode: "mrtr_raw", expectedElicitation: "both", mrtrRaw: [{ requests: rawRequests(keys), state: RAW_STATE }] });
+    // fx ask --json declares no questions when it runs the server itself, as it does where the owner's
+    // socket path is too long (macOS temp folders); a shared owner declares both. Either way fx refuses this round.
+    const root = createRoot("ask-raw-same-name", MODERN_FIXTURE, { mode: "mrtr_raw", mrtrRaw: [{ requests: rawRequests(keys), state: RAW_STATE }] });
     const activeGateway = startToolGateway("Same name complete.");
     gateway = activeGateway;
     const result = await runFx(["ask", "--json", "--auto", "--no-save", "Call the raw round fixture."], {
@@ -5227,7 +5230,7 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       const wire = readWire(root.wireLogPath);
 
       tui = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         isolated: true,
         cwd: root.workspace,
         width: 100,

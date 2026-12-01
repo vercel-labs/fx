@@ -325,7 +325,7 @@ pub fn Bindings(comptime App: type) type {
 
         pub fn finishPromptPresentation(app: *App, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {
             if (presentation.save_failure) |failure| {
-                app_session_runtime.Runtime(App).writeSaveFailureNotice(app, failure) catch |err| {
+                app_session_runtime.Runtime(App).writeFinishedSaveFailureNotice(app, failure) catch |err| {
                     return .{ .presentation_failed = err };
                 };
             }
@@ -420,6 +420,10 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) agentSaveRecoveryRecord else null
                 else
                     null,
+                .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.v2 != null
+                else
+                    false,
                 .mark_turn_yielded = if (comptime agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentMarkTurnYielded else null
                 else
@@ -1052,8 +1056,10 @@ pub fn Bindings(comptime App: type) type {
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
             if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
-                // Wait out a still-loading catalog so early delegation does not
-                // skip matching. Only cancellation maps to passthrough.
+                // Wait a moment for a still-loading catalog so early delegation
+                // does not skip matching. Cancellation, and a catalog still
+                // loading after the wait, pass the override through unchecked,
+                // as a failed catalog does.
                 _ = app.resolveModelCapabilitiesForRequest(agent, raw_model) catch return .no_catalog;
             }
             if (comptime @hasDecl(App, "snapshotCachedModelIds")) {

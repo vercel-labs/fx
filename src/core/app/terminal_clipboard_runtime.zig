@@ -228,8 +228,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 _ = app_agents_runtime.Runtime(App).closeMenu(app);
             }
+            const input_rt = app_input_runtime.Runtime(App);
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
-                if (app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, .paste_start)) {
+                if (input_rt.authPickerTakesAction(app, .paste_start)) {
                     try dropPasteEvent(app, "auth_screen");
                     return;
                 }
@@ -244,12 +245,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             // The sign-in code belongs to the open sign-in entry, so its paste
-            // keeps the entry open, as a bracketed paste does.
+            // keeps the entry open, and a prompt takes a paste as its own
+            // input, so the menus behind it stay, as with a bracketed paste.
             var sign_in_code_entry = false;
             if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive")) {
                 sign_in_code_entry = app.auth.signInCodeEntryActive();
             }
-            if (!sign_in_code_entry) app_input_runtime.Runtime(App).dismissActiveMenusThenRedraw(app, agent);
+            if (!sign_in_code_entry and !input_rt.modalPromptShows(app, agent)) input_rt.dismissActiveMenusThenRedraw(app, agent);
 
             const image_allowed = capture.owner == .composer and !paste_rt.composerBorrowedAsQuery(app);
             const mime = clipboard_protocol.pickPasteMime(event.mimes.items, image_allowed) orelse {
@@ -358,6 +360,7 @@ const TestAuthRuntime = @import("../auth/auth_runtime.zig");
 const TestClipboardProtocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
 const TestQuestionPrompt = @import("../agent/question_prompt.zig");
+const TestWaitCard = @import("../agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");
@@ -377,6 +380,7 @@ const ClipboardTestFakeApp = struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
         question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
+        wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
     } = .{},
     next_image_id_counter: usize = 1,
@@ -557,6 +561,142 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+}
+
+/// A device sign-in waiting on its browser step. With `accepts_manual_code`,
+/// the person may also paste the code, as a Codex or Google sign-in takes it.
+fn enterTestSignIn(app: *ClipboardTestFakeApp, accepts_manual_code: bool) !void {
+    const login_flow = @import("../auth/login_flow.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const oauth = @import("../auth/oauth.zig");
+    const hooks = struct {
+        fn poll(
+            _: ?*anyopaque,
+            _: TestStd.mem.Allocator,
+            _: oauth_transport.Provider,
+            _: oauth.Metadata,
+            _: []const u8,
+            _: []const u8,
+            _: *TestStd.atomic.Value(bool),
+            _: TestStd.Io.Clock.Timestamp,
+        ) !oauth.PollResult {
+            return .pending;
+        }
+        fn accept(_: ?*anyopaque, _: TestStd.mem.Allocator, _: []const u8) !void {}
+    };
+    const alloc = app.alloc;
+    const prepared: login_flow.PreparedLogin = .{
+        .metadata = .{
+            .issuer = try alloc.dupe(u8, "https://issuer.test"),
+            .device_authorization_endpoint = try alloc.dupe(u8, "https://issuer.test/authorize"),
+            .token_endpoint = try alloc.dupe(u8, "https://issuer.test/token"),
+        },
+        .device = .{
+            .device_code = try alloc.dupe(u8, "device-code"),
+            .user_code = try alloc.dupe(u8, ""),
+            .verification_uri = try alloc.dupe(u8, "https://issuer.test/authorize"),
+            .expires_in = 300,
+            .interval = 1,
+        },
+        .client_id = try alloc.dupe(u8, "client-id"),
+    };
+    try TestStd.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, prepared, .{
+        .poll = .{ .poll_device_token = hooks.poll },
+        .submit_manual_code = if (accepts_manual_code) hooks.accept else null,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    app.auth.sign_in_source = .grok_subscription;
+}
+
+test "terminal clipboard paste event over a wait card never opens the sign-in code entry it hides" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    try enterTestSignIn(&app, true);
+    app.main_agent.wait_card_prompt.active = true;
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    // The card drops the paste, as it drops a bracketed one, so no read
+    // goes out and the code entry behind it stays closed.
+    try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
+    try TestStd.testing.expectEqualStrings("", app.writtenBytes());
+    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+}
+
+const TestPromptOverPicker = enum { freeform_question, amending_approval };
+
+fn showTestPromptThatTakesText(app: *ClipboardTestFakeApp, prompt: TestPromptOverPicker) !void {
+    switch (prompt) {
+        .freeform_question => {
+            const opts = [_]TestTypes.QuestionOption{
+                .{ .label = "Yes", .description = null },
+            };
+            const entries = [_]TestTypes.QuestionBatchEntry{
+                .{ .question = "Choose", .options = &opts },
+            };
+            try app.main_agent.question_prompt.syncFrom(app.alloc, &entries);
+            app.main_agent.question_prompt.moveChoice(-1);
+            try TestStd.testing.expect(app.main_agent.question_prompt.isFreeformSelected());
+        },
+        .amending_approval => {
+            try TestStd.testing.expect(try app.main_agent.approval_prompt.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
+            _ = try app.main_agent.approval_prompt.decision.apply(app.alloc, .tab, true, null);
+            try TestStd.testing.expect(app.main_agent.approval_prompt.isAmending());
+        },
+    }
+}
+
+test "terminal clipboard paste event reaches a prompt that takes text over a hidden sign-in or key field" {
+    const alloc = TestStd.testing.allocator;
+    const Hidden = enum { device_sign_in, api_key_entry };
+    for ([_]TestPromptOverPicker{ .freeform_question, .amending_approval }) |prompt| {
+        for ([_]Hidden{ .device_sign_in, .api_key_entry }) |hidden| {
+            var app = ClipboardTestFakeApp{ .alloc = alloc };
+            defer app.deinit();
+            app.attachWriteSink();
+            switch (hidden) {
+                .device_sign_in => try enterTestSignIn(&app, false),
+                .api_key_entry => {
+                    app.auth.picker_active = true;
+                    app.auth.picker_stage = .api_key;
+                },
+            }
+            try showTestPromptThatTakesText(&app, prompt);
+
+            try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+            try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+            // The read goes out for the visible prompt, as a bracketed paste
+            // reaches it, and the hidden picker is left as it was.
+            try TestStd.testing.expectEqualStrings(
+                "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+                app.writtenBytes(),
+            );
+            try TestStd.testing.expectEqual(@as(usize, 0), app.notice_count);
+            try TestStd.testing.expect(app.auth.signInEntryActive() or app.auth.apiKeyEntryActive());
+        }
+    }
+}
+
+test "terminal clipboard paste event into a prompt that takes text leaves an open /fork list open" {
+    const alloc = TestStd.testing.allocator;
+    for ([_]TestPromptOverPicker{ .freeform_question, .amending_approval }) |prompt| {
+        var app = ClipboardTestFakeApp{ .alloc = alloc };
+        defer app.deinit();
+        app.attachWriteSink();
+        try openTestForkMenu(&app);
+        try showTestPromptThatTakesText(&app, prompt);
+
+        try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+        try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+        try TestStd.testing.expect(app.writtenBytes().len > 0);
+        try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
+    }
 }
 
 test "terminal clipboard listing with image/png in composer requests image/png without DECRQM" {

@@ -20,6 +20,7 @@ const secret = @import("secret.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const ui_terminal = @import("../../ui/terminal/terminal.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -645,20 +646,29 @@ const StdinManualUrlReader = struct {
     closed: bool = false,
 
     fn poll(self: *StdinManualUrlReader) !?[]const u8 {
+        return self.pollFromFd(std.posix.STDIN_FILENO);
+    }
+
+    fn pollFromFd(self: *StdinManualUrlReader, fd: std.posix.fd_t) !?[]const u8 {
         if (self.closed) return null;
         var fds = [_]std.posix.pollfd{.{
-            .fd = std.posix.STDIN_FILENO,
+            .fd = fd,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
         const ready = try std.posix.poll(&fds, 0);
         if (ready == 0 or
-            (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) == 0) return null;
+            (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) == 0) return null;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
 
         var chunk: [512]u8 = undefined;
         defer @memset(&chunk, 0);
-        const read_len = try std.posix.read(std.posix.STDIN_FILENO, &chunk);
+        const read_len = std.posix.read(fd, &chunk) catch |err| {
+            if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
         if (read_len == 0) {
+            if (ui_terminal.terminalInputGone(fd)) return error.TerminalHungUp;
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
@@ -1589,7 +1599,11 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
 }
 
 fn writeStdout(text: []const u8) !void {
-    try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (ui_terminal.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
 }
 
 const weekday_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
@@ -2927,4 +2941,102 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     try testing.expectEqual(@as(usize, 1), retry_ok.revoked);
     try testing.expect(!retry_ok.failed);
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{});
+}
+
+test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.close(pipe[0]);
+    var pipe_reader: StdinManualUrlReader = .{};
+    defer pipe_reader.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try pipe_reader.pollFromFd(pipe[0]));
+    try testing.expect(pipe_reader.closed);
+
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    var pty_reader: StdinManualUrlReader = .{};
+    defer pty_reader.deinit();
+    try testing.expectError(error.TerminalHungUp, pty_reader.pollFromFd(pty.slave));
+}
+
+test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    var reader: StdinManualUrlReader = .{};
+    defer reader.deinit();
+    try testing.expectError(error.TerminalHungUp, reader.pollFromFd(pipe[0]));
+}
+
+test "FXC-2465: StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const null_fd = try std.posix.openatZ(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    defer _ = std.c.close(null_fd);
+    var reader: StdinManualUrlReader = .{};
+    defer reader.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try reader.pollFromFd(null_fd));
+    try testing.expect(reader.closed);
+}
+
+/// Points fd 1 at a target for one test, and ignores SIGPIPE, so a write to a
+/// closed pipe returns EPIPE instead of ending the test process. `restore`
+/// puts back the descriptor and the signal disposition.
+const StdoutAt = struct {
+    saved_fd: std.posix.fd_t,
+    saved_pipe: std.posix.Sigaction,
+
+    fn point(target: std.posix.fd_t) !StdoutAt {
+        const saved_fd = std.c.dup(std.posix.STDOUT_FILENO);
+        if (saved_fd < 0) return error.StdoutUnavailable;
+        if (std.c.dup2(target, std.posix.STDOUT_FILENO) < 0) {
+            _ = std.c.close(saved_fd);
+            return error.StdoutUnavailable;
+        }
+        var saved_pipe: std.posix.Sigaction = undefined;
+        const ignore_pipe: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.PIPE, &ignore_pipe, &saved_pipe);
+        return .{ .saved_fd = saved_fd, .saved_pipe = saved_pipe };
+    }
+
+    fn restore(self: StdoutAt) void {
+        std.posix.sigaction(std.posix.SIG.PIPE, &self.saved_pipe, null);
+        _ = std.c.dup2(self.saved_fd, std.posix.STDOUT_FILENO);
+        _ = std.c.close(self.saved_fd);
+    }
+};
+
+test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const stdout_at = try StdoutAt.point(pipe[1]);
+    defer stdout_at.restore();
+    try testing.expectError(error.OutputReaderGone, writeStdout("FXC-2465 hello\n"));
+}
+
+test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    const stdout_at = try StdoutAt.point(pty.slave);
+    defer stdout_at.restore();
+    try testing.expectError(error.TerminalHungUp, writeStdout("FXC-2465 hello\n"));
 }

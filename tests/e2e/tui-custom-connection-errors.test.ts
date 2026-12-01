@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable } from "./tmux-helpers";
+import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 // The TUI reports a custom connection's wrong settings the way `fx ask` does:
 // the file, the setting's path, and what to do
@@ -75,7 +75,7 @@ describe("TUI custom connection errors", () => {
       const session = JSON.parse(first.stdout).session_id;
       edit(f);
       f.save();
-      tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 20, remainOnExit: true });
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 20, remainOnExit: true });
       expect(await waitForExit(tui, message)).toContain(message);
       expect(tui.recordedExitStatus()).toBe(1);
       expect(f.requests).toHaveLength(1);
@@ -194,7 +194,7 @@ describe("TUI custom connection served model", () => {
       if (first.code !== 0) throw new Error(first.stdout + first.stderr);
       expect(first.stderr.split(notice).length - 1).toBe(1);
       const session = JSON.parse(first.stdout).session_id;
-      tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 40 });
+      tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${session}`, cwd: f.workspace, env: f.env, width: 200, height: 40 });
       await tui.waitForComposer(15000);
       await tui.sendText("again");
       await tui.sendKeys("Enter");

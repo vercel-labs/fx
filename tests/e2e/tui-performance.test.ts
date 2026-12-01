@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -24,6 +25,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const ENABLED = process.env.FX_TUI_PERFORMANCE === "1";
@@ -443,7 +445,7 @@ test.skipIf(!tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -486,7 +488,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: undefined,
@@ -534,7 +536,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -592,7 +594,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: linkedHome,
@@ -696,7 +698,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -1071,7 +1073,7 @@ test.skipIf(!LIVE_ENABLED || !tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: {
           HOME: fixture.home,
@@ -1184,5 +1186,70 @@ describe("tape helpers", () => {
       { kind: 1, deltaMs: 2, text: "unrelated" },
     ]);
     expect(frameLatency(frames, 0, "MARKER_THAT_NEVER_APPEARS")).toBeUndefined();
+  });
+
+  function tapeHeader(): Buffer {
+    return Buffer.concat([
+      Buffer.from("FXTP\x01", "binary"),
+      Buffer.alloc(2 + 2 + 8),
+      Buffer.from([0]),
+    ]);
+  }
+
+  function tapeFrameBytes(kind: number, deltaMs: number, text: string): Buffer {
+    const payload = Buffer.from(text);
+    const head = Buffer.alloc(9);
+    head.writeInt32LE(deltaMs, 0);
+    head.writeUInt8(kind, 4);
+    head.writeUInt32LE(payload.length, 5);
+    return Buffer.concat([head, payload]);
+  }
+
+  test("measureAction returns the latency of a marker written late, after a half-written tail", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    let late: ReturnType<typeof setTimeout> | undefined;
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const marker = tapeFrameBytes(1, 3, "[All]  General");
+      const latency = await measureAction(
+        tapePath,
+        () => {
+          appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+          appendFileSync(tapePath, tapeFrameBytes(1, 2, "skills header"));
+          appendFileSync(tapePath, marker.subarray(0, 12));
+          late = setTimeout(() => appendFileSync(tapePath, marker.subarray(12)), 5);
+        },
+        async () => {},
+        "[All]  General",
+      );
+      expect(latency).toEqual({ firstPaint: 2, contentReady: 5 });
+    } finally {
+      clearTimeout(late);
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("measureAction throws naming the marker when the tape never gets it", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
+    const tapePath = join(dir, "tape.fxtape");
+    try {
+      writeFileSync(tapePath, tapeHeader());
+      const started = Date.now();
+      await expect(
+        measureAction(
+          tapePath,
+          () => {
+            appendFileSync(tapePath, tapeFrameBytes(2, 0, "/help"));
+            appendFileSync(tapePath, tapeFrameBytes(1, 2, "unrelated"));
+          },
+          async () => {},
+          "MARKER_THAT_NEVER_APPEARS",
+        ),
+      ).rejects.toThrow("MARKER_THAT_NEVER_APPEARS");
+      expect(Date.now() - started).toBeGreaterThanOrEqual(TAPE_FRAME_WAIT_TIMEOUT_MS);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

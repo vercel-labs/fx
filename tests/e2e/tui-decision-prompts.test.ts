@@ -30,6 +30,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -708,7 +709,7 @@ async function launchScenario(
   writeFileSync(stderrPath, "");
 
   session = await TmuxSession.create({
-    cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} 2>${stderrPath}`,
+    cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} 2>${stderrPath}`,
     cwd: root.workspace,
     env: definedStringEnv(fakeGatewayEnv(root, gateway, {
       FX_TRACE_LOG: tracePath,
@@ -884,7 +885,7 @@ async function resumeLastSession(ctx: Awaited<ReturnType<typeof launchScenario>>
   expect(await ctx.session.waitForSessionEnd(TIMEOUT)).toBe(true);
   await ctx.session.kill();
   return TmuxSession.create({
-    cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} --resume last 2>${ctx.stderrPath}`,
+    cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} --resume last 2>${ctx.stderrPath}`,
     cwd: ctx.root.workspace,
     env: definedStringEnv(fakeGatewayEnv(ctx.root, ctx.gateway)),
     width: 120,
@@ -3852,7 +3853,7 @@ describe.skipIf(SKIP)("tui: decision prompt input isolation", () => {
       const id = onlySessionId(ctx.root.home);
       await ctx.session.kill();
       session = await TmuxSession.create({
-        cmd: `env -u VERCEL_OIDC_TOKEN ${FX_BIN} --resume ${id} 2>${ctx.stderrPath}`,
+        cmd: `env -u VERCEL_OIDC_TOKEN ${shellQuote(FX_BIN)} --resume ${id} 2>${ctx.stderrPath}`,
         cwd: ctx.root.workspace,
         env: definedStringEnv(fakeGatewayEnv(ctx.root, ctx.gateway)),
         width: 52,

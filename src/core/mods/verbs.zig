@@ -2,6 +2,7 @@
 //! and format output through this module (`RULES.md` R1.4, R4.6).
 
 const std = @import("std");
+const builtin = @import("builtin");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
@@ -69,7 +70,7 @@ pub const PromptVerb = enum { add, update };
 
 pub const PromptOps = struct {
     ctx: ?*anyopaque = null,
-    is_tty: *const fn (?*anyopaque) bool = defaultIsTty,
+    is_tty: *const fn (?*anyopaque) error{TerminalHungUp}!bool = defaultIsTty,
     confirm: *const fn (?*anyopaque, *Writer, PromptVerb, []const u8) anyerror!bool = defaultConfirm,
 };
 
@@ -88,8 +89,13 @@ pub const Context = struct {
     }
 };
 
-fn defaultIsTty(_: ?*anyopaque) bool {
-    return std.Io.File.stdin().isTty(io_mod.getIo()) catch false;
+fn defaultIsTty(_: ?*anyopaque) error{TerminalHungUp}!bool {
+    if (std.Io.File.stdin().isTty(io_mod.getIo()) catch false) return true;
+    // Linux reports a pty whose other side closed as not a terminal, the same as `ui_terminal.requireTerminals`.
+    if (comptime builtin.target.os.tag == .linux) {
+        if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    }
+    return false;
 }
 
 fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
@@ -145,6 +151,35 @@ test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
     master = null;
 
     try std.testing.expectError(error.TerminalHungUp, readConfirmAnswer(slave));
+}
+
+test "a terminal that hung up before the install question ends the verb with 129 and asks nothing" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "src");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "src/mod.json",
+        .data = "{\"name\":\"plain\",\"version\":\"1.0.0\",\"description\":\"Plain\"}",
+    });
+    const src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src");
+    defer alloc.free(src);
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var err: std.ArrayList(u8) = .empty;
+    defer err.deinit(alloc);
+    var prompt: TestPrompt = .{ .hung_up = true };
+
+    try std.testing.expectEqual(@as(u8, 129), try runTestVerbs(alloc, .cli, home, &.{ "add", src }, &prompt, &out, &err));
+    try std.testing.expect(!prompt.asked);
+    try std.testing.expect(std.mem.find(u8, err.items, "Cannot confirm") == null);
+    try std.testing.expect(std.mem.find(u8, err.items, "[y/N]") == null);
 }
 
 fn parseVerbToken(token: []const u8) ?Verb {
@@ -565,13 +600,16 @@ noinline fn runAdd(c: Context, arena: Allocator, root: []const u8, arg: []const 
         // `--yes` installs a new fetch, which can differ from an earlier
         // preview when a branch moved, so the screen shows what goes in.
         try (if (c.surface == .shell) c.out else c.err).writeAll(preview_text);
+        // Flush now, so a terminal shows the preview before the buffered result line.
+        // A closed stderr loses only the preview; the install still runs.
+        if (c.surface != .shell) c.err.flush() catch {};
     } else {
         if (c.surface == .shell) {
             try c.out.writeAll(preview_text);
             try c.out.print("\nRun /mods add {f} --yes to install.\n", .{text_utils.terminalSafe(arg)});
             return 0;
         }
-        if (!c.prompt.is_tty(c.prompt.ctx)) {
+        if (!(try c.prompt.is_tty(c.prompt.ctx))) {
             try c.err.writeAll(preview_text);
             try c.err.writeAll("\nCannot confirm installation without a terminal. Re-run with --yes to install.\n");
             return 1;
@@ -685,13 +723,16 @@ noinline fn runSingleUpdate(
                     try target_w.writeAll(preview_text);
                     try target_w.writeByte('\n');
                     try writeUpdateChanges(target_w, diff);
+                    // Flush now, so a terminal shows the preview before the buffered result line.
+                    // A closed stderr loses only the preview; the update still runs.
+                    if (c.surface != .shell) c.err.flush() catch {};
                 } else if (c.surface == .shell) {
                     try c.out.writeAll(preview_text);
                     try c.out.writeByte('\n');
                     try writeUpdateChanges(c.out, diff);
                     try c.out.print("\nRun /mods update {f} --yes to update.\n", .{text_utils.terminalSafe(name)});
                     return .shell_pending;
-                } else if (!c.prompt.is_tty(c.prompt.ctx)) {
+                } else if (!(try c.prompt.is_tty(c.prompt.ctx))) {
                     if (batch) {
                         try c.err.print(
                             "{f}: update adds or changes what the mod runs or sends; run fx mod update {f} --yes\n",
@@ -1372,11 +1413,13 @@ fn describeError(err: anyerror) []const u8 {
 
 const TestPrompt = struct {
     tty: bool = false,
+    hung_up: bool = false,
     answer: bool = false,
     asked: bool = false,
 
-    fn isTty(ctx: ?*anyopaque) bool {
+    fn isTty(ctx: ?*anyopaque) error{TerminalHungUp}!bool {
         const self: *TestPrompt = @ptrCast(@alignCast(ctx.?));
+        if (self.hung_up) return error.TerminalHungUp;
         return self.tty;
     }
 

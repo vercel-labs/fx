@@ -10473,7 +10473,125 @@ test "processQueuedPrompt saves the turn a retry left open as failed when the ac
     try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
 }
 
-test "processQueuedPrompt still ends a turn that failed for another reason without saving it" {
+/// Runs one prompt on a host whose session log takes the turn as it goes,
+/// as the TUI, fx ask, and ACP do, and that can ask the user when
+/// `can_ask` is set.
+fn runSavedTurnFailure(hooks: *FakeAgentRuntimeDeps, completions: []const FakeCompletion, can_ask: bool) !void {
+    var gateway = FakeGateway.init(hooks.alloc, completions);
+    defer gateway.deinit();
+    hooks.enable_session_log = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    if (can_ask) config.recovery_continue_flag = &continue_flag;
+    try runFakePrompt(&gateway, hooks, config, fixture.job());
+}
+
+test "processQueuedPrompt saves the turn as failed when a refused key ends it" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    // An AI Gateway key that a sign-in cannot repair: no wait, and the send
+    // already opened the turn.
+    try runSavedTurnFailure(&hooks, &.{
+        .{ .status = .unauthorized, .err_body = "{\"error\":{\"message\":\"Invalid API key\"}}" },
+        .{ .content = "MUST_NOT_RUN" },
+    }, true);
+    try expectOneFailedTurn(&hooks);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt saves the turn as failed when the out-of-credits picker is cancelled" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.cancel};
+    hooks.out_of_credits_choices = &choices;
+
+    try runSavedTurnFailure(&hooks, &.{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "MUST_NOT_RUN" },
+    }, true);
+    try std.testing.expectEqual(@as(usize, 1), hooks.out_of_credits_count);
+    try expectOneFailedTurn(&hooks);
+}
+
+test "processQueuedPrompt hands the prompt back and saves the turn as failed when the user switches models" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.switch_model};
+    hooks.out_of_credits_choices = &choices;
+    hooks.record_restored_prompt = true;
+
+    try runSavedTurnFailure(&hooks, &.{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "MUST_NOT_RUN" },
+    }, true);
+    // As a failure with partial reply text does, the prompt goes back to the
+    // composer and the turn is saved as failed.
+    try std.testing.expect(logIndex(&hooks, "restore_failed_prompt:user prompt") != null);
+    try expectOneFailedTurn(&hooks);
+}
+
+test "processQueuedPrompt saves the turn as failed when a host that cannot ask ends it on an error" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    try runSavedTurnFailure(&hooks, &.{
+        .{ .status = .bad_request, .err_body = "bad request" },
+        .{ .content = "MUST_NOT_RUN" },
+    }, false);
+    try expectOneFailedTurn(&hooks);
+}
+
+test "processQueuedPrompt saves the turn as failed when the reply fails with no text" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+
+    try std.testing.expectError(error.ModelError, runSavedTurnFailure(&hooks, &.{
+        .{ .finish_reason = .provider_error, .provider_failure_cause = .non_retryable, .provider_failure_detail = "invalid_request_error: bad input" },
+        .{ .content = "MUST_NOT_RUN" },
+    }, true));
+    try expectOneFailedTurn(&hooks);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt keeps the turn open when the window closes during a wait" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const choices = [_]runtime_deps.OutOfCreditsChoice{.cancel};
+    hooks.out_of_credits_choices = &choices;
+    hooks.close_window_at_out_of_credits = true;
+    // Only a request that keeps a record is one a close saves, as in the app.
+    hooks.enable_recovery_record = true;
+
+    try runSavedTurnFailure(&hooks, &.{
+        .{ .status = .forbidden, .err_body = out_of_credits_body },
+        .{ .content = "MUST_NOT_RUN" },
+    }, true);
+    // The close saved a clean record, so the next launch resumes the turn
+    // (`tests/tla/recovery/Resume.tla` Close).
+    try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt leaves a failed turn to a store that ends it itself" {
+    var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer hooks.deinit();
+    const completions = [_]FakeCompletion{.{ .status = .bad_request, .err_body = "bad request" }};
+    var gateway = FakeGateway.init(hooks.alloc, &completions);
+    defer gateway.deinit();
+    // The libfx journal takes the turn only as its recovery checkpoint and
+    // ends a failed one without a history entry (`turn_progress_cleared`).
+    hooks.enable_recovery_checkpoint = true;
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+    try std.testing.expect(hooks.recovery_checkpoint_calls > 0);
+    try std.testing.expectEqual(@as(usize, 0), hooks.history_turns.items.len);
+    try std.testing.expectEqual(types.TurnPresentationOutcome.failed, hooks.finalized_outcome.?);
+}
+
+test "processQueuedPrompt saves nothing for a failed turn that never reached the log" {
     var hooks = FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer hooks.deinit();
     const completions = [_]FakeCompletion{.{ .status = .bad_request, .err_body = "bad request" }};

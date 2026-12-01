@@ -14,6 +14,9 @@ pub const FrameDocumentAppend = struct {
     start_pending_wrap: bool = false,
     clear: FrameDocumentAppendClear = .remainder,
     reset_replay: bool = false,
+    /// Rows at the start of a reset replay that the rest of it scrolls off
+    /// the screen (`DocumentSkip`).
+    skip: ?DocumentSkip = null,
 
     pub fn isEmpty(self: FrameDocumentAppend) bool {
         return self.bytes.len == 0;
@@ -40,6 +43,21 @@ pub const FrameDocumentAppend = struct {
                 self.start_row + @min(rows, target_rows - self.start_row + 1) - 1,
         };
     }
+};
+
+/// The first `rows` row advances of a reset replay document, `bytes[0..len]`,
+/// which start at column 1 with the default presentation and hold no OSC 8
+/// hyperlink. The `rows_after` advances after them scroll every one of those
+/// rows off a screen that is no taller than `rows_after`, so a grid with no
+/// scrollback that feeds the document at `cols` may feed `resume_bytes`, the
+/// presentation state after them, in their place and count them as scrolled:
+/// its cells, cursor, and scroll count come out the same.
+pub const DocumentSkip = struct {
+    len: usize,
+    rows: u16,
+    rows_after: u32,
+    cols: u16,
+    resume_bytes: []const u8,
 };
 
 pub const AcceptedScrollRows = struct {

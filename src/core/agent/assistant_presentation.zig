@@ -284,7 +284,6 @@ pub const MarkdownProcessor = struct {
         };
         errdefer copy.deinit(alloc);
         try copy.line_buf.appendSlice(alloc, self.line_buf.items);
-        try copy.safe_line.appendSlice(alloc, self.safe_line.items);
         try copy.pending_top_level_line.appendSlice(alloc, self.pending_top_level_line.items);
         try copy.pipe_buf.appendSlice(alloc, self.pipe_buf.items);
         try copy.code_buf.appendSlice(alloc, self.code_buf.items);
@@ -330,7 +329,7 @@ pub const MarkdownProcessor = struct {
                 preview.line_buf.clearRetainingCapacity();
                 result.open_end_applied = true;
             }
-            result.table_header_completed = try completeOpenTableHeader(alloc, &preview);
+            try completeOpenTableHeader(alloc, &preview, &result);
         }
         var collector = EventCollector{ .alloc = alloc, .events = tail };
         const completions = collector.completions();
@@ -942,20 +941,36 @@ const EventCollector = struct {
 /// A row that starts with a pipe and has no delimiter row yet is a table header
 /// the stream has not finished. The preview adds a display-only delimiter row
 /// with the same column count, so the header shows as a table and never as raw pipes.
-fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor) !bool {
+fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result: *ProvisionalResult) !void {
     if (preview.in_pipe_block) {
-        if (!isSingleHeaderLine(preview.pipe_buf.items)) return false;
+        if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
         const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
-        if (!startsWithPipe(header)) return false;
-        if (!acceptsDelimiterNext(preview.line_buf.items)) return false;
+        if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
+        if (!acceptsDelimiterNext(preview.line_buf.items)) return;
         try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
         preview.pipe_last_line_has_lf = true;
-        return true;
+        result.table_header_completed = true;
+        // The added row stands in for the delimiter row still arriving
+        // (`| :`), so that start shows nothing, or it would show as a body row.
+        if (preview.line_buf.items.len > 0) {
+            preview.line_buf.clearRetainingCapacity();
+            result.open_end_applied = true;
+        }
+        return;
     }
-    const open = preview.line_buf.items;
-    if (!startsWithPipe(open) or bp.isSeparatorLine(open)) return false;
+    // Escaping keeps spaces, tabs, and pipes, and every escape starts with a
+    // backslash, so a raw line that does not start with a pipe is no header
+    // either. Prose, most of a reply, stops here without a copy.
+    if (!startsWithPipe(preview.line_buf.items)) return;
+    // The held line is raw model text. It goes into the table as committed
+    // text does: terminal-safe first, so no escape sequence reaches a cell (R4.6).
+    preview.safe_line.clearRetainingCapacity();
+    try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
+    const open = preview.safe_line.items;
+    std.debug.assert(startsWithPipe(open));
+    if (bp.isSeparatorLine(open)) return;
     const columns = tableColumnCount(open);
-    if (!try wouldFormTable(alloc, preview, columns)) return false;
+    if (!try wouldFormTable(alloc, preview, columns)) return;
     try preview.pipe_buf.appendSlice(alloc, open);
     try preview.pipe_buf.append(alloc, '\n');
     preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
@@ -963,7 +978,7 @@ fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor) !bool 
     preview.in_pipe_block = true;
     try appendDelimiterRow(alloc, &preview.pipe_buf, columns);
     preview.pipe_last_line_has_lf = true;
-    return true;
+    result.table_header_completed = true;
 }
 
 /// True when the committed path turns the open pipe row into a table once a
@@ -5176,10 +5191,33 @@ test "footnote definitions stay held and preview with their body" {
     try expectNoRawMarks(plain);
 }
 
+test "a held line and its terminal-safe copy agree on a leading pipe, whatever bytes lead" {
+    const alloc = std.testing.allocator;
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    const leads = [_][]const u8{ "", " ", "\t", " \t", "\r", "\x1b[31m", "\x1b]0;t\x07", "\xc2\x9b", "\xff", "\xef\xbb\xbf", "\xc2\xa0", "\xe2\x80\x8b" };
+    for (leads) |lead| {
+        for (0..256) |byte| {
+            raw.clearRetainingCapacity();
+            try raw.appendSlice(alloc, lead);
+            try raw.append(alloc, @intCast(byte));
+            try raw.appendSlice(alloc, "| a | b");
+            safe.clearRetainingCapacity();
+            try text_utils.appendTerminalSafeText(alloc, &safe, raw.items);
+            try std.testing.expectEqual(startsWithPipe(raw.items), startsWithPipe(safe.items));
+        }
+    }
+}
+
+// No lone "\r": a held header split before its "\n" still previews an
+// escaped carriage return that the commit drops (FXC-2391).
 const fuzz_preview_pieces = [_][]const u8{
-    "**",        "*",     "~~",   "`",      "[",   "](", ")",       "|",
-    "| --- |\n", "\n",    " ",    "- ",     "1. ", "> ", "# ",      "[^a]: ",
-    "[^a]",      "```\n", "word", "\u{e9}", "\\",  "_",  "| a |\n",
+    "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
+    "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
+    "[^a]",                               "```\n", "word",     "\u{e9}", "\\",  "_",  "| a |\n", "\x1b[31m",
+    "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
 };
 
 fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
@@ -5441,16 +5479,21 @@ const list_with_pipes_in_code =
     "  3. **(c) src/frame.ts:929:** drops `f.pinned` (`pRoot === root || overlaps(p)`) instead.\n" ++
     "* And sharing is the follow-up.\n";
 
-fn previewTableCount(alloc: Allocator, source: []const u8) !usize {
+/// The provisional tail of `source`, held as streamed text. The caller frees the events.
+fn previewTail(alloc: Allocator, source: []const u8, tail: *std.ArrayList(Event)) !void {
     link_id_counter = 1;
     var held = MarkdownProcessor{};
     defer held.deinit(alloc);
     var pushed: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &pushed);
     try commitCollect(alloc, &held, source, &pushed);
+    _ = try held.renderProvisional(alloc, tail);
+}
+
+fn previewTableCount(alloc: Allocator, source: []const u8) !usize {
     var tail: std.ArrayList(Event) = .empty;
     defer deinitEvents(alloc, &tail);
-    _ = try held.renderProvisional(alloc, &tail);
+    try previewTail(alloc, source, &tail);
     return countTag(tail.items, .table);
 }
 
@@ -5471,6 +5514,46 @@ test "a header row that starts with a pipe previews as a table until a text row 
     try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n|---"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| c"));
     try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\nnext line"));
+}
+
+test "an open table header with escape sequences previews them escaped" {
+    const alloc = std.testing.allocator;
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    const header = "| ColA | \x1b]8;;https://evil.example\x1b\\Click\x1b]8;;\x1b\\ | \x1b]0;title\x07\x1b[31mRED";
+    try previewTail(alloc, header, &tail);
+    try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
+    for (tail.items) |event| {
+        if (event != .table) continue;
+        // Cells may hold fx's own styles and links, but never the model's escapes.
+        for (event.table.rows) |row| for (row.cells) |cell| {
+            try std.testing.expect(std.mem.findScalar(u8, cell, 0x07) == null);
+            try std.testing.expect(std.mem.find(u8, cell, "\x1b]0;") == null);
+            try std.testing.expect(std.mem.find(u8, cell, "\x1b[31m") == null);
+            try std.testing.expect(std.mem.find(u8, cell, "\x1b]8;;https://evil.example") == null);
+        };
+        try std.testing.expect(std.mem.find(u8, event.table.rows[0].cells[2], "\\x1b]0;title\\x07") != null);
+    }
+}
+
+test "the start of an aligned delimiter row under a header adds no body row" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "| Left | Center |\n| :", "| Left | Center |\n|:", "| Left | Center |\n| : |" }) |source| {
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        try previewTail(alloc, source, &tail);
+        try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
+        for (tail.items) |event| {
+            if (event == .table) try std.testing.expectEqual(@as(usize, 1), event.table.rows.len);
+        }
+    }
+}
+
+test "a lone delimiter row never previews as a table" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "|---|\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| :--- | ---: |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "text\n\n|---|\n"));
 }
 
 test "a row that does not start with a pipe never previews as a table" {

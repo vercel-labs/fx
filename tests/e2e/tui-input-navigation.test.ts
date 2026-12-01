@@ -17,6 +17,7 @@ import {
   fakeGatewayFinalText,
   hasEmptyComposer,
   isComposerLine,
+  lastComposerLine,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -83,8 +84,8 @@ async function startFx(
   }
   const active = await TmuxSession.create({
     cmd: withGateway
-      ? FX_BIN
-      : `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${FX_BIN}`,
+      ? shellQuote(FX_BIN)
+      : `env -u AI_GATEWAY_API_KEY -u VERCEL_OIDC_TOKEN FX_DISABLE_KEYCHAIN=1 FX_TEST_SKIP_ONBOARDING=1 ${shellQuote(FX_BIN)}`,
     env: {
       HOME: testHome,
       ...(gateway
@@ -194,6 +195,16 @@ function rowHasBackgroundSgr(row: string): boolean {
   return /\x1b\[[0-9;:]*48[;:]/.test(row) || /\x1b\[(?:4[0-7]|10[0-7])m/.test(row);
 }
 
+// A sent message keeps its rail on the terminal background; the fill starts
+// right after the rail and runs to the right edge of the pane.
+function expectFilledAfterRail(row: string, width: number): void {
+  const rail = row.indexOf("┃");
+  expect(rail).toBeGreaterThanOrEqual(0);
+  expect(rowHasBackgroundSgr(row.slice(0, rail))).toBe(false);
+  expect(rowHasBackgroundSgr(row.slice(rail))).toBe(true);
+  expect([...stripAnsi(row)].length).toBe(width);
+}
+
 test("selected slash row ignores the welcome header help hint", () => {
   const header = `${SELECTED_COMPLETION_SGR}𝒇x\x1b[0m\x1b[38;5;245m v0.3.27 · Run /help for commands`;
   const composer = `${SELECTED_COMPLETION_SGR}┃ /\x1b[39m`;
@@ -249,14 +260,16 @@ async function setupMultilinePromptHistory(active: TmuxSession): Promise<void> {
   await active.sendKeys("Enter");
   // Both replies say "history prompt complete", so the second reply is the one
   // drawn after the newer prompt.
-  await active.waitForPane(
-    (pane) =>
+  await active.waitForPane((pane) => {
+    const newerBottom = pane.lastIndexOf("newer bottom");
+    return (
       gateway?.requests.length === 2 &&
-      pane.lastIndexOf("history prompt complete") > pane.lastIndexOf("newer bottom") &&
+      newerBottom >= 0 &&
+      pane.lastIndexOf("history prompt complete") > newerBottom &&
       pane.includes("┃") &&
-      turnSettled(pane),
-    READY_TIMEOUT,
-  );
+      turnSettled(pane)
+    );
+  }, READY_TIMEOUT);
 }
 
 async function waitForActiveFooter(
@@ -1266,7 +1279,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: testHome,
@@ -1432,7 +1445,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-repeated-image-key",
@@ -1464,7 +1477,7 @@ tmuxTest(
     expect(localGateway.requests).toHaveLength(0);
 
     const attachedGrid = await active.capturePaneGrid();
-    const attachedComposer = attachedGrid.filter(isComposerLine).at(-1);
+    const attachedComposer = lastComposerLine(attachedGrid.join("\n"));
     expect(attachedComposer).toBeDefined();
     expect(attachedComposer).toContain("[Image 1]");
     expect(attachedComposer).toContain("[Image 2]");
@@ -1502,7 +1515,7 @@ tmuxTest(
     expect(fullScrollback.match(/describe both/g) ?? []).toHaveLength(1);
 
     const finalGrid = await active.capturePaneGrid();
-    const finalComposer = finalGrid.filter(isComposerLine).at(-1);
+    const finalComposer = lastComposerLine(finalGrid.join("\n"));
     expect(finalComposer).toBeDefined();
     expect(finalComposer).not.toContain("[Image 1]");
     expect(finalComposer).not.toContain("[Image 2]");
@@ -1543,7 +1556,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-image-id-key",
@@ -1573,7 +1586,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("[Image 2]"), READY_TIMEOUT);
 
     const attachedGrid = await active.capturePaneGrid();
-    const attachedComposer = attachedGrid.filter(isComposerLine).at(-1);
+    const attachedComposer = lastComposerLine(attachedGrid.join("\n"));
     expect(attachedComposer).toBeDefined();
     expect(attachedComposer).toContain("[Image 2]");
     expect(attachedComposer).not.toContain("[Image 1]");
@@ -1635,7 +1648,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-image-yank-key",
@@ -1705,7 +1718,7 @@ tmuxTest(
     );
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-pending-image-key",
@@ -1743,7 +1756,7 @@ tmuxTest(
     await active.waitForPane((pane) => pane.includes("cleared pending images"), READY_TIMEOUT);
     expect(localGateway.requests).toHaveLength(0);
     const clearedGrid = await active.capturePaneGrid();
-    const currentComposer = clearedGrid.filter(isComposerLine).at(-1);
+    const currentComposer = lastComposerLine(clearedGrid.join("\n"));
     expect(currentComposer).toBeDefined();
     expect(currentComposer).not.toContain("[Image 1]");
 
@@ -1814,7 +1827,7 @@ tmuxTest(
 );
 
 tmuxTest(
-  "current composer and submitted prompt use connected rails",
+  "current composer and submitted prompt use connected rails, with a fill behind the submitted prompt only",
   async () => {
     testHome = mkdtempSync(join(tmpdir(), "fx-tui-current-rails-"));
     mkdirSync(join(testHome, ".fx"), { recursive: true });
@@ -1823,7 +1836,7 @@ tmuxTest(
     ]);
     gateway = localGateway;
     const active = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       env: {
         HOME: testHome,
         AI_GATEWAY_API_KEY: "fake-current-rail-key",
@@ -1881,9 +1894,10 @@ tmuxTest(
       transcript,
       (visible) => visible.includes(lines.at(-1)!),
     );
-    expect(rowHasBackgroundSgr(first)).toBe(false);
-    expect(rowHasBackgroundSgr(last)).toBe(false);
-    expect(first).toContain(`\x1b[38;5;255m┃\x1b[39m \x1b[1m${lines[0]}`);
+    expectFilledAfterRail(first, 80);
+    expectFilledAfterRail(last, 80);
+    expect(first).toContain("\x1b[38;5;255m┃");
+    expect(stripAnsi(first).startsWith(`┃ ${lines[0]}`)).toBe(true);
     expect(stripAnsi(last).trimStart().startsWith("┃ ")).toBe(true);
 
     await active.sendText("/quit");

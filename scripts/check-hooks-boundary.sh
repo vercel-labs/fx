@@ -12,6 +12,8 @@ set -euo pipefail
 
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
+# shellcheck source=scripts/zig-imports.sh
+source scripts/zig-imports.sh
 
 folder="src/hooks"
 
@@ -57,6 +59,7 @@ normalize() {
 # src/unit_test_files.zig imports every file with tests for the unit test
 # shards; it is a generated, test-only list, not a dependency.
 reaching_in=""
+outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig")"
 while IFS= read -r line; do
   file="${line%%:*}"
   target="${line#*@import(\"}"
@@ -70,7 +73,7 @@ while IFS= read -r line; do
     "$folder/hooks.zig") ;;
     "$folder"/*) reaching_in+="$line"$'\n' ;;
   esac
-done < <(git grep --untracked -n -o -E '@import\("[^"]+\.zig"\)' -- src ":(exclude)$folder" ":(exclude)src/unit_test_files.zig" || true)
+done < <(saved_imports "$outside_imports" | grep -E '@import\("[^"]+\.zig"\)$' || true)
 if [[ -n "$reaching_in" ]]; then
   printf 'Only %s/hooks.zig may be imported from outside the hooks engine:\n%s' "$folder" "$reaching_in" >&2
   exit 1
@@ -78,13 +81,14 @@ fi
 
 allowed='^(std|[a-z_]+\.zig)$'
 reaching_out=""
+inside_imports="$(zig_imports --untracked -- "$folder")"
 while IFS= read -r line; do
   target="${line#*@import(\"}"
   target="${target%\")}"
   if [[ ! "$target" =~ $allowed ]]; then
     reaching_out+="$line"$'\n'
   fi
-done < <(git grep --untracked -n -o -E '@import\("[^"]+"\)' -- "$folder" || true)
+done < <(saved_imports "$inside_imports")
 if [[ -n "$reaching_out" ]]; then
   printf 'The hooks engine may import only std and its own files:\n%s' "$reaching_out" >&2
   exit 1

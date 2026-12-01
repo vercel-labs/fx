@@ -25,6 +25,7 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 
@@ -458,7 +459,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
       try {
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "fix the launch prompt fixture"`,
+          cmd: `${shellQuote(FX_BIN)} "fix the launch prompt fixture"`,
           cwd: root,
           env: {
             HOME: home,
@@ -522,7 +523,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       try {
         writeFileSync(stderrPath, "");
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} "first launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} "first launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -538,7 +539,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(readFileSync(stderrPath, "utf8")).toBe("");
 
         session = await TmuxSession.create({
-          cmd: `${FX_BIN} -c "second launch fixture prompt"`,
+          cmd: `${shellQuote(FX_BIN)} -c "second launch fixture prompt"`,
           cwd: root,
           env,
           stderrPath,
@@ -1470,10 +1471,6 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
 describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
   const notificationsOff = "\x1b[?2031l";
   const notificationsOn = "\x1b[?2031h";
-
-  function shellQuote(value: string): string {
-    return `'${value.replace(/'/g, "'\\''")}'`;
-  }
 
   function notificationsOnAfterLastOff(bytes: string): boolean {
     const off = bytes.lastIndexOf(notificationsOff);

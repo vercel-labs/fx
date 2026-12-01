@@ -56,7 +56,9 @@
 #   fail-open           a turn that failed for good left open              CancelNeverResumes
 #
 # RestartWait.tla models one process's main loop against the workers it
-# asks to stop, subagents included, for the restart, and the cancel.
+# asks to stop, subagents included, for the restart, and the cancel, with
+# the parent's messages to its subagents, which the host keeps for a busy
+# one and refuses while the restart waits.
 # restart-wait.cfg is the design and must pass, with its WaitEnds liveness;
 # restart-wait-current.cfg is fx before the cancel, whose turn stops for good
 # at its boundary (NoStopWhileCancellable); restart-wait-subagents-not-asked.cfg
@@ -70,6 +72,10 @@
 #   release-early       the release closes the cancel while a turn runs    NoUncancellableWait
 #   cancel-skips-subagents  a cancel leaves a held subagent held         HeldOnlyWhileRestartWaits
 #   auto-ignores-draft  the automatic restart fires with a draft open      AutoRestartOnlyWhenIdle
+#   screen-mail-ignored Ctrl+G skips a message waiting for the subagent on screen  NoMailLostAtExit
+#   admits-during-wait  a subagent not yet opened takes a message while the restart waits  NoTurnPassesBoundaryWhileWaiting
+#   queue-skips-wait    a message admitted before Ctrl+G queues during the wait  NoMailLostAtExit
+#   ctrlg-no-recheck    Ctrl+G waits for the turns though a message queued after its check  NoMailLostAtExit
 #
 # The two restart-wait-simulate-*.cfg run random behaviors with and
 # without faults.
@@ -99,7 +105,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'EOF'
@@ -161,6 +167,10 @@ RestartWait restart-wait-mutation-busy-ctrl-g-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle
+RestartWait restart-wait-mutation-screen-mail-ignored NoMailLostAtExit
+RestartWait restart-wait-mutation-admits-during-wait NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-mutation-queue-skips-wait NoMailLostAtExit
+RestartWait restart-wait-mutation-ctrlg-no-recheck NoMailLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
