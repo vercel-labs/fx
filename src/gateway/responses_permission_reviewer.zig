@@ -261,11 +261,15 @@ fn sendReview(
         .provider_attempt_owner = .transport,
     }, payload) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        // A proxy that rejects its credentials rejects them again, so a retry
+        // sends the review through the same refused tunnel.
         const outcome: permission_auto_classifier.TransportOutcome =
             if (err == error.Cancelled or cancel_flag.load(.seq_cst))
                 .cancelled
             else if (err == error.Timeout)
                 .timed_out
+            else if (err == error.ProxyAuthenticationRequired)
+                .permanent_failure
             else
                 .transient_failure;
         debug_trace.logf(
@@ -367,6 +371,18 @@ test "direct review maps every post-admission outcome" {
                 request.delivery.markPossiblySent();
                 return error.Timeout;
             }
+            if (std.mem.eql(u8, payload, "proxy_407")) {
+                request.delivery.markPossiblySent();
+                return error.ProxyAuthenticationRequired;
+            }
+            if (std.mem.eql(u8, payload, "proxy_407_after_cancel")) {
+                request.cancel_flag.store(true, .seq_cst);
+                return error.ProxyAuthenticationRequired;
+            }
+            if (std.mem.eql(u8, payload, "proxy_refused")) {
+                request.delivery.markPossiblySent();
+                return error.ProxyConnectFailed;
+            }
             if (std.mem.eql(u8, payload, "provider_failure")) {
                 return .{ .failed = .{ .kind = .unauthorized } };
             }
@@ -394,6 +410,11 @@ test "direct review maps every post-admission outcome" {
     }{
         .{ .payload = "cancelled", .outcome = .cancelled },
         .{ .payload = "timed_out", .outcome = .timed_out },
+        // The proxy rejects the same credentials again, so a 407 is not retried
+        // while a refused tunnel still is.
+        .{ .payload = "proxy_407", .outcome = .permanent_failure },
+        .{ .payload = "proxy_407_after_cancel", .outcome = .cancelled },
+        .{ .payload = "proxy_refused", .outcome = .transient_failure },
         .{ .payload = "provider_failure", .outcome = .permanent_failure },
         .{ .payload = "malformed", .outcome = .completion },
         .{ .payload = "cancel_after_completion", .outcome = .cancelled },
