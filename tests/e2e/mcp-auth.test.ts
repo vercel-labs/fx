@@ -21,6 +21,7 @@ import { spawnSync } from "node:child_process";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { startIdleDropProxy } from "./fixtures/idle-drop-proxy";
+import { runUntilTerminalHangsUp } from "./fixtures/pty-hangup";
 import { startLegacyStreamableHttpFixture } from "./fixtures/mcp-legacy-remote";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { PtySession, revokeAvailable } from "./pty-session";
@@ -1264,6 +1265,60 @@ describe("MCP login", () => {
     expectExit0(third);
     expect(auth.revocations).toBe(2);
   }, 60_000);
+
+  // A terminal that hangs up ends the wait quietly with 129, as fx login does (FXC-2532).
+  test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    // The fake browser follows the authorize URL unless told not to, and that approves the login at once. Skip it so the wait stays open.
+    const root = createRoot(auth, true, "http", auth.url, false);
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "login", "fixture"],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...v2Env(root), FX_SOUND: "0" }),
+      needle: "Approve in your browser.",
+      stdin: "pty",
+      holdMs: 1_500,
+    });
+    expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+    expect(await statusOf(root)).toBe("not_started");
+  }, 30_000);
+
+  test("FXC-2568: fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
+    upstream = startModernMcpHttpFixture("json");
+    auth = startAuthFixture(upstream.url);
+    const root = createRoot(auth);
+    const run = await runUntilTerminalHangsUp({
+      fxBin: FX_BIN,
+      argv: ["mcp", "login", "fixture"],
+      cwd: root.workspace,
+      env: fxChildEnv({ ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0" }),
+      needle: "Then paste the address",
+      stdin: "devnull",
+    });
+    expect(run).toMatchObject({ needleSeen: true, killed: false, status: 129, stderr: "" });
+    expect(await statusOf(root)).toBe("not_started");
+  }, 30_000);
+
+  for (const stdin of ["devnull", "pipe"] as const) {
+    test(`FXC-2568: fx mcp login keeps waiting for a pasted address on a live terminal with ${stdin} on stdin`, async () => {
+      upstream = startModernMcpHttpFixture("json");
+      auth = startAuthFixture(upstream.url);
+      const root = createRoot(auth);
+      const run = await runUntilTerminalHangsUp({
+        fxBin: FX_BIN,
+        argv: ["mcp", "login", "fixture"],
+        cwd: root.workspace,
+        env: fxChildEnv({ ...v2Env(root), FX_NO_OPEN_BROWSER: "1", FX_SOUND: "0" }),
+        needle: "Then paste the address",
+        stdin,
+        holdMs: 1_500,
+      });
+      expect(run).toMatchObject({ needleSeen: true, exitedWhileLive: false, killed: false, status: 129, stderr: "" });
+      expect(await statusOf(root)).toBe("not_started");
+    }, 30_000);
+  }
 
   test("the next fx mcp login that signs in revokes a sign-out its server didn't confirm", async () => {
     upstream = startModernMcpHttpFixture("json");
