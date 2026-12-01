@@ -2194,6 +2194,75 @@ async function holdExclusiveLocks(files: string[]): Promise<{ release: () => voi
   return { release: () => proc.kill("SIGKILL") };
 }
 
+describe("mod connections in fx models and fx provider", () => {
+  const DEMO_MODEL = "openai/gpt-4.1-mini";
+
+  /** A mod with connection `gw-demo` that declares one model and sends no request by itself. */
+  function demoKitManifest(base: string): Record<string, unknown> {
+    return {
+      name: "demo-kit",
+      version: "1.0.0",
+      description: "Demo connection",
+      providers: {
+        "gw-demo": {
+          protocol: "openai-chat-completions",
+          base_url: base,
+          auth: { type: "none" },
+          model_metadata: { [DEMO_MODEL]: { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true } },
+        },
+      },
+    };
+  }
+
+  test("fx models ls shows a mod connection's declared models under its own heading, and JSON lists it in connections", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "demo-kit", demoKitManifest(f.settings.providers.local.base_url));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] gw-demo (mod demo-kit): 1 declared\n - openai/gpt-4.1-mini\n");
+      expect(text.stdout).toContain("[models] use one with fx provider <name> or /provider\n");
+
+      const json = await runFx(["models", "ls", "--json"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(json.code, json.stdout + json.stderr).toBe(0);
+      const parsed = JSON.parse(json.stdout);
+      expect(parsed.kind).toBe("models");
+      expect(parsed.connections).toContainEqual({ name: "gw-demo", source: "mod", mod: "demo-kit", ids: [DEMO_MODEL] });
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+
+  test("fx models ls labels a settings.json connection (settings) and leaves out the active one", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const text = await runFx(["models", "ls"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(text.code, text.stdout + text.stderr).toBe(0);
+      expect(text.stdout).toContain("[models] remote (settings): 1 declared\n - remote-model\n");
+      expect(text.stdout).not.toContain("[models] local (");
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+
+  test("fx provider names a mod connection with no saved model by its first declared model", async () => {
+    const f = fixture(() => completion("local-model", "unused"));
+    try {
+      const folder = makeModFolder(f, "demo-kit", demoKitManifest(f.settings.providers.local.base_url));
+      expect((await fxMod(f, ["add", "--yes", folder])).code).toBe(0);
+
+      const selected = await runFx(["provider", "gw-demo"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      expect(selected.code, selected.stdout + selected.stderr).toBe(0);
+      expect(selected.stdout).toContain("Provider set to gw-demo.");
+
+      const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));
+      expect(saved.provider).toBe("gw-demo");
+      expect(saved.models["gw-demo"]).toBe(DEMO_MODEL);
+      expect(f.requests).toHaveLength(0);
+    } finally { f.close(); }
+  }, 60000);
+});
+
 /** The pids whose parent is `pid`. */
 function childPids(pid: number): number[] {
   const out = spawnSync("pgrep", ["-P", String(pid)], { encoding: "utf8" }).stdout ?? "";
