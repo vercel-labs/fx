@@ -2380,6 +2380,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try ctx.checkCancellation();
         const history = try ctx.session.snapshotHistory(alloc);
         defer types.freeHistoryTurnSlice(alloc, history);
+        // The images the session holds, as the app's turns get them, so a
+        // message to a subagent names their saved files on this turn too.
+        const image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
+        defer types.freeImageAttachmentSlice(alloc, image_catalog);
         ctx.active_turn_id = turn_id;
         var follow = job;
         follow.turn_id = ctx.active_turn_id;
@@ -2387,7 +2391,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
-        follow.authorized_image_catalog = &.{};
+        follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
         try stopTreeOnTerminalHangUp(&ctx, tree, true);

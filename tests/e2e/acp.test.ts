@@ -15241,6 +15241,59 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-subagent-image-later-");
+      const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+      const childBodies: string[] = [];
+      let sentImage = false;
+      const route = (body: string) => {
+        if (!body.includes('"name":"subagent"')) {
+          childBodies.push(body);
+          return finalText(childBodies.length === 1 ? "ACP_CHILD_REPORT" : "ACP_CHILD_SAW");
+        }
+        // A turn's step after its own subagent call ends that turn.
+        if (body.includes('"acp_later"') || (body.includes('"acp_delegate"') && !acpLatestUserIsReport(body))) return finalText("ACP_PARENT_OK");
+        // The child's report starts main's next turn, which sends the image on.
+        if (acpLatestUserIsReport(body) && !sentImage) {
+          sentImage = true;
+          return fakeGatewayToolCall("acp_later", "subagent", { request: { action: "message", agent: "polish", message: "ACP_LOOK at [Image #1]." } });
+        }
+        if (acpLatestUserIsReport(body)) return finalText("ACP_PARENT_DONE");
+        return fakeGatewayToolCall("acp_delegate", "subagent", { request: { action: "message", agent: "polish", message: "ACP_TASK no image yet." } });
+      };
+      const gateway = startDynamicFakeGateway(route, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["vision", "file-input", "tool-use"] }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const sessionId = await startAutoSession(client, true);
+        const result = await runPromptBlocks(client, [
+          { type: "text", text: "Have a subagent look at [Image #1] later." },
+          { type: "image", data: imageData, mimeType: "image/png" },
+        ], TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        const lookedAt = () => childBodies.find((body) => body.includes("ACP_LOOK"));
+        for (const deadline = Date.now() + 30_000; !lookedAt() && Date.now() < deadline;) await Bun.sleep(50);
+        const blob = join(sessionDir(root.home, sessionId), "blobs", createHash("sha256").update(Buffer.from(imageData, "base64")).digest("hex"));
+        expect(lookedAt()).toBeDefined();
+        expect(lookedAt()!.includes("ACP_LOOK at [Image #1 (image/png) is saved at "), "the subagent's message names the saved image").toBe(true);
+        expect(lookedAt()!.includes(blob), "the note names the session's blob").toBe(true);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP: a subagent's question goes to its parent as its message, and no prompt reaches the client",
     async () => {
       const root = createIsolatedRoot("fx-acp-subagent-question-");

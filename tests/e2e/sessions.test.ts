@@ -5091,6 +5091,41 @@ test("fx ask: [Image #1] in a parent's message to its subagent names the saved i
   }
 }, TIMEOUT * 2);
 
+test("fx ask: [Image #1] in main's message to its subagent on a turn its report started names the saved image", async () => {
+  const fixture = createFixture("fx-v2-subagent-image-later-");
+  const childBodies: string[] = [];
+  let sentImage = false;
+  const gateway = startDynamicFakeGateway((body) => {
+    if (isChildRequest(body)) {
+      childBodies.push(body);
+      return fakeGatewayFinalText(childBodies.length === 1 ? "QC_CHILD_REPORT" : "QC_CHILD_SAW");
+    }
+    if (turnHasToolResult(body)) return fakeGatewayFinalText("QC_PARENT_OK");
+    // The child's report starts main's next turn, which sends the image on.
+    if (isReportTurn(body) && !sentImage) {
+      sentImage = true;
+      return fakeGatewayToolCall("later", "subagent", { request: { action: "message", agent: "polish", message: "QC_LOOK at [Image #1]." } });
+    }
+    if (isReportTurn(body)) return fakeGatewayFinalText("QC_PARENT_DONE");
+    return fakeGatewayToolCall("delegate", "subagent", { request: { action: "message", agent: "polish", message: "QC_TASK no image yet." } });
+  }, { ...VISION_MODEL, classifierDecision: "clear" });
+  try {
+    const image = join(fixture.workspace, "dot.png");
+    writeFileSync(image, Buffer.from(PNG_1X1, "base64"));
+    const result = await ask(fixture, gateway, ["--image", image, "Have a subagent look at [Image #1] later."]);
+    expect(result.code).toBe(0);
+    const images = savedImages(fixture, JSON.parse(result.stdout).session_id);
+    expect(images.length).toBe(1);
+    expect(sentImage).toBe(true);
+    const later = childBodies.map(latestUserOf).find((text) => text.includes("QC_LOOK"));
+    expect(later).toBeDefined();
+    expect(later).toContain(`QC_LOOK at [Image #1 (image/png) is saved at ${JSON.stringify(images[0]!.path)}.].`);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
 test("ACP runs a subagent on v2, and load replays the delegation", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-");
   const gateway = startDynamicFakeGateway((body) => {
