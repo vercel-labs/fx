@@ -1108,6 +1108,71 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a command with a long quoted message or a secret reads by its program while it runs and once it ran, at each width, as after resume",
+  async () => {
+    // A message with escaped quotes after a key name the secret mask reads,
+    // as an agent sends to another pane, and a command with a secret before
+    // it. Each script waits until the test lets it end.
+    const message =
+      "Reviewer: fix the trace mask now. A double-quoted value inside a JSON tool payload (for example API_KEY=\\\"...\\\") stays in plain text in /trace. Work in a fresh worktree, and add a test that fails first with fake secrets.";
+    const finalText = "Both messages are sent.";
+    // The first comes back still running, as when steering arrives.
+    const steps: StoryStep[] = [
+      { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`, yield_time_ms: 500 } }] },
+      {
+        at: 1,
+        text: "The first message is still sending.",
+        calls: [{ name: "shell", input: { action: "run", command: 'API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 "hi there"', yield_time_ms: 60_000 } }],
+      },
+      { at: 2, text: finalText },
+    ];
+    const rows = (pane: string) => paneLines(pane).filter((line) => /^[●├└] /.test(line) && !line.startsWith("● Reviewer"));
+    const expectShortRows = (pane: string) => {
+      const shown = rows(pane);
+      expect(shown.some((line) => /send\.sh 92|Reviewer|FAKEVALUE|API_KEY|rexboard/.test(line))).toBe(false);
+      return shown;
+    };
+    for (const width of [40, 80, 120]) {
+      const root = createStoryRoot();
+      roots.push(root);
+      mkdirSync(join(root.workspace, "rexboard"));
+      writeFileSync(join(root.workspace, "rexboard", "send.sh"), 'while [ ! -f "released-$1" ]; do sleep 0.1; done\necho "sent to $1"\n');
+      const gateway = startStoryGateway(steps);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width, height: 60 });
+      sessions.push(session);
+      await session.waitForComposer();
+      await session.sendText("send both messages");
+
+      // Each row names its program and script, not the message or the
+      // secret: while the second command runs, and once it ran.
+      const running = await session.waitForText(/^● Still running sh send\.sh$[\s\S]*^● Running sh send\.sh$/m, TIMEOUT);
+      expect(expectShortRows(running)).toEqual(["● Still running sh send.sh", "● Running sh send.sh"]);
+      writeFileSync(join(root.workspace, "released-926"), "");
+      await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      const live = expectShortRows(await session.waitForComposer(TIMEOUT));
+      expect(live).toEqual(["● Still running sh send.sh", "● Ran sh send.sh ✓"]);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env: storyEnv(root, gateway),
+        width,
+        height: 60,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText(finalText, TIMEOUT);
+      expect({ width, rows: expectShortRows(await resumed.waitForComposer(TIMEOUT)) }).toEqual({ width, rows: live });
+      await resumed.kill();
+      sessions.splice(sessions.indexOf(resumed), 1);
+    }
+  },
+  TIMEOUT * 6,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a row of several commands counts its calls while it runs, once it ran, at a narrow width, and after resume",
   async () => {
     const root = createStoryRoot();

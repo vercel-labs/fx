@@ -7,6 +7,7 @@ const permission_auto_classifier = @import("../../permissions/auto_classifier.zi
 const types = @import("../../shared/types.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const execution_memory = @import("../execution_memory.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
 const tool_specs = @import("../../tooling/tool_specs.zig");
@@ -1233,7 +1234,9 @@ pub noinline fn startToolVisibleLifecycle(
 ) !bool {
     const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
-    const redacted_arguments = try text_utils.maskSecrets(arena, call.arguments_json);
+    // Masked by its JSON strings, so a host can still read it: masked as
+    // text, a cut at the `\` of a `\"` closed the string early.
+    const redacted_arguments = try execution_memory.redactToolArgumentsJson(arena, call.name, call.arguments_json);
     const activity_line = if (call.argument_integrity == .valid) try hooks.describe_tool_action(
         hooks.ctx,
         arena,
@@ -1248,6 +1251,7 @@ pub noinline fn startToolVisibleLifecycle(
         .tool_name = call.name,
         .activity_kind = activity_kind,
         .arguments_json = redacted_arguments,
+        .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
@@ -1693,6 +1697,37 @@ test "shell lifecycle start and end carry command placement" {
         &.{},
     );
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
+}
+
+test "a started call's masked arguments stay JSON, and its own come along only when the mask changed them" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    // A message with escaped quotes after a key name that the mask reads as
+    // a secret's. Masked as text, the arguments closed their string at the
+    // escape and no longer read as JSON, so no host could name the command.
+    const message =
+        \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"Reviewer: fix it (for example API_KEY=\\\"...\\\") now\" | tail -1;"}
+    ;
+    const plain =
+        \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"hi there\""}
+    ;
+    for ([_][]const u8{ message, plain }, [_][]const u8{ "masked", "plain" }) |arguments_json, id| {
+        const call = ToolCall{ .id = id, .name = "shell", .arguments_json = arguments_json };
+        try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+    }
+    const masked = capture.events.items[0].authoritative_started;
+    errdefer std.debug.print("masked arguments: {s}\n", .{masked.arguments_json.?});
+    try std.testing.expect(try std.json.validate(arena, masked.arguments_json.?));
+    try std.testing.expect(!std.mem.eql(u8, message, masked.arguments_json.?));
+    try std.testing.expectEqualStrings(message, masked.own_arguments_json orelse return error.TestExpectedOwnArguments);
+    const unmasked = capture.events.items[2].authoritative_started;
+    try std.testing.expectEqualStrings(plain, unmasked.arguments_json.?);
+    try std.testing.expect(unmasked.own_arguments_json == null);
 }
 
 fn presentedToolResult(

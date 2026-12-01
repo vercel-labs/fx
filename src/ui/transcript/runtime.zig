@@ -6374,7 +6374,10 @@ pub const TranscriptRuntime = struct {
                 started.reconciles_provisional_call_id,
                 started.tool_name,
                 started.activity_kind,
-                started.arguments_json,
+                // The call's own arguments, as its provisional row and a
+                // resumed session keep them, so the row reads the command
+                // that core's status line names.
+                started.own_arguments_json orelse started.arguments_json,
                 started.place_after_current_transcript,
                 started.command_placement,
             ),
