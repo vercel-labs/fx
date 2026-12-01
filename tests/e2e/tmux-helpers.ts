@@ -195,16 +195,22 @@ const LIVE_TURN_RECOVERY_ROWS = [
   /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
 ];
 
-// Cause-text suffix and expired-wait rules match only the live status row block immediately above the composer box (max 3 wrapped lines per `max_static_status_activity_rows`), never transcript reply text.
-const LIVE_TURN_CAUSE_STATUS_ROWS = [
-  /^(?:⚠\s+|  (?:\.\.\.)?)[^\n]*(?:· next try in \d+\w*|\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+)/m,
-  /^(?:•\s+|\s*)[^\n]* · retrying \(try \d+\)/m,
-  /^• [A-Za-z0-9_-]+ did not send a first\b/m,
+// The cause-text rules read only the status row just above the composer box, never transcript reply text. fx wraps that row to at most `max_static_status_activity_rows` lines (src/ui/transcript/shimmer_runtime.zig).
+const MAX_STATUS_ROW_LINES = 3;
+// A steering message that waits for the next turn boundary sits between the status row and the composer (src/ui/footer/input_presentation.zig).
+const STEERING_BANNER_LINE = /^┋(?: |$)/;
+// Live endings of a `Failure.cause_text` row, from `waitingStatus` and `retryingStatus` in src/core/recovery/recovery.zig.
+const LIVE_CAUSE_ROW_ENDINGS = [
+  /· next try in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
+  /· retrying \(try \d+\)/,
 ];
+// A retrying row clips its end, so only the start of the expired-wait cause shows (`expiredWaitCause` in src/core/agent/stream_provider.zig).
+const LIVE_EXPIRED_WAIT_START = /^(?:• |  )(?:\.\.\.)?[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
+// Rows that end the turn: the expired-wait diagnostic and the stopped row.
+const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
 
-const BLINK_OFF_EXPIRED_WAIT_LINE = /^  [A-Za-z0-9_-]+ did not send a first\b/;
-
-function statusRowRegionAboveComposer(pane: string): string {
+function statusRowAboveComposer(pane: string): string[] {
   const lines = pane.split("\n");
   let composerTop = -1;
   for (let i = lines.length - 1; i >= 0; i -= 1) {
@@ -216,33 +222,43 @@ function statusRowRegionAboveComposer(pane: string): string {
       break;
     }
   }
-  if (composerTop <= 0) return "";
   let end = composerTop - 1;
-  while (end >= 0 && lines[end]!.trim().length === 0) {
-    end -= 1;
-  }
-  if (end < 0) return "";
-  let start = end;
-  while (start > 0 && lines[start - 1]!.trim().length > 0) {
-    start -= 1;
-  }
-  if (end - start + 1 > 3) return "";
-  return lines.slice(start, end + 1).join("\n");
-}
-
-function hasWrappedBlinkOffLiveCauseRow(statusRegion: string): boolean {
-  const lines = statusRegion.split("\n");
-  for (let i = 0; i < lines.length; i += 1) {
-    if (!BLINK_OFF_EXPIRED_WAIT_LINE.test(lines[i]!)) continue;
-    const prev = i > 0 ? lines[i - 1]! : "";
-    if (prev.startsWith("⚠ ") || prev.startsWith("✗ ")) continue;
-    const windowText = lines.slice(i, i + 3).join(" ");
-    if (windowText.includes("for this connection in settings") || /stopped after \d+ attempt/.test(windowText)) {
+  while (end >= 0) {
+    while (end >= 0 && lines[end]!.trim().length === 0) {
+      end -= 1;
+    }
+    if (end < 0) return [];
+    let start = end;
+    while (start > 0 && lines[start - 1]!.trim().length > 0) {
+      start -= 1;
+    }
+    let rowEnd = end;
+    while (rowEnd >= start && STEERING_BANNER_LINE.test(lines[rowEnd]!)) {
+      rowEnd -= 1;
+    }
+    if (rowEnd < start) {
+      end = start - 1;
       continue;
     }
-    return true;
+    if (rowEnd - start + 1 > MAX_STATUS_ROW_LINES) return [];
+    return lines.slice(start, rowEnd + 1);
   }
-  return false;
+  return [];
+}
+
+function isLiveCauseStatusRow(row: string[]): boolean {
+  const first = row[0];
+  if (first === undefined || !/^(?:⚠ |• |  )/.test(first)) return false;
+  // fx breaks a wrapped row at a space, or inside a word wider than the row, so read each break both ways.
+  let joined = [first];
+  for (const line of row.slice(1)) {
+    const continuation = line.replace(/^  /, "");
+    joined = joined.flatMap((text) => [`${text} ${continuation}`, text + continuation]);
+  }
+  if (joined.some((text) => TERMINAL_CAUSE_ROW.test(text))) return false;
+  return joined.some(
+    (text) => LIVE_EXPIRED_WAIT_START.test(text) || LIVE_CAUSE_ROW_ENDINGS.some((ending) => ending.test(text)),
+  );
 }
 
 /** The pane shows no running turn: none of the live turn, compaction, or retry activity rows remain. A reply's last line can show before its turn ends, so a reply marker alone does not mean the turn is over or saved. Post-turn rows such as `• waiting on N subagents ...`, `● Running <command>`, and completed `Ran ...` / `(↑... ↓...)` lines do not block settling. */
@@ -253,12 +269,7 @@ export function turnSettled(pane: string): boolean {
   ) {
     return false;
   }
-  const statusRegion = statusRowRegionAboveComposer(pane);
-  if (statusRegion.length === 0) return true;
-  return (
-    LIVE_TURN_CAUSE_STATUS_ROWS.every((pattern) => !pattern.test(statusRegion)) &&
-    !hasWrappedBlinkOffLiveCauseRow(statusRegion)
-  );
+  return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
 }
 
 export function fakeGatewaySse(events: object[]) {

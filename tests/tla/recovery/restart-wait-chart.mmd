@@ -1,5 +1,7 @@
-%% RestartWait.tla as the person sees it (restart-wait.cfg, 126 states).
+%% RestartWait.tla as the person sees it (restart-wait.cfg, 6408 states).
 %% Subagents are asked too, like main and the other instances.
+%% A parent's messages to its subagents wait in the host while the subagent
+%% is busy, and the host refuses them while the restart waits.
 %% Left out: typed text that holds the exit, /quit and signals
 %% (Resume.tla), and a turn that starts while no restart waits.
 stateDiagram-v2
@@ -11,6 +13,8 @@ stateDiagram-v2
     Exited: fx exits and starts the new version
 
     Working --> Waiting: you press Ctrl+G
+    Working --> Working: you press Ctrl+G while a parent's message waits for a subagent, and fx refuses
+    Waiting --> Waiting: a parent's turn messages a subagent, and the host refuses it
     Waiting --> Waiting: a turn reaches its step and holds, or its save fails and it goes on
     Waiting --> AllHeld: the last running turn holds or ends
     Waiting --> Working: you press Ctrl+G again, and held turns go on
