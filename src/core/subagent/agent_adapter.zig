@@ -1384,9 +1384,9 @@ test "a yielded command that prints after its subagent's run returns never reach
     const outcome = try run(config, &turn, message, admission, &cancel);
     try std.testing.expectEqual(execution.RunOutcome.completed, outcome);
     const captured = model.captured orelse return error.TestNoCommandTarget;
-    // The gate file does not exist yet, so the command is still running.
-    const still_running = managed.commandRunningForOutputContext(captured, call.id);
-    try std.testing.expect(!still_running);
+    // The command still runs, because the gate file does not exist yet, but run's detach already unbound it.
+    const bound_to_run_context = managed.commandRunningForOutputContext(captured, call.id);
+    try std.testing.expect(!bound_to_run_context);
 
     var gate_file = try tmp.dir.createFile(io_mod.getIo(), "w/gate", .{});
     gate_file.close(io_mod.getIo());
