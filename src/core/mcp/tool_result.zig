@@ -23,7 +23,8 @@ pub const ExtractOptions = struct {
     max_tool_result_bytes: usize,
     protocol: tools_feature.Protocol,
     output_schema_json: ?[]const u8 = null,
-    view: tool_mcp_runtime.ResultView = .as_sent,
+    /// The model, unless a caller names `.as_sent` for every content item as the server sent it.
+    view: tool_mcp_runtime.ResultView = .model,
 };
 
 /// Parses an MCP response into the bounded, sanitized model result.
@@ -949,6 +950,7 @@ fn extract_legacy(alloc: Allocator, response: []const u8) !tool_mcp_runtime.Call
         .response = response,
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .protocol = .legacy,
+        .view = .as_sent,
     });
 }
 
@@ -1084,6 +1086,21 @@ test "a text copy goes when the result without it fits the cap whole" {
     );
 }
 
+test "a response extracted with no view named gets the model's envelope, without the text copy of its structured content" {
+    const alloc = std.testing.allocator;
+    var unnamed = try extract(alloc, .{
+        .server_name = "server",
+        .tool_name = "mcp__server__tool",
+        .response = structured_copy_response,
+        .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
+        .protocol = .legacy,
+    });
+    defer unnamed.deinit(alloc);
+    var for_model = try extract_for_model(alloc, structured_copy_response);
+    defer for_model.deinit(alloc);
+    try std.testing.expectEqualStrings(for_model.model_output, unnamed.model_output);
+}
+
 test "a structured result the cap would cut keeps its text copy, as a command's view does" {
     const alloc = std.testing.allocator;
     var as_sent = try extract(alloc, .{
@@ -1092,6 +1109,7 @@ test "a structured result the cap would cut keeps its text copy, as a command's 
         .response = structured_copy_response,
         .max_tool_result_bytes = 384,
         .protocol = .legacy,
+        .view = .as_sent,
     });
     defer as_sent.deinit(alloc);
     var for_model = try extract_for_model_capped(alloc, 384, structured_copy_response);
@@ -1122,6 +1140,7 @@ test "a cut result names its whole length whichever items are copies" {
             .response = response,
             .max_tool_result_bytes = 384,
             .protocol = .legacy,
+            .view = .as_sent,
         });
         defer as_sent.deinit(alloc);
         var for_model = try extract_for_model_capped(alloc, 384, response);
@@ -1253,6 +1272,7 @@ fn expect_kept_at_a_command_views_cost(response: []const u8) !void {
         .response = response,
         .max_tool_result_bytes = small_cap_bytes,
         .protocol = .legacy,
+        .view = .as_sent,
     });
     defer as_sent.deinit(alloc);
     var for_model = try extract_for_model_capped(alloc, small_cap_bytes, response);
@@ -1484,6 +1504,7 @@ test "modern tool results validate result type and retain typed error data" {
         .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid tool arguments\",\"data\":{\"field\":\"path\"}}}",
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .protocol = .modern,
+        .view = .as_sent,
     });
     defer rendered.deinit(alloc);
     try std.testing.expectEqual(
@@ -1502,6 +1523,7 @@ test "modern tool results validate result type and retain typed error data" {
         .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}",
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
         .protocol = .modern,
+        .view = .as_sent,
     });
     defer missing.deinit(alloc);
     try std.testing.expectEqual(tool_mcp_runtime.CallStatus.success, missing.status);
@@ -1517,6 +1539,7 @@ test "a -32042 answer reaches the model as a protocol error, as the host hands i
         .response = "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32042,\"message\":\"URL elicitation required\"}}",
         .max_tool_result_bytes = 64 * 1024,
         .protocol = .modern,
+        .view = .model,
     });
     defer result.deinit(alloc);
     try std.testing.expectEqual(tool_mcp_runtime.CallStatus.protocol_failure, result.status);
@@ -1552,6 +1575,7 @@ test "large tool results stay valid, bounded, and verbatim" {
         .response = response,
         .max_tool_result_bytes = 1024,
         .protocol = .legacy,
+        .view = .as_sent,
     });
     defer result.deinit(alloc);
 
