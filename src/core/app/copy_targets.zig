@@ -2,6 +2,7 @@ const std = @import("std");
 const block = @import("../agent/presentation/block_parse.zig");
 const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Target = struct {
     name: []const u8,
@@ -15,11 +16,14 @@ const suffix_group_len = max_name_len - 1 - 20 - 1;
 const Names = struct {
     used: std.StringHashMap(void),
     next_suffix: std.StringHashMap(usize),
+    /// The most targets to keep; `collect` sets `max_targets`.
+    limit: usize = std.math.maxInt(usize),
 };
 
 /// The caller owns the returned slice, names, and text until `free`.
 /// Replies are supplied newest first; the caller selects at most three.
 /// Candidate names are ASCII, at most 48 bytes, and unique within this result.
+/// At most `max_targets` targets come back, the newest reply's first.
 /// Unclosed fences run to the end of their container. Tables require pipe rows.
 pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target {
     var targets: std.ArrayList(Target) = .empty;
@@ -30,21 +34,24 @@ pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target 
         }
         targets.deinit(alloc);
     }
-    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc) };
+    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc), .limit = max_targets };
     defer names.used.deinit();
     defer names.next_suffix.deinit();
     try add(alloc, &targets, &names, "all", "", if (replies.len == 0) "" else replies[0]);
 
     for (replies) |reply| try scan(alloc, &targets, &names, reply, 0);
+    if (targets.items.len == max_targets) debug_trace.logf("input", "copy targets reached cap={d}; later blocks are not offered", .{max_targets});
     return targets.toOwnedSlice(alloc);
 }
 
 const max_nesting = 16;
+/// The most targets `/copy` offers from its replies, so the picker's lists have a cap (RULES.md R3.7).
+const max_targets = 1000;
 
 fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, reply: []const u8, depth: usize) anyerror!void {
     var pos: usize = 0;
     var previous_blank = true;
-    while (pos < reply.len) {
+    while (pos < reply.len and targets.items.len < names.limit) {
         const start = pos;
         const line = nextLine(reply, &pos);
         const was_blank = previous_blank;
@@ -379,6 +386,7 @@ fn shellCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
 
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
 fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: []const u8, content: []const u8, text: []const u8) !void {
+    if (targets.items.len >= names.limit) return;
     var buf: [max_name_len]u8 = undefined;
     @memcpy(buf[0..kind.len], kind);
     var len = kind.len;
@@ -478,14 +486,26 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
     errdefer out.deinit(alloc);
     var pos: usize = 0;
     var column: usize = 0;
+    // An item's block starts after its task box, as `scan` reads it, and a
+    // fence that opens there keeps that column until it closes.
+    var item_fence: ?block.CodeFence = null;
+    var fence_column: usize = 0;
     while (pos < source.len) {
         const start = pos;
         const line = nextLine(source, &pos);
         const item_column = if (indentation(line) == base_indent) listContentColumn(line) else null;
-        const body = if (item_column) |next_column| blk: {
+        var body: []const u8 = undefined;
+        if (item_fence) |open| {
+            body = block.stripFenceIndent(line, fence_column);
+            if (block.closesCodeFence(line, open)) item_fence = null;
+        } else if (item_column) |next_column| {
             column = next_column;
-            break :blk line[column..];
-        } else block.stripFenceIndent(line, column);
+            body = listContent(line).?;
+            item_fence = block.parseCodeFence(body);
+            fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+        } else {
+            body = block.stripFenceIndent(line, column);
+        }
         try out.appendSlice(alloc, body);
         try out.appendSlice(alloc, source[start + line.len .. pos]);
     }
@@ -833,6 +853,37 @@ test "indented code copies its lines without the blank lines after it" {
     try std.testing.expectEqualStrings("paragraph_next_paragraph", targets[3].name);
     try std.testing.expectEqualStrings("code_last_block", targets[4].name);
     try std.testing.expectEqualStrings("last block\r\n", targets[4].text);
+}
+
+fn findTarget(targets: []const Target, name: []const u8) ?Target {
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.name, name)) return target;
+    }
+    return null;
+}
+
+test "task list items open fences and headings like other list items" {
+    const reply = "Task list test:\n- [x] ```sh\n      echo task_secret_cmd\n      ```\n- [ ] # Task Heading\n\n" ++
+        "- [X] ```\n  two space body\n  ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("echo task_secret_cmd\n", findTarget(targets, "cmd_echo_task_secret_cmd").?.text);
+    try std.testing.expectEqualStrings("# Task Heading\n", findTarget(targets, "heading_task_heading").?.text);
+    try std.testing.expectEqualStrings("two space body\n", findTarget(targets, "code_two_space_body").?.text);
+    for (targets) |target| try std.testing.expect(!std.mem.startsWith(u8, target.name, "code_task"));
+}
+
+test "collect keeps at most max_targets targets" {
+    const alloc = std.testing.allocator;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..max_targets + 50) |i| try reply.print(alloc, "# heading {d}\n", .{i});
+    const targets = try collect(alloc, &.{ reply.items, "# older\n" });
+    defer free(alloc, targets);
+    try std.testing.expectEqual(@as(usize, max_targets), targets.len);
+    try std.testing.expectEqualStrings("all", targets[0].name);
+    try std.testing.expectEqualStrings("heading_heading_0", targets[1].name);
+    try std.testing.expect(findTarget(targets, "heading_older") == null);
 }
 
 test "nested quote depth is bounded" {
@@ -1196,5 +1247,6 @@ fn expectTargetProperties(alloc: std.mem.Allocator, replies: []const []const u8)
         try std.testing.expect(target.text.len <= longest);
         copied += target.text.len;
     }
+    try std.testing.expect(targets.len <= max_targets);
     try std.testing.expect(copied <= (max_nesting + 2) * total);
 }

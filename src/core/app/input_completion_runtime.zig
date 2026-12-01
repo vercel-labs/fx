@@ -664,11 +664,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             return &.{};
         }
 
-        pub fn copyPickerStale(app: *App, agent: *AppAgent) !bool {
+        pub fn copyPickerStale(app: *App, agent: *AppAgent) bool {
             const picker = &app.input_runtime.picker;
             if (picker.copy_snapshot_count == null) return false;
             var buffer: [3][]const u8 = undefined;
-            return !try picker.reconcileCopySnapshot(app.alloc, @intFromPtr(agent), copyReplies(agent, &buffer));
+            return !picker.reconcileCopySnapshot(@intFromPtr(agent), copyReplies(agent, &buffer));
         }
 
         /// Labels borrow picker storage until the next call or picker deinit.
@@ -676,7 +676,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             const query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) orelse return &.{};
             var replies: [3][]const u8 = undefined;
             const found = copyReplies(agent, &replies);
-            if (!try app.input_runtime.picker.reconcileCopySnapshot(app.alloc, @intFromPtr(agent), found)) return &.{};
+            if (!app.input_runtime.picker.reconcileCopySnapshot(@intFromPtr(agent), found)) return &.{};
             const picker = &app.input_runtime.picker;
             if (!picker.copy_completion_cached) {
                 const targets = try copy_targets.collect(app.alloc, found);
@@ -1840,6 +1840,36 @@ pub fn CompletionRuntime(comptime App: type) type {
     };
 }
 
+test "copy picker keeps no copy of the replies it lists" {
+    const TestSession = struct {
+        replies: []const []const u8,
+        pub fn copyReplies(self: *const @This(), out: *[3][]const u8) []const []const u8 {
+            @memcpy(out[0..self.replies.len], self.replies);
+            return out[0..self.replies.len];
+        }
+    };
+    const TestApp = struct {
+        alloc: std.mem.Allocator,
+        input_runtime: core_input_runtime.Runtime = .{},
+        main_agent: struct { session: TestSession },
+    };
+    const reply = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(reply);
+    @memset(reply, 'a');
+    var live: @import("../shared/testing_allocator.zig").LiveBytes = .{ .child = std.testing.allocator };
+    var app: TestApp = .{ .alloc = live.allocator(), .main_agent = .{ .session = .{ .replies = &.{ reply, reply, reply } } } };
+    defer app.input_runtime.deinit(app.alloc);
+    const rt = CompletionRuntime(TestApp);
+    try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
+    const labels = try rt.copyPickerCompletions(&app, &app.main_agent);
+    try std.testing.expectEqual(@as(usize, 4), labels.len);
+    try std.testing.expect(live.live < 4096);
+
+    // A changed reply is still seen after the picker is built.
+    reply[reply.len / 2] = 'b';
+    try std.testing.expect(rt.copyPickerStale(&app, &app.main_agent));
+}
+
 test "copy picker caches labels until the snapshot resets" {
     const TestSession = struct {
         replies: []const []const u8,
@@ -1918,7 +1948,7 @@ test "copy picker lists and filters the selected agent replies" {
     try std.testing.expect(labels.len > 0);
     try std.testing.expectEqualStrings(targets[1].name, labels[0]);
     var other_agent = app.main_agent;
-    try std.testing.expect(try rt.copyPickerStale(&app, &other_agent));
+    try std.testing.expect(rt.copyPickerStale(&app, &other_agent));
     other_agent.session.replies = &.{};
     try app.input_runtime.edit_state.setText(app.alloc, "/copy ");
     app.input_runtime.picker.resetActiveCompletionIndex();
@@ -1947,11 +1977,11 @@ test "copy picker lists and filters the selected agent replies" {
     try std.testing.expect(try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
     try std.testing.expect(app.input_runtime.picker.copy_snapshot_count != null);
     app.main_agent.session.replies = &.{ "```\nsame\nalt\n```", "```\nsame\nnew\n```", "```\nsame\nold\n```" };
-    try std.testing.expect(try rt.copyPickerStale(&app, &app.main_agent));
+    try std.testing.expect(rt.copyPickerStale(&app, &app.main_agent));
     try std.testing.expect(!try rt.autocompleteCopyPickerSelection(&app, &app.main_agent));
     try std.testing.expectEqualStrings("/copy code_same_2", app.input_runtime.edit_state.input.items);
     app.input_runtime.picker.resetActiveCompletionIndex();
-    try std.testing.expect(!(try rt.copyPickerStale(&app, &app.main_agent)));
+    try std.testing.expect(!(rt.copyPickerStale(&app, &app.main_agent)));
 }
 
 const FilePickerTestApp = struct {
