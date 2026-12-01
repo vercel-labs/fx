@@ -648,6 +648,9 @@ describe("toolbox", () => {
     const childTools = toolNames(body(childBodies[0]!));
     expect(childTools).toContain("toolbox");
     expect(childTools).not.toContain("shell");
+    // install_skill waits behind toolbox, and the profile doesn't allow it,
+    // so the child's toolbox menu doesn't list it either.
+    expect(childBodies[0]!).not.toContain("Install a skill into fx's skill storage");
     // The profile refuses it as it refuses a direct call: the call isn't
     // executed. Without that, auto mode's reviewer would see the command and
     // answer with a hold instead.

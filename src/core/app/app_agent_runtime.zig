@@ -1477,6 +1477,14 @@ pub fn Runtime(comptime App: type) type {
                     deps.tool_registry,
                     shown,
                 );
+                // Its toolbox lists, finds, and opens only the tools behind it
+                // that the run was admitted with.
+                if (comptime @hasField(App, "toolbox_behind")) config.toolbox_behind = try subagent_agent_adapter.childToolNames(
+                    child_tools.allocator(),
+                    config.toolbox_behind,
+                    deps.tool_registry,
+                    shown,
+                );
                 // The vision fallback is offered as a tool, so a run not
                 // admitted with `vision` is not offered it.
                 if (!admittedTool(run, "vision")) config.provider_capabilities.vision_fallback = false;

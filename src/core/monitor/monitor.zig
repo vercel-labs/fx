@@ -472,15 +472,17 @@ pub const Registry = struct {
 
     /// Records `id` as the open session. When monitors of another session
     /// are still listed, takes them all out and gives them back, so the loop
-    /// stops them: they belong to a conversation that is gone.
+    /// stops them: they belong to a conversation that is gone. A null `id`
+    /// after a session, such as a `/new` that could not save one, leaves
+    /// that session too; before any session it changes nothing.
     pub fn followSession(self: *Registry, id: ?[]const u8) Allocator.Error!Followed {
-        const open = id orelse return .{};
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.session) |known| if (std.mem.eql(u8, known, open)) return .{};
-        const replacement = try self.alloc.dupe(u8, open);
-        errdefer self.alloc.free(replacement);
+        if (self.session == null and id == null) return .{};
+        if (self.session != null and id != null and std.mem.eql(u8, self.session.?, id.?)) return .{};
+        const replacement: ?[]u8 = if (id) |open| try self.alloc.dupe(u8, open) else null;
+        errdefer if (replacement) |value| self.alloc.free(value);
         var departed: ?Departed = null;
         if (self.session != null and self.items.items.len > 0) {
             const old = try self.alloc.dupe(u8, self.session.?);
@@ -508,7 +510,7 @@ pub const Registry = struct {
             self.restart_note = null;
             debug_trace.logf("monitor", "event=restart_note_dropped reason=session_changed", .{});
         }
-        return .{ .departed = departed, .opened = true };
+        return .{ .departed = departed, .opened = replacement != null };
     }
 
     /// Whether the loop looks now, and records the look when it does.
@@ -653,6 +655,27 @@ test "a restart note not yet posted is dropped when another session opens" {
     try std.testing.expect(registry.restart_note != null);
     _ = try registry.followSession("other");
     try std.testing.expect(registry.takeRestartNote(10_000) == null);
+}
+
+test "a session that leaves for none drops its restart note and hands back its monitors" {
+    var registry: Registry = .{ .alloc = std.testing.allocator };
+    defer registry.deinit();
+    _ = try registry.followSession("crashed");
+    try registry.add("shell-1", "ci", "true");
+    registry.setRestartNote(try std.testing.allocator.dupe(u8, "the monitors of crashed ended"));
+    const left = try registry.followSession(null);
+    try std.testing.expect(!left.opened);
+    const departed = left.departed.?;
+    defer registry.freeDeparted(departed);
+    try std.testing.expectEqualStrings("crashed", departed.session);
+    try std.testing.expectEqual(@as(usize, 1), departed.ids.len);
+    try std.testing.expect(registry.takeRestartNote(10_000) == null);
+    try std.testing.expect(registry.session == null);
+    // Still no session: nothing changes again.
+    const still = try registry.followSession(null);
+    try std.testing.expect(!still.opened and still.departed == null);
+    // The same session opening again counts as opening.
+    try std.testing.expect((try registry.followSession("crashed")).opened);
 }
 
 test "the restart note is kept once and replaced by a newer one" {
