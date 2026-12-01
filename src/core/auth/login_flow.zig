@@ -1325,6 +1325,7 @@ fn waitBetweenPolls(
     var remaining_ms = interval_ms;
     while (remaining_ms > 0) {
         if (pollCancelled(deps)) return error.Cancelled;
+        if (ui_terminal.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
         const slice_ms = @min(remaining_ms, poll_wait_slice_ms);
         if (prompt.enabled and !prompt.opened) {
             if (try deps.wait_for_enter(deps.ctx, slice_ms)) {

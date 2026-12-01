@@ -2,7 +2,6 @@
 //! and format output through this module (`RULES.md` R1.4, R4.6).
 
 const std = @import("std");
-const builtin = @import("builtin");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../cli/cli_flags.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
@@ -90,12 +89,15 @@ pub const Context = struct {
 };
 
 fn defaultIsTty(_: ?*anyopaque) error{TerminalHungUp}!bool {
-    if (std.Io.File.stdin().isTty(io_mod.getIo()) catch false) return true;
-    // Linux reports a pty whose other side closed as not a terminal, the same as `ui_terminal.requireTerminals`.
-    if (comptime builtin.target.os.tag == .linux) {
-        if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
-    }
-    return false;
+    return isTtyOrHungUp(std.posix.STDIN_FILENO);
+}
+
+/// Whether `fd` is a terminal fx can ask on. A terminal that hung up is a hang-up on every system, checked first and
+/// without a wait, because macOS still calls such a pty a terminal (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn isTtyOrHungUp(fd: std.posix.fd_t) error{TerminalHungUp}!bool {
+    if (ui_terminal.terminalHungUp(fd)) return error.TerminalHungUp;
+    const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return file.isTty(io_mod.getIo()) catch false;
 }
 
 fn defaultConfirm(_: ?*anyopaque, err_writer: *Writer, verb: PromptVerb, mod_name: []const u8) anyerror!bool {
@@ -136,6 +138,21 @@ test "a [y/N] answer from a pipe: y confirms, any other line declines, and end o
     try std.testing.expect(try confirmFromPipeText("Y\r\n"));
     try std.testing.expect(!try confirmFromPipeText("no\n"));
     try std.testing.expect(!try confirmFromPipeText(""));
+}
+
+test "the install question's terminal check calls a hung-up pty a hang-up on every system" {
+    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try shell_runtime.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(try isTtyOrHungUp(pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expectError(error.TerminalHungUp, isTtyOrHungUp(pty.slave));
+
+    const null_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .read_write });
+    defer null_file.close(io_mod.getIo());
+    try std.testing.expect(!try isTtyOrHungUp(null_file.handle));
 }
 
 test "a [y/N] read from a revoked terminal is a hang-up, not a decline" {
