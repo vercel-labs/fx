@@ -1162,6 +1162,81 @@ pub fn nameSavedImages(arena: std.mem.Allocator, text: []const u8, catalog: []co
     return out.written();
 }
 
+/// The catalog the placeholder tests read: two images with saved files and
+/// one held only inline, which has none.
+const placeholder_catalog = [_]types.ImageAttachment{
+    .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/a") },
+    .{ .id = 2, .path = @constCast("/Users/example/b.jpg"), .media_type = @constCast("image/jpeg"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b \"q\"") },
+    .{ .id = 3, .path = @constCast("/Users/example/c.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("AAAA") },
+};
+
+/// Whether `text` holds a placeholder `nameSavedImages` names with
+/// `placeholder_catalog`, found the plain way: each `[Image #` with digits
+/// and `]` after it.
+fn holdsNamedPlaceholder(text: []const u8) bool {
+    var index: usize = 0;
+    while (std.mem.findPos(u8, text, index, "[Image #")) |start| {
+        index = start + 1;
+        var end = start + "[Image #".len;
+        const digits = end;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        if (end == digits or end >= text.len or text[end] != ']') continue;
+        const id = std.fmt.parseInt(usize, text[digits..end], 10) catch continue;
+        if (id == 1 or id == 2) return true;
+    }
+    return false;
+}
+
+/// The laws of `nameSavedImages` on one text: the text itself comes back
+/// when it names no saved image; otherwise no such placeholder is left, each
+/// one grew by at most one note, and valid UTF-8 stays valid.
+fn checkNameSavedImages(text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const named = try nameSavedImages(arena_state.allocator(), text, &placeholder_catalog);
+    const names = holdsNamedPlaceholder(text);
+    try std.testing.expectEqual(!names, named.ptr == text.ptr and named.len == text.len);
+    try std.testing.expect(!holdsNamedPlaceholder(named));
+    const longest_note = "[Image #00000000000000000001 (image/jpeg) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/b \\\"q\\\"\".]".len;
+    try std.testing.expect(named.len <= text.len + std.mem.count(u8, text, "[Image #") * longest_note);
+    if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(named));
+}
+
+fn fuzzNameSavedImages(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len = smith.slice(&buffer);
+    try checkNameSavedImages(buffer[0..len]);
+}
+
+test "image placeholders in a message to a subagent keep their laws on fuzzed text" {
+    try std.testing.fuzz({}, fuzzNameSavedImages, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Fix [Image #1] and [Image #2].",
+            "[Image #01][Image #3][Image #9][Image #]",
+            "[Image #[Image #2]] [Image #1 [Image #1",
+            "[Image #99999999999999999999] \xe2\x80\xae[Image #2]\x00",
+        }) ++ @import("fuzz_corpus").subagent_image_names.*),
+    });
+}
+
+test "image placeholders keep their laws on seeded random text" {
+    var prng: std.Random.DefaultPrng = .init(20261201);
+    const random = prng.random();
+    const pieces = [_][]const u8{ "[Image #", "1", "2", "3", "01", "]", " ", "x", "\xe2\x80\xae", "\x00", "99999999999999999999", "[" };
+    var buffer: [256]u8 = undefined;
+    for (0..2000) |_| {
+        var len: usize = 0;
+        for (0..random.uintLessThan(usize, 16)) |_| {
+            const piece = pieces[random.uintLessThan(usize, pieces.len)];
+            if (len + piece.len > buffer.len) break;
+            @memcpy(buffer[len..][0..piece.len], piece);
+            len += piece.len;
+        }
+        try checkNameSavedImages(buffer[0..len]);
+    }
+}
+
 test "each placeholder of a saved image names its file, and every other text stays" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
