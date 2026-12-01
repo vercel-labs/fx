@@ -1487,6 +1487,22 @@ pub fn Handlers(comptime App: type) type {
         /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
         /// skill list is not one: its query is part of the draft. Every path
         /// that replaces such a menu closes it here. True when one closed.
+        /// Gives back the draft that a Ctrl+P model picker flow set aside,
+        /// because another surface takes the composer. What the composer
+        /// still holds is the flow's query, or its effort or fast stage once
+        /// the catalog closed, so it is dropped, with a trace when there is
+        /// any. False when no Ctrl+P flow holds a draft.
+        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+            if (comptime !@hasField(App, "input_runtime") or
+                !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
+            if (app.input_runtime.model_picker_draft == null) return false;
+            const query_bytes = app.input_runtime.edit_state.input.items.len;
+            if (query_bytes > 0) {
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, query_bytes });
+            }
+            return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+        }
+
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
         pub fn closeQueryMenus(app: *App, agent: anytype, reason: []const u8) bool {

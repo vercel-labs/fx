@@ -1958,9 +1958,7 @@ pub fn Bindings(comptime App: type) type {
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
                 // flow gives its draft back once its query is cleared above,
                 // as `openModelPickerForAgent` does.
-                if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.model_picker_draft != null) _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
-                }
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
