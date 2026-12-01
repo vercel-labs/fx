@@ -5553,12 +5553,12 @@ test "a refold a changed PreCompact hook stopped says fx stopped it" {
     const arena = arena_state.allocator();
 
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before anthropic/claude-sonnet-4.6 can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
-        try blockedRefoldReason(arena, "anthropic/claude-sonnet-4.6", true),
+        "This session needs a new summary before example/model-a can continue; fx stopped it because a PreCompact hook changed since you trusted it.",
+        try blockedRefoldReason(arena, "example/model-a", true),
     );
     try std.testing.expectEqualStrings(
-        "This session needs a new summary before anthropic/claude-sonnet-4.6 can continue; a PreCompact hook blocked it.",
-        try blockedRefoldReason(arena, "anthropic/claude-sonnet-4.6", false),
+        "This session needs a new summary before example/model-a can continue; a PreCompact hook blocked it.",
+        try blockedRefoldReason(arena, "example/model-a", false),
     );
 }
 
