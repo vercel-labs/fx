@@ -353,6 +353,8 @@ pub fn runLogin(
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
 ) !void {
+    // A hung-up terminal ends the sign-in before any request or address (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var runtime: login_flow.SignInRuntime = .{};
     defer runtime.deinit(alloc);
     if (!try startSignIn(&runtime, alloc, transport)) return error.GrokLoginBusy;
