@@ -3056,23 +3056,6 @@ const RunFields = struct {
     cwd: ?[]const u8 = null,
 };
 
-/// The refusal text for a shell run that fx must not start, or null when it may
-/// start. `native` is whether this host runs the command itself. A run placed
-/// away from this machine is refused for a field that applies only here (E3),
-/// then for a terminal (E12), then for a cwd outside the workspace (E13).
-pub fn shellRunRefusal(
-    arena: Allocator,
-    sandbox: ?*const sandbox_policy.Policy,
-    workspace_root: []const u8,
-    command: []const u8,
-    fields: RunFields,
-    native: bool,
-) Allocator.Error!?[]const u8 {
-    const texts = (try shellRunRefusalTexts(arena, sandbox, workspace_root, command, fields, native)) orelse return null;
-    if (texts.display) |d| arena.free(d);
-    return texts.model;
-}
-
 fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const u8) Allocator.Error!bool {
     const resolved = pathing.resolveWorkspaceOrExternalPath(arena, workspace_root, cwd_arg orelse ".") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -3081,6 +3064,10 @@ fn cwdInsideRoot(arena: Allocator, workspace_root: []const u8, cwd_arg: ?[]const
     return pathing.pathInside(workspace_root, resolved);
 }
 
+/// The refusal texts for a shell run that fx must not start, or null when it may
+/// start. `native` is whether this host runs the command itself. A run placed
+/// away from this machine is refused for a field that applies only here (E3),
+/// then for a terminal (E12), then for a cwd outside the workspace (E13).
 pub fn shellRunRefusalTexts(
     arena: Allocator,
     sandbox: ?*const sandbox_policy.Policy,
@@ -10195,7 +10182,7 @@ test "FXC-2113: placeErrorText encodes SandboxProviderUnavailable provider name"
     );
     defer unavailable.destroy();
 
-    const text = (try shellRunRefusal(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal;
+    const text = ((try shellRunRefusalTexts(arena, unavailable, "/Users/example", "ls", .{}, true)) orelse return error.TestExpectedRefusal).model;
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x1b));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, 0x07));
     try std.testing.expectEqual(@as(?usize, null), std.mem.findScalar(u8, text, '\n'));
@@ -11755,14 +11742,14 @@ test "remote runner cwd refusal encodes control bytes and quotes in workspace_ro
     const plain_repo = try io_mod.dirRealpathAlloc(arena, tmp.dir, "plain-ws");
     const outside = try io_mod.dirRealpathAlloc(arena, tmp.dir, "outside");
 
-    const encoded_refusal = (try shellRunRefusal(
+    const encoded_refusal = ((try shellRunRefusalTexts(
         arena,
         policy,
         bad_repo,
         "ls",
         .{ .runner = .remote, .cwd = outside },
         true,
-    )) orelse return error.TestExpectedRefusal;
+    )) orelse return error.TestExpectedRefusal).model;
     try std.testing.expect(std.mem.startsWith(u8, encoded_refusal, refusal_prefix ++ "a remote run needs a cwd inside the workspace "));
     try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, 0x1b) == null);
     try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, 0x07) == null);
@@ -11770,14 +11757,14 @@ test "remote runner cwd refusal encodes control bytes and quotes in workspace_ro
     try std.testing.expect(std.mem.findScalar(u8, encoded_refusal, '"') == null);
     try std.testing.expect(std.mem.find(u8, encoded_refusal, "bad&#x1b;[31m&#x07;&#x0a;&quot;ws.") != null);
 
-    const plain_refusal = (try shellRunRefusal(
+    const plain_refusal = ((try shellRunRefusalTexts(
         arena,
         policy,
         plain_repo,
         "ls",
         .{ .runner = .remote, .cwd = outside },
         true,
-    )) orelse return error.TestExpectedRefusal;
+    )) orelse return error.TestExpectedRefusal).model;
     try std.testing.expectEqualStrings(
         try arena.print("{s}a remote run needs a cwd inside the workspace {s}.", .{ refusal_prefix, plain_repo }),
         plain_refusal,
