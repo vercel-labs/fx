@@ -1223,11 +1223,8 @@ pub fn toolCallValidationTexts(
     call: ToolCall,
 ) !runtime_tool_contracts.ToolCallValidationTexts {
     if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
-    if (hooks.validate_tool_call_texts) |validate_texts| {
-        return validate_texts(hooks.ctx, arena, call);
-    }
-    const validate = hooks.validate_tool_call orelse return .{ .result = .{ .valid = .{} } };
-    return .{ .result = try validate(hooks.ctx, arena, call) };
+    const validate_texts = hooks.validate_tool_call_texts orelse return .{ .result = .{ .valid = .{} } };
+    return validate_texts(hooks.ctx, arena, call);
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {

@@ -1936,7 +1936,7 @@ const SourceLog = struct {
         };
         errdefer s.closeFile(file);
         const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-        const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+        const end = log_mod.lastLineEnd(s, file, len) catch |err| return mapRead(err);
         return .{ .dir = dir, .file = file, .end = end };
     }
 
@@ -2502,7 +2502,8 @@ pub fn isBusy(env: *const Env, id_: []const u8) DeleteError!bool {
     };
 }
 
-/// The distinct child ids named by `child_spawned` lines.
+/// The distinct child ids named by `child_spawned` lines after the fork point. A fork's lines up to its
+/// `forked_from.seq` are copies of its source's, and so are the children they name (`Identity.forkSeq`).
 fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8)) DeleteError!void {
     const s = env.s;
     const gpa = env.gpa;
@@ -2516,12 +2517,23 @@ fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8))
     defer reader.deinit();
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
+    var fork_seq: u64 = 0;
     while (true) {
         const line = (reader.next() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break, // a damaged log still deletes; its later children are not found
         }) orelse break;
-        if (line.header.kind != .child_spawned) continue;
+        if (line.header.kind == .session_created) {
+            _ = arena.reset(.retain_capacity);
+            const created = schema.parseBody(arena.allocator(), .session_created, line.body()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                // Without its fork point, no child line can be told from the source's.
+                error.BadBody => break,
+            };
+            if (created.session_created.forked_from) |origin| fork_seq = origin.seq;
+            continue;
+        }
+        if (line.header.kind != .child_spawned or line.header.seq <= fork_seq) continue;
         _ = arena.reset(.retain_capacity);
         const body = schema.parseBody(arena.allocator(), .child_spawned, line.body()) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -2648,7 +2660,7 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
     const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    const end = log_mod.lastLineEnd(s, file, len) catch |err| return mapRead(err);
     var reader = log_mod.ForwardReader.init(gpa, s, file, 0, end, 1);
     defer reader.deinit();
     var state: fold.State = .{};
@@ -2761,7 +2773,7 @@ pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
     // One stat of the open handle gives both the end and the stamp the
     // catalog stores with these facts.
     const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, st.size) catch return error.Corrupt;
+    const end = log_mod.lastLineEnd(s, file, st.size) catch |err| return mapRead(err);
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var damaged_at: u64 = 0;
@@ -3301,6 +3313,31 @@ const session_tests = struct {
         try testing.expectEqual(@as(usize, 1), page.entries.len);
     }
 
+    test "a failed read of a log's last line reports its OS cause, not a corrupt session" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        // In each reader, the first read is the one that finds where the
+        // complete lines end.
+        t.fault.fail_error = error.Refused;
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.verifySession(&t.env, id, .{}));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.readSummary(&t.env, id));
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, session_mod.openFork(&t.env, .{ .source = id, .at = .last_good, .workspace = "/w", .host = .app }));
+        // The fault was one read: the session reads back whole.
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expect(verified.damaged_at == null);
+    }
+
     test "a failed write or sync reports its OS cause, and every later call reports it too (D40)" {
         if (!hooks) return error.SkipZigTest;
         var t: TestEnv = undefined;
@@ -3709,6 +3746,55 @@ const session_tests = struct {
         const kid_after = try t.kinds(made.kid);
         defer gpa.free(kid_after);
         try testing.expectEqualSlices(schema.Kind, kid_before, kid_after);
+    }
+
+    test "deleting a fork deletes the child copies it owns and leaves its source's children" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const made = try parentWithChild(&t, false);
+        defer gpa.free(made.parent);
+        defer gpa.free(made.kid);
+
+        // A fork without copies has its source's child lines and owns none of their children.
+        const plain = try session_mod.openFork(&t.env, .{ .source = made.parent, .at = .{ .turn = 2 }, .workspace = "/w", .host = .app });
+        const plain_id = try gpa.dupe(u8, plain.id());
+        defer gpa.free(plain_id);
+        try closeAndDestroy(plain);
+        const none = try session_mod.childrenOf(&t.env, plain_id);
+        defer {
+            for (none) |c| gpa.free(c);
+            gpa.free(none);
+        }
+        try testing.expectEqual(@as(usize, 0), none.len);
+        try deleteWithoutIndex(&t.env, plain_id);
+        _ = try session_mod.verifySession(&t.env, made.kid, .{});
+
+        // A fork with a copy owns the copy, so its delete deletes the copy and not the source's child.
+        var at = try session_mod.stateAt(&t.env, made.parent, .{ .turn = 1 });
+        defer at.deinit(gpa);
+        const kid = at.children.items[0];
+        const forked = try session_mod.openForkWithChildren(&t.env, .{ .source = made.parent, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app }, &.{
+            .{ .id = kid.id, .work_id = kid.work_id, .outcome = kid.outcome.?, .spawn_data = kid.spawn_data },
+        });
+        defer gpa.free(forked.copies);
+        const copy_id = try gpa.dupe(u8, forked.copies[0].id());
+        defer gpa.free(copy_id);
+        try closeAndDestroy(forked.copies[0]);
+        const fork_id = try gpa.dupe(u8, forked.session.id());
+        defer gpa.free(fork_id);
+        try closeAndDestroy(forked.session);
+        const owned = try session_mod.childrenOf(&t.env, fork_id);
+        defer {
+            for (owned) |c| gpa.free(c);
+            gpa.free(owned);
+        }
+        try testing.expectEqual(@as(usize, 1), owned.len);
+        try testing.expectEqualStrings(copy_id, owned[0]);
+        try deleteWithoutIndex(&t.env, fork_id);
+        try testing.expectError(error.NotFound, session_mod.verifySession(&t.env, copy_id, .{}));
+        _ = try session_mod.verifySession(&t.env, made.kid, .{});
+        _ = try session_mod.verifySession(&t.env, made.parent, .{});
     }
 
     test "a fork point inside a fork's copied history offers the fork's copies, and a fork of the fork copies them again (D97)" {

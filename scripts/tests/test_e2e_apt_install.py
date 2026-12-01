@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -121,9 +122,10 @@ def run_step(
     mirrors: str | None,
     failing: dict[str, str] | None = None,
     runner_temp: str = "runner",
+    base_dir: str | None = None,
 ) -> Run:
     failing = failing or {}
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(dir=base_dir) as tmp:
         root = pathlib.Path(tmp)
         bin_dir = root / "bin"
         sys_dir = root / "sysbin"
@@ -144,7 +146,8 @@ def run_step(
         script = step_script(CI.read_text(encoding="utf-8"))
         if script.count(MIRRORS) != 1 or script.count(FISH_CHECK) != 1:
             raise AssertionError("the step's script changed shape; update the test's replacements")
-        script = script.replace(MIRRORS, str(mirror_file))
+        # Every path goes into shell text quoted, since the temp folder can have a space.
+        script = script.replace(MIRRORS, shlex.quote(str(mirror_file)))
         # Make fish always missing, so the install always runs.
         script = script.replace(FISH_CHECK, "false")
         script_path = root / "step.sh"
@@ -153,9 +156,9 @@ def run_step(
         cases = "\n".join(f"  {key}) codes='{codes}' ;;" for key, codes in failing.items())
         apt_get = (
             APT_GET.replace("@CASES@", cases)
-            .replace("@MIRRORS@", f"'{mirror_file}'")
-            .replace("@LOG@", f"'{log}'")
-            .replace("@COUNTS@", f"'{counts}'")
+            .replace("@MIRRORS@", shlex.quote(str(mirror_file)))
+            .replace("@LOG@", shlex.quote(str(log)))
+            .replace("@COUNTS@", shlex.quote(str(counts)))
         )
         write_tool(bin_dir / "apt-get", apt_get)
         write_tool(bin_dir / "timeout", TIMEOUT)
@@ -302,6 +305,18 @@ class E2eAptInstallTests(unittest.TestCase):
             run,
             ok=True,
             calls=[UPDATE_DIRECT, UPDATE_AZURE, INSTALL_AZURE],
+            final=FULL,
+        )
+
+    def test_h_a_temp_folder_with_a_space_works(self) -> None:
+        # The mirror list, the apt-get log and the call counts all live under
+        # the temp folder, as under a TMPDIR that has a space in it.
+        with tempfile.TemporaryDirectory(prefix="tmp with spaces ") as base:
+            run = run_step(mirrors=FULL, failing={"install-direct": "1"}, base_dir=base)
+        self.assert_run(
+            run,
+            ok=True,
+            calls=[UPDATE_DIRECT, INSTALL_DIRECT, UPDATE_AZURE, INSTALL_AZURE],
             final=FULL,
         )
 

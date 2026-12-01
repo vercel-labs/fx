@@ -68,6 +68,7 @@ const prepareToolCallForLifecycle = runtime_lifecycle.prepareToolCallForLifecycl
 const expectBodyContains = test_support.expectBodyContains;
 const expectBodyNotContains = test_support.expectBodyNotContains;
 const expectBodyContainsInOrder = test_support.expectBodyContainsInOrder;
+const expectSingleTerminalOutcome = test_support.expectSingleTerminalOutcome;
 const countText = test_support.countText;
 const countNeedle = test_support.countNeedle;
 const readTraceFile = test_support.readTraceFile;
@@ -919,6 +920,52 @@ test "a held turn cancelled by steering sends the steering in the same turn" {
     try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
     try std.testing.expectEqual(@as(usize, 0), hooks.interrupted_history_count);
     try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
+}
+
+test "a held turn that is cancelled keeps the reply text an attempt wrote before it was cut off" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_HOLD"};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    for ([_]bool{ false, true }) |steered| {
+        // The restart is asked for while the first attempt writes part of
+        // its reply and loses its connection, so the resend stops for it,
+        // and the person cancels the hold, or steering does.
+        var yield_flag = std.atomic.Value(bool).init(false);
+        const completions = [_]FakeCompletion{
+            .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed, .set_before_answer = &yield_flag },
+            .{ .chunks = &.{"STEERED_DONE"}, .content = "STEERED_DONE" },
+        };
+        var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..1]);
+        defer gateway.deinit();
+        var fixture = PromptFixture{};
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_record = true;
+        if (steered) {
+            hooks.immediate_steering_messages = &steering;
+            hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+        }
+        var config = fixture.config();
+        config.yield_flag = &yield_flag;
+        hooks.restart_hold_end = .cancelled;
+        hooks.restart_yield_flag = &yield_flag;
+
+        try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+        try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+        if (steered) {
+            try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+            try expectBodyContainsInOrder(&gateway, 1, &.{ "PARTIAL_BEFORE_HOLD", "STEER_WHILE_HELD" });
+            try test_support.expectNewlineBeforeText(&hooks, "STEERED_DONE");
+            try std.testing.expectEqualStrings("STEERED_DONE", hooks.finish_assistant_text.?);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+            const cancelled = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+            try std.testing.expect(cancelled == .interrupted);
+            try std.testing.expectEqualStrings("PARTIAL_BEFORE_HOLD", cancelled.interrupted.assistant orelse "");
+            try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        }
+    }
 }
 
 test "a held turn cancelled by steering sends its request in the last step" {
@@ -2690,21 +2737,6 @@ fn expectLifecycleCallIds(
     }
 }
 
-fn expectSingleTerminalOutcome(
-    events: []const types.ToolLifecycleEvent,
-    call_id: []const u8,
-    expected_kind: types.ToolOutcomeKind,
-) !void {
-    var matches: usize = 0;
-    for (events) |event| {
-        if (event != .terminal) continue;
-        const terminal = event.terminal;
-        if (!std.mem.eql(u8, terminal.id.call_id, call_id)) continue;
-        matches += 1;
-        try std.testing.expectEqual(expected_kind, terminal.outcome.kind);
-    }
-    try std.testing.expectEqual(@as(usize, 1), matches);
-}
 test "processQueuedPrompt runs no call of a cut reply whose calls fail identity admission and asks again" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{

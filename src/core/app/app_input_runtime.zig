@@ -1829,6 +1829,8 @@ pub fn Runtime(comptime App: type) type {
                         try completion_rt.openCurrentModelPicker(app);
                     } else if (picker_state.isBareEffortCommandAtCursor(&app.input_runtime.edit_state)) {
                         try completion_rt.openCurrentEffortPicker(app);
+                    } else if (completion_rt.hasCopyQuery(app)) {
+                        _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
                     } else if (completion_rt.hasFileQuery(app)) {
                         if ((try completion_rt.autocompleteFilePickerSelection(app, agent, max_input_len)) == .limit_exceeded) {
                             try input_limit_feedback.report(App, app, .composer, 1);
@@ -1933,6 +1935,17 @@ pub fn Runtime(comptime App: type) type {
                     if (comptime runtime_profile.allows(App, .durable_sessions)) {
                         if (try submitSessionPickerSelection(app, agent)) return;
                         if (try submitForkMenuSelection(app, agent, null, max_input_len)) return;
+                    }
+                    if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
+                        const picker = &app.input_runtime.picker;
+                        if ((query.query.len > 0 or picker.copy_completion_moved) and try completion_rt.copyPickerStale(app, agent)) {
+                            picker.revealStaleCopyPicker();
+                            app.shell.render_requests.request(.footer);
+                            return;
+                        }
+                        if (completion_rt.hasCopyQuery(app) and (query.query.len > 0 or picker.copy_completion_moved)) {
+                            _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
+                        }
                     }
                     if (try completion_rt.submitFilePickerOnEnter(app, agent, max_input_len)) |result| {
                         if (result == .limit_exceeded) {
@@ -2040,7 +2053,7 @@ pub fn Runtime(comptime App: type) type {
                 _ = app_commands.Handlers(App).closeQueryMenus(app, agent, reason);
                 _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
             } else if (app.input_runtime.card_model_picker_draft != null) {
-                debug_trace.logf("input", "card model picker closed and its query cleared reason=ctrl_key query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
+                debug_trace.logf("input", "card model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                 // Cleared before the draft comes back: a draft that itself
                 // reads `/model ...` would keep the picker's target, so the
                 // card would never return.
@@ -3416,6 +3429,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn nonSlashPickerOwnsEnter(app: *App, agent: *AppAgent) bool {
+            if (completion_rt.hasCopyQuery(app)) return true;
             if (completion_rt.filePickerOwnsSurface(app, agent)) return true;
             // Bare `/model` and `/model …` own Enter over slash/skill bind. Mid-turn
             // commit is gated separately when the model list stays hidden.
@@ -3953,7 +3967,7 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
             }
-            if (cancelUsageMenu(app, "esc")) return true;
+            if (cancelUsageMenu(app, "escape")) return true;
             if (cancelHelpMenu(app)) return true;
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (sessionPickerOpening(agent) and app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
@@ -7701,6 +7715,19 @@ test "model picker typed explicit selection reads the picked model's capabilitie
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
+test "model picker pick of a model with no levels and no speed reads its capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls("acme/plain-1", &.{}, false);
+    app.capability_reads = 0;
+
+    // With no effort or speed stage to open, the pick applies at once.
+    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).beginExactModelSelection(&app, (&app).agent(), "acme/plain-1");
+    try std.testing.expectEqualStrings("acme/plain-1", app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "model picker enter commits normal speed from the speed stage" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -9530,6 +9557,32 @@ test "B1829 T2: Ctrl+D closing /usage traces reason=ctrl_d instead of reason=esc
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "usage menu closed and its query cleared reason=ctrl_d") != null);
     try std.testing.expect(std.mem.find(u8, trace, "reason=esc") == null);
+}
+
+test "app_input_runtime Esc closing /usage traces reason=escape, as every Esc close does" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "usage-esc.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.input_runtime.usage_menu.active = true;
+
+    try feedRoutingBytes(&app, "\x1b[27u");
+    try std.testing.expect(!app.input_runtime.usage_menu.active);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "usage menu closed and its query cleared reason=escape "));
 }
 
 test "B1829 T3a: Right arrow under /effort and other composer-borrowing menus never submits provider picker" {

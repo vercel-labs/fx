@@ -8379,7 +8379,8 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(std.unicode.utf8ValidateSlice(display.display_output));
     }
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
-        try std.testing.expect(types.validModelCallText(record.provider) and types.validModelCallText(record.model));
+        try std.testing.expect(types.validModelCallText(record.provider));
+        try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
         inline for (.{ record.served_by, record.generation_id, record.finish, record.failure }) |text| {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
         }

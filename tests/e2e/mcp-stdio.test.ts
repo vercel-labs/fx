@@ -6081,6 +6081,49 @@ describe("fx mcp call", () => {
     expect(toolCalls(root)).toHaveLength(0);
   }, 90_000);
 
+  // A JSON object nested `levels` deep: `{"a":` for each level but the innermost, which is `{}`.
+  const nestedJsonObject = (levels: number) => "{\"a\":".repeat(levels - 1) + "{}" + "}".repeat(levels - 1);
+  // Writes one request line straight to the bridge socket, with no client in between, and prints the reply.
+  const rawRequestScript = `import json, os, socket, sys
+depth = int(sys.argv[1])
+arguments = "{}"
+for _ in range(depth - 1):
+    arguments = '{"a":' + arguments + "}"
+line = '{"v":1,"token":"' + os.environ["FX_MCP_CALL_TOKEN"] + '","op":"call","tool":"${TOOL_NAME}","arguments":' + arguments + "}" + chr(10)
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ["FX_MCP_CALL_SOCKET"])
+sock.sendall(line.encode())
+sock.shutdown(socket.SHUT_WR)
+header = json.loads(sock.makefile("rb").read().split(chr(10).encode())[0])
+sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")))
+`;
+
+  test("arguments nested 129 levels exit 2, say why, send nothing, and the turn goes on", async () => {
+    const root = bridgeRoot("bridge-deep-arguments");
+    writeFileSync(join(root.workspace, "deep.json"), nestedJsonObject(129));
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat deep.json)"; echo "exit=$?"`);
+    expect(seen).toContain("fx mcp call: the arguments nest deeper than 128 levels.");
+    expect(seen).toContain("exit=2");
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test("a request line nested 300 levels gets the malformed refusal, and the turn goes on", async () => {
+    const root = bridgeRoot("bridge-raw-deep-line");
+    writeFileSync(join(root.workspace, "raw.py"), rawRequestScript);
+    const seen = await runBridgeCommand(root, "python3 raw.py 300; echo \" exit=$?\"");
+    expect(seen).toContain("status=refused reason=malformed exit=0");
+    expect(toolCalls(root)).toHaveLength(0);
+  }, 90_000);
+
+  test("arguments nested 128 levels reach the server, and the call answers", async () => {
+    const root = bridgeRoot("bridge-deep-128");
+    writeFileSync(join(root.workspace, "deep.json"), `{"text":"hello","deep":${nestedJsonObject(127)}}`);
+    const seen = await runBridgeCommand(root, `"${FX_BIN}" mcp call ${TOOL_NAME} "$(cat deep.json)" > out.txt 2> err.txt; echo "exit=$?"; cat err.txt; tail -c 18 out.txt`);
+    expect(seen).toContain("exit=0");
+    expect(seen).toContain("BRIDGE_TAIL:hello");
+    expect(toolCalls(root)).toHaveLength(1);
+  }, 90_000);
+
   test("a ninth call while eight are running exits 4, and it never reaches the server", async () => {
     const root = bridgeRoot("bridge-busy", {}, { mode: "stall_operation", operationTimeoutMs: 15_000 });
     const holders = Array.from({ length: 8 }, (_, index) =>
@@ -6262,6 +6305,68 @@ describe("fx mcp call", () => {
     expect(interactOutput).toContain("second_exit=0");
     expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
   }, 90_000);
+
+  test("a subagent's later turn follows the command its first turn started, and the command's call runs", async () => {
+    const root = bridgeRoot("bridge-subagent-second-turn");
+    const call = `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hello"}'`;
+    // The file go is written in the subagent's second turn, after its first
+    // turn's run call has returned and that turn has ended.
+    const childCommand = `${call} > first.json; while [ ! -f go ]; do sleep 0.1; done; ${call} > second.json 2> second.err; echo "second_exit=$?"`;
+    let childSessionId = "";
+    let interactOutput = "";
+    const activeGateway = startDynamicFakeGateway(async (body) => {
+      if (body.includes("BRIDGE_PARENT_TASK")) {
+        const reports = body.split("Subagent report").length - 1;
+        if (reports >= 2) return fakeGatewayFinalText("BRIDGE_PARENT_DONE");
+        if (reports === 1 && body.includes('"toolCallId":"second_message"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT_AGAIN");
+        if (reports === 1) {
+          return fakeGatewayToolCall("second_message", "subagent", {
+            request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_SECOND_TURN" },
+          });
+        }
+        if (body.includes('"toolCallId":"create_bridge_child"')) return fakeGatewayFinalText("BRIDGE_PARENT_WAIT");
+        return fakeGatewayToolCall("create_bridge_child", "subagent", {
+          request: { action: "message", agent: "bridge", message: "BRIDGE_CHILD_FIRST_TURN" },
+        });
+      }
+      if (body.includes('"toolCallId":"child_interact"')) {
+        interactOutput = shellOutput(toolResultText(body, "child_interact"));
+        return fakeGatewayFinalText("BRIDGE_CHILD_SECOND_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_SECOND_TURN")) {
+        writeFileSync(join(root.workspace, "go"), "");
+        await waitForFileText(traceLogFor(root), WAITING_CALL_TRACE, 10_000);
+        return fakeGatewayToolCall("child_interact", "shell", {
+          action: "interact",
+          session_id: childSessionId,
+          yield_time_ms: 30_000,
+        });
+      }
+      if (body.includes('"toolCallId":"child_run"')) {
+        childSessionId = String(JSON.parse(toolResultText(body, "child_run")).session_id);
+        return fakeGatewayFinalText("BRIDGE_CHILD_FIRST_DONE");
+      }
+      if (body.includes("BRIDGE_CHILD_FIRST_TURN")) {
+        return fakeGatewayToolCall("child_run", "shell", { action: "run", command: childCommand, yield_time_ms: 1000 });
+      }
+      return fakeGatewayFinalText("unexpected bridge subagent request");
+    }, {
+      classifierDecision: "clear",
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "BRIDGE_PARENT_TASK"], {
+      cwd: root.workspace,
+      // A call the second turn's interact cannot follow gives up fast and exits 3.
+      env: { ...withCallTrace(root, activeGateway), FX_TEST_MCP_CALL_FOLLOW_WAIT_MS: "5000" },
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    expect(fileText(traceLogFor(root))).not.toContain("a shell call of another agent does not follow");
+    expect(interactOutput).toContain("second_exit=0");
+    expect(readFileSync(join(root.workspace, "second.json"), "utf8").trimEnd().endsWith("BRIDGE_TAIL:hello")).toBe(true);
+    expect(toolCalls(root)).toHaveLength(2);
+  }, 120_000);
 
   test("a parent's interact on a subagent's command does not lend the parent's access to its calls", async () => {
     const root = bridgeRoot("bridge-parent-steal-subagent");
@@ -7069,6 +7174,8 @@ describe("fx mcp call", () => {
         60_000,
       );
       expect(running).toContain(`Using ${TOOL_ROW}`);
+      // The row shows once fx starts the call, which can be before the server logs it.
+      expect(await waitForFileText(root.wireLogPath, "tools/call", 10_000)).toBe(true);
       expect(toolCalls(root)).toHaveLength(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);

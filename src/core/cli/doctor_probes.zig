@@ -35,6 +35,7 @@ const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
@@ -1531,6 +1532,11 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     var processes: std.ArrayList(*ProcessProbe) = .empty;
     const first = try ProcessProbe.create(alloc, "first", &.{ "/bin/sh", "-c", "sleep 30" }, null);
     first.spawn(&waiters, null);
+    var waited = false;
+    // A test that fails before the stop must not return while a waiter still reads this stack.
+    errdefer if (!waited) {
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+    };
     // A test that fails before `wait` ends it leaves no `sleep` behind.
     defer if (!first.done.load(.acquire)) killStarted(&.{first.pid});
     try processes.append(alloc, first);
@@ -1545,7 +1551,9 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     var watchdog: StopWatchdog = .{ .pids = &first_pids };
     try watchdog.arm();
     defer _ = watchdog.disarm();
-    try std.testing.expectEqual(std.posix.SIG.TERM, wait(started + 60_000, null, processes.items, &waiters, &servers).?);
+    const stopped_by = wait(started + 60_000, null, processes.items, &waiters, &servers);
+    waited = true;
+    try std.testing.expectEqual(std.posix.SIG.TERM, stopped_by.?);
     if (watchdog.disarm()) {
         std.debug.print(stop_path_hung_fmt, .{ "wait", stop_bound_ms });
         return error.StopPathHung;
@@ -1568,12 +1576,19 @@ test "no more server checks run at once than the cap, and the next starts when o
     var servers: ServerChecks = .{ .probes = processes.items, .cap = 2 };
     const far = io_mod.milliTimestamp() + 30_000;
     servers.startMore(&waiters, far);
+    var waited = false;
+    // A test that fails before the stop must not return while a waiter still reads this stack.
+    errdefer if (!waited) {
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+    };
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     // Both still run, so no slot is free.
     servers.startMore(&waiters, far);
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     const started = io_mod.milliTimestamp();
-    try std.testing.expect(wait(far, null, processes.items, &waiters, &servers) == null);
+    const stopped_by = wait(far, null, processes.items, &waiters, &servers);
+    waited = true;
+    try std.testing.expect(stopped_by == null);
     for (processes.items) |p| {
         try std.testing.expect(!p.not_started and !p.stopped.load(.acquire));
         try std.testing.expect(p.term.? == .exited);
@@ -1803,7 +1818,7 @@ fn killForkerLeftovers(dir: std.Io.Dir, forkers: []const ?*ProcessProbe) void {
     }
     var it = dir.iterate();
     while (it.next(io_mod.getIo()) catch null) |entry| {
-        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        const pid = testing_pid.parse(entry.name) catch continue;
         // A check that cannot be read is killed too: it may be alive.
         if (process_tree.processIsAlive(std.heap.c_allocator, pid) catch true) killStarted(&.{pid});
     }
@@ -1935,6 +1950,13 @@ test "stopping a check that keeps starting processes in groups of their own leav
         const probe = try ProcessProbe.create(alloc, "forker", &argv, null);
         probe.spawn(&waiters, null);
         forker.* = probe;
+        var waited = false;
+        // A test that fails before the stop must not return while a waiter still reads this stack. `wait` is not
+        // used here: its stop path reaches `killTree`, whose `test_after_listing` hook holds this test's stop.
+        errdefer if (!waited) {
+            killStarted(&.{probe.pid});
+            waiters.cancel(io_mod.getIo());
+        };
         // Once it has started one, so the stop meets it while it starts more.
         // On a loaded machine that takes longer than any fixed wait.
         const started_one = for (0..1_000) |_| {
@@ -1953,6 +1975,7 @@ test "stopping a check that keeps starting processes in groups of their own leav
         try watchdog.arm();
         defer _ = watchdog.disarm();
         waiters.cancel(io_mod.getIo());
+        waited = true;
         if (watchdog.disarm()) {
             std.debug.print(stop_path_hung_fmt, .{ "cancelling the forker's waiter", stop_bound_ms });
             return error.StopPathHung;
@@ -1968,7 +1991,7 @@ test "stopping a check that keeps starting processes in groups of their own leav
     const reap_limit = io_mod.milliTimestamp() + forker_reap_ms;
     var it = tmp.dir.iterate();
     while (try it.next(io_mod.getIo())) |entry| {
-        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        const pid = testing_pid.parse(entry.name) catch continue;
         started += 1;
         while (try process_tree.processIsAlive(alloc, pid)) {
             if (io_mod.milliTimestamp() >= reap_limit) {

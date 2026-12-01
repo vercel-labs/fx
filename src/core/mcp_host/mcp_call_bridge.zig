@@ -75,8 +75,9 @@ fn parseFollowWaitMs(text: ?[]const u8) u32 {
 /// has ended and no shell call follows it (`finishLocked`).
 pub const Registration = struct {
     owner: mcp_call.OwnerId,
-    /// The agent whose command registered this owner (`Capability.agent`).
-    agent: u64,
+    /// The agent whose command registered this owner (`Capability.agent`),
+    /// copied, since the command outlives the tool call that lent it.
+    agent: []u8,
     /// What the shell call that follows the command lends, or null while
     /// none does. Guarded by the bridge mutex.
     capability: ?capability_mod.Capability,
@@ -170,12 +171,14 @@ pub fn register(capability: capability_mod.Capability) !*Registration {
     // The core holds the bridge's own registration and its owners.
     if (bridge.registrations.items.len + 1 >= mcp_call.max_owners) return error.McpCallBridgeFull;
     try bridge.registrations.ensureUnusedCapacity(gpa, 1);
+    const agent = try gpa.dupe(u8, capability.agent);
+    errdefer gpa.free(agent);
     const registration = try gpa.create(Registration);
     var token: mcp_call.Token = undefined;
     io.random(&token);
     registration.* = .{
         .owner = nextOwnerLocked(),
-        .agent = capability.agent,
+        .agent = agent,
         .capability = capability,
         .token_hex = wire.tokenHex(token),
     };
@@ -205,8 +208,8 @@ pub fn follow(id: u64, capability: capability_mod.Capability) ?*Registration {
     defer bridge.mutex.unlock(io);
     const registration = findLocked(id) orelse return null;
     if (registration.followed or !registration.command_running) return null;
-    if (capability.agent != registration.agent) {
-        debug_trace.logf("mcp-call", "a shell call of another agent does not follow this command owner={d} owner_agent={d} caller_agent={d}", .{ id, registration.agent, capability.agent });
+    if (!std.mem.eql(u8, capability.agent, registration.agent)) {
+        debug_trace.logf("mcp-call", "a shell call of another agent does not follow this command owner={d} owner_agent={s} caller_agent={s}", .{ id, agentName(registration.agent), agentName(capability.agent) });
         return null;
     }
     std.debug.assert(registration.in_use == 0);
@@ -217,6 +220,11 @@ pub fn follow(id: u64, capability: capability_mod.Capability) ?*Registration {
     _ = step(.{ .owner_followed = registration.owner });
     bridge.changed.broadcast(io);
     return registration;
+}
+
+/// How the trace names an agent (`Capability.agent`).
+fn agentName(agent: []const u8) []const u8 {
+    return if (agent.len == 0) "main" else agent;
 }
 
 /// How a shell call that follows a command ends.
@@ -311,6 +319,7 @@ fn finishLocked(io: std.Io, registration: *Registration) void {
         bridge.accept_task = null;
     }
     bridge.mutex.unlock(io);
+    gpa.free(registration.agent);
     gpa.destroy(registration);
     if (!last) return;
     // The wake byte ends the accept loop's wait at once; after it ends nothing adds
@@ -995,7 +1004,7 @@ fn runOperation(
 
 /// A capability whose permission check and call the test controls.
 const FakeTool = struct {
-    agent: u64 = 0,
+    agent: []const u8 = "",
     allow: bool = true,
     /// The permission check ends in an error instead of a decision.
     fail: bool = false,
@@ -1670,8 +1679,8 @@ test "the follow-wait limit is two minutes unless a positive number of milliseco
 test "a shell call of another agent does not follow a command, so its calls keep waiting" {
     if (!supported) return error.SkipZigTest;
     const io = std.testing.io;
-    var subagent: FakeTool = .{ .agent = 1 };
-    var parent: FakeTool = .{ .agent = 0 };
+    var subagent: FakeTool = .{ .agent = "child-a" };
+    var parent: FakeTool = .{};
     const registration = try register(subagent.capability());
     const id = commandId(registration);
     var pending: PendingCall = .{
@@ -1702,6 +1711,45 @@ test "a shell call of another agent does not follow a command, so its calls keep
     try std.testing.expectEqual(wire.Status.ok, pending.reply.?.header.status);
     try std.testing.expectEqual(@as(u32, 1), subagent.calls.load(.acquire));
     try std.testing.expectEqual(@as(u32, 0), parent.calls.load(.acquire));
+    commandEnded(id);
+    unfollow(followed, .returned);
+}
+
+test "a subagent's later turn follows the command its first turn started, and another subagent does not" {
+    if (!supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    // Each turn lends its own capability; only the child id is the same.
+    const first_turn_agent = try std.testing.allocator.dupe(u8, "child-a");
+    var first_turn: FakeTool = .{ .agent = first_turn_agent };
+    const registration = try register(first_turn.capability());
+    const id = commandId(registration);
+    var pending: PendingCall = .{
+        .arena_state = .init(std.testing.allocator),
+        .socket_path = registration.environment()[0].value,
+        .token = wire.parseToken(registration.environment()[1].value).?,
+    };
+    defer pending.arena_state.deinit();
+    unfollow(registration, .returned);
+    // The first turn has ended, and what it lent with it.
+    std.testing.allocator.free(first_turn_agent);
+    const thread = try std.Thread.spawn(.{}, PendingCall.run, .{&pending});
+    defer thread.join();
+    errdefer commandEnded(id);
+    try waitForCount(io, &bridge.waiting_follows);
+
+    var other: FakeTool = .{ .agent = "child-b" };
+    if (follow(id, other.capability())) |wrong| {
+        unfollow(wrong, .returned);
+        return error.TestExpectedEqual;
+    }
+    var later_turn: FakeTool = .{ .agent = "child-a" };
+    const followed = follow(id, later_turn.capability()) orelse return error.TestUnexpectedResult;
+    errdefer unfollow(followed, .returned);
+    try waitFor(&pending.done);
+    try std.testing.expectEqual(@as(?anyerror, null), pending.err);
+    try std.testing.expectEqual(wire.Status.ok, pending.reply.?.header.status);
+    try std.testing.expectEqual(@as(u32, 1), later_turn.calls.load(.acquire));
+    try std.testing.expectEqual(@as(u32, 0), other.calls.load(.acquire));
     commandEnded(id);
     unfollow(followed, .returned);
 }

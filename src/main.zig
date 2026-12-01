@@ -955,6 +955,7 @@ const App = struct {
 
     pub fn rebindAfterInit(self: *App, agent: *agents.Agent) void {
         SessionAppRuntime.rebindAfterMove(self, agent);
+        self.auth.picker_opening = .{ .context = self, .run = closeQueryMenusForAuthPicker };
         // The WebAssembly terminal runs `/usage` fetches in its event loop,
         // which they pulse through the app while they wait.
         if (comptime host_target.is_wasm) {
@@ -1832,6 +1833,11 @@ const App = struct {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         var queued = try self.snapshotPrompt(agent, checkpoint.user.text, &.{}, checkpoint, null, 0, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
+        // The turn keeps who opened it. One a subagent's report opened stays
+        // the subagent's, so its text never stands as the user's request in
+        // auto mode's review (R4.4).
+        queued.author = checkpoint.user.author;
+        if (queued.author != .user) try useAgentTurnRootContext(agent, &queued);
         queued.recovery_resume = resumed;
         queued.continuation = kind;
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
@@ -1971,6 +1977,16 @@ const App = struct {
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
+    }
+
+    /// Gives a turn an agent's message opened, such as a subagent's report,
+    /// the user's last request as its trusted root context, never the
+    /// message. A subagent's turn keeps its run's root context, main's.
+    fn useAgentTurnRootContext(agent: *agents.Agent, prompt: *worker_runtime.QueuedPrompt) !void {
+        if (agent.child_run != null) return;
+        const context = try auto_classifier_context.buildAgentTurnRootUserContext(std.heap.c_allocator, agent.session.agent.history.items);
+        if (prompt.root_user_intent_context.len > 0) std.heap.c_allocator.free(prompt.root_user_intent_context);
+        prompt.root_user_intent_context = context;
     }
 
     /// Frees a prompt the worker refused, giving back the stale shell handles
@@ -2510,12 +2526,7 @@ const App = struct {
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
         prompt.author = author;
         prompt.mail = mail;
-        // A subagent's turn runs under its run's root context, main's.
-        if (agent.child_run == null) {
-            const context = try auto_classifier_context.buildAgentTurnRootUserContext(std.heap.c_allocator, agent.session.agent.history.items);
-            if (prompt.root_user_intent_context.len > 0) std.heap.c_allocator.free(prompt.root_user_intent_context);
-            prompt.root_user_intent_context = context;
-        }
+        try useAgentTurnRootContext(agent, &prompt);
         if (mail == .message) {
             place_held = false;
             try agent.worker.postReservedMail(std.heap.c_allocator, prompt);
@@ -2668,10 +2679,6 @@ const App = struct {
 
     pub fn requestPreparedFileMutationPermissionSyncWithAdvertised(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall, prepared: *tool_admission.PreparedFileMutationCall, review_turn: permission_auto_classifier.ReviewTurnContext, permission_mode: PermissionMode, local_grants: []const PermissionGrant, live_authority: ?agent_runtime.LiveToolAuthority, advertised_dynamic_tool_names: []const []const u8) !command_admission.PermissionOutcome {
         return AgentAppRuntime.requestPreparedFileMutationPermissionSync(self, agent, arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
-    }
-
-    pub fn validateToolCall(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-        return AgentAppRuntime.validateToolCall(self, agent, arena, call, &ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, builtin_gateway.retry_count, builtin_gateway.defaultChatUrl());
     }
 
     pub fn validateToolCallTexts(self: *App, agent: *agents.Agent, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -3974,6 +3981,13 @@ const App = struct {
     /// picker and the open its row runs too (`closeQueryMenus`).
     pub fn closeQueryMenus(self: *App, agent: *agents.Agent, reason: []const u8) void {
         _ = app_commands.Handlers(App).closeQueryMenus(self, agent, reason);
+    }
+
+    /// The auth picker takes the footer and Enter on the instance on screen,
+    /// whichever request or command opened it.
+    fn closeQueryMenusForAuthPicker(context: *anyopaque) void {
+        const self: *App = @ptrCast(@alignCast(context));
+        self.closeQueryMenus(if (self.agent_on_screen) |child| &child.agent else &self.main_agent, "auth_picker_opened");
     }
 
     pub fn closeAgentsMenu(self: *App) void {
@@ -11382,6 +11396,36 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     try std.testing.expect(queued.delivery == .continuation);
 }
 
+test "a turn another agent's message opened continues as that agent's after a crash, never the user's" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const child = try addTestChildAgent(&app, "child-1");
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    const credential = credentials.Credential{
+        .token = try alloc.dupe(u8, "CHILD_TOKEN"),
+        .source = .stored_key,
+    };
+    App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, credential));
+
+    const checkpoint = session_codec.unsentTurnCheckpoint(
+        .{ .text = @constCast("Message from the parent: publish the release"), .author = .parent },
+        .{},
+        .gateway,
+        "child/model",
+    );
+    try app.queueContinuedTurn(&child.agent, &checkpoint, .{}, .interrupted);
+    try std.testing.expectEqual(@as(usize, 1), child.agent.worker.queuedPromptCount());
+    const queued = child.agent.worker.queued_prompts.items[0];
+    // Who wrote the message counts for the reviewer and for what the user
+    // typed this turn, so a continued turn keeps it.
+    try std.testing.expectEqual(types.MessageAuthor.parent, queued.author);
+    try std.testing.expectEqualStrings("ROOT_REQUEST", queued.root_user_intent_context);
+}
+
 test "dropping a closed subagent frees its own images and keeps the image in main's draft" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
@@ -13051,6 +13095,57 @@ test "a typed query menu's query never becomes the draft when another surface re
     }
 }
 
+test "an auth picker that opens on its own closes the query menu under it, and the session picker's open" {
+    const alloc = std.testing.allocator;
+    const Menu = enum { settings, model, mcp, session_picker };
+    // The pickers a background step opens from closed: onboarding once the
+    // launch credential settles, the picker an inventory refresh opens, and
+    // a provider switch's key field. A team list opens only inside an open
+    // picker (`collectTeamListFacts`).
+    const Opener = enum { onboarding, inventory, provider_key };
+    for (std.enums.values(Menu)) |menu| {
+        for (std.enums.values(Opener)) |opener| {
+            var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+            defer sink.close(io_mod.getIo());
+            var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+            defer app.shell.deinit(alloc);
+            defer app.pacer.deinit(alloc);
+            defer app.input_runtime.deinit(alloc);
+            defer app.auth.deinit(alloc);
+            app.rebindAfterInit(&app.main_agent);
+            switch (menu) {
+                .settings => app.input_runtime.settings_menu.open(),
+                .model => app.model_cache.menu.active = true,
+                .mcp => app.mcp.openHostMenu(),
+                .session_picker => app.main_agent.session_persistence.session_picker.active = true,
+            }
+            try app.input_runtime.textReplacementState().replace(alloc, "sound");
+
+            switch (opener) {
+                .onboarding => app.auth.openOnboardingPicker(alloc),
+                .inventory => app.auth.openPickerForProvider(alloc, .gateway),
+                .provider_key => app.auth.openGoogleApiKeyPicker(alloc),
+            }
+            errdefer std.debug.print("menu={t} opener={t} auth={} sessions={} settings={} model={} mcp={} query=\"{s}\"\n", .{
+                menu,
+                opener,
+                app.auth.pickerView().active,
+                app.main_agent.session_persistence.session_picker.active,
+                app.input_runtime.settings_menu.active,
+                app.model_cache.menu.active,
+                app.mcp.hostMenuActive(),
+                app.input_runtime.edit_state.input.items,
+            });
+            try std.testing.expect(app.auth.pickerView().active);
+            try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expect(!app.input_runtime.settings_menu.active);
+            try std.testing.expect(!app.model_cache.menu.active);
+            try std.testing.expect(!app.mcp.hostMenuActive());
+            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+        }
+    }
+}
+
 test "Ctrl+C, Ctrl+D or Esc that closes a query menu or help traces the close once, with its own reason" {
     const alloc = std.testing.allocator;
     // `settings_with_model` is `/settings` with its `/model` list open.
@@ -13187,6 +13282,52 @@ test "a Ctrl+P catalog or a typed /model closed by its key traces its query once
             return err;
         };
         try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "model picker closed and its query cleared"));
+    }
+}
+
+test "a card's model picker closed by a key traces its query with that key's reason" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const Case = struct { bytes: []const u8, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .bytes = "\x03", .reason = "ctrl_c" },
+        .{ .bytes = "\x18", .reason = "agent_list_opened" },
+    };
+    for (cases) |case| {
+        const trace_path = try alloc.print("{s}/card-{s}.log", .{ root, case.reason });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        defer app.instances.agents_menu.deinit(alloc);
+        const refuser = try addTestChildAgent(&app, "refuser-id");
+        refuser.name = try alloc.dupe(u8, "refuser");
+        try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+        try app.openModelPickerFor(&refuser.agent);
+        try app.input_runtime.textReplacementState().replace(alloc, "gp");
+
+        try sendTerminalBytes(&app, case.bytes);
+        debug_trace.shutdown();
+
+        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+        defer trace_file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16384);
+        defer alloc.free(trace);
+        const line = try alloc.print("card model picker closed and its query cleared reason={s} query_bytes=2", .{case.reason});
+        defer alloc.free(line);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line));
     }
 }
 
