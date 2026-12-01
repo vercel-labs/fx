@@ -7816,6 +7816,122 @@ describe("a subagent's wait shows in the view the person is on", () => {
     TIMEOUT,
   );
 
+  // Main's fast mode and the subagent's own differ. Stepping back from the
+  // picker's speed stage shows the speed of the agent the picker changes, the
+  // subagent, not the one on screen.
+  async function stepBackFromSubagentSpeed(mainFastOn: boolean, subagentFastOn: boolean) {
+    const pickedModel = "openai/gpt-6-alt";
+    const bolt = "\u26a1";
+    const pickerModel = (id: string) => ({
+      id,
+      type: "language" as const,
+      owned_by: "openai",
+      tags: ["tool-use", "reasoning"],
+      reasoning_options: [{ type: "effort", values: ["high", "xhigh"] }],
+      pricing: {
+        service_tiers: {
+          priority: { input: "0.00003", output: "0.00015" },
+          ultrafast: { input: "0.00006", output: "0.0003" },
+        },
+      },
+    });
+    const pickerStatusLine = (pane: string) => pane.split("\n").filter((line) => line.includes("gpt-6-alt")).at(-1) ?? "";
+    const childWaits = held();
+    let childCalls = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) {
+            await childWaits.promise;
+            return refused();
+          }
+          return text("child_again", "WAIT_S2D_CHILD_DONE");
+        }
+        if (!body.includes('"main_s2d"')) {
+          return toolCall("main_s2d", "subagent", { request: { action: "message", agent: "refuser", message: "WAIT_S2D_CHILD" } });
+        }
+        return text("main_s2d_done", "WAIT_S2D_MAIN_DONE");
+      },
+      async (session, context) => {
+        await session.sendText("SWITCH_USER WAIT_S2D_TASK");
+        await session.waitForText("WAIT_S2D_MAIN_DONE", 30_000);
+        // Main turns fast on after its subagent starts, so the subagent keeps the mode it started with.
+        if (mainFastOn) {
+          await session.sendText("/fast on");
+          await session.waitForPane((pane) => pane.includes("fast: on"), 15_000);
+        }
+        if (subagentFastOn) {
+          // The subagent's own screen turns its fast mode on while its first request waits.
+          await waitForSent(session, "refuser");
+          await showAgent(session, "refuser");
+          // The subagent's own screen shows no "fast: on" before its own /fast on.
+          expect(await session.capturePane()).not.toContain("fast: on");
+          await session.sendText("/fast on");
+          await session.waitForPane((pane) => pane.includes("fast: on"), 15_000);
+          await showAgent(session, "main");
+        }
+        childWaits.release();
+        const card = await session.waitForPane(
+          (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+          30_000,
+        );
+        await session.sendKeys(cardDigit(card, "Change model"));
+        await session.waitForPane((pane) => composerContains(pane, "/model"), 15_000);
+        await session.sendLiteral("gpt-6-alt");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("default") && pane.includes("high") && pane.includes("xhigh"), 15_000);
+        // Enter takes the level and opens the speed stage.
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("ultrafast") && pane.includes("normal") && pane.includes("fast"), 15_000);
+        await session.sendKeys("Left");
+        const backPane = await session.waitForPane(
+          (pane) => pane.includes("default") && pane.includes("high") && pane.includes("xhigh") && !pane.includes("ultrafast"),
+          15_000,
+        );
+        // The step back shows the subagent's speed.
+        expect(pickerStatusLine(backPane).includes(bolt)).toBe(subagentFastOn);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes("ultrafast"), 15_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => pane.includes(`refuser continues with ${pickedModel}`), 25_000);
+        const childRequests = () => context.requests.filter((request) => request.body.includes("WAIT_S2D_CHILD") && !isMainRequest(request.body));
+        await until("the subagent's retry", () => childRequests().length >= 2, 30_000);
+        // The subagent's refused request and its one retry are the only requests it makes.
+        expect(childRequests().length).toBe(2);
+        expect(childRequests().at(-1)?.headers.get("ai-language-model-id")).toBe(pickedModel);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const status = session.paneStatus();
+        expect(status.dead).toBe(true);
+        expect(status.status).toBe(0);
+        expect(readFileSync(context.stderrPath!, "utf8")).toBe("");
+      },
+      undefined,
+      false,
+      {},
+      { models: [pickerModel(FAKE_GATEWAY_MODEL), pickerModel(pickedModel)] },
+      "",
+      true,
+    );
+  }
+
+  test(
+    "wait card: stepping back from a subagent's speed stage shows the subagent's fast mode, not main's (main on, subagent off)",
+    async () => {
+      await stepBackFromSubagentSpeed(true, false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "wait card: stepping back from a subagent's speed stage shows the subagent's fast mode, not main's (main off, subagent on)",
+    async () => {
+      await stepBackFromSubagentSpeed(false, true);
+    },
+    TIMEOUT,
+  );
+
   test(
     "S2c: a model picked for one wait does not decide a later request, and the subagent's latest choice wins",
     async () => {
