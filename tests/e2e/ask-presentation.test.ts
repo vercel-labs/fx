@@ -294,6 +294,34 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  test("a FX_GATEWAY_BASE_URL whose password holds a slash shows no part of the credentials", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "http://user:pa/ss@127.0.0.1:8080"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("[redacted]@");
+    const shown = warnings[0]!.slice(
+      warnings[0]!.indexOf("FX_GATEWAY_BASE_URL=") + "FX_GATEWAY_BASE_URL=".length,
+      warnings[0]!.indexOf(" is ignored:"),
+    );
+    expect(shown).toBe("http://[redacted]@127.0.0.1:8080");
+    expect(result.stderr).not.toContain("user:pa");
+    expect(result.stderr).not.toContain("pa/ss");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
   async function askWithBaseUrl(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Quiet.\n")]);

@@ -84,22 +84,24 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     );
 }
 
-/// The value with its user name and password, and its query and fragment, replaced by `[redacted]`. The rule works on
-/// plain text, so a value that does not parse as a URL is redacted the same way.
+/// Everything after the scheme separator, up to and including the last `@`, is replaced by `[redacted]@`. That hides a
+/// user name and password even when they hold `/`, `?`, or `#`. The query and fragment of what is left are then
+/// redacted as well. Over-redaction is on purpose: `http://127.0.0.1:8080/a?t=x@y` shows as `http://[redacted]@y`,
+/// which is safe. A value with no `@` shows as it is, with its query and fragment redacted. Without `://` the cut
+/// starts at the first byte, so a value that does not parse as a URL is redacted the same way.
 fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
     const scheme_end = if (std.mem.find(u8, value, "://")) |at| at + "://".len else 0;
-    const authority_len = std.mem.findAny(u8, value[scheme_end..], "/?#") orelse value.len - scheme_end;
-    const authority = value[scheme_end .. scheme_end + authority_len];
-    const rest = value[scheme_end + authority_len ..];
-
     try out.appendSlice(alloc, value[0..scheme_end]);
-    if (std.mem.findScalarLast(u8, authority, '@')) |at| {
+    var rest_start = scheme_end;
+    if (std.mem.findScalarLast(u8, value[scheme_end..], '@')) |at| {
         try out.appendSlice(alloc, "[redacted]@");
-        try out.appendSlice(alloc, authority[at + 1 ..]);
-    } else {
-        try out.appendSlice(alloc, authority);
+        rest_start = scheme_end + at + 1;
     }
+    try appendQueryRedacted(alloc, out, value[rest_start..]);
+}
 
+/// `rest` with its query, from the first `?` or `#`, redacted: `?[redacted]`, then `#[redacted]` when a fragment follows.
+fn appendQueryRedacted(alloc: Allocator, out: *std.ArrayList(u8), rest: []const u8) error{OutOfMemory}!void {
     const separator = std.mem.findAny(u8, rest, "?#") orelse {
         try out.appendSlice(alloc, rest);
         return;
@@ -170,6 +172,61 @@ test "warningText redacts credentials, the query, and the fragment" {
     defer alloc.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "secret") == null);
     try std.testing.expect(std.mem.find(u8, plain, "[redacted]@host?[redacted]") != null);
+}
+
+const warning_tail = " fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.";
+
+fn expectWarning(value: []const u8, refusal: Refusal, expected: []const u8, secrets: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    const text = try warningText(alloc, value, refusal);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(expected, text);
+    for (secrets) |secret| try std.testing.expect(std.mem.find(u8, text, secret) == null);
+}
+
+test "warningText redacts a user name or password that holds a slash" {
+    try expectWarning(
+        "http://user:pa/ss@127.0.0.1:8080",
+        .has_credentials,
+        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080 is ignored: it has a user name or password." ++ warning_tail,
+        &.{ "user:pa", "pa/ss", "/ss", "ss@" },
+    );
+}
+
+test "warningText redacts a user name that holds a question mark" {
+    try expectWarning(
+        "http://user?x@127.0.0.1:8080",
+        .has_credentials,
+        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080 is ignored: it has a user name or password." ++ warning_tail,
+        &.{ "user?x", "?x", "x@" },
+    );
+}
+
+test "warningText redacts up to the last at sign" {
+    try expectWarning(
+        "http://a@b@127.0.0.1:8080",
+        .has_credentials,
+        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080 is ignored: it has a user name or password." ++ warning_tail,
+        &.{ "a@b", "a@", "b@" },
+    );
+}
+
+test "warningText redacts a password that holds a fragment mark, and the query after the host" {
+    try expectWarning(
+        "https://user:p#w@example.com/v1?key=1",
+        .not_http,
+        "FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?[redacted] is ignored: it is not an http:// address." ++ warning_tail,
+        &.{ "user:p", "p#w", "#w", "key=1" },
+    );
+}
+
+test "warningText shows a value with no at sign as it is, with its query and fragment redacted" {
+    try expectWarning(
+        "https://example.com/v1?token=abc#frag",
+        .not_http,
+        "FX_GATEWAY_BASE_URL=https://example.com/v1?[redacted]#[redacted] is ignored: it is not an http:// address." ++ warning_tail,
+        &.{ "token=abc", "frag" },
+    );
 }
 
 test "warningText escapes control and invalid bytes, and stays on one line" {
