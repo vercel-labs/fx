@@ -19,6 +19,7 @@ import {
   tmuxAvailable,
 } from "./tmux-helpers";
 import { makeFifo, pidWritten, untilChange, untilWritersGone } from "./hooks-helpers";
+import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 
 const TIMEOUT = 60_000;
 const TEST_TIMEOUT = 150_000;
@@ -1278,6 +1279,97 @@ test.skipIf(!tmuxAvailable())(
       expect(await session.captureFullScrollbackEscapes()).not.toContain("Context compacted (");
       expect(summaryRequests).toBe(0);
       expect(existsSync(postMarks)).toBe(false);
+    } finally {
+      if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
+    }
+  },
+  TEST_TIMEOUT,
+);
+
+// Automatic compaction runs before a turn's next request once its estimate reaches 10% of the usable input: the window
+// less the 8,192 tokens kept for output. The turn's first request stays under that line, and the request after a.txt's
+// preview is over it (tui-compaction-activity.test.ts measures the same point, FOLDED_AUTO_CONTEXT_WINDOW).
+const AUTO_COMPACT_PERCENT = 10;
+const autoCatalog = [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 86_192, max_tokens: 8192 }];
+
+test.skipIf(!tmuxAvailable())(
+  "Escape during the PreCompact hook of an automatic compaction cancels the turn, with no block notice",
+  async () => {
+    const fixture = makeFixture();
+    writeFileSync(join(fixture.home, ".fx", "settings.json"), JSON.stringify({
+      experimental: { hooks: true }, auto_compact_percent: AUTO_COMPACT_PERCENT,
+    }));
+    // One-letter words count as a token each, so a.txt's preview pushes the request after the read past the threshold.
+    const letters = "a b c d e f g h i j k l m n o p q r s t";
+    writeFileSync(join(fixture.workspace, "a.txt"), `${letters}\n${`${letters}\n`.repeat(999)}`);
+    const pidFile = join(fixture.workspace, "auto-pre.pid");
+    const fifo = join(fixture.workspace, "auto-pre.fifo");
+    const postMarks = join(fixture.workspace, "auto-post-marks.log");
+    makeFifo(fifo);
+    // The hook writes its pid, then sleeps: only Escape ends it before the sleep does. A block on failure is what
+    // would turn a cancelled answer into a refusal.
+    writeProjectHooks(fixture, {
+      hooks: {
+        PreCompact: [{ hooks: [{ type: "command", id: "auto-pre-hang", command: `exec 3> '${fifo}'; echo $$ > '${pidFile}'; exec sleep 30`, timeout: 60, on_failure: "block" }] }],
+        PostCompact: [{ hooks: [{ type: "command", id: "auto-post-mark", command: `echo post >> '${postMarks}'` }] }],
+      },
+    });
+    await trust(fixture, "auto-pre-hang");
+    await trust(fixture, "auto-post-mark");
+    let summaryRequests = 0;
+    let turnRequests = 0;
+    const gateway = startDynamicFakeGateway((raw) => {
+      const request = JSON.parse(raw);
+      const summary = (request.toolChoice?.type === "none" && request.tools?.length === 0) ||
+        raw.includes("Write the compaction notes") || raw.includes("Your notes on the turns above left some out");
+      if (summary) {
+        summaryRequests++;
+        return fakeGatewayFinalText(COMPACT_SUMMARY);
+      }
+      turnRequests++;
+      if (turnRequests === 1) return fakeGatewayToolCall("auto-read-a", "read_file", { path: "a.txt", line_count: 1000 });
+      return fakeGatewayFinalText("UNEXPECTED_TURN");
+    }, { models: () => autoCatalog });
+    const { session } = await launchGateway(fixture, gateway);
+    let hookPid: number | undefined;
+    try {
+      await session.waitForStableComposer(20_000);
+      // The reader must be open before the hook opens the FIFO's write end.
+      const hookGone = untilWritersGone(fifo);
+      await session.sendText("Read a.txt.");
+      await untilChange(fixture.workspace, () => pidWritten(pidFile));
+      hookPid = Number(readFileSync(pidFile, "utf8").trim());
+      expect(processGroupAlive(hookPid)).toBe(true);
+      const requestsAtHook = turnRequests;
+
+      await session.sendInterruptEscapePair(10_000);
+      // Each process the hook started holds the FIFO open, so end of file means all have exited.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const bounded = new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(false), COMPACT_HOOK_STOP_MS);
+      });
+      const stopped = await Promise.race([hookGone, bounded]);
+      clearTimeout(timer);
+      expect(stopped).toBe(true);
+
+      // The cancel comes before the compaction row starts, so the turn shows as cancelled, not as a compaction.
+      await session.waitForPane((pane) => pane.includes("Cancelled") || pane.includes("A hook blocked this compaction"), TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("A hook blocked this compaction");
+      expect(scrollback).not.toContain("Context compacted (");
+      expect(scrollback).toContain("Cancelled");
+      expect(summaryRequests).toBe(0);
+      expect(turnRequests).toBe(requestsAtHook);
+      expect(existsSync(postMarks)).toBe(false);
+
+      const dir = sessionDir(fixture.home, onlySessionId(fixture.home));
+      const log = join(dir, "log.jsonl");
+      const interruptions = () => parseCompleteJsonlLines<{ kind?: string; type?: string; data: { reason?: string; cancellation_origin?: string } }>(readFileSync(log, "utf8"))
+        .filter((line) => line.kind === "item" && line.type === "interruption");
+      await untilChange(dir, () => interruptions().length === 1);
+      expect(interruptions()[0]!.data.reason).toBe("cancelled");
+      expect(interruptions()[0]!.data.cancellation_origin).toBe("compaction");
     } finally {
       if (hookPid !== undefined && processGroupAlive(hookPid)) process.kill(-hookPid, "SIGKILL");
     }
