@@ -188,7 +188,7 @@ async function exerciseAnswerWithCancel(order) {
       return fetch(url, init);
     },
     onEvent(event) {
-      if (event.type === "acp.receive" && event.message?.method === "libfx/tool_call") answerId = event.message.id;
+      if (event.type === "acp.receive" && event.message?.method === "_sh.fx/tools/call") answerId = event.message.id;
     },
     tools: [{
       name: "wait",
