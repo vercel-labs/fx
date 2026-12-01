@@ -1563,6 +1563,11 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
     var out: std.ArrayList(u8) = .empty;
     var copied: usize = 0;
     var line_start: usize = 0;
+    // Where the last secret value masked here ended, when that was at a
+    // line break: such a value can go on in the next line, as a secret that
+    // ends its line can.
+    var value_end_break: ?usize = null;
+    var line_ends: RealLineEnds = .{ .text = text };
     var i: usize = 0;
     while (i < text.len) {
         const break_len = lineBreakLen(text, i);
@@ -1576,12 +1581,13 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = i;
             continue;
         }
-        // A secret that starts inside the next line's first run, after the
-        // `.` or `:` of a name, is lost only where that run reads as a tail;
-        // elsewhere `maskSecrets` finds it, so only the line's start is read.
-        const ends_secret = secretEndsLine(text[line_start..i]);
-        const starts: usize = if (ends_secret) max_cut_short_secret_len else 1;
-        if (try maskSecretsFrom(arena, &out, &copied, text, next, starts)) {
+        // A line that starts with a secret is that secret's own. One whose
+        // key starts later in its first run, after the `.` or `:` of a name,
+        // can also be the tail of a secret that ends the line before; then
+        // the tail is masked with that secret in it.
+        const ends_secret = value_end_break == i or secretEndsLine(text[line_start..i]);
+        if (try maskSecretsFrom(arena, &out, &copied, &line_ends, next)) {
+            value_end_break = if (lineBreakLen(text, copied) > 0) copied else null;
             i = copied;
             // The secret's own line, so a split tail after it is masked too.
             line_start = next;
@@ -1592,33 +1598,29 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
             line_start = i;
             continue;
         }
-        // The split tail: the run that starts the next line, up to the first
-        // secret of its own, and each further line the run reaches whole and
-        // that holds no secret of its own.
+        // The split tail: the run that starts the next line, with every
+        // secret that starts in it, and each further line the run reaches
+        // whole and that starts no secret of its own.
         var run_start = next;
         var masked_bytes: usize = 0;
         while (true) {
             const run_end = secretRunEnd(text, run_start);
-            const cut = firstSecretStart(text, run_start, run_end) orelse run_end;
-            if (cut == run_start or (run_start != next and cut < run_end)) break;
+            const extent = maskedExtent(&line_ends, run_start, run_end, null);
             try out.appendSlice(arena, text[copied..run_start]);
             try out.appendSlice(arena, "[redacted]");
-            masked_bytes += cut - run_start;
-            copied = cut;
-            if (cut < run_end) {
-                _ = try maskSecretsFrom(arena, &out, &copied, text, cut, 1);
+            masked_bytes += extent.end - run_start;
+            copied = extent.end;
+            if (extent.end > run_end) {
+                try maskWordAfterQuote(arena, &out, &copied, &line_ends, extent.closing_quote);
+                value_end_break = if (lineBreakLen(text, copied) > 0) copied else null;
                 break;
             }
             const chain_break = lineBreakLen(text, run_end);
             if (chain_break == 0 or masked_bytes > max_cut_short_secret_len) break;
             const chain_next = indentEnd(text, run_end + chain_break);
-            if (chain_next >= text.len or !inSecretRun(text[chain_next])) break;
+            if (chain_next >= text.len or !inSecretRun(text[chain_next]) or
+                secretValueAt(text, chain_next, line_ends.of(chain_next)) != null) break;
             run_start = chain_next;
-        }
-        if (copied <= i) {
-            i += break_len;
-            line_start = i;
-            continue;
         }
         i = copied;
         line_start = copied;
@@ -1629,57 +1631,60 @@ pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![
 }
 
 /// Writes to `out`, from `copied.*`, the text up to and with the value of the
-/// secret that `lineStartSecretValue` finds at `at` masked, and so on for
-/// each secret whose start ends that value, or starts right after its
-/// closing quote: masking that secret here too keeps a later pass that reads
-/// the value differently, such as `maskSecrets` reading an open quote on to
-/// the other secret's quote, from leaving the other secret's value in plain
-/// text. Returns false when no secret starts at `at`.
+/// secret that `lineStartSecretValue` finds at `at` masked, and the shell
+/// word after its closing quote. Returns false when no secret starts at `at`.
 fn maskSecretsFrom(
     arena: std.mem.Allocator,
     out: *std.ArrayList(u8),
     copied: *usize,
-    text: []const u8,
+    line_ends: *RealLineEnds,
     at: usize,
-    starts: usize,
 ) !bool {
-    var value = lineStartSecretValue(text, at, starts) orelse return false;
-    while (true) {
-        try out.appendSlice(arena, text[copied.*..value.start]);
-        try out.appendSlice(arena, "[redacted]");
-        copied.* = value.end;
-        var next_secret = value.next_secret;
-        // A shell word goes on after its closing quote, as `KEY='a'b'c'` is
-        // `abc`, so each unquoted run and each part in the same quotes right
-        // after it is masked too, up to a secret of its own. A part in the
-        // other quotes is left: in a tool payload a `"` ends the JSON string.
-        if (value.closing_quote) |quote| {
-            if (copied.* < text.len and text[copied.*] == quote) {
-                var part_at = copied.* + 1;
-                while (part_at < text.len) {
-                    const part_quote: ?u8 = if (text[part_at] == quote) quote else null;
-                    if (part_quote == null and !inSecretRun(text[part_at])) break;
-                    const part_start = if (part_quote != null) part_at + 1 else part_at;
-                    const part_end = if (part_quote) |q| quotedPartEnd(text, part_start, q) else secretRunEnd(text, part_at);
-                    const cut = firstSecretStart(text, part_start, part_end);
-                    if ((cut orelse part_end) > part_start) {
-                        try out.appendSlice(arena, text[copied.*..part_start]);
-                        try out.appendSlice(arena, "[redacted]");
-                        copied.* = cut orelse part_end;
-                    }
-                    if (cut != null) {
-                        next_secret = cut;
-                        break;
-                    }
-                    if (part_quote) |q| {
-                        if (part_end >= text.len or text[part_end] != q) break;
-                        part_at = part_end + 1;
-                    } else part_at = part_end;
-                }
-            }
+    const text = line_ends.text;
+    const value = lineStartSecretValue(line_ends, at) orelse return false;
+    try out.appendSlice(arena, text[copied.*..value.start]);
+    try out.appendSlice(arena, "[redacted]");
+    copied.* = value.end;
+    try maskWordAfterQuote(arena, out, copied, line_ends, value.closing_quote);
+    return true;
+}
+
+/// Writes to `out`, from `copied.*`, the rest of the shell word after the
+/// `closing` quote at `copied.*` masked: a shell word goes on after its
+/// closing quote, as `KEY='a'b'c'` is `abc`, through each unquoted run and
+/// each part in the same quotes, with every secret that starts in them
+/// (`maskedExtent`). A part in the other quotes is left: in a tool payload a
+/// `"` ends the JSON string.
+fn maskWordAfterQuote(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    copied: *usize,
+    line_ends: *RealLineEnds,
+    closing: ?u8,
+) !void {
+    const text = line_ends.text;
+    var quote = closing orelse return;
+    if (copied.* >= text.len or text[copied.*] != quote) return;
+    var at = copied.* + 1;
+    while (at < text.len) {
+        const in_quotes = text[at] == quote;
+        if (!in_quotes and !inSecretRun(text[at])) return;
+        const part_start = if (in_quotes) at + 1 else at;
+        const part_end = if (in_quotes) quotedPartEnd(text, part_start, quote) else secretRunEnd(text, at);
+        const extent = maskedExtent(line_ends, part_start, part_end, if (in_quotes) quote else null);
+        if (extent.end > part_start) {
+            try out.appendSlice(arena, text[copied.*..part_start]);
+            try out.appendSlice(arena, "[redacted]");
+            copied.* = extent.end;
         }
-        const secret_at = next_secret orelse return true;
-        value = lineStartSecretValue(text, secret_at, 1) orelse return true;
+        if (extent.end > part_end) {
+            quote = extent.closing_quote orelse return;
+            if (copied.* >= text.len or text[copied.*] != quote) return;
+            at = copied.* + 1;
+        } else if (in_quotes) {
+            if (part_end >= text.len or text[part_end] != quote) return;
+            at = part_end + 1;
+        } else at = part_end;
     }
 }
 
@@ -1699,24 +1704,119 @@ fn secretRunEnd(text: []const u8, at: usize) usize {
     return end;
 }
 
-/// The first place in `text[from..to]` where a secret of its own starts, as
-/// masking finds one there; null when none does. Every part of a secret that
-/// `maskSecretTailsAfterBreaks` masks ends there, since masking that start
-/// with it would hide the other secret's key or prefix from `maskSecrets`
-/// and leave its value in plain text. Right after a JSON escape, such as the
-/// `n` of an escaped break, the text is read from that place, as a line's
-/// start.
-fn firstSecretStart(text: []const u8, from: usize, to: usize) ?usize {
+/// Where a masked part of `text` ends, and the quote that closes it there.
+const MaskedExtent = struct {
+    end: usize,
+    closing_quote: ?u8,
+};
+
+/// How far masking `text[from..to]`, a value or a tail that `closing`
+/// closes, if anything, must reach: past `to` to the end of each secret that
+/// starts in it and ends later, and so on from there. Masking a secret's
+/// start without its value would hide its key or prefix from `maskSecrets`
+/// and leave the value in plain text. Secrets are found as `maskSecrets`
+/// finds them, each after most of the one before, but the byte after a
+/// backslash is part of its escape, and right after the `n` of an escaped
+/// break the text is read from there, as a line's start. A secret's value
+/// ends as in shell text: an unquoted one at whitespace or a line break, a
+/// quoted one at its closing quote.
+fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) MaskedExtent {
+    const text = line_ends.text;
+    var extent: MaskedExtent = .{ .end = to, .closing_quote = closing };
     var at = from;
-    while (at < to) : (at += 1) {
-        // The byte after a backslash is part of its escape, not a key's start.
-        if (at > 0 and text[at - 1] == '\\') continue;
-        const after_escape = at >= 2 and text[at - 2] == '\\' and
-            (text[at - 1] == 'n' or text[at - 1] == 'r' or text[at - 1] == 't');
-        const found = if (after_escape) findSecretSpan(text[at..], 0) else findSecretSpan(text, at);
-        if (found != null) return at;
+    while (at < extent.end) {
+        if (at > 0 and text[at - 1] == '\\') {
+            at += 1;
+            continue;
+        }
+        const value = secretValueAt(text, at, line_ends.of(at)) orelse {
+            at += 1;
+            continue;
+        };
+        if (value.end > extent.end) extent = .{ .end = value.end, .closing_quote = value.quote };
+        // Another secret's key or prefix can start inside this one's value
+        // and end after it, as `TOKEN='` can after a `Bearer` token, so the
+        // end of the value, up to room for such a prefix, is read again.
+        at = @max(at + 1, @max(value.start, value.end -| secret_prefix_room_bytes));
     }
-    return null;
+    return extent;
+}
+
+/// The value of a secret that starts at `at` in `text`: `text[start..end]`,
+/// and its quote, if it is a quoted assignment value.
+const SecretValue = struct {
+    start: usize,
+    end: usize,
+    quote: ?u8,
+};
+
+/// The value of the secret that masking finds at `at` in `text`, whose line
+/// ends at `line_end` (`realLineEnd`). It is found as `maskSecrets` finds
+/// it, except that right after a JSON escape, such as the `n` of an escaped
+/// break, the text is read from `at`, as a line's start. Its value ends as
+/// in shell text: an unquoted one at whitespace or the line's end, a quoted
+/// one at its closing quote, over line breaks, and a URL's credentials at
+/// their `@`. So the line is read to its end, and past it only for a quoted
+/// value that reaches it or opens at it, or a URL that starts at `at`; a
+/// quoted value then ends at the next quote of its kind and a URL at the
+/// next `/`, so each byte is read about twice.
+fn secretValueAt(text: []const u8, at: usize, line_end: usize) ?SecretValue {
+    // No secret starts at a line break.
+    if (at >= line_end) return null;
+    const after_escape = at >= 2 and text[at - 2] == '\\' and
+        (text[at - 1] == 'n' or text[at - 1] == 'r' or text[at - 1] == 't');
+    const view_start = if (after_escape) at else 0;
+    const in_line = findSecretSpan(text[view_start..line_end], at - view_start);
+    var span = in_line;
+    const read_on = if (in_line) |found|
+        view_start + found.prefix_end + found.value_len == line_end and isQuotedValue(text, view_start, found)
+    else
+        (line_end > at and (text[line_end - 1] == '\'' or text[line_end - 1] == '"')) or
+            std.mem.startsWith(u8, text[at..], "https://");
+    if (read_on) {
+        if (findSecretSpan(text[view_start..], at - view_start)) |whole| {
+            if (isQuotedValue(text, view_start, whole) or std.mem.eql(u8, whole.kind, "url_credentials")) span = whole;
+        }
+    }
+    const found = span orelse return null;
+    const start = view_start + found.prefix_end;
+    return .{
+        .start = start,
+        .end = start + found.value_len,
+        .quote = if (isQuotedValue(text, view_start, found)) text[start - 1] else null,
+    };
+}
+
+/// `realLineEnd` for each place `maskSecretTailsAfterBreaks` asks about, which
+/// only moves forward, so a text with no line break is read once, not once
+/// for each place.
+const RealLineEnds = struct {
+    text: []const u8,
+    from: usize = 1,
+    end: usize = 0,
+
+    fn of(self: *RealLineEnds, at: usize) usize {
+        if (at < self.from or at > self.end) {
+            self.from = at;
+            self.end = realLineEnd(self.text, at);
+        }
+        return self.end;
+    }
+};
+
+/// Where the line that holds `at` in `text` ends for a secret's value: at
+/// the next line feed or JSON-escaped one, or at the end of `text`. An
+/// escaped backslash before an `n`, as in `\\n`, is a backslash and an `n`.
+fn realLineEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len) {
+        if (text[end] == '\n' or (text[end] == '\r' and end + 1 < text.len and text[end + 1] == '\n')) return end;
+        if (text[end] == '\\' and end + 1 < text.len) {
+            if (text[end + 1] == 'n' or (text[end + 1] == 'r' and std.mem.startsWith(u8, text[end + 2 ..], "\\n"))) return end;
+            end += 2;
+        } else end += 1;
+    }
+    return text.len;
 }
 
 /// The length of the line break at `at` in `text`: a line feed, a carriage
@@ -1774,76 +1874,21 @@ fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?Secre
     return null;
 }
 
-/// The part of a secret that `maskSecretTailsAfterBreaks` masks:
-/// `text[start..end]`; where another secret starts that cut the value, if
-/// one did; and the quote that closes the value right at `end`, if any.
+/// The part of a secret that `maskSecretTailsAfterBreaks` masks,
+/// `text[start..end]`, and the quote that closes it at `end`, if any.
 const MaskedValue = struct {
     start: usize,
     end: usize,
-    next_secret: ?usize,
     closing_quote: ?u8,
 };
 
-/// `cut`, or the start of the line break before it when only an indent lies
-/// between them, so a cut keeps the line that the next secret starts.
-fn beforeLineOf(text: []const u8, from: usize, cut: usize) usize {
-    var at = cut;
-    while (at > from) {
-        if (text[at - 1] == ' ' or text[at - 1] == '\t') {
-            at -= 1;
-        } else if (at - from >= 2 and text[at - 2] == '\\' and text[at - 1] == 't') {
-            at -= 2;
-        } else break;
-    }
-    var break_start = at;
-    if (at > from and text[at - 1] == '\n') {
-        break_start = at - 1;
-    } else if (at - from >= 2 and text[at - 2] == '\\' and text[at - 1] == 'n') {
-        break_start = at - 2;
-    } else return cut;
-    if (break_start > from and text[break_start - 1] == '\r') return break_start - 1;
-    if (break_start - from >= 2 and std.mem.eql(u8, text[break_start - 2 .. break_start], "\\r")) return break_start - 2;
-    return break_start;
-}
-
-/// The value of the secret that `lineSecretSpan` finds at the start of the
-/// tool payload line at `at` in `text`, up to the first secret of its own
-/// inside it (`firstSecretStart`). A value ends where it does in shell
-/// text: an unquoted one at whitespace or a line break, a quoted one at its
-/// closing quote, over line breaks, and a URL's credentials at their `@`,
-/// never over a line break. So the line is read to its end, and past it only
-/// when a quote or a URL in the line can hold the value open; such a value
-/// ends at the next quote of its kind or the next `/`, so each byte is read
-/// about twice.
-fn lineStartSecretValue(text: []const u8, at: usize, starts: usize) ?MaskedValue {
-    const end = lineEnd(text, at);
-    const in_line = lineSecretSpan(text, at, end, starts);
-    var span = in_line;
-    const may_run_on = if (in_line) |found|
-        at + found.prefix_end + found.value_len == end and isQuotedValue(text, at, found)
-    else
-        true;
-    const line = text[at..end];
-    if ((may_run_on and std.mem.findAny(u8, line, "'\"") != null) or
-        (in_line == null and std.mem.find(u8, line, "https://") != null))
-    {
-        if (lineSecretSpan(text, at, text.len, starts)) |whole| {
-            const value_start = at + whole.prefix_end;
-            const url_ok = std.mem.eql(u8, whole.kind, "url_credentials") and
-                !holdsLineBreak(text, value_start, value_start + whole.value_len);
-            if (isQuotedValue(text, at, whole) or url_ok) span = whole;
-        }
-    }
-    const found = span orelse return null;
-    const value_start = at + found.prefix_end;
-    const value_end = value_start + found.value_len;
-    const quote: ?u8 = if (isQuotedValue(text, at, found)) text[value_start - 1] else null;
-    const other = firstSecretStart(text, value_start + 1, value_end) orelse
-        return .{ .start = value_start, .end = value_end, .next_secret = null, .closing_quote = quote };
-    // A URL whose credentials hold another secret has none of its own.
-    if (std.mem.eql(u8, found.kind, "url_credentials")) return null;
-    const line_cut = beforeLineOf(text, value_start, other);
-    return .{ .start = value_start, .end = if (line_cut > value_start) line_cut else other, .next_secret = other, .closing_quote = null };
+/// The value of the secret that starts the tool payload line at `at` in
+/// `text` (`secretValueAt`), with every secret that starts in it
+/// (`maskedExtent`).
+fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
+    const value = secretValueAt(line_ends.text, at, line_ends.of(at)) orelse return null;
+    const extent = maskedExtent(line_ends, value.start, value.end, value.quote);
+    return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
 }
 
 /// Whether `span`, found from `at` in `text`, is a quoted assignment value.
@@ -1851,21 +1896,6 @@ fn isQuotedValue(text: []const u8, at: usize, span: SecretSpan) bool {
     const value_start = at + span.prefix_end;
     if (!std.mem.eql(u8, span.kind, "assignment") or value_start == 0) return false;
     return text[value_start - 1] == '\'' or text[value_start - 1] == '"';
-}
-
-/// Whether `text[from..to]` holds a line break: a line feed or the JSON
-/// escape of one. An escaped backslash before an `n`, as in `\\n`, is a
-/// backslash and an `n`.
-fn holdsLineBreak(text: []const u8, from: usize, to: usize) bool {
-    var at = from;
-    while (at < to) {
-        if (text[at] == '\n' or text[at] == '\r') return true;
-        if (text[at] == '\\' and at + 1 < to) {
-            if (text[at + 1] == 'n' or text[at + 1] == 'r') return true;
-            at += 2;
-        } else at += 1;
-    }
-    return false;
 }
 
 /// Where the tool payload line that holds `at` in `text` ends: at the next
@@ -1908,13 +1938,14 @@ test "a secret whose key starts inside the first run of the next line stays mask
     const arena = arena_state.allocator();
     const head = "sk-ant-api03-" ++ repeat("A", 40);
     // Tool payloads, as `/trace` masks them: the key or `Bearer` starts after
-    // the `.` or `:` of a name, not at the line's start.
+    // the `.` or `:` of a name, not at the line's start, so the run can be
+    // the first secret's tail too, and it is masked with the second secret.
     try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='[redacted]'\"}",
+        "{\"command\":\"echo ok # " ++ head ++ "\\n[redacted]'\"}",
         try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='LEAKB1CFGKEY11111'\"}"),
     );
     try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:[redacted]\"}",
+        "{\"command\":\"echo ok # " ++ head ++ "\\n[redacted]\"}",
         try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}"),
     );
     // The third line of a split secret's chain.
@@ -1948,7 +1979,7 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
     // A quote left open stops before the next line's own secret, whose
     // opening quote would otherwise close it.
     try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]\\nTOKEN='[redacted]'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'\"}",
         try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}"),
     );
     // The shell reads the bytes right after a closing quote as part of the
@@ -1991,14 +2022,15 @@ test "maskSecretTailsAfterBreaks reads a payload of short assignment lines in li
     // to the payload's end costs seconds here; reading it to its line's end
     // costs milliseconds.
     const max_elapsed_ms = 2000;
-    for ([_][]const u8{ "\\nAPI_KEY=a", "\\nCFG.API_KEY=a", "\\nDATABASE_URL='a" }) |line| {
+    // The last one has no line break: an escaped backslash before an `n`.
+    for ([_][]const u8{ "\\nAPI_KEY=a", "\\nCFG.API_KEY=a", "\\nDATABASE_URL='a", " API_KEY='a\\\\nTOKEN='b'" }) |line| {
         var text: std.ArrayList(u8) = .empty;
         try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
         while (text.items.len < 512 * 1024) try text.appendSlice(arena, line);
         const started = std.Io.Timestamp.now(std.testing.io, .awake);
-        const masked = try maskSecretTailsAfterBreaks(arena, text.items);
+        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text.items));
         try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < max_elapsed_ms);
-        try std.testing.expect(std.mem.find(u8, masked, "a\\n") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "a\\n") == null and std.mem.find(u8, masked, "'b'") == null);
     }
 }
 
@@ -2044,15 +2076,10 @@ test "a URL's credentials never take in the next line's secret" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=[redacted]\"}",
-        try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"),
-    );
-    try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='[redacted]'\"}",
-        try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"),
-    );
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com\\nPASSWORD=p:1@LEAK_COLON_AT\"}"), &.{"LEAK_COLON_AT"}, "https://example.com");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"), &.{"LEAKED999"}, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"), &.{"LEAKED_API999"}, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://user:LEAKE2\\nPASSWORD=p@host.example\"}"), &.{ "LEAKE2", "host.example" }, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com\\nPASSWORD=p:1@LEAK_COLON_AT\"}"), &.{"LEAK_COLON_AT"}, "echo ok");
 }
 
 test "the bytes after a closing quote never take in a secret that starts there" {
@@ -2069,6 +2096,10 @@ test "the bytes after a closing quote never take in a secret that starts there" 
         .{ "{\"command\":\"echo ok\\nAPI_KEY='a'b'LEAK_SECOND_QUOTE'\"}", "LEAK_SECOND_QUOTE" },
         .{ "{\"command\":\"echo ok\\nAPI_KEY='a'LEAKPART2'LEAKPART3'LEAKPART4 && echo done\"}", "LEAKPART" },
         .{ "echo ok\nAPI_KEY=\"a\"LEAKPART5\"LEAKPART6\" && echo done", "LEAKPART" },
+        // A secret inside the quoted value, and the word after its quote.
+        .{ "{\"command\":\"echo ok\\nTOKEN='A API_KEY=B'LEAKA1\"}", "LEAKA1" },
+        .{ "{\"command\":\"echo ok\\nTOKEN='API_KEY= TOKEN=API_KEY='LEAKA3LEAKA3b\"}", "LEAKA3" },
+        .{ "{\"command\":\"echo ok\\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='\"}", "LEAKB1" },
     }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
 }
 

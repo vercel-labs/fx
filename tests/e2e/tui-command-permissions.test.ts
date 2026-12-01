@@ -2400,6 +2400,9 @@ describe("effect-aware command permissions", () => {
         ["trace_run_quote_url", "echo ok\nAPI_KEY='a'https://user:pass,LEAK_URL_PASS@example.com", "LEAK_URL_PASS"],
         ["trace_run_quote_cfg", "echo ok\nAPI_KEY='a'CFG.TOKEN='LEAK_CFG_TOKEN'", "LEAK_CFG_TOKEN"],
         ["trace_run_open_quote", "echo ok\nDATABASE_URL='UNCLOSED1\nexport TOKEN='part1 LEAKED_SECRET2'", "LEAKED_SECRET2"],
+        ["trace_run_inner_key", "echo ok\nTOKEN='A API_KEY=B'LEAKA1", "LEAKA1"],
+        ["trace_run_glued_key", "echo ok\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='", "LEAKB1"],
+        ["trace_run_url_no_at", "echo ok\nhttps://user:LEAKE2\nPASSWORD=p@host.example", "LEAKE2"],
       ];
       const rootPrompt = "Run the secret run fixture.";
       const gateway = startDynamicFakeGateway(async (body) => {
