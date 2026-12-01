@@ -9,6 +9,7 @@ const update_target = @import("update_target.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
+const Io = std.Io;
 
 const recv_timeout_sec: i64 = 30;
 const checksum_max_bytes: usize = 4096;
@@ -29,10 +30,16 @@ const test_wait_seconds = 5;
 /// (RULES.md R3.1).
 const IdleWatch = struct {
     slot: ?*TransferInterrupt = null,
-    /// When the transfer last read something, or started.
+    /// When the transfer last read something, or started, on the monotonic
+    /// clock: a wall clock that steps back would stall this wait, and one that
+    /// steps forward would stop an active transfer.
     last_ms: std.atomic.Value(i64) = .init(0),
     idle_ms: i64 = idle_timeout_ms,
     stopped: std.atomic.Value(bool) = .init(false),
+    /// Set once the watch shut the transfer's socket down. Its reads then end
+    /// with an end of stream, which is not an answer that finished: the
+    /// transfer must fail rather than keep the bytes it had.
+    fired: std.atomic.Value(bool) = .init(false),
     future: ?std.Io.Future(@typeInfo(@TypeOf(run)).@"fn".return_type.?) = null,
 
     /// How long one wait between checks lasts, so a stop is read promptly.
@@ -40,14 +47,14 @@ const IdleWatch = struct {
 
     fn start(w: *IdleWatch, slot: ?*TransferInterrupt, idle: i64) void {
         const held = slot orelse return;
-        w.* = .{ .slot = held, .idle_ms = idle, .last_ms = .init(io_mod.milliTimestamp()) };
+        w.* = .{ .slot = held, .idle_ms = idle, .last_ms = .init(io_mod.awakeMilliTimestamp()) };
         w.future = io_mod.getIo().concurrent(run, .{w}) catch null;
     }
 
     /// Says the transfer is still reading, so a slow answer is not stopped.
     fn touch(w: *IdleWatch) void {
         if (w.slot == null) return;
-        w.last_ms.store(io_mod.milliTimestamp(), .monotonic);
+        w.last_ms.store(io_mod.awakeMilliTimestamp(), .monotonic);
     }
 
     fn stop(w: *IdleWatch) void {
@@ -63,8 +70,12 @@ const IdleWatch = struct {
             // The wait between checks, so a stop is read within one of them.
             try io.sleep(.{ .nanoseconds = @as(i96, check_ms) * std.time.ns_per_ms }, .awake);
             if (w.stopped.load(.acquire)) return;
-            if (io_mod.milliTimestamp() - w.last_ms.load(.monotonic) < w.idle_ms) continue;
-            if (w.slot) |slot| slot.interrupt();
+            if (io_mod.awakeMilliTimestamp() - w.last_ms.load(.monotonic) < w.idle_ms) continue;
+            const slot = w.slot orelse return;
+            // A socket that is not published yet cannot be shut down: keep
+            // watching, so a slow connect or handshake is guarded too.
+            if (!slot.interrupt()) continue;
+            w.fired.store(true, .release);
             return;
         }
     }
@@ -198,12 +209,15 @@ pub const TransferInterrupt = struct {
         self.handle = null;
     }
 
-    pub fn interrupt(self: *TransferInterrupt) void {
+    /// Shuts the socket down, and says whether there was one to shut: a
+    /// transfer that has not published its socket yet cannot be stopped.
+    pub fn interrupt(self: *TransferInterrupt) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
-        const handle = self.handle orelse return;
+        const handle = self.handle orelse return false;
         zio.vtable.netShutdown(zio.userdata, handle, .both) catch {};
+        return true;
     }
 };
 
@@ -298,14 +312,14 @@ test "transfer interrupt wakes a blocked socket read" {
     // interrupt reaches its read.
     if (!testing_listener.waitFor(&reader.published, 5_000)) return error.TestConnectionNotPublished;
     const started_ms = io_mod.milliTimestamp();
-    reader.slot.interrupt();
+    _ = reader.slot.interrupt();
     try reader.stop(5_000);
     const woke_ms = reader.woke_ms.load(.acquire);
     try std.testing.expect(woke_ms != 0);
     try std.testing.expect(woke_ms - started_ms < 2000);
 
     // Interrupting an idle slot is a no-op.
-    reader.slot.interrupt();
+    _ = reader.slot.interrupt();
 }
 
 test "the interrupted read server stops when no client connects" {
@@ -359,17 +373,36 @@ fn fetchTextBounded(
     max_bytes: usize,
     control: TransferControl,
 ) ![]u8 {
+    return fetchTextWithin(client, alloc, url, max_bytes, control, idle_timeout_ms);
+}
+
+/// `fetchTextBounded`, waiting at most `idle_ms` for the next bytes.
+fn fetchTextWithin(
+    client: *std.http.Client,
+    alloc: Allocator,
+    url: []const u8,
+    max_bytes: usize,
+    control: TransferControl,
+    idle_ms: i64,
+) ![]u8 {
+    // A caller that gives no slot still needs one to be stopped: this transfer
+    // has its own for as long as it runs.
+    var local_interrupt: TransferInterrupt = .{};
+    const active: TransferControl = .{
+        .cancel = control.cancel,
+        .interrupt = control.interrupt orelse &local_interrupt,
+    };
     var watch: IdleWatch = .{};
-    watch.start(control.interrupt, idle_timeout_ms);
+    watch.start(active.interrupt, idle_ms);
     defer watch.stop();
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
-    var response = getFollowingRedirects(client, url, &location_buf, control, &req) catch |err| return switch (err) {
+    var response = getFollowingRedirects(client, url, &location_buf, active, &watch, &req) catch |err| return switch (err) {
         error.Failed => error.FetchFailed,
         else => |e| e,
     };
     defer req.deinit();
-    defer clearConnection(control);
+    defer clearConnection(active);
     if (response.head.status != .ok) return error.FetchFailed;
     if (response.head.content_length) |content_length| {
         if (content_length > max_bytes) return error.FetchFailed;
@@ -382,18 +415,23 @@ fn fetchTextBounded(
     const body_reader = response.reader(&transfer_buf);
     var chunk: [1024]u8 = undefined;
     while (true) {
-        if (controlCancelled(control)) return error.Cancelled;
-        const n = body_reader.readSliceShort(&chunk) catch return error.FetchFailed;
-        if (n == 0) break;
+        if (controlCancelled(active)) return error.Cancelled;
+        // One read per arrival: a slow answer still touches the watch, where
+        // a read that waited for a whole buffer of it would not.
+        var bufs = [_][]u8{&chunk};
+        const n = body_reader.readVec(&bufs) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.FetchFailed,
+        };
+        if (watch.fired.load(.acquire)) return error.FetchFailed;
+        if (n == 0) continue;
         watch.touch();
         if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
         out.writer.writeAll(chunk[0..n]) catch return error.FetchFailed;
-        if (n < chunk.len) {
-            // The loop top's cancel check would run before the read that shows the end; this check takes its place.
-            if (controlCancelled(control)) return error.Cancelled;
-            break;
-        }
     }
+    // A watch that stopped this transfer ends its body early, so what it read
+    // is not the answer.
+    if (watch.fired.load(.acquire)) return error.FetchFailed;
     const chunked = response.head.transfer_encoding != .none;
     if (bodyCutShort(response.head.content_length, chunked, out.writer.buffered().len)) return error.FetchFailed;
     return out.toOwnedSlice() catch return error.OutOfMemory;
@@ -456,6 +494,7 @@ fn getFollowingRedirects(
     url: []const u8,
     location_buf: []u8,
     control: TransferControl,
+    watch: *IdleWatch,
     req: *std.http.Client.Request,
 ) GetError!std.http.Client.Response {
     var uri = std.Uri.parse(url) catch return error.Failed;
@@ -471,6 +510,9 @@ fn getFollowingRedirects(
         req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| return openFailure(err);
         req.accept_encoding = any_encoding;
         publishConnection(control, req);
+        // The socket is published and the head is next: a hop counts as
+        // progress, so a chain of slow redirects is not stopped.
+        watch.touch();
         const response = sendAndReceiveHead(req) catch {
             abandon(control, req);
             return error.Failed;
@@ -514,9 +556,22 @@ pub fn downloadFileStreaming(client: *std.http.Client, url: []const u8, dest_pat
 }
 
 pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const u8, dest_path: []const u8, progress: ?DownloadProgress, control: TransferControl) !void {
+    return downloadFileWithin(client, url, dest_path, progress, control, idle_timeout_ms);
+}
+
+/// `downloadFileStreamingWithProgress`, waiting at most `idle_ms` for the next
+/// bytes.
+fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []const u8, progress: ?DownloadProgress, control: TransferControl, idle_ms: i64) !void {
     if (controlCancelled(control)) return error.Cancelled;
+    // A caller that gives no slot still needs one to be stopped: this transfer
+    // has its own for as long as it runs.
+    var local_interrupt: TransferInterrupt = .{};
+    const active: TransferControl = .{
+        .cancel = control.cancel,
+        .interrupt = control.interrupt orelse &local_interrupt,
+    };
     var watch: IdleWatch = .{};
-    watch.start(control.interrupt, idle_timeout_ms);
+    watch.start(active.interrupt, idle_ms);
     defer watch.stop();
     var file = std.Io.Dir.createFileAbsolute(io_mod.getIo(), dest_path, .{}) catch return error.DownloadFailed;
     defer file.close(io_mod.getIo());
@@ -526,12 +581,12 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
 
     var location_buf: [redirect_location_bytes]u8 = undefined;
     var req: std.http.Client.Request = undefined;
-    var response = getFollowingRedirects(client, url, &location_buf, control, &req) catch |err| return switch (err) {
+    var response = getFollowingRedirects(client, url, &location_buf, active, &watch, &req) catch |err| return switch (err) {
         error.Failed => error.DownloadFailed,
         else => |e| e,
     };
     defer req.deinit();
-    defer clearConnection(control);
+    defer clearConnection(active);
     if (response.head.status != .ok) return error.DownloadFailed;
 
     const total = response.head.content_length;
@@ -543,20 +598,25 @@ pub fn downloadFileStreamingWithProgress(client: *std.http.Client, url: []const 
     var copy_buf: [64 * 1024]u8 = undefined;
     var downloaded: u64 = 0;
     while (true) {
-        if (controlCancelled(control)) return error.Cancelled;
-        const n = body_reader.readSliceShort(&copy_buf) catch return error.DownloadFailed;
-        if (n == 0) break;
+        if (controlCancelled(active)) return error.Cancelled;
+        // One read per arrival: a slow archive still touches the watch, where
+        // a read that waited for 64 KiB of it would not.
+        var bufs = [_][]u8{&copy_buf};
+        const n = body_reader.readVec(&bufs) catch |err| switch (err) {
+            error.EndOfStream => break,
+            error.ReadFailed => return error.DownloadFailed,
+        };
+        if (watch.fired.load(.acquire)) return error.DownloadFailed;
+        if (n == 0) continue;
         watch.touch();
         file_writer.interface.writeAll(copy_buf[0..n]) catch return error.DownloadFailed;
         downloaded += n;
         if (progress) |p| p.update(p.ctx, downloaded, total);
-        if (n < copy_buf.len) {
-            // The loop top's cancel check would run before the read that shows the end; this check takes its place.
-            if (controlCancelled(control)) return error.Cancelled;
-            break;
-        }
     }
 
+    // A watch that stopped this transfer ends its body early, so the file is
+    // not the archive.
+    if (watch.fired.load(.acquire)) return error.DownloadFailed;
     if (bodyCutShort(total, chunked, downloaded)) return error.DownloadFailed;
     file_writer.interface.flush() catch return error.DownloadFailed;
 }
@@ -1086,8 +1146,10 @@ const Chain = struct {
         const servers = try alloc.alloc(OneAnswerServer, redirects + 1);
         errdefer alloc.free(servers);
         const answers = try alloc.alloc(?[]u8, redirects + 1);
+        errdefer alloc.free(answers);
         for (servers) |*server| server.* = .{};
         for (answers) |*answer| answer.* = null;
+        // From here on the chain owns both slices, and deinit frees them.
         var chain: Chain = .{ .alloc = alloc, .servers = servers, .answers = answers };
         errdefer chain.deinit();
         // From the last, so each redirect can name the next one's port.
@@ -1114,10 +1176,14 @@ const Chain = struct {
     }
 
     fn deinit(c: *Chain) void {
+        // The servers start from the last one down, so the started ones are
+        // the tail. Each is stopped before the text it answers with is freed:
+        // its thread reads that text.
+        for (c.servers[c.servers.len - c.started ..]) |*server| server.deinit();
         for (c.answers) |answer| if (answer) |a| c.alloc.free(a);
-        for (c.servers[0..c.started]) |*server| server.deinit();
         c.alloc.free(c.answers);
         c.alloc.free(c.servers);
+        c.* = undefined;
     }
 };
 
@@ -1171,6 +1237,215 @@ test "an upgrade check refuses a redirect that names no location, or one too lon
     const oversized_base = try oversized.url(alloc);
     defer alloc.free(oversized_base);
     try std.testing.expectError(error.FetchFailed, fetchTarget(alloc, .stable, oversized_base, .{}));
+}
+
+/// A server that sends `head`, then a few bytes of body, and then nothing:
+/// a transfer that stalls with the socket still open.
+fn serveStalledBody(server: *Io.net.Server, head: []const u8, first: []const u8, answered: *std.Io.Event, released: *std.Io.Event) !void {
+    const stream = try server.accept(std.testing.io);
+    defer stream.close(std.testing.io);
+    var in: [2048]u8 = undefined;
+    var r = stream.reader(std.testing.io, &in);
+    readRequestHeadAll(&r.interface);
+    var out: [4096]u8 = undefined;
+    var w = stream.writer(std.testing.io, &out);
+    try w.interface.writeAll(head);
+    try w.interface.writeAll(first);
+    try w.interface.flush();
+    answered.set(std.testing.io);
+    // A cancel from the test's stop ends this wait; the test has its result.
+    released.wait(std.testing.io) catch {};
+}
+
+fn readRequestHeadAll(r: *Io.Reader) void {
+    while (true) {
+        const line = r.takeDelimiterInclusive('\n') catch return;
+        if (std.mem.eql(u8, line, "\r\n")) return;
+    }
+}
+
+const StalledBody = struct {
+    server: Io.net.Server,
+    answered: std.Io.Event = .unset,
+    released: std.Io.Event = .unset,
+    serving: ?Io.Future(@typeInfo(@TypeOf(serveStalledBody)).@"fn".return_type.?) = null,
+    head: []const u8 = "",
+    first: []const u8 = "",
+    url_buffer: [64]u8 = undefined,
+    url: []const u8 = "",
+
+    fn start(b: *StalledBody, head: []const u8, first_body: []const u8) !void {
+        var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        b.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .head = head, .first = first_body };
+        b.url = try std.mem.print(&b.url_buffer, "http://{f}/latest.txt", .{b.server.socket.address});
+        b.serving = try std.testing.io.concurrent(serveStalledBody, .{ &b.server, head, first_body, &b.answered, &b.released });
+    }
+
+    fn stop(b: *StalledBody) void {
+        b.released.set(std.testing.io);
+        // The test has its result; a server task that does not stop in time
+        // fails no assertion.
+        if (b.serving) |*f| f.cancel(std.testing.io) catch {};
+        b.server.deinit(std.testing.io);
+    }
+};
+
+/// A server that answers a body of `chunk` bytes every `drip_ms` ms, `times`
+/// times: a transfer that keeps arriving slowly.
+const DripBody = struct {
+    server: Io.net.Server,
+    released: std.Io.Event = .unset,
+    serving: ?Io.Future(@typeInfo(@TypeOf(serveDripBody)).@"fn".return_type.?) = null,
+    url_buffer: [64]u8 = undefined,
+    url: []const u8 = "",
+
+    fn start(b: *DripBody, chunk: usize, drip_ms: u32, times: u32) !void {
+        var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        b.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }) };
+        b.url = try std.mem.print(&b.url_buffer, "http://{f}/latest.txt", .{b.server.socket.address});
+        b.serving = try std.testing.io.concurrent(serveDripBody, .{ &b.server, chunk, drip_ms, times, &b.released });
+    }
+
+    fn stop(b: *DripBody) void {
+        b.released.set(std.testing.io);
+        // The test has its result; a server task that does not stop in time
+        // fails no assertion.
+        if (b.serving) |*f| f.cancel(std.testing.io) catch {};
+        b.server.deinit(std.testing.io);
+    }
+};
+
+fn serveDripBody(server: *Io.net.Server, chunk: usize, drip_ms: u32, times: u32, released: *std.Io.Event) !void {
+    const stream = try server.accept(std.testing.io);
+    defer stream.close(std.testing.io);
+    var in: [2048]u8 = undefined;
+    var r = stream.reader(std.testing.io, &in);
+    readRequestHeadAll(&r.interface);
+    var out: [4096]u8 = undefined;
+    var w = stream.writer(std.testing.io, &out);
+    try w.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{chunk * times});
+    var body: [64]u8 = @splat('a');
+    for (0..times) |_| {
+        try w.interface.writeAll(body[0..@min(chunk, body.len)]);
+        try w.interface.flush();
+        // The drip's pace is the thing under test: it is slower than the
+        // idle limit, and keeps arriving faster than it.
+        try std.testing.io.sleep(.fromMilliseconds(drip_ms), .awake);
+        if (released.isSet()) return;
+    }
+}
+
+/// A server that redirects to itself `redirects` times, waiting `delay_ms`
+/// before each answer, and then answers the version.
+const DelayedRedirect = struct {
+    server: Io.net.Server,
+    released: std.Io.Event = .unset,
+    serving: ?Io.Future(@typeInfo(@TypeOf(serveDelayedRedirect)).@"fn".return_type.?) = null,
+    url_buffer: [64]u8 = undefined,
+    url: []const u8 = "",
+
+    fn start(r: *DelayedRedirect, redirects: u32, delay_ms: u32) !void {
+        var address: Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        r.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }) };
+        r.url = try std.mem.print(&r.url_buffer, "http://{f}/latest.txt", .{r.server.socket.address});
+        r.serving = try std.testing.io.concurrent(serveDelayedRedirect, .{ &r.server, redirects, delay_ms, &r.released });
+    }
+
+    fn stop(r: *DelayedRedirect) void {
+        r.released.set(std.testing.io);
+        // The test has its result; a server task that does not stop in time
+        // fails no assertion.
+        if (r.serving) |*f| f.cancel(std.testing.io) catch {};
+        r.server.deinit(std.testing.io);
+    }
+};
+
+fn serveDelayedRedirect(server: *Io.net.Server, redirects: u32, delay_ms: u32, released: *std.Io.Event) !void {
+    for (0..redirects + 1) |hop| {
+        const stream = try server.accept(std.testing.io);
+        defer stream.close(std.testing.io);
+        var in: [2048]u8 = undefined;
+        var r = stream.reader(std.testing.io, &in);
+        readRequestHeadAll(&r.interface);
+        // The hop's delay is the thing under test: shorter than the idle
+        // limit, so a chain of them must still finish.
+        try std.testing.io.sleep(.fromMilliseconds(delay_ms), .awake);
+        if (released.isSet()) return;
+        var out: [1024]u8 = undefined;
+        var w = stream.writer(std.testing.io, &out);
+        if (hop < redirects) {
+            try w.interface.writeAll("HTTP/1.1 302 Found\r\nLocation: /latest.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else {
+            try w.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n0.4.10\n");
+        }
+        try w.interface.flush();
+    }
+}
+
+test "a transfer the caller left unguarded is still stopped when it stalls" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // A close-delimited answer (no Content-Length) that sends part of its body
+    // and then nothing. `fx upgrade` passes no interrupt of its own, so this is
+    // the shape that used to hang forever.
+    var stalled: StalledBody = undefined;
+    try stalled.start("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "0.4");
+    defer stalled.stop();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    // It fails, rather than a stall being read as the answer's end.
+    try std.testing.expectError(error.FetchFailed, fetchTextWithin(&client, alloc, stalled.url, 1024, .{}, 150));
+    const waited_ms = started.untilNow(io_mod.getIo()).raw.toMilliseconds();
+    try std.testing.expect(waited_ms < 3_000);
+}
+
+test "a download the caller left unguarded fails on a stalled body instead of saving part of it" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var stalled: StalledBody = undefined;
+    try stalled.start("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "first bytes");
+    defer stalled.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    try std.testing.expectError(error.DownloadFailed, downloadFileWithin(&client, stalled.url, dest, null, .{}, 150));
+}
+
+test "a slow transfer that keeps arriving is not stopped by its idle watch" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // 12 bytes every 60 ms: slower than the 150 ms idle limit allows in one
+    // read, and faster than the limit allows overall, so each read must touch
+    // the watch.
+    var slow: DripBody = undefined;
+    try slow.start(12, 60, 20);
+    defer slow.stop();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    const text = try fetchTextWithin(&client, alloc, slow.url, 4096, .{}, 150);
+    defer alloc.free(text);
+    try std.testing.expectEqual(@as(usize, 240), text.len);
+}
+
+test "a chain of slow redirects is not stopped by one idle limit" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    // Two hops, each answering after 120 ms, under a 200 ms idle limit: the
+    // watch must count a new hop as progress.
+    var slow_redirect: DelayedRedirect = undefined;
+    try slow_redirect.start(2, 120);
+    defer slow_redirect.stop();
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    const text = try fetchTextWithin(&client, alloc, slow_redirect.url, 1024, .{}, 200);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("0.4.10\n", text);
 }
 
 test "upgrade check takes a whole latest.txt answer" {
