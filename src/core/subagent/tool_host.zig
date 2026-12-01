@@ -1494,6 +1494,13 @@ pub const Runtime = struct {
                 break;
             }) orelse continue;
             defer pending.deinit(a);
+            // A child a reload or a quit is stopping ends this wait with its turn
+            // (`interruptApprovalWaits`), so the person is not asked about it: its
+            // answer would reach no one. The stop drops the request.
+            if (self.managed.childStopping(pending.child_id)) {
+                debug_trace.eventf("subagent", "approval_ask_skipped", .{}, "child={s} reason=child_stopping", .{pending.child_id});
+                continue;
+            }
 
             const agent = self.agentNameForChild(a, pending.child_id) catch |err| blk: {
                 debug_trace.logf("subagent", "unanswered approval agent lookup failed child={s} err={s}", .{ pending.child_id, @errorName(err) });
@@ -14145,6 +14152,44 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
     try std.testing.expectEqual(@as(usize, 2), check.calls);
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker3.decision);
     try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
+}
+
+test "askUnansweredApprovals does not ask about a child that is being stopped" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    // What `interruptApprovalWaits` sets first when a reload stops the child:
+    // its running turn's cancel, before the join that drops the request.
+    const managed = &t.runtime.managed;
+    const SlotType = std.meta.Child(std.meta.Elem(@TypeOf(managed.slots.items)));
+    const slot = try managed.alloc.create(SlotType);
+    slot.* = .{ .owner = managed, .child_id = try managed.alloc.dupe(u8, "child-1") };
+    slot.cancel.store(true, .seq_cst);
+    try managed.slots.append(managed.alloc, slot);
+
+    const Check = struct {
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return null;
+        }
+    };
+    var check = Check{};
+    var cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.askUnansweredApprovals(&cancel, .{ .context = &check, .check_fn = Check.ask }));
+    try std.testing.expectEqual(@as(usize, 0), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+
+    // A child whose turn runs on is asked about as before.
+    slot.cancel.store(false, .seq_cst);
+    try std.testing.expectEqual(@as(usize, 1), t.runtime.askUnansweredApprovals(&cancel, .{ .context = &check, .check_fn = Check.ask }));
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
 }
 
 test "askUnansweredApprovals stops on non-RequestNotFound resolve error without looping" {

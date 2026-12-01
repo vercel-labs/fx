@@ -901,6 +901,19 @@ pub const Owner = struct {
         return waiting.items.len;
     }
 
+    /// Whether `child_id`'s running turn is being stopped: `stopAndJoin` set
+    /// its cancel and its join has not ended. An approval it waits on ends
+    /// with the turn, so an answer to it would reach no one.
+    pub fn childStopping(self: *Owner, child_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+            return slot.completion == .running and slot.cancel.load(.seq_cst);
+        }
+        return false;
+    }
+
     /// Ends the running turn of `child_id` and joins its slot: the wait of
     /// an approval ends too. `.cancelled` keeps an explicit cancellation as
     /// one, and `.interrupted` ends the work as a quit would.
