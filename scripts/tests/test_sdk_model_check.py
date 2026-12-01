@@ -71,6 +71,14 @@ class SdkModelCheckTests(unittest.TestCase):
         self.assertNotIn("tests/tla/sdk/check.sh", job)
         self.assertNotIn("tests/tla/drivers/drive", job)
 
+    def test_a_job_that_waits_for_ci_need_reads_it(self) -> None:
+        # Waiting for ci-need only makes sense for a job that reads its
+        # outputs; sdk-bun kept the wait after its model step moved out.
+        for name in ("sdk-bun", "sdk-model"):
+            with self.subTest(name):
+                job = workflow_job(self.workflow, name)
+                self.assertEqual("ci-need" in needs(job), "needs.ci-need." in job)
+
     def test_build_and_test_requires_every_part(self) -> None:
         job = workflow_job(self.workflow, "zig")
         required = needs(job)

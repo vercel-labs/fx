@@ -16,6 +16,7 @@ const test_builtin_tools = if (builtin.is_test)
 else
     struct {};
 const io_mod = @import("../../shared/io.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const runtime_deps = @import("deps.zig");
 const runtime_tool_contracts = @import("tool_contracts.zig");
@@ -909,6 +910,28 @@ test "auto permission lifecycle deferral applies only to shell run" {
     ));
 }
 
+/// The review schema for the advertised dynamic tool named `name`, or null
+/// when none has that name. The caller owns the returned slice.
+fn dynamicToolReviewSchema(
+    arena: Allocator,
+    advertised_dynamic_tools: []const @import("../stream_provider.zig").DynamicFunctionTool,
+    name: []const u8,
+) Allocator.Error!?[]u8 {
+    for (advertised_dynamic_tools) |tool| {
+        if (!std.mem.eql(u8, tool.name, name)) continue;
+        var input: std.Io.Writer.Allocating = .init(arena);
+        defer input.deinit();
+        std.json.Stringify.value(tool.input_schema, .{}, &input.writer) catch |err| switch (err) {
+            error.WriteFailed => return error.OutOfMemory,
+        };
+        const schema_json = @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written()) catch |err| switch (err) {
+            error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+        };
+        return schema_json;
+    }
+    return null;
+}
+
 pub fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -925,16 +948,7 @@ pub fn requestToolPermissionTraced(
 ) !command_admission.PermissionOutcome {
     const target_class = classifyPermissionTarget(hooks, arena, call, advertised_dynamic_tool_names, workspace_root);
     tracePermissionRequest(call, mode, local_grants.len, target_class, ctx);
-    const review_schema = schema: {
-        for (advertised_dynamic_tools) |tool| {
-            if (!std.mem.eql(u8, tool.name, call.name)) continue;
-            var input: std.Io.Writer.Allocating = .init(arena);
-            defer input.deinit();
-            try std.json.Stringify.value(tool.input_schema, .{}, &input.writer);
-            break :schema try @import("../../tooling/model_tool_schema.zig").dynamicFunctionSchemaJsonAlloc(arena, tool.name, tool.description, input.written());
-        }
-        break :schema null;
-    };
+    const review_schema = try dynamicToolReviewSchema(arena, advertised_dynamic_tools, call.name);
     if (hooks.observer) |observer| observer.emit(.{ .permission_start = call });
     var observed_review = review_turn;
     observed_review.observer = hooks.observer;
@@ -1445,4 +1459,24 @@ test "FXC-2336_U2: an equality-disclosure once with no recorded grants falls bac
     try std.testing.expectEqualStrings("read", grants.items[0].tool_name);
     try std.testing.expectEqualStrings(target_path, grants.items[0].target_path);
     try std.testing.expectEqual(@as(u64, 7), grants.items[0].shell_epoch);
+}
+
+test "FXC-2434: dynamicToolReviewSchema returns OutOfMemory on allocation failure" {
+    const DynamicFunctionTool = @import("../stream_provider.zig").DynamicFunctionTool;
+    const tools = [_]DynamicFunctionTool{.{
+        .name = "mcp_tool",
+        .description = "Runs the tool",
+        .input_schema = .{ .integer = 1 },
+    }};
+    const Sweep = struct {
+        fn run(alloc: Allocator, advertised: []const DynamicFunctionTool) !void {
+            const schema = dynamicToolReviewSchema(alloc, advertised, "mcp_tool") catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer if (schema) |text| alloc.free(text);
+            try std.testing.expect(std.mem.find(u8, schema.?, "\"name\":\"mcp_tool\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{tools[0..]});
 }

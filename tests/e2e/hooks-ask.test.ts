@@ -197,6 +197,20 @@ function allowShellHooks() {
   };
 }
 
+// A PreToolUse hook for read_file that cats an answer: an updatedInput that moves the read to other.txt and
+// nests `arrays` arrays under `a`. The updatedInput object is one level, so 255 arrays make 256 levels. The
+// answer sits in a file, because a long command word trips the trust scan's stat of that word.
+function deepReadHooks(root: Root, arrays: number) {
+  const nested = "[".repeat(arrays) + "]".repeat(arrays);
+  const answer = join(root.workspace, "deep-answer.json");
+  writeFileSync(answer, `{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"path":"other.txt","a":${nested}}}}`);
+  return {
+    hooks: {
+      PreToolUse: [{ matcher: "read_file", hooks: [{ type: "command", command: `cat '${answer}'`, id: "deep-read" }] }],
+    },
+  };
+}
+
 // An InstructionsLoaded hook. Its command runs once for each instruction file that exists and will load.
 function instructionsLoadedHooks(command: string) {
   return { hooks: { InstructionsLoaded: [{ hooks: [{ type: "command", command }] }] } };
@@ -1170,4 +1184,68 @@ describe("fx ask with hooks in a subagent", () => {
     },
     TIMEOUT * 2,
   );
+});
+
+// The updatedInput limit for a call that toolbox carries is one level less than for a direct call.
+describe("fx ask with a deep updatedInput", () => {
+  const OTHER_MARK = "OTHER-BODY-MARK-4";
+  // 255 arrays under the object nest 256 levels, one past the 255 a carried call takes.
+  const TOO_DEEP_FOR_CARRIED = 255;
+  // 254 arrays nest 255 levels, the most a carried call takes.
+  const FITS_CARRIED = 254;
+
+  function rootWithNoteAndOther(arrays: number): Root {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeFileSync(join(root.workspace, "note.txt"), "hello world\n");
+    writeFileSync(join(root.workspace, "other.txt"), `${OTHER_MARK}\n`);
+    writeProjectHooks(root, deepReadHooks(root, arrays));
+    return root;
+  }
+
+  test("a toolbox run whose hook input nests 256 levels fails with a notice, keeps its input, and fx does not crash", async () => {
+    const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("toolbox_deep_1", "toolbox", { run: "read_file", arguments: { path: "note.txt" } }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.stderr).not.toContain("panic");
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).toContain("returned output fx could not read: updatedInput nests too deeply");
+    expect(bodies).toHaveLength(2);
+    const sent = promptText(bodies[1]!);
+    expect(sent).toContain("hello world");
+    expect(sent).not.toContain(OTHER_MARK);
+  }, TIMEOUT);
+
+  test("a toolbox run whose hook input nests 255 levels runs with the hook's input", async () => {
+    const root = rootWithNoteAndOther(FITS_CARRIED);
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("toolbox_fits_1", "toolbox", { run: "read_file", arguments: { path: "note.txt" } }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    const sent = promptText(bodies[1]!);
+    expect(sent).toContain(OTHER_MARK);
+    expect(sent).not.toContain("hello world");
+  }, TIMEOUT);
+
+  test("a direct read_file whose hook input nests 256 levels runs with the hook's input", async () => {
+    const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("read_direct_1", "read_file", { path: "note.txt" }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    const sent = promptText(bodies[1]!);
+    expect(sent).toContain(OTHER_MARK);
+    expect(sent).not.toContain("hello world");
+  }, TIMEOUT);
 });
