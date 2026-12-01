@@ -165,36 +165,29 @@ fn tintChannel(value: u8, target: u8, percent: u16) u8 {
 }
 
 /// The columns a message's text may use: from the column after the rail's
-/// space to the screen's last column, or, with the fill, to the column where
-/// the fill ends, so that no character lands in the column the fill leaves
-/// clear. Zero when the screen is too narrow for a text column.
-fn cardTextWidth(cols: u16, filled: bool) usize {
-    const last_text_column = if (filled) cols -| fill_edge_columns else cols;
-    return if (last_text_column >= text_start_column) last_text_column - text_start_column + 1 else 0;
+/// space to the screen's last column, with or without the fill. Zero when the
+/// screen is too narrow for a text column.
+fn cardTextWidth(cols: u16) usize {
+    return if (cols >= text_start_column) cols - text_start_column + 1 else 0;
 }
 
-/// The columns the fill leaves on the terminal's background at each side of
-/// a row: the rail's on the left, and the same count before the right edge.
-const fill_edge_columns: u16 = 1;
-
-/// Ends a card row. With the fill, the blank cells up to the fill's last
-/// column take the fill's color by an erase that keeps the cursor still, and
-/// text in a column past it takes the terminal's own colors back. The text
-/// stays where it wraps.
+/// Ends a card row. With the fill, the blank cells up to the screen's last
+/// column take the fill's color by an erase that keeps the cursor still. A
+/// full row erases nothing: its cursor waits in the last column to wrap, and
+/// an erase there would clear the last character. Only a glyph two columns
+/// wide on a screen with one text column can pass the last column; it takes
+/// the terminal's own colors back, and the terminal wraps it.
 fn emitRow(writer: *std.Io.Writer, content: []const u8, cols: u16, styles: *const CardStyles) !void {
     if (!styles.filled) {
         try writer.writeAll(content);
     } else {
-        const fill_end = cols - fill_edge_columns;
-        const width = display_width.visibleWidthIgnoringAnsi(content);
-        if (width <= fill_end) {
-            try writer.writeAll(content);
-            if (width < fill_end) try writer.print(erase_cells_format, .{fill_end - width});
-        } else {
-            const on_fill = display_width.prefixByWidthIgnoringAnsi(content, fill_end);
-            try writer.writeAll(on_fill);
+        const on_screen = display_width.prefixByWidthIgnoringAnsi(content, cols);
+        const width = display_width.visibleWidthIgnoringAnsi(on_screen);
+        try writer.writeAll(on_screen);
+        if (width < cols) try writer.print(erase_cells_format, .{cols - width});
+        if (on_screen.len < content.len) {
             try writer.writeAll(if (styles.fill_sets_foreground) default_colors_style else default_background_style);
-            try writer.writeAll(content[on_fill.len..]);
+            try writer.writeAll(content[on_screen.len..]);
         }
     }
     try writer.writeAll(reset_style);
@@ -357,12 +350,8 @@ fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
     max_rows: ?usize,
 ) ![]u8 {
-    var styles = currentStyles();
-    // The fill leaves one clear column on each side of the text, so it needs
-    // a screen wide enough for a text column between them. A narrower screen
-    // draws the card without it, exactly as it draws with the setting off.
-    if (cardTextWidth(cols, true) == 0) styles.filled = false;
-    const window = cardTextWidth(cols, styles.filled);
+    const styles = currentStyles();
+    const window = cardTextWidth(cols);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -1180,9 +1169,9 @@ fn gridWithCard(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
     return grid;
 }
 
-/// The rail keeps the terminal background and `rail_fg`; every cell from the
-/// column after the rail to the column before the right edge has `fill`, and
-/// the last column keeps the terminal background, as the rail's does.
+/// The rail keeps the terminal background and `rail_fg`, and every cell from
+/// the column after the rail to the screen's last column has `fill`, so the
+/// only gap at the right is the terminal's own padding.
 fn expectFilledCardRow(
     grid: *const vt_emulator.Grid,
     row: u16,
@@ -1194,10 +1183,21 @@ fn expectFilledCardRow(
     try std.testing.expect(rail.style.bg.eql(.default));
     try std.testing.expect(rail.style.fg.eql(rail_fg));
     var col: u16 = 2;
-    while (col < grid.cols) : (col += 1) {
+    while (col <= grid.cols) : (col += 1) {
+        errdefer std.debug.print("row {d} col {d} of {d} is off the fill\n", .{ row, col, grid.cols });
         try std.testing.expect(grid.cellAt(row, col).?.style.bg.eql(fill));
     }
-    try std.testing.expect(grid.cellAt(row, grid.cols).?.style.bg.eql(.default));
+}
+
+/// `expectFilledCardRow` for each of the first `rows` rows.
+fn expectFilledRows(
+    grid: *const vt_emulator.Grid,
+    rows: u16,
+    rail_fg: vt_emulator.Color,
+    fill: vt_emulator.Color,
+) !void {
+    var row: u16 = 1;
+    while (row <= rows) : (row += 1) try expectFilledCardRow(grid, row, rail_fg, fill);
 }
 
 fn expectUnfilledRow(grid: *const vt_emulator.Grid, row: u16) !void {
@@ -1247,7 +1247,8 @@ test "with the message background on, the fill starts in the column after the ra
     const cols: u16 = 20;
     const card = try buildUserPromptCard(alloc, "hello", &.{}, cols);
     defer alloc.free(card);
-    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
+    // The erase covers every column after "hello", to the screen's last.
+    try std.testing.expectEqualStrings("\x1b[38;5;255m┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[13X\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
     defer grid.deinit();
     try expectFilledCardRow(&grid, 1, .{ .indexed = 255 }, dark_fill_256);
@@ -1374,30 +1375,64 @@ test "user card fill tints the terminal background in truecolor" {
     }
 }
 
-test "the fill ends one column before the screen's edge, and the text wraps inside it" {
+test "the fill reaches the screen's last column, and a character there stays on it" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
-    useFill(false, dark_terminal, false);
+    // A guessed fill brings its own text color, which the last character
+    // must keep too.
+    useFill(false, null, false);
+    const fill_fg: vt_emulator.Color = .{ .indexed = 255 };
 
     const cols: u16 = 12;
-    const card = try buildUserPromptCard(alloc, "abcdefghij", &.{}, cols);
+    const card = try buildUserPromptCard(alloc, "abcdefghijk", &.{}, cols);
     defer alloc.free(card);
-    // Nine characters fill the fill's width; the tenth wraps, so no row
-    // reaches the screen's last column and no row needs an erase there.
+    // Ten characters fill the text's columns to the screen's last; the
+    // eleventh wraps.
     try std.testing.expectEqual(@as(usize, 2), countRows(card));
-    // The full row erases nothing, since an erase at its last cell would
-    // clear that cell on a real terminal; the short row fills to the end.
+    // The full row erases nothing: its cursor waits in the last column to
+    // wrap, so an erase there would clear the last character.
     const first_row = card[0..std.mem.findScalar(u8, card, '\n').?];
     try std.testing.expect(std.mem.find(u8, first_row, "X") == null);
+    try std.testing.expect(std.mem.find(u8, first_row, default_background_style) == null);
     const shown = try cardRowsText(alloc, card, cols, 3);
     defer alloc.free(shown);
-    try std.testing.expectEqualStrings("┃ abcdefghi\n┃ j", shown);
+    try std.testing.expectEqualStrings("┃ abcdefghij\n┃ k", shown);
 
     var grid = try gridWithCard(alloc, card, cols, 3);
     defer grid.deinit();
-    try expectFillEndsWithTheText(&grid, 2, .{ .indexed = 255 }, dark_fill_256);
-    try std.testing.expectEqual(@as(u21, 'j'), grid.cellAt(2, 3).?.codepoint);
+    try expectFilledRows(&grid, 2, .{ .indexed = 255 }, dark_fill_256);
+    const last = grid.cellAt(1, cols).?;
+    try std.testing.expectEqual(@as(u21, 'j'), last.codepoint);
+    try std.testing.expect(last.style.flags.bold);
+    try std.testing.expect(last.style.fg.eql(fill_fg));
+    // The short row's erase fills to the last column and leaves the
+    // character where it was written.
+    try std.testing.expectEqual(@as(u21, 'k'), grid.cellAt(2, 3).?.codepoint);
     try std.testing.expect(grid.cellAt(2, 3).?.style.flags.bold);
+    // The row after the card keeps the terminal's own background.
+    var col: u16 = 1;
+    while (col <= cols) : (col += 1) try std.testing.expect(grid.cellAt(3, col).?.style.bg.eql(.default));
+}
+
+test "a full row on the screen's last row scrolls without carrying the fill" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    useFill(false, dark_terminal, false);
+    const cols: u16 = 12;
+    // Three rows, each as wide as the screen, on a screen three rows tall:
+    // the line feed after the last one scrolls the screen.
+    const card = try buildUserPromptCard(alloc, "abcdefghij\nklmnopqrst\nuvwxyz0123", &.{}, cols);
+    defer alloc.free(card);
+    try std.testing.expectEqual(@as(usize, 3), countRows(card));
+    var grid = try gridWithCard(alloc, card, cols, 3);
+    defer grid.deinit();
+    try std.testing.expectEqual(@as(u21, 't'), grid.cellAt(1, cols).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '3'), grid.cellAt(2, cols).?.codepoint);
+    try expectFilledRows(&grid, 2, .{ .indexed = 255 }, dark_fill_256);
+    // The colors are reset before the line feed, so the new row comes in on
+    // the terminal's background.
+    var col: u16 = 1;
+    while (col <= cols) : (col += 1) try std.testing.expect(grid.cellAt(3, col).?.style.bg.eql(.default));
 }
 
 /// The characters of `text` a card drew, in order: each row's rail, the
@@ -1442,30 +1477,26 @@ fn textCharacters(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     return out.toOwnedSlice(alloc);
 }
 
-test "the fill keeps one column at each side at every width, and draws every character on it" {
+test "the fill reaches the last column at every width, and draws every character on it" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const text = "the quick brown fox jumps over the lazy dog, then wraps again and ends\n\nlast";
     const wide_text = "你好世界 the quick brown fox 你好 世界 jumps over the lazy dog";
-    for ([_]u16{ 3, 4, 12, 23, 40, 80, 200 }) |cols| {
+    for ([_]u16{ 1, 2, 3, 4, 12, 23, 40, 80, 200 }) |cols| {
         errdefer std.debug.print("cols={d}\n", .{cols});
         useFill(false, dark_terminal, false);
         const filled = try buildUserPromptCard(alloc, text, &.{}, cols);
         defer alloc.free(filled);
-        setFillEnabled(false);
-        const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
-        defer alloc.free(plain);
-        setFillEnabled(true);
 
-        if (cols <= 3) {
-            // No text column is left between the rail and the gap.
-            try std.testing.expectEqualStrings(plain, filled);
+        if (cols < text_start_column) {
+            // No column is left for text after the rail and its space.
+            try std.testing.expectEqualStrings("", filled);
             continue;
         }
         const rows: u16 = @intCast(countRows(filled));
         var grid = try gridWithCard(alloc, filled, cols, rows + 1);
         defer grid.deinit();
-        try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+        try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
 
         // Every character is drawn, in order, and none is lost to the wrap.
         const drawn = try cardCharacters(alloc, filled, cols, rows + 1);
@@ -1475,18 +1506,49 @@ test "the fill keeps one column at each side at every width, and draws every cha
         try std.testing.expectEqualStrings(wanted, drawn);
 
         // Wide characters, where the text has room for two columns.
-        if (cols >= 5) {
+        if (cols >= text_start_column + 1) {
             const wide = try buildUserPromptCard(alloc, wide_text, &.{}, cols);
             defer alloc.free(wide);
             const wide_rows: u16 = @intCast(countRows(wide));
             var wide_grid = try gridWithCard(alloc, wide, cols, wide_rows + 1);
             defer wide_grid.deinit();
-            try expectFillEndsWithTheText(&wide_grid, wide_rows, .{ .indexed = 255 }, dark_fill_256);
+            try expectFilledRows(&wide_grid, wide_rows, .{ .indexed = 255 }, dark_fill_256);
             const wide_drawn = try cardCharacters(alloc, wide, cols, wide_rows + 1);
             defer alloc.free(wide_drawn);
             const wide_wanted = try textCharacters(alloc, wide_text);
             defer alloc.free(wide_wanted);
             try std.testing.expectEqualStrings(wide_wanted, wide_drawn);
+        }
+    }
+}
+
+test "the fill draws the same rows as the setting off, at every width" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    const texts = [_][]const u8{
+        "the quick brown fox jumps over the lazy dog, then wraps again and ends\n\nlast",
+        "你好世界 the quick brown fox 你好 世界 jumps over the lazy dog",
+        "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ",
+        "abcdefghi klmnopqrstuv abcdefghi klmnopqrstuvw",
+    };
+    for ([_]u16{ 3, 4, 5, 6, 11, 12, 23, 24, 40, 80 }) |cols| {
+        for (texts) |text| {
+            errdefer std.debug.print("cols={d} text={s}\n", .{ cols, text });
+            applyTheme(shared_theme.fx_dark, dark_terminal, false);
+            setFillEnabled(false);
+            const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
+            defer alloc.free(plain);
+            setFillEnabled(true);
+            const filled = try buildUserPromptCard(alloc, text, &.{}, cols);
+            defer alloc.free(filled);
+
+            try std.testing.expectEqual(countRows(plain), countRows(filled));
+            const grid_rows: u16 = @intCast(countRows(plain) + 1);
+            const plain_rows = try cardRowsText(alloc, plain, cols, grid_rows);
+            defer alloc.free(plain_rows);
+            const filled_rows = try cardRowsText(alloc, filled, cols, grid_rows);
+            defer alloc.free(filled_rows);
+            try std.testing.expectEqualStrings(plain_rows, filled_rows);
         }
     }
 }
@@ -1506,20 +1568,28 @@ test "a tab in a filled message fills every cell it skips, and a full row's tab 
     try std.testing.expectEqual(@as(u21, 'a'), short_grid.cellAt(1, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'b'), short_grid.cellAt(1, 9).?.codepoint);
 
-    // The tab's spaces and the digits after it overflow the fill's width, so
-    // the row breaks inside them and no character is drawn in the last
-    // column.
-    const full = try buildUserPromptCard(alloc, "a\t123456789012", &.{}, cols);
+    // The tab's spaces and twelve digits end in the screen's last column.
+    const exact = try buildUserPromptCard(alloc, "a\t123456789012", &.{}, cols);
+    defer alloc.free(exact);
+    try std.testing.expectEqual(@as(usize, 1), countRows(exact));
+    var exact_grid = try gridWithCard(alloc, exact, cols, 2);
+    defer exact_grid.deinit();
+    try expectFilledCardRow(&exact_grid, 1, .{ .indexed = 255 }, dark_fill_256);
+    try std.testing.expectEqual(@as(u21, '2'), exact_grid.cellAt(1, cols).?.codepoint);
+
+    // One digit more overflows the row, so the row breaks at the tab.
+    const full = try buildUserPromptCard(alloc, "a\t1234567890123", &.{}, cols);
     defer alloc.free(full);
     const rows: u16 = @intCast(countRows(full));
     try std.testing.expectEqual(@as(u16, 2), rows);
     var full_grid = try gridWithCard(alloc, full, cols, rows + 1);
     defer full_grid.deinit();
-    try expectFillEndsWithTheText(&full_grid, rows, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&full_grid, rows, .{ .indexed = 255 }, dark_fill_256);
     try std.testing.expectEqual(@as(u21, 'a'), full_grid.cellAt(1, 3).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '1'), full_grid.cellAt(2, 3).?.codepoint);
     const drawn = try cardCharacters(alloc, full, cols, rows + 1);
     defer alloc.free(drawn);
-    const wanted = try textCharacters(alloc, "a\t123456789012");
+    const wanted = try textCharacters(alloc, "a\t1234567890123");
     defer alloc.free(wanted);
     try std.testing.expectEqualStrings(wanted, drawn);
 
@@ -1531,7 +1601,7 @@ test "a tab in a filled message fills every cell it skips, and a full row's tab 
     try std.testing.expectEqual(@as(u16, 2), wrapped_rows);
     var wrapped_grid = try gridWithCard(alloc, wrapped, cols, wrapped_rows + 1);
     defer wrapped_grid.deinit();
-    try expectFillEndsWithTheText(&wrapped_grid, wrapped_rows, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&wrapped_grid, wrapped_rows, .{ .indexed = 255 }, dark_fill_256);
     try std.testing.expectEqual(@as(u21, 'a'), wrapped_grid.cellAt(1, 18).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'b'), wrapped_grid.cellAt(2, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'c'), wrapped_grid.cellAt(2, 9).?.codepoint);
@@ -1556,53 +1626,30 @@ fn cardRowsText(alloc: std.mem.Allocator, card: []const u8, cols: u16, rows: u16
     return out.toOwnedSlice(alloc);
 }
 
-/// Every row of a filled message keeps the rail's column and the last column
-/// on the terminal background, fills the columns between them, and draws no
-/// character in the last column: the fill and the text end at the same
-/// column, and the two gaps are one column each.
-fn expectFillEndsWithTheText(
-    grid: *const vt_emulator.Grid,
-    rows: u16,
-    rail_fg: vt_emulator.Color,
-    fill: vt_emulator.Color,
-) !void {
-    var row: u16 = 1;
-    while (row <= rows) : (row += 1) {
-        const rail = grid.cellAt(row, 1).?;
-        try std.testing.expectEqual(@as(u21, '┃'), rail.codepoint);
-        try std.testing.expect(rail.style.bg.eql(.default));
-        try std.testing.expect(rail.style.fg.eql(rail_fg));
-        var col: u16 = 2;
-        while (col < grid.cols) : (col += 1) {
-            try std.testing.expect(grid.cellAt(row, col).?.style.bg.eql(fill));
-        }
-        const gap = grid.cellAt(row, grid.cols).?;
-        try std.testing.expectEqual(@as(u21, ' '), gap.codepoint);
-        try std.testing.expect(gap.style.bg.eql(.default));
-    }
-}
-
 test "every character of a filled message stays on the fill, in word-wrapped rows" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     useFill(false, dark_terminal, false);
     const cols: u16 = 24;
-    // A line whose last word ends in the column the fill leaves clear: the
-    // wrap without the fill puts "klmnopqrstu" there, and the fill must not.
-    const text = "abcdefghi klmnopqrstuv";
-    const expected = "┃ abcdefghi\n┃ klmnopqrstuv";
+    // A word that ends in the screen's last column stays on its row, and one
+    // letter more moves the whole word to the next row.
+    const Case = struct { text: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        .{ .text = "abcdefghi klmnopqrstuv", .expected = "┃ abcdefghi klmnopqrstuv" },
+        .{ .text = "abcdefghi klmnopqrstuvw", .expected = "┃ abcdefghi\n┃ klmnopqrstuvw" },
+    };
+    for (cases) |case| {
+        const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+        defer alloc.free(card);
+        const rows: u16 = @intCast(countRows(card));
+        const shown = try cardRowsText(alloc, card, cols, rows + 1);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.expected, shown);
 
-    const card = try buildUserPromptCard(alloc, text, &.{}, cols);
-    defer alloc.free(card);
-    const rows: u16 = @intCast(countRows(card));
-    try std.testing.expectEqual(@as(u16, 2), rows);
-    const shown = try cardRowsText(alloc, card, cols, rows + 1);
-    defer alloc.free(shown);
-    try std.testing.expectEqualStrings(expected, shown);
-
-    var grid = try gridWithCard(alloc, card, cols, rows + 1);
-    defer grid.deinit();
-    try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+        var grid = try gridWithCard(alloc, card, cols, rows + 1);
+        defer grid.deinit();
+        try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+    }
 }
 
 test "a long unbreakable token in a filled message wraps inside the fill" {
@@ -1612,7 +1659,7 @@ test "a long unbreakable token in a filled message wraps inside the fill" {
     const cols: u16 = 24;
     // 46 characters with no space to break at, so every row is a hard cut.
     const text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ";
-    const expected = "┃ abcdefghijklmnopqrstu\n┃ vwxyz0123456789ABCDEF\n┃ GHIJ";
+    const expected = "┃ abcdefghijklmnopqrstuv\n┃ wxyz0123456789ABCDEFGH\n┃ IJ";
 
     const card = try buildUserPromptCard(alloc, text, &.{}, cols);
     defer alloc.free(card);
@@ -1623,7 +1670,7 @@ test "a long unbreakable token in a filled message wraps inside the fill" {
 
     var grid = try gridWithCard(alloc, card, cols, rows + 1);
     defer grid.deinit();
-    try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
 }
 
 test "a filled line that exactly fills the fill takes one row, and one more character wraps" {
@@ -1631,57 +1678,60 @@ test "a filled line that exactly fills the fill takes one row, and one more char
     defer resetCardStyles();
     useFill(false, dark_terminal, false);
     const cols: u16 = 24;
-    // The rail, its space, 21 characters, and the gap fill the screen.
-    const exact = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstu", &.{}, cols);
+    // The rail, its space, and 22 characters fill the screen.
+    const exact = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuv", &.{}, cols);
     defer alloc.free(exact);
     try std.testing.expectEqual(@as(usize, 1), countRows(exact));
     var exact_grid = try gridWithCard(alloc, exact, cols, 2);
     defer exact_grid.deinit();
-    try expectFillEndsWithTheText(&exact_grid, 1, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&exact_grid, 1, .{ .indexed = 255 }, dark_fill_256);
+    try std.testing.expectEqual(@as(u21, 'v'), exact_grid.cellAt(1, cols).?.codepoint);
 
     // One character more, and the last one moves to the next row.
-    const over = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuv", &.{}, cols);
+    const over = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuvw", &.{}, cols);
     defer alloc.free(over);
     try std.testing.expectEqual(@as(usize, 2), countRows(over));
     const shown = try cardRowsText(alloc, over, cols, 3);
     defer alloc.free(shown);
-    try std.testing.expectEqualStrings("┃ abcdefghijklmnopqrstu\n┃ v", shown);
+    try std.testing.expectEqualStrings("┃ abcdefghijklmnopqrstuv\n┃ w", shown);
     var over_grid = try gridWithCard(alloc, over, cols, 3);
     defer over_grid.deinit();
-    try expectFillEndsWithTheText(&over_grid, 2, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&over_grid, 2, .{ .indexed = 255 }, dark_fill_256);
 }
 
-test "a wide character at the fill's edge wraps whole and stays on the fill" {
+test "a wide character at the last column wraps whole and stays on the fill" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     useFill(false, dark_terminal, false);
-    const cols: u16 = 24;
-    // Twelve glyphs, two columns each: ten fit the fill's width, two wrap.
     const text = "你好世界你好世界你好世界";
-    const expected = "┃ 你好世界你好世界你好\n┃ 世界";
+    const Case = struct { cols: u16, expected: []const u8, last_cell: u21 };
+    const cases = [_]Case{
+        // 22 text columns: eleven glyphs end in the screen's last column, and
+        // the twelfth wraps.
+        .{ .cols = 24, .expected = "┃ 你好世界你好世界你好世\n┃ 界", .last_cell = 0 },
+        // 21 text columns: the eleventh glyph would start in the last column
+        // and cannot fit there, so it wraps whole, and the last column stays
+        // a blank cell on the fill.
+        .{ .cols = 23, .expected = "┃ 你好世界你好世界你好\n┃ 世界", .last_cell = ' ' },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("cols={d}\n", .{case.cols});
+        const card = try buildUserPromptCard(alloc, text, &.{}, case.cols);
+        defer alloc.free(card);
+        const rows: u16 = @intCast(countRows(card));
+        const shown = try cardRowsText(alloc, card, case.cols, rows + 1);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.expected, shown);
 
-    const card = try buildUserPromptCard(alloc, text, &.{}, cols);
-    defer alloc.free(card);
-    const rows: u16 = @intCast(countRows(card));
-    const shown = try cardRowsText(alloc, card, cols, rows + 1);
-    defer alloc.free(shown);
-    try std.testing.expectEqualStrings(expected, shown);
-
-    var grid = try gridWithCard(alloc, card, cols, rows + 1);
-    defer grid.deinit();
-    try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
-    // No part of a wide glyph reaches the last column.
-    var row: u16 = 1;
-    while (row <= rows) : (row += 1) {
-        var col: u16 = 2;
-        while (col < cols) : (col += 1) {
-            const cell = grid.cellAt(row, col).?;
-            if (cell.width == 2) try std.testing.expect(col + 1 < cols);
-        }
+        var grid = try gridWithCard(alloc, card, case.cols, rows + 1);
+        defer grid.deinit();
+        try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+        // The engine stores a wide glyph's second cell with codepoint 0.
+        try std.testing.expectEqual(case.last_cell, grid.cellAt(1, case.cols).?.codepoint);
     }
 }
 
-test "an image badge at the fill's edge wraps whole and stays on the fill" {
+test "an image badge at the last column wraps whole and stays on the fill" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     useFill(false, dark_terminal, false);
@@ -1693,7 +1743,7 @@ test "an image badge at the fill's edge wraps whole and stays on the fill" {
     const cols: u16 = 24;
     const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(
         alloc,
-        "[Image #1] 123456789012",
+        "[Image #1] 1234567890123",
         &images,
         cols,
         &.{},
@@ -1702,11 +1752,12 @@ test "an image badge at the fill's edge wraps whole and stays on the fill" {
     const rows: u16 = @intCast(countRows(card));
     const shown = try cardRowsText(alloc, card, cols, rows + 1);
     defer alloc.free(shown);
-    try std.testing.expectEqualStrings("┃ [Image 1]\n┃ 123456789012", shown);
+    // The badge, a space, and 13 digits are one column wider than the text.
+    try std.testing.expectEqualStrings("┃ [Image 1]\n┃ 1234567890123", shown);
 
     var grid = try gridWithCard(alloc, card, cols, rows + 1);
     defer grid.deinit();
-    try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
 }
 
 test "a queued message wraps inside the fill too" {
@@ -1716,7 +1767,7 @@ test "a queued message wraps inside the fill too" {
     const cols: u16 = 24;
     const card = try buildUserPromptCardTailForTerminalPresentationInterruptible(
         alloc,
-        "abcdefghi klmnopqrstuv",
+        "abcdefghi klmnopqrstuvw",
         &.{},
         cols,
         &.{},
@@ -1725,9 +1776,13 @@ test "a queued message wraps inside the fill too" {
     );
     defer alloc.free(card);
     const rows: u16 = @intCast(countRows(card));
+    try std.testing.expectEqual(@as(u16, 2), rows);
+    const shown = try cardRowsText(alloc, card, cols, rows + 1);
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("┃ abcdefghi\n┃ klmnopqrstuvw", shown);
     var grid = try gridWithCard(alloc, card, cols, rows + 1);
     defer grid.deinit();
-    try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+    try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
 }
 
 test "with the message background off the text wraps as it did before the fill" {
@@ -1735,8 +1790,7 @@ test "with the message background off the text wraps as it did before the fill" 
     defer resetCardStyles();
     applyTheme(shared_theme.fx_dark, dark_terminal, false);
     const cols: u16 = 24;
-    // The same 22 characters the fill wraps: without it they use the last
-    // column, as they always did.
+    // 22 characters use the last column, as they always did.
     const card = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuv", &.{}, cols);
     defer alloc.free(card);
     try std.testing.expectEqual(@as(usize, 1), countRows(card));
@@ -1745,7 +1799,7 @@ test "with the message background off the text wraps as it did before the fill" 
     try std.testing.expectEqualStrings("┃ abcdefghijklmnopqrstuv", shown);
 }
 
-test "a filled message on a very narrow screen keeps the fill's promise or drops it" {
+test "a filled message on a very narrow screen fills to the last column or draws nothing" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     for ([_]u16{ 1, 2, 3, 4, 5, 6 }) |cols| {
@@ -1754,31 +1808,29 @@ test "a filled message on a very narrow screen keeps the fill's promise or drops
         const text = "ab cd";
         const card = try buildUserPromptCard(alloc, text, &.{}, cols);
         defer alloc.free(card);
-        if (cols <= 3) {
-            // No column is left between the rail and the gap, so the card
-            // draws without the fill, exactly as it does with the setting off.
-            setFillEnabled(false);
-            const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
-            defer alloc.free(plain);
-            try std.testing.expectEqualStrings(plain, card);
-            setFillEnabled(true);
+        if (cols < text_start_column) {
+            // No column is left for text after the rail and its space, so
+            // the card draws nothing, as it does with the setting off.
+            try std.testing.expectEqualStrings("", card);
             continue;
         }
         const rows: u16 = @intCast(countRows(card));
         var grid = try gridWithCard(alloc, card, cols, rows + 1);
         defer grid.deinit();
-        try expectFillEndsWithTheText(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
+        try expectFilledRows(&grid, rows, .{ .indexed = 255 }, dark_fill_256);
     }
 
-    // At four columns the text has one column, so a glyph two columns wide
-    // cannot be on the fill at all. It is drawn from the text's column and
-    // takes the terminal's own colors rather than being dropped or hidden.
+    // At three columns the text has one column, so a glyph two columns wide
+    // fits on no row of the card. The fill still reaches the last column,
+    // and the terminal wraps the glyph to the next row in its own colors
+    // rather than dropping or hiding it.
     useFill(false, dark_terminal, false);
-    const narrow = try buildUserPromptCard(alloc, "\u{4f60}", &.{}, 4);
+    const narrow = try buildUserPromptCard(alloc, "\u{4f60}", &.{}, 3);
     defer alloc.free(narrow);
-    var narrow_grid = try gridWithCard(alloc, narrow, 4, 2);
+    var narrow_grid = try gridWithCard(alloc, narrow, 3, 3);
     defer narrow_grid.deinit();
-    const head = narrow_grid.cellAt(1, 3).?;
+    try expectFilledCardRow(&narrow_grid, 1, .{ .indexed = 255 }, dark_fill_256);
+    const head = narrow_grid.cellAt(2, 1).?;
     try std.testing.expectEqual(@as(u21, 0x4f60), head.codepoint);
     try std.testing.expect(head.style.bg.eql(.default));
     try std.testing.expect(head.style.fg.eql(.default));
@@ -1795,29 +1847,29 @@ test "a glyph too wide for the fill's text area takes the terminal's own colors"
         .{ .light = false, .terminal = .{ .r = 255, .g = 255, .b = 255 }, .terminal_fg = .{ .r = 0, .g = 0, .b = 0 }, .fill = dark_fill_256, .fill_fg = .{ .indexed = 255 } },
         .{ .light = true, .terminal = .{ .r = 0, .g = 0, .b = 0 }, .terminal_fg = .{ .r = 255, .g = 255, .b = 255 }, .fill = light_fill_256, .fill_fg = .{ .indexed = 235 } },
     };
-    // Four columns leave the text one column, so a glyph two columns wide
+    // Three columns leave the text one column, so a glyph two columns wide
     // cannot be on the fill: the only text that can leave it.
-    const cols: u16 = 4;
+    const cols: u16 = 3;
     for (cases) |case| {
         useFill(case.light, null, false);
         const card = try buildUserPromptCard(alloc, "ab\u{4f60}", &.{}, cols);
         defer alloc.free(card);
-        var grid = try gridWithCard(alloc, card, cols, 4);
+        var grid = try gridWithCard(alloc, card, cols, 5);
         defer grid.deinit();
         // The letters stay on the fill with its text color.
         const body = grid.cellAt(1, 3).?;
         try std.testing.expect(body.style.bg.eql(case.fill));
         try std.testing.expect(body.style.fg.eql(case.fill_fg));
 
-        // The wide glyph starts in the text's column and takes the terminal's
-        // colors back for both of its cells.
+        // The terminal wraps the wide glyph to a row of its own, and both of
+        // its cells take the terminal's colors back.
         var glyph_row: u16 = 1;
         var found = false;
         while (glyph_row <= grid.rows) : (glyph_row += 1) {
-            if (grid.cellAt(glyph_row, 3).?.codepoint != 0x4f60) continue;
+            if (grid.cellAt(glyph_row, 1).?.codepoint != 0x4f60) continue;
             found = true;
-            var col: u16 = 3;
-            while (col <= cols) : (col += 1) {
+            var col: u16 = 1;
+            while (col <= 2) : (col += 1) {
                 const cell = grid.cellAt(glyph_row, col).?;
                 try std.testing.expect(cell.style.bg.eql(.default));
                 try std.testing.expect(cell.style.fg.eql(.default));
@@ -1833,8 +1885,8 @@ test "a tab at the last column of a filled row keeps its line break" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const cols: u16 = 24;
-    // The tab starts in the last column the fill can reach, so the spaces it
-    // covers fall past this row.
+    // The tab starts in the screen's last column, so the spaces it covers
+    // fall past this row.
     const text = "123456789012345678901\tbar";
     const expected = "┃ 123456789012345678901\n┃ bar";
 
@@ -1883,8 +1935,8 @@ test "a theme change never tears the fill of a card built on another thread" {
     };
 
     const rows = [_][]const u8{
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[32X\x1b[0m\n",
-        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[32X\x1b[0m\n",
+        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;242;242;242m \x1b[1mhello\x1b[33X\x1b[0m\n",
+        "\x1b[38;5;235m┃\x1b[0m\x1b[48;2;0;11;190m \x1b[1mhello\x1b[33X\x1b[0m\n",
     };
     var torn: usize = 0;
     for (0..20_000) |_| {
@@ -2085,10 +2137,9 @@ test "sent messages stay readable and keep the rail clear under every theme and 
                 const fill = grid.cellAt(1, 2).?.style.bg;
                 try std.testing.expect(!fill.eql(.default));
                 var col: u16 = 2;
-                while (col < cols) : (col += 1) {
+                while (col <= cols) : (col += 1) {
                     try std.testing.expect(grid.cellAt(1, col).?.style.bg.eql(fill));
                 }
-                try std.testing.expect(grid.cellAt(1, cols).?.style.bg.eql(.default));
                 const fill_rgb = shownRgb(fill, case.terminal.bg);
                 const text_rgb = shownRgb(grid.cellAt(1, 3).?.style.fg, case.terminal.fg);
                 // WCAG AA for body text.
