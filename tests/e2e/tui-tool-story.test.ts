@@ -629,7 +629,7 @@ test.skipIf(!tmuxAvailable())(
   "a search row shows a control byte in its query as text, live, in Ctrl+O and after resume, at 120 and 40 columns",
   async () => {
     // A search that keeps to no site names the web, and its query in quotes.
-    const row = `● Searched the web for “${CONTROL_QUERY_SHOWN}”`;
+    const row = `● Searched the web for ${CONTROL_QUERY_SHOWN}`;
     for (const width of [120, 40]) {
       const steps: StoryStep[] = [{
         at: 0,
@@ -645,7 +645,7 @@ test.skipIf(!tmuxAvailable())(
       await session.sendKeys("C-o");
       // Ctrl+O wraps a line that does not fit, at a space.
       const full = (await session.waitForText("esc close", TIMEOUT)).split("\n").map((line) => line.trim()).join(" ");
-      expect(full).toContain(`Searched the web for “${CONTROL_QUERY_SHOWN}”`);
+      expect(full).toContain(`Searched the web for ${CONTROL_QUERY_SHOWN}`);
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
       expect(writesRawC1(tape!)).toBe(false);
@@ -672,18 +672,25 @@ const GITHUB_QUERIES = [
 /** The rows of the group of GITHUB_QUERIES once they ran, by width; the header says "Searching" while they run. */
 const GITHUB_SEARCH_ROWS: Record<number, string[]> = {
   120: [
-    "● Searched github.com · 4 queries",
-    "├ “github zaubacorp scraper python Indian company registry MCA data CIN directors”",
-    "├ “github scraper import export shipment records bill of lading buyer supplier free open source India customs data”",
-    "├ “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative”",
-    "└ “github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecra…",
+    "● Searched GitHub · 4 queries",
+    "├ zaubacorp scraper python Indian company registry MCA data CIN directors",
+    "├ scraper import export shipment records bill of lading buyer supplier free open source India customs data",
+    "├ open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative",
+    "└ free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents…",
+  ],
+  80: [
+    "● Searched GitHub · 4 queries",
+    "├ zaubacorp scraper python Indian company registry MCA data CIN directors",
+    "├ scraper import export shipment records bill of lading buyer supplier free…",
+    "├ open source Indian company data API MCA21 company master data free dataset…",
+    "└ free open source tool fetch web pages behind Cloudflare JavaScript challenge…",
   ],
   40: [
-    "● Searched github.com · 4 queries",
-    "├ “github zaubacorp scraper python Indi…",
-    "├ “github scraper import export shipmen…",
-    "├ “github open source Indian company da…",
-    "└ “github free open source tool fetch w…",
+    "● Searched GitHub · 4 queries",
+    "├ zaubacorp scraper python Indian…",
+    "├ scraper import export shipment…",
+    "├ open source Indian company data API…",
+    "└ free open source tool fetch web pages…",
   ],
 };
 
@@ -718,10 +725,10 @@ function searchGroup(lines: string[], lead: string): string[] {
 }
 
 test.skipIf(!tmuxAvailable())(
-  "a group of provider searches kept to one site names the site and counts them, and shows each query once, live, while running, in Ctrl+O and after resume, at 120 and 40 columns",
+  "a group of provider searches kept to one site names the site and counts them, and each row shows its query's own words, live, while running, in Ctrl+O and after resume, at 120, 80 and 40 columns",
   async () => {
     const finalText = "I searched GitHub for scrapers.";
-    for (const width of [120, 40]) {
+    for (const width of [120, 80, 40]) {
       const encoder = new TextEncoder();
       const events = providerSearchEvents(`github_${width}`, GITHUB_QUERIES.map((query) => ({ query, num_results: 8, include_domains: ["github.com"] })), finalText);
       let release = () => {};
@@ -753,7 +760,8 @@ test.skipIf(!tmuxAvailable())(
       roots.push(root);
       const gateway = startStoryGateway(steps);
       gateways.push(gateway);
-      const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width, height: 60 });
+      // Tall enough that Ctrl+O shows every search whole at 40 columns too.
+      const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width, height: 100 });
       sessions.push(session);
       await session.waitForComposer();
       await session.sendText("check GitHub for scrapers");
@@ -769,14 +777,17 @@ test.skipIf(!tmuxAvailable())(
       const pane = await session.waitForComposer(TIMEOUT);
       expect(searchGroup(paneLines(pane), "● Search")).toEqual(GITHUB_SEARCH_ROWS[width]);
 
-      // Ctrl+O names the site and shows each whole query once, wrapped,
-      // though core's status cuts a query at 120 characters.
+      // Ctrl+O names the site and all of each search's words, and its query
+      // row keeps the whole query as the model sent it, wrapped, though
+      // core's status cuts a query at 120 characters.
       await session.sendKeys("C-o");
       const full = (await session.waitForText("esc close", TIMEOUT)).split("\n").map((line) => line.trim()).join(" ");
-      for (const query of GITHUB_QUERIES) expect(full).toContain(`Searched github.com for “${query}”`);
-      // The other arguments keep their rows; the query has none.
+      for (const query of GITHUB_QUERIES) {
+        expect(full).toContain(`Searched GitHub for ${query.slice("github ".length)}`);
+        expect(full).toContain(`query: ${query}`);
+      }
       expect(full).toContain('include_domains: ["github.com"]');
-      expect(full).not.toContain("query: ");
+      expect(full).not.toContain("“");
       expect(full).not.toContain("...");
       await session.sendKeys("C-o");
       await session.waitForComposer(TIMEOUT);
@@ -795,11 +806,11 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const finalText = "Searched the web.";
     const scenarios = [
-      { calls: [{ query: "zaubacorp scraper python", include_domains: ["github.com"] }], row: "● Searched github.com for “zaubacorp scraper python”" },
-      { calls: [{ query: "zig 0.17 release notes" }], row: "● Searched the web for “zig 0.17 release notes”" },
+      { calls: [{ query: "zaubacorp scraper python", include_domains: ["github.com"] }], row: "● Searched GitHub for zaubacorp scraper python" },
+      { calls: [{ query: "zig 0.17 release notes" }], row: "● Searched the web for zig 0.17 release notes" },
       {
         calls: [{ query: "zig 0.17 release notes", include_domains: ["github.com"] }, { query: "zig 0.17 release notes", include_domains: ["github.com"] }],
-        row: "● Searched github.com for “zig 0.17 release notes” · 2 calls",
+        row: "● Searched GitHub for zig 0.17 release notes · 2 calls",
       },
     ];
     for (const [index, scenario] of scenarios.entries()) {
@@ -825,8 +836,11 @@ test.skipIf(!tmuxAvailable())(
       const events = providerSearchEvents(`long_${query.length}`, [{ query, include_domains: ["github.com"] }], finalText);
       const steps: StoryStep[] = [{ at: 0, response: () => fakeGatewaySse([...events.start, ...events.end]) }];
       const { root, gateway, session, pane } = await runStory(steps, { prompt: "search the web", finalText, width: 120 });
-      // The row clips at the edge, and its site stays.
-      const row = `● Searched github.com for “${query}”`.slice(0, 119) + "…";
+      // The row keeps its site and is cut at a word end; one word too long
+      // for the row is cut at the edge.
+      const row = query.includes(" ")
+        ? `● Searched GitHub for ${"zig ".repeat(24).trimEnd()}…`
+        : `● Searched GitHub for ${query}`.slice(0, 119) + "…";
       expect(searchGroup(paneLines(pane), "● Search")).toEqual([row]);
       await session.kill();
       sessions.splice(sessions.indexOf(session), 1);

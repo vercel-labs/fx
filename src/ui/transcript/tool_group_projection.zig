@@ -1762,9 +1762,8 @@ const StoryTally = struct {
     /// from its arguments when no row did.
     fn searchSites(self: *const StoryTally, scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
         if (self.search_sites) |read| if (read.at.get(record.entry_id)) |index| return read.sites[index];
-        const argument = tooling_presentation.webSearchSiteArgument(record.tool_name) orelse return null;
-        const json = record.arguments_json orelse return null;
-        return webSearchSites(scratch, jsonField(scratch, json, argument));
+        const subject = try webSearchSubject(scratch, record) orelse return null;
+        return subject.site;
     }
 
     fn sessionsFollowed(self: StoryTally) usize {
@@ -2390,34 +2389,70 @@ fn webSearchWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally) ![]const u
     return std.mem.concat(scratch, u8, &.{ verb, sites, count });
 }
 
-/// The sites a web search kept to, from the value of its site argument
-/// (`tool_presentation.webSearchSiteArgument`), as its rows name them, such
-/// as "github.com, gitlab.com", terminal-safe, in `scratch`. Null for a
-/// search that kept to none, or whose sites fx cannot name.
-fn webSearchSites(scratch: std.mem.Allocator, field: ?JsonField) !?[]const u8 {
-    const raw = switch (field orelse return null) {
+/// A site a web search can keep to: its host, without "www.", the word a
+/// query names it by, for the sites fx knows, and how a row names it.
+const SearchSite = struct {
+    host: []const u8,
+    /// The word a query names the site by alone, such as "github", or null.
+    word: ?[]const u8 = null,
+    /// "GitHub", or the host, terminal-safe, for a site fx does not know.
+    name: []const u8,
+};
+
+/// The sites fx names, by host. A site with a word is one a query names by
+/// that word alone. npm and PyPI have none: "npm install error" asks about
+/// the tool, not a search of its site.
+const known_search_sites = [_]SearchSite{
+    .{ .host = "github.com", .word = "github", .name = "GitHub" },
+    .{ .host = "gitlab.com", .word = "gitlab", .name = "GitLab" },
+    .{ .host = "stackoverflow.com", .word = "stackoverflow", .name = "Stack Overflow" },
+    .{ .host = "reddit.com", .word = "reddit", .name = "Reddit" },
+    .{ .host = "wikipedia.org", .word = "wikipedia", .name = "Wikipedia" },
+    .{ .host = "youtube.com", .word = "youtube", .name = "YouTube" },
+    .{ .host = "arxiv.org", .word = "arxiv", .name = "arXiv" },
+    .{ .host = "news.ycombinator.com", .word = "hackernews", .name = "Hacker News" },
+    .{ .host = "pypi.org", .name = "PyPI" },
+    .{ .host = "npmjs.com", .name = "npm" },
+};
+
+fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
+    return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
+}
+
+/// The site at `host`, in `scratch`.
+fn searchSiteAt(scratch: std.mem.Allocator, host: []const u8) !SearchSite {
+    const bare = if (startsWithIgnoreCase(host, "www.")) host["www.".len..] else host;
+    for (known_search_sites) |site| if (std.ascii.eqlIgnoreCase(site.host, bare)) return site;
+    return .{ .host = bare, .name = try terminalSafeOrSame(scratch, bare) };
+}
+
+/// The sites the JSON list `field` of a search's site argument
+/// (`tool_presentation.webSearchSiteArgument`) names, in `scratch`. Empty for
+/// no list, an empty one, or one fx cannot read.
+fn filterSearchSites(scratch: std.mem.Allocator, field: ?JsonField) ![]const SearchSite {
+    const raw = switch (field orelse return &.{}) {
         .array => |raw| raw,
-        else => return null,
+        else => return &.{},
     };
-    if (plainSite(raw)) |site| return site;
-    if (json_depth.exceeds(raw)) return null;
-    const sites = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    var out: std.Io.Writer.Allocating = .init(scratch);
-    for (sites) |site| {
-        if (site.len == 0) continue;
-        if (out.written().len > 0) out.writer.writeAll(", ") catch return error.OutOfMemory;
-        writeTerminalSafe(&out.writer, site) catch return error.OutOfMemory;
+    if (plainSite(raw)) |host| {
+        const one = try scratch.alloc(SearchSite, 1);
+        one[0] = try searchSiteAt(scratch, host);
+        return one;
     }
-    return if (out.written().len == 0) null else out.written();
+    if (json_depth.exceeds(raw)) return &.{};
+    const hosts = json_decode.parseFromSliceLeaky([]const []const u8, scratch, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return &.{},
+    };
+    var sites: std.ArrayList(SearchSite) = .empty;
+    for (hosts) |host| if (host.len > 0) try sites.append(scratch, try searchSiteAt(scratch, host));
+    return sites.items;
 }
 
 /// The site of the JSON list `raw` when it holds one string of printable
 /// ASCII with no escapes, as most lists of sites do, which reads as it is
-/// written: the same site as `webSearchSites` decodes, with no decode, since
-/// each render reads every search's sites. Null for any other list.
+/// written: the same site as a decode gives, with no decode, since each
+/// render reads every search's sites. Null for any other list.
 fn plainSite(raw: []const u8) ?[]const u8 {
     const open = skipJsonSpace(raw, 1);
     if (open >= raw.len or raw[open] != '"') return null;
@@ -2429,17 +2464,119 @@ fn plainSite(raw: []const u8) ?[]const u8 {
     return if (close + 1 == raw.len and raw[close] == ']') site else null;
 }
 
-/// A web search as its rows name it: its query, terminal-safe, the sites it
-/// kept to, and whether it still runs.
+/// `word` without its quote marks, which are search syntax, in `scratch`.
+fn unquotedSearchWord(scratch: std.mem.Allocator, word: []const u8) ![]const u8 {
+    const marks = [_][]const u8{ "\"", "“", "”" };
+    var quoted = false;
+    for (marks) |mark| quoted = quoted or std.mem.find(u8, word, mark) != null;
+    if (!quoted) return word;
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    next: while (index < word.len) {
+        for (marks) |mark| if (std.mem.startsWith(u8, word[index..], mark)) {
+            index += mark.len;
+            continue :next;
+        };
+        try out.append(scratch, word[index]);
+        index += 1;
+    }
+    return out.items;
+}
+
+/// Whether a query word is search syntax, which a row does not show.
+fn isSearchSyntax(word: []const u8) bool {
+    return std.mem.eql(u8, word, "OR") or std.mem.eql(u8, word, "AND") or startsWithIgnoreCase(word, "site:");
+}
+
+/// Whether a query word names one of `sites`, by its host or its word.
+fn namesSearchSite(word: []const u8, sites: []const SearchSite) bool {
+    for (sites) |site| {
+        if (std.ascii.eqlIgnoreCase(word, site.host)) return true;
+        if (site.word) |site_word| if (std.ascii.eqlIgnoreCase(word, site_word)) return true;
+    }
+    return false;
+}
+
+/// The site the words of a query name, when its search names no site in a
+/// filter: a `site:` word first, then a site's own word, such as "github".
+fn querySearchSite(scratch: std.mem.Allocator, words: []const []const u8) !?SearchSite {
+    for (words) |word| if (startsWithIgnoreCase(word, "site:")) {
+        const host = std.mem.trimEnd(u8, word["site:".len..], "/");
+        if (host.len > 0) return try searchSiteAt(scratch, host);
+    };
+    for (words) |word| for (known_search_sites) |site| if (site.word) |site_word| {
+        if (std.ascii.eqlIgnoreCase(word, site_word)) return site;
+    };
+    return null;
+}
+
+/// What a web search looked for, as its rows say it (R6.6).
+const WebSearchSubject = struct {
+    /// The words of its query, one space apart, terminal-safe, without
+    /// quotes, `site:`, OR and AND, and without the site's own host or word
+    /// unless the query holds nothing else. Null for a query with no words.
+    words: ?[]const u8,
+    /// The site it kept to, by name, such as "GitHub" or "GitHub, GitLab":
+    /// the sites its filter names, else a `site:` word, else a site's own
+    /// word. Null for the whole web.
+    site: ?[]const u8,
+};
+
+/// The subject of a call, in `scratch`. Null for a call that is not a web
+/// search or has no arguments. It reads the query and the sites in one scan.
+fn webSearchSubject(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?WebSearchSubject {
+    if (!tooling_presentation.isWebSearchName(record.tool_name)) return null;
+    const json = record.arguments_json orelse return null;
+    const site_argument = tooling_presentation.webSearchSiteArgument(record.tool_name);
+    const both = [_][]const u8{ web_search_query_argument, site_argument orelse "" };
+    const keys = if (site_argument != null) both[0..] else both[0..1];
+    var values: [both.len]?JsonField = @splat(null);
+    jsonFields(scratch, json, keys, values[0..keys.len]);
+    const query: []const u8 = if (values[0]) |field| switch (field) {
+        .string => |text| text,
+        else => "",
+    } else "";
+    var query_words: std.ArrayList([]const u8) = .empty;
+    var tokens = std.mem.tokenizeAny(u8, query, " \t\r\n");
+    while (tokens.next()) |token| {
+        const word = try unquotedSearchWord(scratch, token);
+        if (word.len > 0) try query_words.append(scratch, word);
+    }
+    var sites = try filterSearchSites(scratch, values[1]);
+    if (sites.len == 0) if (try querySearchSite(scratch, query_words.items)) |site| {
+        const one = try scratch.alloc(SearchSite, 1);
+        one[0] = site;
+        sites = one;
+    };
+    var kept: std.ArrayList([]const u8) = .empty;
+    var plain: std.ArrayList([]const u8) = .empty;
+    for (query_words.items) |word| {
+        if (isSearchSyntax(word)) continue;
+        try plain.append(scratch, word);
+        if (!namesSearchSite(word, sites)) try kept.append(scratch, word);
+    }
+    const shown = if (kept.items.len > 0) kept.items else plain.items;
+    var names: std.ArrayList(u8) = .empty;
+    for (sites, 0..) |site, index| {
+        if (index > 0) try names.appendSlice(scratch, ", ");
+        try names.appendSlice(scratch, site.name);
+    }
+    return .{
+        .words = if (shown.len == 0) null else try terminalSafeOrSame(scratch, try std.mem.join(scratch, " ", shown)),
+        .site = if (names.items.len == 0) null else names.items,
+    };
+}
+
+/// A web search as its rows name it: its subject, and whether it still runs.
 const WebSearchCall = struct {
-    query: []const u8,
-    sites: ?[]const u8,
+    words: []const u8,
+    site: ?[]const u8,
     running: bool,
 };
 
 /// The web search a call made, in `scratch`. Null for a call that is not a
-/// web search, or one that failed, was denied, or names no query, whose row
-/// keeps core's words. It reads the query and the sites in one scan.
+/// web search, or one that failed, was denied, or names no words, whose row
+/// keeps core's words.
 fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?WebSearchCall {
     if (!tooling_presentation.isWebSearchName(record.tool_name)) return null;
     if (storyCallFailed(record)) return null;
@@ -2447,47 +2584,47 @@ fn webSearchCall(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?
         .completed => false,
         else => return null,
     } else true;
-    const json = record.arguments_json orelse return null;
-    const site_argument = tooling_presentation.webSearchSiteArgument(record.tool_name);
-    const both = [_][]const u8{ web_search_query_argument, site_argument orelse "" };
-    const keys = if (site_argument != null) both[0..] else both[0..1];
-    var values: [both.len]?JsonField = @splat(null);
-    jsonFields(scratch, json, keys, values[0..keys.len]);
-    const query = switch (values[0] orelse return null) {
-        .string => |text| if (text.len > 0) text else return null,
-        else => return null,
-    };
-    return .{ .query = try terminalSafeOrSame(scratch, query), .sites = try webSearchSites(scratch, values[1]), .running = running };
+    const subject = try webSearchSubject(scratch, record) orelse return null;
+    return .{ .words = subject.words orelse return null, .site = subject.site, .running = running };
 }
 
 /// How a web search's row names it.
 const WebSearchRowForm = union(enum) {
-    /// A row with no header above it: "Searched github.com for “zig”".
+    /// A row with no header above it: "Searched GitHub for zig tls".
     lone,
     /// A row under the group's header.
     child: struct {
         /// The row says its verb, as under a header that names other work
-        /// too: "Searched “zig”". Under a header that names only web
-        /// searches, the row is the query alone.
+        /// too: "Searched zig tls". Under a header that names only web
+        /// searches, the row is its words alone.
         verb: bool,
-        /// The header names the sites every search kept to, so the row
-        /// does not; otherwise the row names its own: "“zig” · github.com".
+        /// The header names the site every search kept to, so the row does
+        /// not; otherwise the row names its own: "zig tls · GitHub".
         sites_in_header: bool,
     },
 };
 
-/// A web search row's words, and its sites, which stay when the row clips.
-const WebSearchRowText = struct { phrase: []const u8, sites: []const u8 };
+/// A web search row's phrase, its site, which stays when the row is cut,
+/// and where the search's words start in the phrase, which a cut keeps one
+/// of (`clipAtWordEnd`).
+const WebSearchRowText = struct { phrase: []const u8, sites: []const u8, words_start: usize };
 
-/// The words of a row for the web search `call` in `form`, in `scratch`.
+/// The text of a row for the web search `call` in `form`, in `scratch`.
 fn webSearchRowText(scratch: std.mem.Allocator, call: WebSearchCall, form: WebSearchRowForm) !WebSearchRowText {
     const verb = if (call.running) "Searching " else "Searched ";
     switch (form) {
-        .lone => return .{ .phrase = try std.mem.concat(scratch, u8, &.{ verb, call.sites orelse whole_web_label, " for “", call.query, "”" }), .sites = "" },
+        .lone => {
+            const head = try std.mem.concat(scratch, u8, &.{ verb, call.site orelse whole_web_label, " for " });
+            return .{ .phrase = try std.mem.concat(scratch, u8, &.{ head, call.words }), .sites = "", .words_start = head.len };
+        },
         .child => |child| {
-            const phrase = try std.mem.concat(scratch, u8, &.{ if (child.verb) verb else "", "“", call.query, "”" });
-            const named_sites = if (child.sites_in_header) null else call.sites;
-            return .{ .phrase = phrase, .sites = if (named_sites) |sites| try std.mem.concat(scratch, u8, &.{ " · ", sites }) else "" };
+            const head = if (child.verb) verb else "";
+            const named_site = if (child.sites_in_header) null else call.site;
+            return .{
+                .phrase = try std.mem.concat(scratch, u8, &.{ head, call.words }),
+                .sites = if (named_site) |site| try std.mem.concat(scratch, u8, &.{ " · ", site }) else "",
+                .words_start = head.len,
+            };
         },
     }
 }
@@ -2495,13 +2632,13 @@ fn webSearchRowText(scratch: std.mem.Allocator, call: WebSearchCall, form: WebSe
 /// The sites the web searches of a group's rows kept to, as each row read
 /// them this render (`readWebSearches`), so the header reads no call twice.
 const SearchSites = struct {
-    /// Where each call's sites are in `sites`, by the call's entry id.
+    /// Where each call's site is in `sites`, by the call's entry id.
     at: std.AutoHashMapUnmanaged(u32, usize) = .empty,
     sites: []?[]const u8 = &.{},
 };
 
 /// Reads the web search of each row's call, once for the render, which the
-/// row's words use, and keeps its sites in `read` for the group's header.
+/// row's words use, and keeps its site in `read` for the group's header.
 fn readWebSearches(scratch: std.mem.Allocator, rows: []StoryRow, read: *SearchSites) !void {
     read.sites = try scratch.alloc(?[]const u8, rows.len);
     try read.at.ensureTotalCapacity(scratch, @intCast(rows.len));
@@ -2509,7 +2646,7 @@ fn readWebSearches(scratch: std.mem.Allocator, rows: []StoryRow, read: *SearchSi
         const record = row.detail orelse continue;
         row.web_search = try webSearchCall(scratch, record);
         if (row.web_search) |call| {
-            read.sites[index] = call.sites;
+            read.sites[index] = call.site;
             try read.at.put(scratch, record.entry_id, index);
         }
     }
@@ -2517,7 +2654,7 @@ fn readWebSearches(scratch: std.mem.Allocator, rows: []StoryRow, read: *SearchSi
 
 /// How the web searches among a group's `rows` name themselves under its
 /// header: with no verb when the group holds only web searches, and with no
-/// sites when the header names the ones every search kept to.
+/// site when the header names the one every search kept to.
 fn webSearchChildForm(rows: []const StoryRow, tally: StoryTally) WebSearchRowForm {
     const only_searches = for (rows) |*row| {
         // A row with a search's words is a web search's.
@@ -2528,15 +2665,47 @@ fn webSearchChildForm(rows: []const StoryRow, tally: StoryTally) WebSearchRowFor
     return .{ .child = .{ .verb = !only_searches, .sites_in_header = tally.web_search_site == .shared } };
 }
 
-/// Whether a call's Ctrl+O line names its argument `name` whole, so the
-/// argument needs no row of its own: a web search's line names its query
-/// from the call's arguments (`formatExpandedChild`), whatever core's status
-/// cut.
-pub fn expandedLineShowsArgument(alloc: std.mem.Allocator, record: *const ToolDetailRecord, name: []const u8) !bool {
-    if (!std.mem.eql(u8, name, web_search_query_argument)) return false;
-    var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer scratch_state.deinit();
-    return try webSearchCall(scratch_state.allocator(), record) != null;
+/// Words a cut row never ends on, since what they lead to is cut away.
+const cut_end_words = [_][]const u8{ "a", "an", "the", "and", "or", "for", "of", "to", "in", "on", "with", "by", "from", "at", "as", "vs", "via", "behind" };
+
+fn isCutEndWord(word: []const u8) bool {
+    for (cut_end_words) |small| if (std.ascii.eqlIgnoreCase(word, small)) return true;
+    return false;
+}
+
+/// `lead`, `body` and `tail` in `cols`, with the body cut at a word end:
+/// never inside a word, on a small word, on punctuation, or inside an open
+/// parenthesis, and always keeping one of the words that start at
+/// `words_start` in the body. A first word too long for the row is cut where
+/// the row ends. The tail stays whole, as `clipKeepingTail` keeps it.
+fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8, words_start: usize, tail: []const u8, cols: u16, restyle: []const u8) ![]const u8 {
+    const whole = try std.mem.concat(scratch, u8, &.{ lead, body, tail });
+    if (display_width.visibleWidthIgnoringAnsi(whole) <= cols) return whole;
+    const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
+    const lead_width = display_width.visibleWidthIgnoringAnsi(lead);
+    const column_cut = clipKeepingTail(scratch, try std.mem.concat(scratch, u8, &.{ lead, body }), tail, cols, restyle);
+    if (tail_width * 2 > cols or cols <= tail_width + lead_width + 1) return column_cut;
+    const body_cols = cols - tail_width - lead_width - 1;
+    var cut = display_width.prefixByWidthIgnoringAnsi(body, body_cols);
+    if (cut.len <= words_start) return column_cut;
+    if (cut.len < body.len and body[cut.len] != ' ') {
+        const space = std.mem.findScalarLast(u8, cut, ' ') orelse return column_cut;
+        if (space < words_start) return column_cut;
+        cut = cut[0..space];
+    }
+    while (true) {
+        const before = cut.len;
+        cut = std.mem.trimEnd(u8, cut, " ,;:-");
+        if (std.mem.findScalarLast(u8, cut, '(')) |open| {
+            if (open >= words_start and std.mem.findScalar(u8, cut[open..], ')') == null) cut = cut[0..open];
+        }
+        if (std.mem.findScalarLast(u8, cut, ' ')) |space| {
+            if (space >= words_start and isCutEndWord(cut[space + 1 ..])) cut = cut[0..space];
+        }
+        if (cut.len == before) break;
+    }
+    if (cut.len <= words_start) return column_cut;
+    return std.mem.concat(scratch, u8, &.{ lead, cut, "…", tail });
 }
 
 /// "● Edited a file, ran commands ✓": what the group did, like a short
@@ -3946,8 +4115,8 @@ test "a row and its Ctrl+O line show a control byte in core's status as its esca
     const labelled = TranscriptEntry{ .raw_bytes = .{ .id = 3, .bytes = "● Ran\xc2\x9b31m printf ok\n", .class = .tool_status } };
     const Case = struct { entry: TranscriptEntry, detail: ToolDetailRecord, row: ?[]const u8, shown: []const u8 };
     const cases = [_]Case{
-        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("exa_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched the web for “a\\u{009b}31mred”", .shown = "a\\u{009b}31mred" },
-        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched the web for “a\\u{009b}31mred”", .shown = "a\\u{009b}31mred" },
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("exa_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched the web for a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
+        .{ .entry = searched, .detail = .{ .entry_id = 1, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"a\\u009b31mred\"}"), .outcome = .completed }, .row = "● Searched the web for a\\u{009b}31mred", .shown = "a\\u{009b}31mred" },
         // A command's line colors its syntax.
         .{ .entry = ran, .detail = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"printf a\\u009b31mred\"}", 0, null), .row = null, .shown = "a\\u{009b}31mred" },
         // A command's row words it from the command the model sent, so only
@@ -4041,70 +4210,109 @@ fn githubSearchesForTest(comptime outcome: ?types.ToolOutcomeKind) [github_queri
     return calls;
 }
 
-test "a group of web searches kept to one site names the site and counts the searches, and each row shows only its query" {
+test "a group of web searches kept to one site names the site and counts the searches, and each row shows its query's own words" {
     const alloc = std.testing.allocator;
     const done = githubSearchesForTest(.completed);
     const running = githubSearchesForTest(null);
-    // The site is the header's to name; the query stays as the model sent it.
+    // The header names the site, so no row says "github" again; a cut row
+    // ends at a whole word.
     try expectSearchRowsForTest(alloc, &done, 120,
-        \\● Searched github.com · 4 queries
-        \\├ “github zaubacorp scraper python Indian company registry MCA data CIN directors”
-        \\├ “github scraper import export shipment records bill of lading buyer supplier free open source India customs data”
-        \\├ “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative”
-        \\└ “github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecra…
+        \\● Searched GitHub · 4 queries
+        \\├ zaubacorp scraper python Indian company registry MCA data CIN directors
+        \\├ scraper import export shipment records bill of lading buyer supplier free open source India customs data
+        \\├ open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative
+        \\└ free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents…
+    );
+    try expectSearchRowsForTest(alloc, &done, 80,
+        \\● Searched GitHub · 4 queries
+        \\├ zaubacorp scraper python Indian company registry MCA data CIN directors
+        \\├ scraper import export shipment records bill of lading buyer supplier free…
+        \\├ open source Indian company data API MCA21 company master data free dataset…
+        \\└ free open source tool fetch web pages behind Cloudflare JavaScript challenge…
     );
     try expectSearchRowsForTest(alloc, &done, 40,
-        \\● Searched github.com · 4 queries
-        \\├ “github zaubacorp scraper python Indi…
-        \\├ “github scraper import export shipmen…
-        \\├ “github open source Indian company da…
-        \\└ “github free open source tool fetch w…
+        \\● Searched GitHub · 4 queries
+        \\├ zaubacorp scraper python Indian…
+        \\├ scraper import export shipment…
+        \\├ open source Indian company data API…
+        \\└ free open source tool fetch web pages…
     );
     // While a search runs, the header says so, since the rows have no verb.
     try expectSearchRowsForTest(alloc, &running, 120,
-        \\● Searching github.com · 4 queries
-        \\├ “github zaubacorp scraper python Indian company registry MCA data CIN directors”
-        \\├ “github scraper import export shipment records bill of lading buyer supplier free open source India customs data”
-        \\├ “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative”
-        \\└ “github free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents (crawl4ai, firecra…
+        \\● Searching GitHub · 4 queries
+        \\├ zaubacorp scraper python Indian company registry MCA data CIN directors
+        \\├ scraper import export shipment records bill of lading buyer supplier free open source India customs data
+        \\├ open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative
+        \\└ free open source tool fetch web pages behind Cloudflare JavaScript challenge for AI agents…
     );
     const half_done = [_]SearchCallForTest{ done[0], done[1], running[2], running[3] };
     try expectSearchRowsForTest(alloc, &half_done, 40,
-        \\● Searching github.com · 4 queries
-        \\├ “github zaubacorp scraper python Indi…
-        \\├ “github scraper import export shipmen…
-        \\├ “github open source Indian company da…
-        \\└ “github free open source tool fetch w…
+        \\● Searching GitHub · 4 queries
+        \\├ zaubacorp scraper python Indian…
+        \\├ scraper import export shipment…
+        \\├ open source Indian company data API…
+        \\└ free open source tool fetch web pages…
     );
 }
 
-test "a single web search names the site it was kept to, or the web, and its query" {
+test "a single web search names the site it was kept to, or the web, and its query's own words" {
     const alloc = std.testing.allocator;
     const Case = struct { call: SearchCallForTest, cols: u16, row: []const u8 };
     const cases = [_]Case{
-        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed), .cols = 120, .row = "● Searched github.com for “github scraper import export shipment records bill of lading buyer supplier free open source…" },
-        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed), .cols = 40, .row = "● Searched github.com for “github scrap…" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", null), .cols = 120, .row = "● Searching the web for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",\"gitlab.com\"]", "", .completed), .cols = 120, .row = "● Searched github.com, gitlab.com for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed), .cols = 120, .row = "● Searched GitHub for scraper import export shipment records bill of lading buyer supplier free open source India…" },
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[1], github_filter_for_test, "", .completed), .cols = 40, .row = "● Searched GitHub for scraper import…" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", null), .cols = 120, .row = "● Searching the web for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",\"gitlab.com\"]", "", .completed), .cols = 120, .row = "● Searched GitHub, GitLab for zig 0.17 release notes" },
         // A site written with an escape reads as the site, and a list with
         // spaces as its sites; a list with anything but sites in it, or that
         // is not valid JSON, names none.
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"git\\u0068ub.com\"]", "", .completed), .cols = 120, .row = "● Searched github.com for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\": [ \"github.com\" , \"\" ,\"gitlab.com\" ]", "", .completed), .cols = 120, .row = "● Searched github.com, gitlab.com for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",7]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"git\\u0068ub.com\"]", "", .completed), .cols = 120, .row = "● Searched GitHub for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\": [ \"github.com\" , \"\" ,\"gitlab.com\" ]", "", .completed), .cols = 120, .row = "● Searched GitHub, GitLab for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",7]", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\",]", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
+        // A site fx has no name for reads as its host, without "www.".
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17", ",\"include_domains\":[\"www.ziglang.org\"]", "", .completed), .cols = 120, .row = "● Searched ziglang.org for zig 0.17" },
         // fx's own web search keeps to sites in `allowed_domains`, which core
         // writes after the query.
-        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .cols = 120, .row = "● Searched github.com for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .cols = 120, .row = "● Searched GitHub for zig 0.17 release notes" },
         // A blocked site is not where the search looked; Ctrl+O lists it.
-        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"blocked_domains\":[\"spam.example\"]", " | blocked: spam.example", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"blocked_domains\":[\"spam.example\"]", " | blocked: spam.example", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
         // fx does not know the words Perplexity and Parallel take a site in,
         // so their searches read as searches of the web.
-        .{ .call = webSearchCallForTest(1, "perplexity_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "parallel_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "perplexity_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "parallel_search", "zig 0.17 release notes", ",\"include_domains\":[\"github.com\"]", "", .completed), .cols = 120, .row = "● Searched the web for zig 0.17 release notes" },
     };
     for (cases) |case| try expectSearchRowsForTest(alloc, &.{case.call}, case.cols, case.row);
+}
+
+test "a web search with no site filter names a site its query names, and its row drops the search syntax" {
+    const alloc = std.testing.allocator;
+    const Case = struct { query: []const u8, row: []const u8 };
+    const cases = [_]Case{
+        // A `site:` word names the site; quotes, OR and AND are syntax.
+        .{ .query = "\\\"zig 0.17\\\" release notes site:ziglang.org", .row = "● Searched ziglang.org for zig 0.17 release notes" },
+        .{ .query = "zig use after free OR double free AND arena", .row = "● Searched the web for zig use after free double free arena" },
+        // A site's own word names it, wherever it is in the query.
+        .{ .query = "zig arena allocator reset stackoverflow", .row = "● Searched Stack Overflow for zig arena allocator reset" },
+        .{ .query = "GitHub zig tls client", .row = "● Searched GitHub for zig tls client" },
+        // A word that names a tool and not a site keeps the whole web.
+        .{ .query = "npm install error", .row = "● Searched the web for npm install error" },
+        // A query that is only its site's word keeps it, so the row says
+        // what was looked for.
+        .{ .query = "github", .row = "● Searched GitHub for github" },
+    };
+    inline for (cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, 120, case.row);
+    // A cut row never ends on a small word, on punctuation, or inside an
+    // open parenthesis; a first word too long for the row is cut where the
+    // row ends.
+    const cut_cases = [_]struct { query: []const u8, cols: u16, row: []const u8 }{
+        .{ .query = "zig allocator for arena pools", .cols = 40, .row = "● Searched the web for zig allocator…" },
+        .{ .query = "zig tls client, server and proxy setup", .cols = 40, .row = "● Searched the web for zig tls client…" },
+        .{ .query = "zig agents (crawl4ai, firecrawl, camoufox)", .cols = 40, .row = "● Searched the web for zig agents…" },
+        .{ .query = "zaubacorpscrapercinlookupdirectoryexport", .cols = 40, .row = "● Searched the web for zaubacorpscraper…" },
+    };
+    inline for (cut_cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, case.cols, case.row);
 }
 
 test "web searches kept to different sites name the web, and each row names its own site" {
@@ -4117,15 +4325,15 @@ test "web searches kept to different sites name the web, and each row names its 
     // A long query gives way before its site does.
     try expectSearchRowsForTest(alloc, &calls, 120,
         \\● Searched the web · 3 queries
-        \\├ “github scraper import export shipment records bill of lading buyer supplier free open source India cust… · github.com
-        \\├ “mca21 company master data client” · pypi.org
-        \\└ “indian company registry data”
+        \\├ scraper import export shipment records bill of lading buyer supplier free open source India customs data · GitHub
+        \\├ mca21 company master data client · PyPI
+        \\└ indian company registry data
     );
     try expectSearchRowsForTest(alloc, &calls, 40,
         \\● Searched the web · 3 queries
-        \\├ “github scraper import e… · github.com
-        \\├ “mca21 company master data… · pypi.org
-        \\└ “indian company registry data”
+        \\├ scraper import export… · GitHub
+        \\├ mca21 company master data… · PyPI
+        \\└ indian company registry data
     );
 }
 
@@ -4139,7 +4347,7 @@ test "a web search whose row keeps core's words still counts its sites in the he
     };
     try expectSearchRowsForTest(alloc, &calls, 120,
         \\● Searched the web · 2 queries
-        \\├ “zig 0.17 release notes” · github.com
+        \\├ zig 0.17 release notes · GitHub
         \\└ Searched
     );
 }
@@ -4151,28 +4359,28 @@ test "web searches in a group with other work keep their verb, and the header co
     const first = webSearchCallForTest(1, "exa_search", github_queries_for_test[0], github_filter_for_test, "", .completed);
     const second = webSearchCallForTest(2, "exa_search", github_queries_for_test[2], github_filter_for_test, "", .completed);
     try expectSearchRowsForTest(alloc, &.{ first, second, fetch }, 120,
-        \\● Searched github.com · 2 queries, read a web page
-        \\├ Searched “github zaubacorp scraper python Indian company registry MCA data CIN directors”
-        \\├ Searched “github open source Indian company data API MCA21 company master data free dataset OpenCorporates alternativ…
+        \\● Searched GitHub · 2 queries, read a web page
+        \\├ Searched zaubacorp scraper python Indian company registry MCA data CIN directors
+        \\├ Searched open source Indian company data API MCA21 company master data free dataset OpenCorporates alternative
         \\└ Fetched README.md · github.com
     );
     try expectSearchRowsForTest(alloc, &.{ first, second, fetch }, 40,
-        \\● Searched github.com · 2 queries …
-        \\├ Searched “github zaubacorp scraper py…
-        \\├ Searched “github open source Indian c…
+        \\● Searched GitHub · 2 queries …
+        \\├ Searched zaubacorp scraper python…
+        \\├ Searched open source Indian company…
         \\└ Fetched README.md · github.com
     );
     // One search has no count, and a search kept to another site names it.
     const pypi = webSearchCallForTest(2, "exa_search", "mca21 client", ",\"include_domains\":[\"pypi.org\"]", "", .completed);
     try expectSearchRowsForTest(alloc, &.{ first, fetch }, 120,
-        \\● Read a web page, searched github.com
-        \\├ Searched “github zaubacorp scraper python Indian company registry MCA data CIN directors”
+        \\● Read a web page, searched GitHub
+        \\├ Searched zaubacorp scraper python Indian company registry MCA data CIN directors
         \\└ Fetched README.md · github.com
     );
     try expectSearchRowsForTest(alloc, &.{ first, pypi, fetch }, 120,
         \\● Searched the web · 2 queries, read a web page
-        \\├ Searched “github zaubacorp scraper python Indian company registry MCA data CIN directors” · github.com
-        \\├ Searched “mca21 client” · pypi.org
+        \\├ Searched zaubacorp scraper python Indian company registry MCA data CIN directors · GitHub
+        \\├ Searched mca21 client · PyPI
         \\└ Fetched README.md · github.com
     );
 }
@@ -4183,23 +4391,23 @@ test "a web search the model made again shows once with its calls counted, and t
     var again = notes;
     again.entry.raw_bytes.id = 2;
     again.detail.entry_id = 2;
-    try expectSearchRowsForTest(alloc, &.{ notes, again }, 120, "● Searched github.com for “zig 0.17 release notes” · 2 calls");
+    try expectSearchRowsForTest(alloc, &.{ notes, again }, 120, "● Searched GitHub for zig 0.17 release notes · 2 calls");
     const changelog = webSearchCallForTest(3, "exa_search", "zig 0.17 changelog", github_filter_for_test, "", .completed);
     try expectSearchRowsForTest(alloc, &.{ notes, again, changelog }, 120,
-        \\● Searched github.com · 3 queries
-        \\├ “zig 0.17 release notes” · 2 calls
-        \\└ “zig 0.17 changelog”
+        \\● Searched GitHub · 3 queries
+        \\├ zig 0.17 release notes · 2 calls
+        \\└ zig 0.17 changelog
     );
 }
 
-test "a web search's Ctrl+O line shows its site and its whole query, which core's status cuts" {
+test "a web search's Ctrl+O line names its site and all of its words, which core's status cuts" {
     const alloc = std.testing.allocator;
     const Case = struct { call: SearchCallForTest, line: []const u8 };
     const cases = [_]Case{
-        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[3], github_filter_for_test, "", .completed), .line = "● Searched github.com for “" ++ github_queries_for_test[3] ++ "”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[3], github_filter_for_test, "", null), .line = "● Searching github.com for “" ++ github_queries_for_test[3] ++ "”" },
-        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .line = "● Searched github.com for “zig 0.17 release notes”" },
-        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .line = "● Searched the web for “zig 0.17 release notes”" },
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[3], github_filter_for_test, "", .completed), .line = "● Searched GitHub for " ++ github_queries_for_test[3]["github ".len..] },
+        .{ .call = webSearchCallForTest(1, "exa_search", github_queries_for_test[3], github_filter_for_test, "", null), .line = "● Searching GitHub for " ++ github_queries_for_test[3]["github ".len..] },
+        .{ .call = webSearchCallForTest(1, "web_search", "zig 0.17 release notes", ",\"allowed_domains\":[\"github.com\"]", " | allowed: github.com", .completed), .line = "● Searched GitHub for zig 0.17 release notes" },
+        .{ .call = webSearchCallForTest(1, "exa_search", "zig 0.17 release notes", "", "", .completed), .line = "● Searched the web for zig 0.17 release notes" },
     };
     for (cases) |case| {
         const line = try formatExpandedChild(alloc, case.call.entry, &case.call.detail);
@@ -6462,6 +6670,10 @@ const StoryRowText = struct {
     suffix: []const u8,
     /// Why the row's latest call failed, in one short line, or "".
     reason: []const u8 = "",
+    /// For a web search's row, which cuts at a word end, where the search's
+    /// words start in `body` (`clipAtWordEnd`); null for a row cut where it
+    /// ends.
+    word_cut: ?usize = null,
     /// The phrase with fewer of its command's steps named, each one narrower
     /// than the one before, which a failed row tries so its reason fits.
     fewer_steps: []const []const u8 = &.{},
@@ -6594,6 +6806,9 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         .suffix = tail,
         .reason = reason,
         .fewer_steps = fewer_steps,
+        // A web search's body is its phrase, since a search row neither
+        // fails nor names folders.
+        .word_cut = if (search_text) |search| search.words_start else null,
     };
 }
 
@@ -7599,6 +7814,7 @@ test "a failed command's reason of wide and combining characters clips at the ed
 /// `mark` after them, as clipStoryRow writes a row with no reason.
 fn clipStoryPhrase(scratch: std.mem.Allocator, lead: []const u8, row: *const StoryRow, text: *const StoryRowText, mark: []const u8, cols: u16, style: SummaryStyle) ![]const u8 {
     const tail = try std.mem.concat(scratch, u8, &.{ text.suffix, mark });
+    if (text.word_cut) |words_start| return clipAtWordEnd(scratch, lead, text.body, words_start, tail, cols, style.text_style);
     if (!try entryShowsDiffStats(scratch, row.detail))
         return clipKeepingTail(scratch, try std.mem.concat(scratch, u8, &.{ lead, text.body }), tail, cols, style.text_style);
     const tail_width = display_width.visibleWidthIgnoringAnsi(tail);
@@ -9050,7 +9266,7 @@ fn highlightCommandPhrase(
 /// Ctrl+O's line for one tool call: its state mark, then its phrase at the
 /// two-column indent responses use, with no tree marks, and any status
 /// continuation under the four-column detail indent.
-fn formatExpandedChild(
+pub fn formatExpandedChild(
     alloc: std.mem.Allocator,
     entry: TranscriptEntry,
     detail: ?*const ToolDetailRecord,
