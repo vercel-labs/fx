@@ -23,6 +23,7 @@ FRONT_DOORS = {
     "src/core/indexer": "indexer.zig",
     "src/core/recovery": "recovery.zig",
     "src/core/session_manager": "api.zig",
+    "src/libfx": "lib.zig",
 }
 
 
