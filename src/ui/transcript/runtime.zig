@@ -7430,7 +7430,7 @@ pub const TranscriptRuntime = struct {
         const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return;
         const call: types.ToolCall = .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = arguments_json };
         switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, sessions, call)) {
-            .no_command, .unnamed => {},
+            .none, .session, .unnamed => {},
             .named => |row| {
                 defer alloc.free(row.display);
                 self.setToolCommandMetadata(alloc, started.id, row.display, row.action_label) catch |err| debug_trace.logf(
