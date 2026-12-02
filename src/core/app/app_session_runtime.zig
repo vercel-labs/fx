@@ -3892,7 +3892,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
             const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse return;
-            if (agent.session_persistence.loop_io.task != null) return;
+            if (comptime agents.hasAgentField(App, "loops")) {
+                if (agent.session_persistence.loop_io.task != null) return;
+            }
             const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
             const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
