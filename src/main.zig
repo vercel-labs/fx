@@ -2267,6 +2267,11 @@ const App = struct {
         self.mcp.openHostMenu();
     }
 
+    /// Whether terminal bytes wait for the event loop to read them.
+    pub fn terminalInputWaiting(self: *App) bool {
+        return self.terminal.inputWaiting();
+    }
+
     /// The composer's text is the menu's filter.
     pub fn mcpHostMenuKey(self: *App, key: mcp_host.menu.Key) !void {
         const was = self.mcp.host_menu.screen;

@@ -366,6 +366,20 @@ pub const TerminalState = struct {
         };
     }
 
+    /// Whether terminal bytes wait to be read now. It polls stdin alone and
+    /// does not wait, so the resize wake pipe stays for `pollInput`.
+    pub fn inputWaiting(self: TerminalState) bool {
+        if (comptime builtin.target.os.tag == .wasi) return wasm_terminal.pollInput(0) == 1;
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stdin_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        const outcome = poll_once.pollOnce(&fds, 0) catch return false;
+        if (outcome != .ready) return false;
+        return pollResultFromRevents(fds[0].revents).readable;
+    }
+
     /// Waits at most `timeout_ms` for input. A signal ends the wait with
     /// nothing to read, so a caller with a deadline, such as the theme
     /// query, works out the time left again.
