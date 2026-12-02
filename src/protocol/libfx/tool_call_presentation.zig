@@ -82,8 +82,11 @@ pub fn describeToolCall(
     mcp_identity: ?catalog_state.ToolIdentity,
 ) Allocator.Error!ToolCallPresentation {
     if (registry.lookup(call.name)) |tool| {
+        const title = try describeTitleOrGeneric(registry, arena, call);
+        // A run outside this machine says where after the verb, as fx ask's row does.
+        const phrase = if (call.command_placement) |placement| placement.runnerPhrase() else null;
         return .{
-            .title = try describeTitleOrGeneric(registry, arena, call),
+            .title = if (phrase) |runner| try arena.print("{s} {s}", .{ title, runner }) else title,
             .meta = .{ .internal = tool.internal },
         };
     }

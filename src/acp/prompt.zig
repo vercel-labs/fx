@@ -2755,6 +2755,7 @@ fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
             .render_assistant_text = false,
             .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
             .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+            .resolve_command_placement = if (ctx.host.cfg.allowsNativeTools()) resolveCommandPlacement else null,
             .describe_tool_action = describeToolAction,
             .describe_tool_action_completed = describeToolActionCompleted,
             .describe_tool_action_denied = describeToolActionDenied,
@@ -3455,6 +3456,7 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
 }
 
@@ -3472,6 +3474,14 @@ fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: T
     );
 }
 
+/// Where a shell call runs: on this machine, in the remote sandbox, or in an
+/// isolated one. The card's title and the rows name a run that is not local.
+fn resolveCommandPlacement(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?types.CommandPlacement {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = try ctx.toolContext(arena);
+    return tool_admission.runCommandPlacement(tool_ctx.admissionInput(), arena, call);
+}
+
 fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
@@ -3480,6 +3490,7 @@ fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: Tool
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
 }
 
@@ -3491,6 +3502,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -4657,6 +4669,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
                 .resolved_display_target = started.resolved_display_target,
+                .command_placement = started.command_placement,
             });
         },
         .terminal => |terminal| {
@@ -7831,6 +7844,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+        .resolve_command_placement = if (ctx.host.cfg.allowsNativeTools()) resolveCommandPlacement else null,
         .describe_tool_action = describeToolAction,
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
