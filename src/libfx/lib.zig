@@ -147,6 +147,14 @@ pub const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
 pub const web_search_contract = @import("../core/tooling/web_search_contract.zig");
 pub const web_search_policy = @import("../core/tooling/web_search_policy.zig");
 pub const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
+pub const approval_decision = @import("../core/permissions/approval_decision.zig");
+pub const command_admission = @import("../core/permissions/command_admission.zig");
+pub const direct_command = @import("../core/permissions/direct_command.zig");
+pub const permission_gate = @import("../core/permissions/permission_gate.zig");
+pub const permission_request = @import("../core/permissions/permission_request.zig");
+pub const permissions = @import("../core/permissions/permissions.zig");
+pub const review_record = @import("../core/permissions/review_record.zig");
+pub const session_permission_state = @import("../core/permissions/session_permission_state.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
