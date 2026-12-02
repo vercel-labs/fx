@@ -149,7 +149,9 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
 
 /// The agent a finished hook check changes. A picker's pick owns its target from the moment it was submitted: it is the
 /// agent the check started for (`Taken.agent_key`), whatever pickers opened or closed while its hooks ran, and null once
-/// that agent is gone. Any other change is the screen agent's.
+/// that agent is gone. A subagent keeps its own model choice in its session, so its pick applies whatever is on screen;
+/// main's choice is the screen's selection, so main's pick applies only while main is on screen, and is dropped
+/// otherwise. Any other change is the screen agent's.
 pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
     const App = @TypeOf(app.*);
     const picked = switch (taken.change) {
@@ -160,9 +162,6 @@ pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@Typ
     const screen = agents.screenAgentOf(app);
     if (!picked) return screen;
     if (@intFromPtr(screen) == taken.agent_key) return screen;
-    if (comptime @hasField(App, "main_agent")) {
-        if (@intFromPtr(&app.main_agent) == taken.agent_key) return &app.main_agent;
-    }
     if (comptime @hasField(App, "child_agents")) {
         for (app.child_agents.items) |child| {
             if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
