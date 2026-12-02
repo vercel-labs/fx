@@ -2680,21 +2680,30 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// close stops all work, as every last close does (LastCloseEndsQueuedWork).
 fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
     const membership = state.memberships.items[index];
-    const orphaned = orphaned: {
-        var audience = lockAudience(membership.session);
-        defer audience.unlock();
-        const session = membership.session;
-        break :orphaned !session.closed and session.holders == 1 and session.members.items.len == 0;
-    };
-    if (!orphaned) return removeMembershipAt(state, index);
+    if (!lastHolderOfEmpty(membership.session)) return removeMembershipAt(state, index);
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
         const keeps = membership.member.extensions.contains(.keep_turn_on_disconnect) or runningTurnKeeps(membership.session);
         // Each call takes the line lock first, with no other lock of the session held.
         if (!keeps and sessionPromptRunning(membership.session)) handleCancel(membership.session, false);
         reapSessionPrompt(membership.session, true);
+        // A client that joined during the wait keeps the session: this holder only lets go of it, and
+        // that client's leave closes it later (`tests/tla/acp/AcpSessionStaysOpen.tla`
+        // StaysOpenWhileMember, mutant-b-wait-no-recheck).
+        if (!lastHolderOfEmpty(membership.session)) {
+            debug_trace.logf("acp", "event=session_kept_by_joiner session={s}", .{membership.session.session_id});
+            return removeMembershipAt(state, index);
+        }
     }
     closeSession(state, membership.session);
+}
+
+/// Whether the caller's membership is the last hold on `session`, which nobody closed and which has
+/// no member left. Read under `audience_mutex`, which a join takes to list its member.
+fn lastHolderOfEmpty(session: *ActiveSessionState) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    return !session.closed and session.holders == 1 and session.members.items.len == 0;
 }
 
 /// The live member record for `connection_id`, or null. The caller holds `audience_mutex`.
