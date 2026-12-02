@@ -13,9 +13,11 @@
 \* tool the host turned on.
 \*
 \* Mode is what libfx does with a call when no policy is set. "ask" is the
-\* design: it asks the host. "auto" is libfx today: the default mode runs a
-\* dynamic tool after an automatic review, with no question to the host
-\* (src/core/tooling/tool_admission.zig:1519-1546, see sockets-today.cfg).
+\* design, and since F12 it is libfx's default: it asks the host. "auto" is what
+\* libfx did before F12: the default mode ran a dynamic tool after an automatic
+\* review, with no question to the host (src/core/tooling/tool_admission.zig:1519-1546,
+\* see sockets-today.cfg). fx acp keeps auto as its own default, and that mode is
+\* fx's policy.
 \* SdkAnswer is the answer the SDK gives when the app set no policy: "yes"
 \* (decision 24), or "cancelled", which sdk/engine.js sends when the app has
 \* no onPermission (sdk/engine.js:1782-1786).

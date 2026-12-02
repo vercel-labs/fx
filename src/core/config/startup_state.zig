@@ -422,7 +422,9 @@ pub fn loadLibfxStartupState(
         .workspace_root = owned_workspace,
         .selected_model = selected_model,
         .configured_model = configured_model,
-        .permission_mode = .auto,
+        // libfx's host answers each tool call, so libfx asks before a tool runs
+        // unless the host passes another mode.
+        .permission_mode = .ask,
         .agent_step_limit = default_agent_step_limit,
         .context_enabled = false,
         .auto_upgrade = false,
