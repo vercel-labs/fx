@@ -1185,7 +1185,8 @@ test "a server's last stderr lines reach the sink and the tail before its exit d
 }
 
 test "a server's stderr tail drops the whitespace at each line's end, VT and FF too" {
-    // The tail is shown through the terminal-safe encoding, which turns each into a space.
+    // Each kept line goes through `maskedPrefix`, which shows a control byte as '?', so an untrimmed VT or FF showed as
+    // "vt?" before the joiner.
     const argv = shell("printf 'vt\\013\\nff\\014\\ntab \\t\\r\\n' >&2; exit 3");
     var p: Process = undefined;
     p.init(testing.io, testing.allocator, .{ .argv = &argv, .config = test_config, .poll_ms = 5, .max_line = 64 });
