@@ -2694,10 +2694,15 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
     if (!keepIfLastHolder(state, index, .not_last)) return;
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
-        const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
-        // Each call takes the line lock first, with no other lock of the session held.
-        if (!keeps and sessionPromptRunning(membership.session)) handleCancel(membership.session, false);
-        traceLastInputEnd(membership.session, keeps);
+        // Each call takes the line lock first, with no other lock of the session held. The stdio
+        // connection's end loop has already decided, and traced, what its input end does with a
+        // running turn, and its reap has ended the turn by the time it gets here, so only a running
+        // turn is decided and traced, once for each input end.
+        if (sessionPromptRunning(membership.session)) {
+            const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
+            if (!keeps) handleCancel(membership.session, false);
+            traceLastInputEnd(membership.session, membership.member.connection_id, keeps);
+        }
         reapSessionPrompt(membership.session, true);
         // A client that joined during the wait keeps the session: this holder only lets go of it, and
         // that client's leave closes it later (`tests/tla/acp/AcpSessionStaysOpen.tla`
@@ -3380,8 +3385,9 @@ fn runServer(
         const own_member = ownMember(&state, session);
         if (isOnlyMember(session, own_member.connection_id)) {
             const keeps = keepsTurns(own_member) or runningTurnKeeps(session);
+            const running = sessionPromptRunning(session);
             if (!keeps) handleCancel(session, false);
-            traceLastInputEnd(session, keeps);
+            if (running) traceLastInputEnd(session, own_member.connection_id, keeps);
             if (!keeps) {
                 // The client can't answer any more, so what the turn waits on ends before the turn is awaited.
                 endClientInput(&state);
@@ -3400,9 +3406,10 @@ fn keepsTurns(member: *const Member) bool {
 }
 
 /// Traces what the last member's input end did with the session's running turn: `keep=true` lets it
-/// finish, and `keep=false` has stopped it, to be saved as interrupted. The line comes after the stop.
-fn traceLastInputEnd(session: *const ActiveSessionState, keeps: bool) void {
-    debug_trace.logf("acp", "event=last_input_end session={s} keep={s}", .{ session.session_id, if (keeps) "true" else "false" });
+/// finish, and `keep=false` has stopped it, to be saved as interrupted. The line comes after the stop,
+/// once for each input end that finds a running turn, with the connection whose input ended.
+fn traceLastInputEnd(session: *const ActiveSessionState, connection_id: ConnectionId, keeps: bool) void {
+    debug_trace.logf("acp", "event=last_input_end session={s} connection={any} keep={s}", .{ session.session_id, connection_id, if (keeps) "true" else "false" });
 }
 
 /// Whether the session's running turn was started by a client that listed
@@ -6611,6 +6618,7 @@ fn steerResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, deliv
 fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
     if (comptime host_target.is_wasm) return;
     const line = &session.waiting_prompts;
+    var reached = false;
     const active = taken: {
         lockLine(session);
         defer line.unlock();
@@ -6627,10 +6635,19 @@ fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
                 break :taken active;
             }
             if (!wait) return;
+            if (!reached) {
+                // A test's marker is written outside the line lock; then the slot is read again.
+                reached = true;
+                line.unlock();
+                prompt_test_controls.noteReapReached();
+                lockLine(session);
+                continue;
+            }
             prompt_test_controls.noteTurnWaiting();
             line.waitForTurnChangeLocked();
         }
     };
+    if (!reached) prompt_test_controls.noteReapReached();
     prompt_test_controls.noteReapBeforeJoin();
     // AcpSessionReaders JoinOwn: the join runs outside the lock.
     active.thread.join();

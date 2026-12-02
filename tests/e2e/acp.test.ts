@@ -22832,6 +22832,14 @@ describe("acp: model-independent", () => {
         joiner.close();
         expect(await owner.waitForExit(20_000)).toBe(0);
         expect(owner.stderr).toBe("");
+        // Each input end that finds the running turn is traced once, and keeps it. The owner's always
+        // does. The joiner's does too when the turn has not ended yet as the joiner leaves.
+        const traced = readFileSync(join(root.root, "trace.log"), "utf8").split("\n").filter((line) => line.includes("event=last_input_end"));
+        const connections = traced.map((line) => /connection=(\S+)/.exec(line)?.[1]);
+        expect(traced.length).toBeGreaterThanOrEqual(1);
+        expect(new Set(connections).size).toBe(traced.length);
+        expect(connections).not.toContain(undefined);
+        for (const line of traced) expect(line).toContain("keep=true");
       } finally {
         heldReply.resolve(finalText("UNUSED"));
         joiner?.close();
