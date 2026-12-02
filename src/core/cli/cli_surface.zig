@@ -7946,7 +7946,7 @@ test "provider google with a saved key selects Google with its default model" {
 
     var cfg = testConfig();
     var providers = provider_set.gateway_only(test_builtin_gateway.provider_bundle);
-    providers.google = .{ .model_catalog = google_gemini_models.model_catalog_provider };
+    providers.google = .{ .model_catalog = google_gemini_models.fixed_model_catalog_provider };
     cfg.provider_set = providers;
 
     var capture = CaptureOutput.init(alloc);
