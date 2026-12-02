@@ -33,6 +33,12 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
             write_tree(root, {**ROOTS, **files})
             return check_libfx_boundary.crossings(root)
 
+    def direct(self, files: dict[str, str]) -> list[check_libfx_boundary.DirectImport]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {**ROOTS, **files})
+            return check_libfx_boundary.direct_imports(root)
+
     def test_a_closure_without_ui_or_app_passes(self) -> None:
         found = self.crossings(
             {
@@ -158,6 +164,70 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:1 imports src/core/app/app.zig", stderr.getvalue())
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
+
+    def test_a_root_that_imports_an_engine_file_directly_fails(self) -> None:
+        found = self.direct(
+            {
+                "src/wasm_core_main.zig": 'const provider_set = @import("core/gateway/provider_set.zig");\n',
+                "src/core/gateway/provider_set.zig": "",
+            }
+        )
+        self.assertEqual(
+            [("src/wasm_core_main.zig", 1, "src/core/gateway/provider_set.zig")],
+            [(breach.root, breach.line, breach.target) for breach in found],
+        )
+
+    def test_a_root_that_reaches_engine_files_through_lib_and_its_transports_passes(self) -> None:
+        found = self.direct(
+            {
+                "src/wasm_core_main.zig": (
+                    'const libfx = @import("libfx/lib.zig");\n'
+                    'const acp = @import("acp/server.zig");\n'
+                    'const stream = @import("gateway/host_stream_provider.zig");\n'
+                    'const attachments = @import("core/hosts/js_host_attachments.zig");\n'
+                ),
+                "src/libfx/lib.zig": "",
+                "src/acp/server.zig": "",
+                "src/gateway/host_stream_provider.zig": "",
+                "src/core/hosts/js_host_attachments.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_non_path_imports_and_the_napi_fetch_state_file_pass(self) -> None:
+        found = self.direct(
+            {
+                "src/napi_core_main.zig": (
+                    'const std = @import("std");\n'
+                    'const build_options = @import("build_options");\n'
+                    'const c = @import("node_api");\n'
+                    'const session_manager = @import("session_manager");\n'
+                    'const fetch_state = @import("napi_fetch_state.zig");\n'
+                ),
+                "src/napi_fetch_state.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_main_reports_a_direct_engine_import_and_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    **ROOTS,
+                    "src/wasm_core_main.zig": 'const provider_set = @import("core/gateway/provider_set.zig");\n',
+                    "src/core/gateway/provider_set.zig": "",
+                },
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_libfx_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assertIn(
+            "src/wasm_core_main.zig:1 imports src/core/gateway/provider_set.zig directly; reach it through src/libfx/lib.zig",
+            stderr.getvalue(),
+        )
 
     def test_this_repository_keeps_libfx_out_of_the_terminal_app_and_the_cli(self) -> None:
         self.assertEqual([], check_libfx_boundary.crossings(REPO_ROOT))
