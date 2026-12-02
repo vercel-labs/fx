@@ -662,7 +662,9 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
           mode: "ask_stream",
           argv: ["ask", "--auto", "Read note.txt and reply."],
           cwd: workspace,
-          needle: "First chunk paragraph.",
+          // The last word of the first step: fx paints a streamed line in
+          // parts, so the whole line never shows in one write.
+          needle: "paragraph.",
           onPtyClosed: () => releaseTurn2(),
           env: {
             HOME: home,
