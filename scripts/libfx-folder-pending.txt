@@ -23,7 +23,6 @@ src/core/session/
 
 # The log format moves; its storage is the host's, behind its storage socket
 # (src/core/session_storage/).
-src/core/session_manager/
 
 src/core/compactor/
 

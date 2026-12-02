@@ -49,7 +49,7 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zig build test-session-manager": (
         "core/session_manager/api.zig",
         (
-            'root_source_file = b.path("src/core/session_manager/api.zig")',
+            'root_source_file = b.path("src/libfx/session_manager/api.zig")',
             "const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });",
             "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
             "test_step.dependOn(&run_session_manager_tests.step);",
@@ -58,7 +58,7 @@ TEST_STEP_BUILDS: dict[str, tuple[str, tuple[str, ...]]] = {
     "zig build test-session-manager (hooks)": (
         "core/session_manager/api.zig",
         (
-            'root_source_file = b.path("src/core/session_manager/api.zig")',
+            'root_source_file = b.path("src/libfx/session_manager/api.zig")',
             "const session_manager_hook_tests = b.addTest(.{ .root_module = session_manager_hook_test_modules.session_manager });",
             "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
             "test_step.dependOn(&run_session_manager_hook_tests.step);",

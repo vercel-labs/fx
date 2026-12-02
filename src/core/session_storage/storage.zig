@@ -1,5 +1,5 @@
 //! The session storage socket on a real file system: fx's host of
-//! `src/core/session_manager/storage_socket.zig`, and the only code that
+//! `src/libfx/session_manager/storage_socket.zig`, and the only code that
 //! touches the file system for the session manager. It knows nothing about
 //! sessions.
 //!

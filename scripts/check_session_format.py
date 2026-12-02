@@ -24,7 +24,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 from scripts.check_libfx_boundary import imports_of  # noqa: E402
 
-FORMAT = "src/core/session_manager/"
+FORMAT = "src/libfx/session_manager/"
 HOST = "src/core/session_storage/"
 HOST_FILES = ("storage.zig", "storage_fault.zig", "lock_wait.zig")
 

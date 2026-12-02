@@ -1,5 +1,5 @@
 //! The session manager's storage on a real file system: the host side of its
-//! storage socket (`src/core/session_manager/storage_socket.zig`). fx, the
+//! storage socket (`src/libfx/session_manager/storage_socket.zig`). fx, the
 //! Node addon and fx-core.wasm fill the socket with `socket`, and the session
 //! manager's own tests and drivers with `faultySocket` to crash it on purpose.
 //! The build makes it the named module `session_storage`.

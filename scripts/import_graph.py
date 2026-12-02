@@ -57,7 +57,7 @@ DOORS = {
     "src/core/indexer": "src/core/indexer/indexer.zig",
     "src/libfx/quiesce": "src/libfx/quiesce/quiesce.zig",
     "src/libfx/recovery": "src/libfx/recovery/recovery.zig",
-    "src/core/session_manager": "src/core/session_manager/api.zig",
+    "src/libfx/session_manager": "src/libfx/session_manager/api.zig",
     "src/libfx": "src/libfx/lib.zig",
 }
 

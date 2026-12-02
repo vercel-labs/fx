@@ -1386,7 +1386,7 @@ function buildServeLab(
   writeFileSync(smBoPath, [
     "pub const hooks = false;",
     'pub const trace_dir = "/tmp/sm-traces";',
-    'pub const src_dir = "src/core/session_manager";',
+    'pub const src_dir = "src/libfx/session_manager";',
     "",
   ].join("\n"));
   writeFileSync(tpPath, [

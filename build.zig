@@ -691,7 +691,7 @@ fn addSessionManager(
 }
 
 /// The file system under the session manager's storage socket
-/// (`src/core/session_manager/storage_socket.zig`). It imports the session
+/// (`src/libfx/session_manager/storage_socket.zig`). It imports the session
 /// manager for the socket's types and shares its options, so both agree on
 /// `hooks`. The session manager itself never imports it outside its own
 /// test builds: it reaches storage only through the socket.
@@ -748,7 +748,7 @@ fn sessionManagerModule(
     const options = b.addOptions();
     options.addOption(bool, "hooks", hooks);
     options.addOptionPathUntracked("trace_dir", b.graph.path(.install_prefix, "session-manager-traces"));
-    options.addOptionPathUntracked("src_dir", b.path("src/core/session_manager"));
+    options.addOptionPathUntracked("src_dir", b.path("src/libfx/session_manager"));
     for (fuzz_corpora) |corpus| {
         if (corpus.target.module != .session_manager) continue;
         options.addOption(
@@ -758,7 +758,7 @@ fn sessionManagerModule(
         );
     }
     const module = b.createModule(.{
-        .root_source_file = b.path("src/core/session_manager/api.zig"),
+        .root_source_file = b.path("src/libfx/session_manager/api.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
