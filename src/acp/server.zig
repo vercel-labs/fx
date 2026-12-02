@@ -3185,21 +3185,32 @@ fn resolveSubagentAuthority(
 }
 
 /// Joins the child threads before the session they append to can close
-/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
+/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren). Two callers can
+/// stop one session's host at once, such as the last holder's end and a session/close
+/// from a client that joined after that end looked at the session. The host and its
+/// children leave the session in one hold of `audience_mutex`, taken alone, so only
+/// the first caller stops them, outside the lock, and the other finds none.
 pub fn disableSubagentHost(session: *ActiveSessionState) void {
     // The host is never created when native tools are off, so libfx's kernel has nothing to free.
     if (comptime build_options.libfx_kernel) return;
-    if (session.subagent_host) |host| {
-        prompt_test_controls.noteSubagentHostTaken();
-        host.deinit();
+    const host, const children = taken: {
+        var audience = lockAudience(session);
+        defer audience.unlock();
+        const host = session.subagent_host;
+        const children = session.subagent_v2_children;
         session.subagent_host = null;
+        session.subagent_v2_children = null;
+        break :taken .{ host, children };
+    };
+    if (host) |stopped| {
+        prompt_test_controls.noteSubagentHostTaken();
+        stopped.deinit();
     }
-    if (session.subagent_v2_children) |children| {
-        children.deinit();
+    if (children) |owned| {
+        owned.deinit();
         const main_record = holdMain(session);
         defer main_record.drop();
-        main_record.alloc.destroy(children);
-        session.subagent_v2_children = null;
+        main_record.alloc.destroy(owned);
     }
 }
 
