@@ -4894,7 +4894,7 @@ fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued:
 
 /// The text a queued prompt's accepted record keeps: its text blocks, joined with a newline as a
 /// turn joins them. Other blocks, such as images and resources, are not kept. Caller owns it.
-fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+pub fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
     var text: std.ArrayList(u8) = .empty;
     errdefer text.deinit(alloc);
     const prompt = params.get("prompt") orelse return text.toOwnedSlice(alloc);

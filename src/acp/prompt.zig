@@ -2778,6 +2778,72 @@ test "libfx inline prompt source references survive capture without a filesystem
     try std.testing.expectEqual(@as(usize, 0), attachments.taken);
 }
 
+test "a queued prompt's record text is the text its turn's parse gives" {
+    const alloc = std.testing.allocator;
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+    const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ png ++ "\"}";
+    const cases = [_][]const u8{
+        // Text only.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}",
+        // Image only.
+        "{\"prompt\":[" ++ image ++ "]}",
+        // Text and an image.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"look\"}," ++ image ++ "]}",
+        // Two images, with text between them.
+        "{\"prompt\":[" ++ image ++ ",{\"type\":\"text\",\"text\":\"and\"}," ++ image ++ "]}",
+        // An image a libfx host names by its source, with no bytes.
+        "{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"sourceRef\":\"host:original\"}]}",
+        // A resource's text, under its file line, and without a uri.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/a.txt\",\"text\":\"body\"}}]}",
+        "{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"https://example.com/a\",\"text\":\"remote\"}}," ++ image ++ "]}",
+        "{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"text\":\"no uri\"}}]}",
+        // A resource with no text gives none.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"only\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/b.txt\"}}]}",
+        // Blocks the parse passes over give no text.
+        "{\"prompt\":[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/c.txt\",\"name\":\"c\"},{\"type\":\"audio\",\"data\":\"AA==\",\"mimeType\":\"audio/wav\"},7,{\"text\":\"untyped\"},{\"type\":\"text\",\"text\":5},{\"type\":\"text\",\"text\":\"kept\"}]}",
+        // Empty text blocks still take their line.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"text\",\"text\":\"after\"}]}",
+        // No blocks.
+        "{\"prompt\":[]}",
+    };
+    for (cases) |params| {
+        var parsed = try parsePromptInput(alloc, params);
+        defer parsed.deinit(alloc);
+        const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
+        defer json.deinit();
+        const queued = try server.queuedPromptText(alloc, json.value.object);
+        defer alloc.free(queued);
+        std.testing.expectEqualStrings(parsed.text, queued) catch |err| {
+            std.debug.print("prompt: {s}\n", .{params});
+            return err;
+        };
+    }
+}
+
+test "a queued prompt the turn's parse refuses keeps its text blocks only" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        // Bytes that are not canonical base64.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"Zh==\"}]}",
+        // An image with no media type.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"data\":\"AA==\"}]}",
+        // A host attachment, which only a libfx host's store holds.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"_meta\":{\"sh.fx/attachment\":3}}]}",
+    };
+    for (cases) |params| {
+        if (parsePromptInput(alloc, params)) |accepted| {
+            var kept = accepted;
+            kept.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
+        defer json.deinit();
+        const queued = try server.queuedPromptText(alloc, json.value.object);
+        defer alloc.free(queued);
+        try std.testing.expectEqualStrings("keep", queued);
+    }
+}
+
 const PendingPromptImage = struct {
     id: usize,
     bytes: []u8,
