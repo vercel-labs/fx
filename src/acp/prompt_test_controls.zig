@@ -158,6 +158,29 @@ pub fn noteHolderLetsGo() void {
     }
 }
 
+/// Set by a unit test. A reap that waits for a running turn to end marks `turn_waiting` each time it
+/// starts to wait (`reapSessionPrompt`). Null outside a test.
+pub var turn_waiting: ?*Gate = null;
+
+pub fn noteTurnWaiting() void {
+    if (comptime builtin.is_test) {
+        if (turn_waiting) |gate| gate.mark();
+    }
+}
+
+/// Set by a unit test. A caller of `disableSubagentHost` that has the session's subagent host in hand,
+/// and is about to stop it, adds one to `subagent_host_takes`, and the first such caller parks on
+/// `subagent_host_gate` (`parkFirst`). Null outside a test.
+pub var subagent_host_takes: ?*std.atomic.Value(usize) = null;
+pub var subagent_host_gate: ?*Gate = null;
+
+pub fn noteSubagentHostTaken() void {
+    if (comptime builtin.is_test) {
+        if (subagent_host_takes) |count| _ = count.fetchAdd(1, .seq_cst);
+        if (subagent_host_gate) |gate| gate.parkFirst();
+    }
+}
+
 /// Set by a unit test. Each `closeSession` adds one. Null outside a test.
 pub var session_closes: ?*std.atomic.Value(usize) = null;
 
@@ -221,6 +244,11 @@ pub fn noteReapBeforeJoin() void {
     if (comptime builtin.is_test) {
         if (reap_gate) |gate| gate.park();
     }
+}
+
+/// Called once by each reap that finds a turn, outside the line lock: before it first
+/// waits for a turn that still runs, or else before its join.
+pub fn noteReapReached() void {
     if (comptime build_options.libfx) return;
     const control = terminalControls() orelse permissionControls() orelse return;
     // The marker only tells a test that the reap came first, and nothing
