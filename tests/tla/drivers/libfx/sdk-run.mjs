@@ -44,6 +44,9 @@ const catalog = { object: "list", data: [{ id: "sdk/tool-model", type: "language
 const workdir = await mkdtemp(join(tmpdir(), "libfx-sockets-"));
 const executed = new Set();
 const onPermissionCalls = [];
+// The SDK reports each permission question and its answer through onEvent.
+const permissionEvents = [];
+const answerOf = (optionId) => (optionId === "allow_once" ? "yes" : optionId === "reject_once" ? "no" : "cancelled");
 
 const tools = [];
 if (spec.tools.includes("lookup")) {
@@ -98,7 +101,10 @@ const agent = await createFxEngine({
   model: "sdk/tool-model",
   fetch,
   tools,
-  ...(spec.onPermission ? { onPermission: () => { onPermissionCalls.push(true); return "allow-once"; } } : {}),
+  onEvent(event) {
+    if (event.type === "permission.request" || event.type === "permission.resolve") permissionEvents.push(event);
+  },
+  ...(spec.onPermission ? { onPermission: () => { onPermissionCalls.push(true); return "allow_once"; } } : {}),
   ...(backend === "native"
     ? { nativeAddon: join(worktree, "zig-out", "lib", "libfx.node") }
     : { wasm: await readFile(join(worktree, "zig-out", "bin", "fx-core.wasm")) }),
@@ -154,6 +160,11 @@ spec.calls.forEach((name, index) => {
   const start = starts.find((event) => String(event.id) === `call-${id}`);
   if (!start) return;
   ops.push({ op: "call", name: start.name, id, offered });
+  const requested = permissionEvents.findIndex((event) => event.type === "permission.request" && event.request?.toolCall?.toolCallId === `call-${id}`);
+  if (requested >= 0) {
+    ops.push({ op: "ask", id });
+    ops.push({ op: "answer", id, ans: answerOf(permissionEvents[requested + 1]?.optionId) });
+  }
   // The stream decides whether the call ran: a call that ends without an
   // error ran, whoever ran it. A host tool's own effect is what its executor
   // did, so only an executed host tool gets the file effect.
@@ -182,6 +193,7 @@ const trace = {
     providerCalls: spec.calls.filter((name) => spec.providers.includes(name)).length,
     providerAnswered,
     onPermissionCalls: onPermissionCalls.length,
+    permissionRequests: permissionEvents.filter((event) => event.type === "permission.request").length,
     eventTypes: [...new Set(events.map((event) => event.type))],
     workdir,
   },

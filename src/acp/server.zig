@@ -3263,7 +3263,7 @@ fn answerRefusal(session: *ActiveSessionState, pending: *const PendingOutbound, 
     return null;
 }
 
-fn parsePermissionDecision(root: std.json.Value) ?types.ToolPermissionDecision {
+pub fn parsePermissionDecision(root: std.json.Value) ?types.ToolPermissionDecision {
     if (root != .object) return null;
     const outcome = root.object.get("outcome") orelse return null;
     if (outcome != .object) return null;

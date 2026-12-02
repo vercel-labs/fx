@@ -13,9 +13,11 @@
 \* tool the host turned on.
 \*
 \* Mode is what libfx does with a call when no policy is set. "ask" is the
-\* design: it asks the host. "auto" is libfx today: the default mode runs a
-\* dynamic tool after an automatic review, with no question to the host
-\* (src/core/tooling/tool_admission.zig:1519-1546, see sockets-today.cfg).
+\* design, and since F12 it is libfx's default: it asks the host. "auto" is what
+\* libfx did before F12: the default mode ran a dynamic tool after an automatic
+\* review, with no question to the host (src/core/tooling/tool_admission.zig:1519-1546,
+\* see sockets-today.cfg). fx acp keeps auto as its own default, and that mode is
+\* fx's policy.
 \* SdkAnswer is the answer the SDK gives when the app set no policy: "yes"
 \* (decision 24), or "cancelled", which sdk/engine.js sends when the app has
 \* no onPermission (sdk/engine.js:1782-1786).
@@ -34,7 +36,7 @@ CONSTANTS
 
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
-         "run_after_off", "answer_reused"}
+         "run_after_off", "unoffered_runs", "answer_reused"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -67,6 +69,11 @@ vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap>>
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
 
+\* An answer the question did not offer: an option id that the question does not
+\* list. The SDK refuses it, so the core stores it as cancelled. The planted
+\* defect unoffered_runs stores it as it came.
+Unoffered == "unoffered"
+
 \* The planted defect builtin_tool ships one tool that the host never registered.
 BuiltinSet == IF Bug = "builtin_tool" THEN {"t2"} ELSE {}
 
@@ -93,7 +100,7 @@ TypeOK ==
     /\ ran \subseteq Ids
     /\ errored \subseteq Ids
     /\ everAsked \subseteq Ids
-    /\ answer \in [Ids -> ({"none"} \cup Answers)]
+    /\ answer \in [Ids -> ({"none"} \cup Answers \cup {Unoffered})]
 
 Init ==
     /\ registry = InitRegistry
@@ -168,10 +175,10 @@ AskHost(c) ==
 \* sdk_answers_no lets it answer no.
 HostAnswers(c, a) ==
     /\ c \in asked
-    /\ a \in Answers
+    /\ a \in Answers \cup {Unoffered}
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
-    /\ answer' = [answer EXCEPT ![c] = a]
+    /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
     /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
@@ -196,6 +203,7 @@ RunTool(c) ==
     /\ (policy = "some" \/ answer[c] = "yes" \/ (Mode = "auto" /\ policy = "none")
         \/ callName[c] \in providerOn
         \/ (Bug = "run_unanswered" /\ answer[c] = "none")
+        \/ (Bug = "unoffered_runs" /\ answer[c] = Unoffered)
         \/ ReusedYes(c))
     /\ answer' = IF ReusedYes(c) THEN [answer EXCEPT ![c] = "yes"] ELSE answer
     /\ pending' = pending \ {c}
@@ -228,7 +236,7 @@ Next ==
     \/ \E p \in Providers : HostEnableProviderTool(p)
     \/ \E n \in Names \cup Providers : ModelCalls(n)
     \/ \E c \in Ids : AskHost(c)
-    \/ \E c \in Ids, a \in Answers : HostAnswers(c, a)
+    \/ \E c \in Ids, a \in Answers \cup {Unoffered} : HostAnswers(c, a)
     \/ \E c \in Ids : RunTool(c)
     \/ \E c \in Ids : ToolError(c)
     \/ PowerOff
