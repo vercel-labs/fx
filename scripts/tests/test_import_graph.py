@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from scripts.check_libfx_boundary import BANNED, ROOTS
+from scripts.check_libfx_boundary import BANNED, ROOTS, imports_of
 from scripts.import_graph import CLI_DIRECTORIES, LIBFX_ROOTS, graph, import_targets, is_cli, module_of
 
 
@@ -76,6 +76,30 @@ class ImportGraphTests(unittest.TestCase):
             'const std = @import("std");\n'
         )
         self.assertEqual(["a.zig", "g.zig"], list(import_targets(text)))
+
+    def test_an_import_split_over_lines_is_read(self) -> None:
+        # zig fmt keeps an @import( whose string is on the next line.
+        text = (
+            "const a = @import(\n"
+            '    "a.zig",\n'
+            ");\n"
+            'const b = @import( "b.zig" );\n'
+            'const c = @import("\\x63.zig");\n'
+            "// const d = @import(\n"
+            '//     "d.zig",\n'
+            "// );\n"
+        )
+        self.assertEqual(["a.zig", "b.zig", "c.zig"], list(import_targets(text)))
+
+    def test_it_reads_imports_as_the_boundary_guard_does(self) -> None:
+        text = 'const a = @import(\n    "a.zig",\n);\nconst std = @import("std");\n'
+        with tempfile.TemporaryDirectory() as folder:
+            repo = pathlib.Path(folder)
+            (repo / "src").mkdir()
+            (repo / "src" / "a.zig").write_text("", encoding="utf-8")
+            (repo / "src" / "root.zig").write_text(text, encoding="utf-8")
+            guard = [target for _, target in imports_of(repo, "src/root.zig")]
+        self.assertEqual(guard, [f"src/{target}" for target in import_targets(text)])
 
     def test_cli_side_and_roots_are_the_boundary_guards(self) -> None:
         # scripts/check-libfx-boundary.sh fails on what this reader calls a crossing.

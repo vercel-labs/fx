@@ -25,6 +25,10 @@
 //   bun tests/tla/drivers/import_rules/driver.ts --base <commit> --head <commit>
 //   bun tests/tla/drivers/import_rules/driver.ts --self-check
 //
+// On a branch stacked on another pull request, pass --base <its base>: the
+// default base, the merge base with origin/main, can still have crossings
+// that the stack cuts, and the empty baseline then REJECTS it.
+//
 // Exit codes: 0 ACCEPTED, or every self-check verdict as required; 1 REJECTED,
 // or a self-check verdict missed; 2 a usage or tool failure.
 import { appendFileSync, cpSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
