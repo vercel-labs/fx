@@ -67,6 +67,9 @@ pub const Store = union(enum) {
     /// A host that saves only the turn's pieces itself, as fx-term.wasm's
     /// JavaScript host does.
     host_pieces: Hook("append_turn_piece"),
+    /// A subagent's own log, which saves only each reply's usage: the
+    /// child's turns reach its parent.
+    child_log: Hook("record_usage"),
 };
 
 pub const SessionLog = struct {
@@ -237,6 +240,7 @@ pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
             socket.session_log_turns = true;
         },
         .host_pieces => |append| socket.append_turn_piece = append,
+        .child_log => |record| socket.record_usage = record,
     }
     if (opts.terminals) |release| socket.release_agent_terminal_lease = release;
     return socket;

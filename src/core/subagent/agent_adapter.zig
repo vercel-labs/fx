@@ -493,48 +493,67 @@ pub fn childFunctions(
 }
 
 fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(childSocketCore(context), childSocketConfig(context), childSocketOptions(context));
+}
+
+fn childSocketCore(context: *Context) libfx.socket.Core {
+    const captures_workspace = context.turn.capturesWorkspace();
     return .{
         .ctx = context,
-        .observer = context.config.tool_context.observer,
-        .agent_stream_provider = context.config.tool_context.agent_stream_provider,
-        .tool_registry = context.config.tool_context.tool_registry,
-        .context_registry = context.config.context_registry,
-        .context_enabled = context.config.context_enabled,
-        .available_model_capabilities = availableModelCapabilities,
-        .resolve_model_capabilities = resolveModelCapabilities,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
-        .release_agent_terminal_lease = releaseAgentTerminalLease,
-        .live_tool_authority = context.turn.liveToolAuthorityProvider(),
-        .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
         .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
-        .check_tool_availability = checkToolAvailability,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermission,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermission,
-        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
-        .resolve_command_placement = resolveCommandPlacement,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolAction,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
-        .start_workspace_capture = if (context.turn.capturesWorkspace()) startWorkspaceCapture else null,
-        .reach_workspace = if (context.turn.capturesWorkspace()) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .propagate_grant = discardGrant,
         .emit_event = emitLiveEvent,
-        .save_route_recovery_status = saveRouteRecoveryStatus,
         .refresh_gateway_credential = refreshGatewayCredential,
         .format_tool_execution_error = formatToolExecutionError,
-        .report_usage = reportUsage,
-        .record_usage = recordUsage,
+        .propagate_grant = discardGrant,
+        .start_workspace_capture = if (captures_workspace) startWorkspaceCapture else null,
+        .reach_workspace = if (captures_workspace) reachWorkspace else null,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+    };
+}
+
+fn childSocketConfig(context: *Context) libfx.socket.SocketConfig {
+    return .{
+        .agent_stream_provider = context.config.tool_context.agent_stream_provider,
+        .tool_registry = context.config.tool_context.tool_registry,
+        .context_registry = context.config.context_registry,
+        .context_enabled = context.config.context_enabled,
+        .observer = context.config.tool_context.observer,
+    };
+}
+
+fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
+    return .{
+        .store = .{ .child_log = recordUsage },
+        .route_recovery_status = saveRouteRecoveryStatus,
+        .child = .{
+            .live_tool_authority = context.turn.liveToolAuthorityProvider(),
+            .tool_activity_recorder = context.turn.toolActivityRecorder(),
+        },
+        .terminals = releaseAgentTerminalLease,
+        .presentation = .{
+            .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+            .resolve_command_placement = resolveCommandPlacement,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolAction,
+            .describe_tool_action_denied = describeToolActionDenied,
+            .report_usage = reportUsage,
+        },
     };
 }
 
