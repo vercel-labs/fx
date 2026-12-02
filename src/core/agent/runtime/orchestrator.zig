@@ -9759,6 +9759,55 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
     try std.testing.expectEqualStrings("current_request: the parent's context\n", try turnRootUserContext(arena, child, job));
 }
 
+/// Per-step resources owned by one iteration of `processQueuedPromptLoop`.
+/// Keeping cleanup in one out-of-line helper avoids repeating 11 defer and
+/// errdefer chains at every `try`, `return`, `continue`, and `break` in the loop.
+const StepExitScope = struct {
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    arena: Allocator,
+    turn_id: u64,
+    cancel_flag: *std.atomic.Value(bool),
+    on_error: bool = false,
+    stream_ctx: ?*runtime_assistant_stream.StreamChunkContext = null,
+    call_rows: ?*CallRows = null,
+    clear_waiting_rows: bool = false,
+    recovery_has_unexecuted_tool_start: ?*bool = null,
+    request_recovery: ?*runtime_request_recovery.RequestRecovery = null,
+    stream_result: ?*runtime_gateway_step.StreamResult = null,
+    stream_result_set: ?*bool = null,
+    preparation_batch: ?*tool_preparation.ReadyCallBatch = null,
+    settled_vision_ids: ?*std.ArrayList(usize) = null,
+
+    noinline fn release(self: *const StepExitScope) void {
+        if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
+        if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
+        if (self.stream_result_set) |set| {
+            if (set.*) self.stream_result.?.deinit(self.arena);
+        }
+        if (self.request_recovery) |rr| {
+            if (self.on_error) {
+                self.finalization.request_closed = rr.isClosed();
+                if (self.cancel_flag.load(.seq_cst)) {
+                    rr.cancel() catch |err| {
+                        debug_trace.logf("recovery", "cancelled request status unsaved err={s}", .{@errorName(err)});
+                    };
+                } else rr.endWithError();
+            }
+            rr.deinit();
+        }
+        if (self.recovery_has_unexecuted_tool_start) |has_start| {
+            if (has_start.* and self.finalization.outcome != .paused) {
+                settle_deferred_tool_starts(self.deps, self.stream_ctx.?, self.arena, self.turn_id, self.cancel_flag);
+            }
+        }
+        if (self.clear_waiting_rows) self.finalization.waiting_rows = null;
+        if (self.call_rows) |rows| rows.finishStep();
+        if (self.stream_ctx) |ctx| ctx.deinit();
+        if (self.deps.observer) |observer| observer.endStep();
+    }
+};
+
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -10028,7 +10077,15 @@ fn processQueuedPromptLoop(
         length_resend_effort = null;
         const step_effort = resend_effort orelse config.effort;
         if (deps.observer) |observer| observer.beginStep(current_step_index);
-        defer if (deps.observer) |observer| observer.endStep();
+        var step_scope: StepExitScope = .{
+            .deps = deps,
+            .finalization = finalization,
+            .arena = arena,
+            .turn_id = turn_id,
+            .cancel_flag = config.cancel_flag,
+        };
+        defer step_scope.release();
+        errdefer step_scope.on_error = true;
         const step_ctx: TraceContext = .{ .turn_id = turn_id, .step_id = debug_trace.nextStepId(), .subagent_id = config.subagent_id };
         const presentation_group_id = runtime_tool_presentation.presentationGroupForStep(
             active_presentation_group_id,
@@ -10149,7 +10206,7 @@ fn processQueuedPromptLoop(
                 .presentation_group_id = presentation_group_id,
             },
         };
-        defer stream_ctx.deinit();
+        step_scope.stream_ctx = &stream_ctx;
 
         if (earlier_run.toRestore()) |checkpoint| {
             earlier_run.restored = true;
@@ -10212,9 +10269,9 @@ fn processQueuedPromptLoop(
         // attempt or a retry has given that text back (`noteSettledCall`).
         var held_live_call: ?types.ModelCallRecord = null;
         var call_rows: CallRows = .{ .deps = deps, .held = &held_live_call };
-        defer call_rows.finishStep();
+        step_scope.call_rows = &call_rows;
         finalization.waiting_rows = call_rows.waitingRows();
-        defer finalization.waiting_rows = null;
+        step_scope.clear_waiting_rows = true;
         // The current failure's HTTP error notice is already on screen.
         var http_failure_notice_shown = false;
         // The next send reads the stored credential again, after a sign-in.
@@ -10234,11 +10291,7 @@ fn processQueuedPromptLoop(
         var request_images_last_refused: ?usize = null;
         var recovery_has_unexecuted_tool_start = false;
         var successful_recovery_strategy: ?resend_strategy.Strategy = null;
-        defer {
-            if (recovery_has_unexecuted_tool_start and finalization.outcome != .paused) {
-                settle_deferred_tool_starts(deps, &stream_ctx, arena, turn_id, config.cancel_flag);
-            }
-        }
+        step_scope.recovery_has_unexecuted_tool_start = &recovery_has_unexecuted_tool_start;
         // This step's model request, recovered by `src/core/recovery/`: it
         // decides when to resend after a transient failure, and the status
         // line says so. Prefill, language, image-size, and overflow retries
@@ -10249,21 +10302,7 @@ fn processQueuedPromptLoop(
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
-        // `deinit` clears a status still shown on every exit; an error exit
-        // reports `failed` first, unless the person cancelled: an error that
-        // leaves the step after the cancel ends the request as cancelled
-        // (`tests/tla/compaction/CompactionCancel.tla` RecoveryNeverFailsOnCancel).
-        defer request_recovery.deinit();
-        errdefer {
-            if (config.cancel_flag.load(.seq_cst)) {
-                request_recovery.cancel() catch |err| {
-                    debug_trace.logf("recovery", "cancelled request status unsaved err={s}", .{@errorName(err)});
-                };
-            } else request_recovery.endWithError();
-        }
-        // The caller ends a turn this step's error leaves; it reads here
-        // whether fx closed the request for a closed window.
-        errdefer finalization.request_closed = request_recovery.isClosed();
+        step_scope.request_recovery = &request_recovery;
         // The turn's first request resumes the one a previous fx process left
         // unfinished, unless steering took the earlier run's place.
         if (try request_recovery.start(route_fast_mode, earlier_run.takeResume()) == null) {
@@ -12207,7 +12246,8 @@ fn processQueuedPromptLoop(
             if (vision_mode != .required) configured_first_tool_choice_pending = false;
             break;
         }
-        defer if (stream_result_set) stream_result.deinit(arena);
+        step_scope.stream_result = &stream_result;
+        step_scope.stream_result_set = &stream_result_set;
         // The accepted call's line, after its text and before its tools.
         if (held_live_call) |held| publishHeldModelCall(deps, held);
         held_live_call = null;
@@ -13222,7 +13262,7 @@ fn processQueuedPromptLoop(
                 err,
             );
         };
-        defer preparation_batch.deinit(arena, arena);
+        step_scope.preparation_batch = &preparation_batch;
         var classifier_ctx: PreparationClassifierContext = .{
             .deps = deps,
         };
@@ -13465,7 +13505,7 @@ fn processQueuedPromptLoop(
             malformed_arguments_retry.observe(tool_call);
         }
         var settled_vision_ids: std.ArrayList(usize) = .empty;
-        defer mem_utils.deinitList(arena, &settled_vision_ids);
+        step_scope.settled_vision_ids = &settled_vision_ids;
         var parallel_skip_until: usize = 0;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
