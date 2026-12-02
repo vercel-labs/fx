@@ -52,6 +52,7 @@ const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
@@ -436,8 +437,9 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// The mode and permission policy the turn started with. They shape the
+    /// offers made at its start (the tool list and the MCP catalog). Permission
+    /// decisions read the session's live mode.
     captured_mode: ?[]const u8 = null,
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
@@ -586,14 +588,17 @@ const AcpContext = struct {
                 .gateway_chat_url = self.host.cfg.gateway_chat_url,
             });
         }
-        return self.toolContextWithGrants(grants_copy);
+        // A root turn's tools read the session's mode now, under the lock above, as its
+        // actions do. A subagent turn keeps the mode its admission captured.
+        const permission_mode = if (self.isSubagentTurn()) self.captured_permission_mode orelse session.permission_mode else session.permission_mode;
+        return self.toolContextWithGrants(grants_copy, permission_mode);
     }
 
     /// The tool context a call uses, with a grants slice the caller already
     /// owns: a subagent's turn passes an empty one, which
     /// `subagent_agent_adapter.run` replaces with `admission.grants`. The
     /// sign-in is the turn's own copy (`TurnSettings`).
-    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant) tool_runtime.Context {
+    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant, permission_mode: PermissionMode) tool_runtime.Context {
         const fourth_main_record = server.holdMain(self.session);
         defer fourth_main_record.drop();
         const fifth_main_record = server.holdMain(self.session);
@@ -631,7 +636,7 @@ const AcpContext = struct {
             .ultrafast_mode = self.turn.ultrafast_mode,
             .effort = self.turn.effort,
             .first_call_tool_choice = session.first_call_tool_choice,
-            .permission_mode = self.captured_permission_mode orelse session.permission_mode,
+            .permission_mode = permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
@@ -1916,7 +1921,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
         .provider_set = state.host.cfg.provider_set,
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -1931,6 +1936,7 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(active),
         .user_hooks = active.hooksRuntime(),
         .hooks_trust_required = true,
+        .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
 }
 
@@ -2065,6 +2071,72 @@ test "libfx inline prompt source references survive capture without a filesystem
     try with_store.captureImagesInline(alloc);
     try std.testing.expectEqualStrings("host:original", with_store.images[0].source_ref.?);
     try std.testing.expectEqual(@as(usize, 0), attachments.taken);
+}
+
+test "a queued prompt's record text is the text its turn's parse gives" {
+    const alloc = std.testing.allocator;
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+    const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ png ++ "\"}";
+    const cases = [_][]const u8{
+        // Text only.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}",
+        // Image only.
+        "{\"prompt\":[" ++ image ++ "]}",
+        // Text and an image.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"look\"}," ++ image ++ "]}",
+        // Two images, with text between them.
+        "{\"prompt\":[" ++ image ++ ",{\"type\":\"text\",\"text\":\"and\"}," ++ image ++ "]}",
+        // An image a libfx host names by its source, with no bytes.
+        "{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"sourceRef\":\"host:original\"}]}",
+        // A resource's text, under its file line, and without a uri.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/a.txt\",\"text\":\"body\"}}]}",
+        "{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"https://example.com/a\",\"text\":\"remote\"}}," ++ image ++ "]}",
+        "{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"text\":\"no uri\"}}]}",
+        // A resource with no text gives none.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"only\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/b.txt\"}}]}",
+        // Blocks the parse passes over give no text.
+        "{\"prompt\":[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/c.txt\",\"name\":\"c\"},{\"type\":\"audio\",\"data\":\"AA==\",\"mimeType\":\"audio/wav\"},7,{\"text\":\"untyped\"},{\"type\":\"text\",\"text\":5},{\"type\":\"text\",\"text\":\"kept\"}]}",
+        // Empty text blocks still take their line.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"text\",\"text\":\"after\"}]}",
+        // No blocks.
+        "{\"prompt\":[]}",
+    };
+    for (cases) |params| {
+        var parsed = try parsePromptInput(alloc, params);
+        defer parsed.deinit(alloc);
+        const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
+        defer json.deinit();
+        const queued = try queuedPromptText(alloc, json.value.object);
+        defer alloc.free(queued);
+        std.testing.expectEqualStrings(parsed.text, queued) catch |err| {
+            std.debug.print("prompt: {s}\n", .{params});
+            return err;
+        };
+    }
+}
+
+test "a queued prompt the turn's parse refuses keeps its text blocks only" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        // Bytes that are not canonical base64.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"Zh==\"}]}",
+        // An image with no media type.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"data\":\"AA==\"}]}",
+        // A host attachment, which only a libfx host's store holds.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"_meta\":{\"sh.fx/attachment\":3}}]}",
+    };
+    for (cases) |params| {
+        if (parsePromptInput(alloc, params)) |accepted| {
+            var kept = accepted;
+            kept.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
+        defer json.deinit();
+        const queued = try queuedPromptText(alloc, json.value.object);
+        defer alloc.free(queued);
+        try std.testing.expectEqualStrings("keep", queued);
+    }
 }
 
 const PendingPromptImage = struct {
@@ -2281,6 +2353,73 @@ fn ownedCallIds(alloc: Allocator, value: std.json.Value) Allocator.Error![][]u8 
     return ids.toOwnedSlice(alloc);
 }
 
+/// A turn's text from its prompt's blocks: a text block's text, `[Image #N]` for each image, and
+/// a resource's text under its `File:` line, each on a line of its own. The turn's parse and a
+/// queued prompt's accepted record (`queuedPromptText`) both join it here.
+const PromptText = struct {
+    buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PromptText, alloc: Allocator) void {
+        self.buf.deinit(alloc);
+    }
+
+    fn startLine(self: *PromptText, alloc: Allocator) Allocator.Error!void {
+        if (self.buf.items.len > 0) try self.buf.append(alloc, '\n');
+    }
+
+    fn addText(self: *PromptText, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        try self.startLine(alloc);
+        try self.buf.appendSlice(alloc, text);
+    }
+
+    fn addImage(self: *PromptText, alloc: Allocator, id: usize) Allocator.Error!void {
+        // Room for the longest id a usize holds.
+        var placeholder: [64]u8 = undefined;
+        try self.startLine(alloc);
+        try self.buf.appendSlice(alloc, image_attachments.formatImagePlaceholder(&placeholder, id) catch unreachable);
+    }
+
+    fn addResource(self: *PromptText, alloc: Allocator, uri: []const u8, text: []const u8) Allocator.Error!void {
+        try self.startLine(alloc);
+        if (uri.len > 0) {
+            try self.buf.appendSlice(alloc, "File: ");
+            try self.buf.appendSlice(alloc, uri);
+            try self.buf.append(alloc, '\n');
+        }
+        try self.buf.appendSlice(alloc, text);
+    }
+};
+
+/// The text a queued prompt's accepted record keeps: the text its turn's parse gives `params`,
+/// with its images numbered from 1, so a prompt with only an image still has a record. A prompt
+/// the parse refuses keeps its text blocks only, and its turn refuses it when it runs. The parse
+/// reads no host attachments here: only a libfx host has them, and the turn takes them. Caller
+/// owns the text.
+pub fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var parsed = parsePromptValue(alloc, .{ .object = params }, 1, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return textBlocksText(alloc, params),
+    };
+    defer parsed.deinit(alloc);
+    return alloc.dupe(u8, parsed.text);
+}
+
+/// The text blocks of `params`'s prompt, joined as a turn joins them. Caller owns the text.
+fn textBlocksText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var text: PromptText = .{};
+    errdefer text.deinit(alloc);
+    const prompt = params.get("prompt") orelse return text.buf.toOwnedSlice(alloc);
+    if (prompt != .array) return text.buf.toOwnedSlice(alloc);
+    for (prompt.array.items) |block| {
+        if (block != .object) continue;
+        const kind = block.object.get("type") orelse continue;
+        const value = block.object.get("text") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) continue;
+        try text.addText(alloc, value.string);
+    }
+    return text.buf.toOwnedSlice(alloc);
+}
+
 fn parsePromptInputWithFirstImageId(
     alloc: Allocator,
     params_json: []const u8,
@@ -2291,33 +2430,44 @@ fn parsePromptInputWithFirstImageId(
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch
         return .{ .text = try alloc.dupe(u8, "") };
     defer parsed.deinit();
+    return parsePromptValue(alloc, parsed.value, first_image_id, attachments);
+}
 
-    if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
+/// `parsePromptInputWithFirstImageId` on params that are already parsed. `first_image_id` is at
+/// least 1. The result owns copies of what it keeps from `params`.
+fn parsePromptValue(
+    alloc: Allocator,
+    params: std.json.Value,
+    first_image_id: usize,
+    attachments: ?host_attachments.Store,
+) !ParsedPromptInput {
+    std.debug.assert(first_image_id != 0);
+    if (params != .object) return .{ .text = try alloc.dupe(u8, "") };
 
-    const continue_recovery = acp_types.metaBool(parsed.value.object, "sh.fx/continueRecovery") orelse false;
-    const fresh_output = acp_types.metaBool(parsed.value.object, "sh.fx/freshOutput") orelse false;
-    const input_id: ?[]const u8 = if (acp_types.metaField(parsed.value.object, "sh.fx/inputId")) |value|
+    const continue_recovery = acp_types.metaBool(params.object, "sh.fx/continueRecovery") orelse false;
+    const fresh_output = acp_types.metaBool(params.object, "sh.fx/freshOutput") orelse false;
+    const input_id: ?[]const u8 = if (acp_types.metaField(params.object, "sh.fx/inputId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
     else
         null;
-    const input_accepted = acp_types.metaBool(parsed.value.object, "sh.fx/inputAccepted") orelse false;
-    const turn_id: ?[]const u8 = if (acp_types.metaField(parsed.value.object, "sh.fx/turnId")) |value|
+    const input_accepted = acp_types.metaBool(params.object, "sh.fx/inputAccepted") orelse false;
+    const turn_id: ?[]const u8 = if (acp_types.metaField(params.object, "sh.fx/turnId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
     else
         null;
-    const rerun_value = acp_types.metaField(parsed.value.object, "sh.fx/rerun");
+    const rerun_value = acp_types.metaField(params.object, "sh.fx/rerun");
     // A JavaScript host gives a time it can hold as a number.
-    const yield_at_ms: ?i64 = if (acp_types.metaInteger(parsed.value.object, "sh.fx/yieldAt")) |ms|
+    const yield_at_ms: ?i64 = if (acp_types.metaInteger(params.object, "sh.fx/yieldAt")) |ms|
         if (ms > 0 and ms <= max_host_time_ms) ms else null
     else
         null;
 
-    const prompt_arr = parsed.value.object.get("prompt") orelse
+    const prompt_arr = params.object.get("prompt") orelse
         return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
     if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
 
-    var text_buf: std.ArrayList(u8) = .empty;
-    defer text_buf.deinit(alloc);
+    var prompt_text: PromptText = .{};
+    defer prompt_text.deinit(alloc);
     var targets: std.ArrayList(context_contract.ApplicableTarget) = .empty;
     defer {
         for (targets.items) |target| alloc.free(@constCast(target.path));
@@ -2342,10 +2492,7 @@ fn parsePromptInputWithFirstImageId(
 
         if (std.mem.eql(u8, block_type.string, "text")) {
             if (block.object.get("text")) |text_val| {
-                if (text_val == .string) {
-                    if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-                    try text_buf.appendSlice(alloc, text_val.string);
-                }
+                if (text_val == .string) try prompt_text.addText(alloc, text_val.string);
             }
         } else if (std.mem.eql(u8, block_type.string, "image")) {
             const media_type_value = block.object.get("mimeType") orelse return error.InvalidPromptImage;
@@ -2374,11 +2521,7 @@ fn parsePromptInputWithFirstImageId(
 
             const image_id = std.math.add(usize, first_image_id, pending_images.items.len) catch
                 return error.ImageIdOverflow;
-            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-            var placeholder: std.Io.Writer.Allocating = .init(alloc);
-            defer placeholder.deinit();
-            try image_attachments.writeImagePlaceholder(&placeholder.writer, image_id);
-            try text_buf.appendSlice(alloc, placeholder.writer.buffered());
+            try prompt_text.addImage(alloc, image_id);
 
             const media_type = try alloc.dupe(u8, media_type_value.string);
             errdefer alloc.free(media_type);
@@ -2425,15 +2568,7 @@ fn parsePromptInputWithFirstImageId(
                         }
                     }
                     if (resource.object.get("text")) |text_val| {
-                        if (text_val == .string) {
-                            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-                            if (uri.len > 0) {
-                                try text_buf.appendSlice(alloc, "File: ");
-                                try text_buf.appendSlice(alloc, uri);
-                                try text_buf.append(alloc, '\n');
-                            }
-                            try text_buf.appendSlice(alloc, text_val.string);
-                        }
+                        if (text_val == .string) try prompt_text.addResource(alloc, uri, text_val.string);
                     }
                 }
             }
@@ -2441,7 +2576,7 @@ fn parsePromptInputWithFirstImageId(
     }
 
     var result = ParsedPromptInput{
-        .text = try alloc.dupe(u8, text_buf.items),
+        .text = try alloc.dupe(u8, prompt_text.buf.items),
         .continue_recovery = continue_recovery,
         .fresh_output = fresh_output,
         .input_accepted = input_accepted,
@@ -2521,29 +2656,24 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
     return session.session_rt.cacheWarmer();
 }
 
+/// The session's permission mode now. `selectSessionMode` writes it under
+/// `subagent_authority_mutex`, so this read takes that lock too and holds nothing else.
+/// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
+fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return server.liveSessionPermissionMode(ctx.host, ctx.session);
+}
+
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx));
+}
+
+fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
     const session = ctx.session;
-    session.capture_home = if (!ctx.session.workspace_capture)
-        null
-    else if (server.sessionsStore(ctx.host)) |store|
-        store.home
-    else
-        null;
-    var deps: agent_runtime.AgentRuntimeDeps = .{
+    return .{
         .ctx = @ptrCast(ctx),
-        .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
-        .report_usage = reportUsage,
-        .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
-        .render_assistant_text = false,
-        .tool_registry = ctx.toolRegistry(),
-        .context_registry = ctx.host.cfg.context_registry,
-        .context_enabled = ctx.session.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
-        // The web core's host keeps its steering queue, so the core asks it
-        // while a reply streams whether a steer should cut it short.
-        .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
@@ -2553,32 +2683,67 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
-        .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolActionCompleted,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
-        .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.v2 != null)
-            appendTurnPiece
-        else if (session.journal != null)
-            appendJournalToolIntent
-        else
-            null,
-        // ACP leaves a refused or failed turn out of the history, and the host
-        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
-        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
-        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
-        .session_log_turns = false,
-        .record_usage = if (session.v2 != null) recordUsage else null,
-        .cache_warmer = acpCacheWarmer(ctx.host, session),
-        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .propagate_grant = retainAcpGrant,
+        .emit_event = emitEvent,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .format_tool_execution_error = formatToolExecutionError,
+    };
+}
+
+fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
+    return .{
+        .observer = ctx.observer,
+        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.host.cfg.context_registry,
+        .context_enabled = ctx.session.context_enabled,
+        .cache_warmer = acpCacheWarmer(ctx.host, ctx.session),
+    };
+}
+
+/// ACP leaves a refused or failed turn out of the history, and the host
+/// that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+/// native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+/// (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
+fn acpSocketStore(session: *server.ActiveSessionState) libfx.socket.Store {
+    if (session.v2 != null) return .{ .session_log = .{
+        .append_turn_piece = appendTurnPiece,
+        .save_recovery_record = null,
+        .record_usage = recordUsage,
+        .save_prompt_images = savePromptImages,
+        .host_ends_failed_turns = true,
+    } };
+    if (session.journal != null) return .{ .journal = appendJournalToolIntent };
+    return .none;
+}
+
+fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
+    const session = ctx.session;
+    return .{
+        .store = acpSocketStore(session),
+        .live_root_mode = acpSnapshotRootPermissionMode,
+        .catalog_failure = modelCatalogFailure,
+        .route_recovery_status = saveRouteRecoveryStatus,
+        .steering = .{
+            // The web core's host keeps its steering queue, so the core asks it
+            // while a reply streams whether a steer should cut it short.
+            .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
+        },
+        .host_tools = publishDeferredToolCompletion,
+        .terminals = if (ctx.host.cfg.allowsNativeTools()) releaseAgentTerminalLease else null,
+        .reports = .{
+            .record_tool_call_rejected = recordToolCallRejected,
+            .record_tool_call_failed = recordToolCallFailed,
+        },
         .recovery_checkpoint = if (session.journal != null)
             .{
                 .set = setJournalProgress,
@@ -2586,25 +2751,23 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
             }
         else
             null,
-        .propagate_grant = retainAcpGrant,
-        // Bound on every turn: a member that does not list session.compaction still gets the done line.
-        .compaction_activity = .{
-            .begin = compactionBegin,
-            .running = compactionRunning,
-            .settle = compactionSettle,
+        .presentation = .{
+            .render_assistant_text = false,
+            .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
+            .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+            .resolve_command_placement = if (ctx.host.cfg.allowsNativeTools()) resolveCommandPlacement else null,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolActionCompleted,
+            .describe_tool_action_denied = describeToolActionDenied,
+            // Bound on every turn: a member that does not list session.compaction still gets the done line.
+            .compaction_activity = .{
+                .begin = compactionBegin,
+                .running = compactionRunning,
+                .settle = compactionSettle,
+            },
+            .report_usage = reportUsage,
         },
-        .emit_event = emitEvent,
-        .save_route_recovery_status = saveRouteRecoveryStatus,
-        .refresh_gateway_credential = refreshGatewayCredential,
-        .available_model_capabilities = availableModelCapabilities,
-        .resolve_model_capabilities = resolveModelCapabilities,
-        .model_catalog_failure = modelCatalogFailure,
-        .format_tool_execution_error = formatToolExecutionError,
-        .record_tool_call_rejected = recordToolCallRejected,
-        .record_tool_call_failed = recordToolCallFailed,
     };
-    if (ctx.host.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
-    return deps;
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending
@@ -2952,12 +3115,13 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = ctx.session;
     try ctx.host.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.session.workspace_root,
         .access_scope = ctx.session.workspace.access.scope(ctx.session.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        // The mode now, as the TUI's note reads it (`src/core/app/app_agent_runtime.zig`), so a
+        // change made during the turn shows in the next request.
+        .permission_mode = acpSnapshotRootPermissionMode(raw_ctx),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -2995,7 +3159,7 @@ fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agen
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const mode = ctx.captured_mode orelse ctx.session.mode;
+    const mode = server.liveSessionModeId(ctx.host, ctx.session);
     if (try ctx.host.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.session), mode, call.name)) |reason| {
         return .{ .result = .{ .failure = reason } };
     }
@@ -3292,6 +3456,7 @@ fn describeToolAction(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, dis
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
 }
 
@@ -3309,6 +3474,14 @@ fn resolveToolActionDisplayTarget(raw_ctx: *anyopaque, arena: Allocator, call: T
     );
 }
 
+/// Where a shell call runs: on this machine, in the remote sandbox, or in an
+/// isolated one. The card's title and the rows name a run that is not local.
+fn resolveCommandPlacement(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?types.CommandPlacement {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const tool_ctx = try ctx.toolContext(arena);
+    return tool_admission.runCommandPlacement(tool_ctx.admissionInput(), arena, call);
+}
+
 fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall, display_target: ?[]const u8, advertised_dynamic_tool_names: []const []const u8) ![]const u8 {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (try tool_presentation.formatSubagentPlainAction(arena, call, .completed)) |line| return line;
@@ -3317,6 +3490,7 @@ fn describeToolActionCompleted(raw_ctx: *anyopaque, arena: Allocator, call: Tool
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
 }
 
@@ -3328,6 +3502,7 @@ fn describeToolActionDenied(raw_ctx: *anyopaque, arena: Allocator, call: ToolCal
         .call = call,
         .display_target = display_target,
         .is_available_dynamic_mcp_tool = lifecycleDynamicMcpToolAvailable(ctx, call.name, advertised_dynamic_tool_names),
+        .command_placement = call.command_placement,
     });
     return arena.print("{s}: {s}", .{ label, action });
 }
@@ -4494,6 +4669,7 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
                 .name = started.tool_name,
                 .arguments_json = started.arguments_json orelse "{}",
                 .resolved_display_target = started.resolved_display_target,
+                .command_placement = started.command_placement,
             });
         },
         .terminal => |terminal| {
@@ -6764,7 +6940,7 @@ test "a tool context sends its turn's own copy of the sign-in" {
     // its admission's. Nothing is allocated here, so `std.testing.allocator`
     // would report a leak if this path copied the sign-in into memory nobody
     // frees.
-    const tool_ctx = ctx.toolContextWithGrants(&.{});
+    const tool_ctx = ctx.toolContextWithGrants(&.{}, ctx.session.permission_mode);
     try std.testing.expectEqualStrings(turn_settings.api_key, tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == turn_settings.api_key.ptr);
 }
@@ -7541,18 +7717,49 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("ACP registry context 1", AcpContextRegistryFixture.static_context.?);
     try std.testing.expectEqual(@as(usize, 1), AcpContextRegistryFixture.transient_calls);
     try std.testing.expectEqual(
-        PermissionMode.auto,
+        PermissionMode.ask,
         AcpContextRegistryFixture.transient_permission_mode orelse return error.TestExpectedEqual,
     );
 
     const tool_context = try ctx.toolContext(arena);
-    try std.testing.expectEqual(PermissionMode.auto, tool_context.permission_mode);
+    try std.testing.expectEqual(PermissionMode.ask, tool_context.permission_mode);
     try std.testing.expectEqualStrings("test.acp_context", tool_context.context_registry.defaultProvider().id);
 
     ctx.session.context_enabled = false;
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+}
+
+test "ACP's turn reads the session's live permission mode at each action" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    try refreshProjectContext(state.host, session, alloc);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = session.session_id,
+        .captured_permission_mode = .ask,
+        .updates = turnUpdates(alloc, session, session.session_id),
+    };
+    const deps = agentRuntimeDeps(&ctx);
+    const live_mode = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+
+    session.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.yolo, live_mode(deps.ctx));
+    session.permission_mode = .auto;
+    try std.testing.expectEqual(PermissionMode.auto, live_mode(deps.ctx));
 }
 
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
@@ -7606,6 +7813,154 @@ test "ACP deps validate malformed registered calls" {
         .arguments_json = "{\"url\":1}",
     });
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
+}
+
+/// ACP's socket as `agentRuntimeDeps` built it by hand before the shared
+/// builder. L15 changes no field of it.
+fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
+    const session = ctx.session;
+    var deps: agent_runtime.AgentRuntimeDeps = .{
+        .ctx = @ptrCast(ctx),
+        .observer = ctx.observer,
+        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .report_usage = reportUsage,
+        .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
+        .render_assistant_text = false,
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.host.cfg.context_registry,
+        .context_enabled = ctx.session.context_enabled,
+        .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeSteeringBoundary,
+        // The web core's host keeps its steering queue, so the core asks it
+        // while a reply streams whether a steer should cut it short.
+        .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
+        .append_runtime_context = appendRuntimeContext,
+        .append_static_context = appendStaticContext,
+        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
+        .snapshot_mcp_definition = snapshotMcpDefinition,
+        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
+        .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
+        .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+        .resolve_command_placement = if (ctx.host.cfg.allowsNativeTools()) resolveCommandPlacement else null,
+        .describe_tool_action = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
+        .describe_tool_action_denied = describeToolActionDenied,
+        .permission_target_for_call = permissionTargetForCall,
+        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
+        .execute_tool_call = executeToolCall,
+        .publish_committed_file_handoff = publishCommittedFileHandoff,
+        .publish_deferred_tool_completion = publishDeferredToolCompletion,
+        .propagate_history_turn = propagateHistoryTurn,
+        .append_turn_piece = if (session.v2 != null)
+            appendTurnPiece
+        else if (session.journal != null)
+            appendJournalToolIntent
+        else
+            null,
+        // ACP leaves a refused or failed turn out of the history, and the host
+        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
+        .session_log_turns = false,
+        .record_usage = if (session.v2 != null) recordUsage else null,
+        .cache_warmer = acpCacheWarmer(ctx.host, session),
+        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
+        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
+        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
+        .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .recovery_checkpoint = if (session.journal != null)
+            .{
+                .set = setJournalProgress,
+                .clear = clearJournalProgress,
+            }
+        else
+            null,
+        .propagate_grant = retainAcpGrant,
+        // Bound on every turn: a member that does not list session.compaction still gets the done line.
+        .compaction_activity = .{
+            .begin = compactionBegin,
+            .running = compactionRunning,
+            .settle = compactionSettle,
+        },
+        .emit_event = emitEvent,
+        .save_route_recovery_status = saveRouteRecoveryStatus,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .model_catalog_failure = modelCatalogFailure,
+        .format_tool_execution_error = formatToolExecutionError,
+        .record_tool_call_rejected = recordToolCallRejected,
+        .record_tool_call_failed = recordToolCallFailed,
+    };
+    if (ctx.host.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
+    return deps;
+}
+
+/// Fails when ACP's socket, or the shared builder's from ACP's parts, differs
+/// from the hand-built one.
+fn expectAcpSocketIsBuilders(ctx: *AcpContext) !void {
+    try libfx.socket.expectSameSocket(handBuiltAcpSocket(ctx), agentRuntimeDeps(ctx));
+    try libfx.socket.expectSameSocket(
+        handBuiltAcpSocket(ctx),
+        libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx)),
+    );
+}
+
+test "ACP's socket is the shared builder's, field for field, with no saved session, a v2 log, a libfx journal, both, captures on, and native tools on and off" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, home, .auto);
+    defer state.deinit();
+    const Silent = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    state.writer = frame_writer.Writer.initCallback(null, Silent.write);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = session.session_id, .updates = turnUpdates(alloc, session, session.session_id) };
+
+    for ([_]bool{ true, false }) |native_tools| {
+        test_host.cfg.allow_native_tools = native_tools;
+        try expectAcpSocketIsBuilders(&ctx);
+    }
+    test_host.cfg.allow_native_tools = true;
+    const without_log = agentRuntimeDeps(&ctx);
+
+    session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    try expectAcpSocketIsBuilders(&ctx);
+    // The comparison sees the session log.
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_log, agentRuntimeDeps(&ctx)));
+
+    session.capture_home = home;
+    defer session.capture_home = null;
+    try expectAcpSocketIsBuilders(&ctx);
+
+    session.journal = .{ .writer = &session.client_writer };
+    defer session.journal = null;
+    try expectAcpSocketIsBuilders(&ctx);
+
+    const v2 = session.v2;
+    session.v2 = null;
+    defer session.v2 = v2;
+    try expectAcpSocketIsBuilders(&ctx);
 }
 
 test "a content filter block after a kept failed turn keeps end_turn" {

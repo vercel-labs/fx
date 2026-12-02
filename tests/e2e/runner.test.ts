@@ -4053,6 +4053,43 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
     TIMEOUT * 2,
   );
 
+  test("fx acp's tool call titles name the remote runner as fx ask's rows do, and a local run's titles stay plain", async () => {
+    await withSandboxFixture(
+      [
+        fakeGatewayToolCall("ask-call", "shell", { command: "uname -a", runner: "remote" }),
+        fakeGatewayFinalText("Asked.\n"),
+        fakeGatewayToolCall("acp-remote", "shell", { command: "uname -a", runner: "remote" }),
+        fakeGatewayFinalText("Remote done.\n"),
+        fakeGatewayToolCall("acp-local", "shell", { command: "echo local-ok" }),
+        fakeGatewayFinalText("Local done.\n"),
+      ],
+      async (fixture) => {
+        const asked = await runFx(["ask", "--permission-mode", "full-access", "Run it."], {
+          cwd: fixture.workspace,
+          timeoutMs: TIMEOUT,
+          env: { ...gatewayEnv(fixture.home, fixture.gateway), ...fixture.setup.env },
+        });
+        expect(asked.code).toBe(0);
+        expect(asked.stderr).toContain("Running on remote uname -a");
+
+        const run = await acpRun(fixture, ["Run it remote.", "Run it here."], () => "");
+        expect(run.stopReasons).toEqual(["end_turn", "end_turn"]);
+        const titles = (id: string) => [
+          ...new Set(
+            run.updates
+              .map((message) => message.params?.update)
+              .filter((update) => update?.toolCallId === id && typeof update.title === "string")
+              .map((update) => update.title as string),
+          ),
+        ];
+        // An ACP card's title is the row's verb, and the command is its raw input, so the
+        // runner phrase that fx ask puts after the verb follows the verb here too.
+        expect(titles("acp-remote")).toEqual(["Running on remote"]);
+        expect(titles("acp-local")).toEqual(["Running"]);
+      },
+    );
+  }, TIMEOUT * 3);
+
   test("plain fx ask progress lines say Running on remote for a remote run", async () => {
     await withSandboxFixture(
       shellCall({ command: "uname -a", runner: "remote" }),

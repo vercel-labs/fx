@@ -2,13 +2,13 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const tool_result_errors = @import("../tooling/tool_result_errors.zig");
+const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
 const types = @import("../shared/types.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
-const compactor = @import("../compactor/compactor.zig");
+const compactor = @import("../../libfx/lib.zig").compactor;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {
