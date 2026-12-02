@@ -540,6 +540,8 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       const reply = "Commands ready.\n\n" +
         "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n\n" +
         "```bash\n# setup\n$ echo foo\\\\\nfoo\\\n$ docker run \\\n  $ HOME\nstarted\n```\n\n" +
+        "```bash\n$ echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\nmsg: don't # x hi more\n" +
+        "$ echo \"${msg:-\"it's\"}\" # tail \\\nit's\n$ echo \"first\nsecond\"\nfirst\nsecond\n```\n\n" +
         "    indented one\n\n    indented two\n\n\nAfter.\n";
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
       try {
@@ -566,6 +568,8 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         for (const [target, text] of [
           ["cmd_cat_eof_docs_md", "cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n"],
           ["cmd_echo_foo", "echo foo\\\\\ndocker run \\\n  $ HOME\n"],
+          // Quotes and comments nest in $(...), ${...}, and backquotes as in a shell.
+          ["cmd_echo_msg_echo_don", "echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\necho \"${msg:-\"it's\"}\" # tail \\\necho \"first\nsecond\"\n"],
           ["code_indented_one", "indented one\n\nindented two\n"],
         ]) {
           rmSync(capturePath, { force: true });
