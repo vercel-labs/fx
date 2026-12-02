@@ -307,6 +307,12 @@ function acpLatestUserIsReport(raw: string): boolean {
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
+/** Whether the request's latest user message is a child's approval note (`src/core/subagent/tool_host.zig` noteChildApproval). */
+function acpLatestUserIsApprovalNote(raw: string): boolean {
+  const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
+  return latest.includes("I wait for your approval to run:");
+}
+
 /** A finish event whose usage is the given counts. */
 function acpFinishWithUsage(unified: string, input: number, cacheRead: number, output: number) {
   return {
@@ -5064,8 +5070,11 @@ describe("acp: model-independent", () => {
         const answered = new Set<unknown>();
         let rootCalls = 0;
         let childRequests = 0;
+        // Each child question starts one parent turn that carries its note, so the count is the questions the child asked.
+        let approvalTurns = 0;
         const gateway = startDynamicFakeGateway((body) => {
           if (body.includes('"name":"subagent"')) {
+            if (acpLatestUserIsApprovalNote(body)) approvalTurns += 1;
             if (rootCalls > 0 || acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_MODE_PARENT_DONE");
             rootCalls += 1;
             return fakeGatewayToolCall("sub_mode_call", "subagent", {
@@ -5113,7 +5122,7 @@ describe("acp: model-independent", () => {
           expect(changed.error).toBeUndefined();
           heldSecond.resolve(fakeGatewayToolCall("child_two", "write_file", { path: "child-two.txt", content: "two\n" }));
           // The child's third request follows its tool results, so its writes and questions are done by then.
-          await readUntil("the child's last request", () => childRequests >= 3);
+          await readUntil("the child's last request", () => childRequests >= 3 && approvalTurns >= direction.asked.length);
           const asked = client.rawLines
             .map((line) => JSON.parse(line))
             .filter((message) => message.method === "session/request_permission")
@@ -5121,6 +5130,9 @@ describe("acp: model-independent", () => {
             .map((message) => String(message.params.toolCall.toolCallId).split(":").pop())
             .filter((id) => id !== "sub_mode_call");
           expect(asked).toEqual([...direction.asked]);
+          // Before the fix, the child still checked ask after the root went to full access. Its question went to the
+          // parent, which answered it once, so no client question came, but the parent turn with its note did.
+          expect(approvalTurns).toBe(direction.asked.length);
           expect(existsSync(join(root.workspace, "child-one.txt"))).toBe(direction.written === "child-one.txt");
           expect(existsSync(join(root.workspace, "child-two.txt"))).toBe(direction.written === "child-two.txt");
           expect(client.stderr).toBe("");
@@ -5130,6 +5142,83 @@ describe("acp: model-independent", () => {
           gateway.stop();
           rmSync(root.root, { recursive: true, force: true });
         }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP keeps a subagent child's own profile permission mode when the root changes mode during its turn",
+    async () => {
+      // The child's profile sets ask. The profile's mode wins over the parent's in the authority resolver that the TUI
+      // child also uses (`src/core/subagent/authority.zig` modeFor), so its second write still asks after the root
+      // changes to full access.
+      const root = createIsolatedRoot("fx-acp-subagent-profile-mode-");
+      // A project profile cannot set a permission mode, so the profile is the user's, in the fx home.
+      writeAcpProfile(root.home, "guarded", { description: "Writes files and asks before each", permission_mode: "ask" });
+      const heldSecond = deferred<Response>();
+      const answered = new Set<unknown>();
+      let rootCalls = 0;
+      let childRequests = 0;
+      let approvalTurns = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"name":"subagent"')) {
+          if (acpLatestUserIsApprovalNote(body)) approvalTurns += 1;
+          if (rootCalls > 0 || acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_PROFILE_PARENT_DONE");
+          rootCalls += 1;
+          return fakeGatewayToolCall("sub_profile_call", "subagent", {
+            request: { action: "message", agent: "guarded", message: "Write child-one.txt, then child-two.txt.", profile: "guarded" },
+          });
+        }
+        childRequests += 1;
+        if (childRequests === 1) return fakeGatewayToolCall("child_one", "write_file", { path: "child-one.txt", content: "one\n" });
+        if (childRequests === 2) return heldSecond.promise;
+        return finalText("CHILD_PROFILE_DONE");
+      });
+      let client: AcpClient | undefined;
+      // Allows the subagent call and rejects each child write, so a write that asks is refused and the test stays quiet.
+      const answerQuestions = () => {
+        for (const line of client!.rawLines) {
+          const message = JSON.parse(line);
+          if (message.method !== "session/request_permission" || answered.has(message.id)) continue;
+          answered.add(message.id);
+          const optionId = message.params.toolCall.toolCallId === "sub_profile_call" ? "allow_once" : "reject_once";
+          client!.send({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } });
+        }
+      };
+      const readUntil = async (label: string, done: () => boolean) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!done()) {
+          answerQuestions();
+          if (done()) break;
+          if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+          try {
+            await client!.readLine(500);
+          } catch (err) {
+            if (!(err instanceof AcpReadTimeoutError)) throw err;
+          }
+        }
+        answerQuestions();
+      };
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.holdPermissionRequests();
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        sendPrompt(client, 5, "Have the guarded writer write its two files.");
+        await readUntil("the child's second request", () => childRequests === 2);
+        const changed = await client.request("session/set_mode", { modeId: "full-access" }, 6) as any;
+        expect(changed.error).toBeUndefined();
+        heldSecond.resolve(fakeGatewayToolCall("child_two", "write_file", { path: "child-two.txt", content: "two\n" }));
+        await readUntil("the child's last request and its two questions", () => childRequests >= 3 && approvalTurns >= 2);
+        // Both writes asked: the profile's ask held after the root's full access.
+        expect(approvalTurns).toBe(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        heldSecond.resolve(finalText("CHILD_PROFILE_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
       }
     },
     TIMEOUT * 2,
