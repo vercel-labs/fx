@@ -469,13 +469,13 @@ def validate_temporal_link_map(
     except (IndexError, ValueError) as error:
         raise PgsoError("incomplete candidate linker map") from error
     text_sections = re.findall(
-        r"(?m)^0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s+__TEXT\s+__text\s*$",
+        r"(?m)^0x([0-9a-fA-F]+)[ \t]+0x([0-9a-fA-F]+)[ \t]+__TEXT[ \t]+__text[ \t]*$",
         sections,
     )
     if len(text_sections) != 1:
         raise PgsoError("linker map must identify one text section")
     text_start, text_size = (int(value, 16) for value in text_sections[0])
-    objects = re.findall(r"(?m)^\[\s*(\d+)\] (.+)$", object_table)
+    objects = re.findall(r"(?m)^\[[ \t]*(\d+)\] (.+)$", object_table)
     indexes = [
         int(index) for index, path in objects
         if pathlib.Path(path).resolve() == object_path.resolve()
@@ -685,7 +685,7 @@ def _parse_architecture(header: str) -> str:
 
 
 def _parse_minos(load_commands: str) -> str:
-    match = re.search(r"\bminos\s+(\d+(?:\.\d+)+)", load_commands)
+    match = re.search(r"\bminos[ \t]+(\d+(?:\.\d+)+)", load_commands)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
     return match.group(1)

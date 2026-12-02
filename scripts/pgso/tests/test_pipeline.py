@@ -171,6 +171,23 @@ class PgsoPipelineTests(unittest.TestCase):
         with self.assertRaises(PgsoError):
             validate_temporal_link_map(link_map, self.root / "other.o", ("_alpha",))
 
+    def test_link_map_and_minos_fields_stay_on_their_line(self) -> None:
+        obj = self.paths.profile_use_object
+        good = (
+            f"# Object files:\n[ 1] {obj}\n# Sections:\n0x1000 0x8 __TEXT __text\n"
+            "# Symbols:\n0x1000 0x8 [ 1] _alpha\n"
+        )
+        self.assertEqual(1, validate_temporal_link_map(good, obj, ("_alpha",))["ordered_sections"])
+        for invalid in (
+            good.replace("0x1000 0x8 __TEXT __text\n", "0x1000\n0x8\n__TEXT\n__text\n"),
+            good.replace(f"[ 1] {obj}\n", f"[\n 1] {obj}\n"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                validate_temporal_link_map(invalid, obj, ("_alpha",))
+        self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
+        with self.assertRaises(PgsoError):
+            macos._parse_minos("      minos\n 26.0\n")
+
     def test_apple_ld_system_stub_drops_only_arm64e_x1_targets(self) -> None:
         stub = (
             "--- !tapi-tbd\n"
