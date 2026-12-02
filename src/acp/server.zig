@@ -2865,7 +2865,10 @@ fn closeMembers(session: *ActiveSessionState) void {
 /// `closeSession`.
 pub fn stopSubagentsForSwitch(session: *ActiveSessionState) void {
     // libfx's kernel starts no subagent, so its build leaves the tree out.
-    if (comptime !build_options.libfx_kernel) if (session.subagent_host) |host| host.closeTree();
+    if (comptime !build_options.libfx_kernel) if (session.subagent_host) |host| {
+        prompt_test_controls.noteSubagentHostInHand(host);
+        host.closeTree();
+    };
     disableSubagentHost(session);
     dropQueuedMail(session, "session_switch");
 }
@@ -3208,7 +3211,7 @@ pub fn disableSubagentHost(session: *ActiveSessionState) void {
         break :taken .{ host, children };
     };
     if (host) |stopped| {
-        prompt_test_controls.noteSubagentHostTaken();
+        prompt_test_controls.noteSubagentHostTaken(stopped, if (comptime builtin.is_test) closeBegun(session) else true);
         stopped.deinit();
     }
     if (children) |owned| {
@@ -8186,6 +8189,13 @@ fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+/// Whether the session's close has begun (`beginClose`). Takes the line lock.
+fn closeBegun(session: *ActiveSessionState) bool {
+    lockLine(session);
+    defer session.waiting_prompts.unlock();
+    return session.waiting_prompts.closing;
+}
+
 fn beginClose(session: *ActiveSessionState) void {
     lockLine(session);
     defer session.waiting_prompts.unlock();

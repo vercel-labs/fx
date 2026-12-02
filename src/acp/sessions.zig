@@ -4318,6 +4318,114 @@ test "two callers that stop one session's subagent host at once stop it only onc
     server.closeSession(&state, session);
 }
 
+/// Parks a session/close that has the session's subagent host in hand. A close that the red code lets
+/// hold a host another caller then stops stays parked, as its use would read freed memory, so the gate
+/// outlives the test.
+var close_in_hand_gate: @import("prompt_test_controls.zig").Gate = .{};
+
+// A client's session/close stops the session's subagent tree while another caller, such as the last
+// holder's end after its look, stops the same host. The close must take the host from the session in the
+// same hold that stops it, so it never holds a host that the other caller frees.
+test "a session/close that stops the subagent host while another caller stops it never holds a host the other took" {
+    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    const session = server.firstSession(&state).?;
+    try std.testing.expect(session.subagent_host != null);
+
+    var taken_in_hand = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_taken_in_hand = &taken_in_hand;
+    defer prompt_test_controls.subagent_host_taken_in_hand = null;
+    prompt_test_controls.subagent_host_in_hand_gate = &close_in_hand_gate;
+    defer prompt_test_controls.subagent_host_in_hand_gate = null;
+    defer prompt_test_controls.subagent_host_in_hand.store(0, .seq_cst);
+    const Closer = struct {
+        fn run(closed: *server.ActiveSessionState) void {
+            server.stopSubagentsForSwitch(closed);
+            // A close that stops the host in one hold parks nowhere: it marks the gate as it ends.
+            close_in_hand_gate.mark();
+        }
+    };
+    // The close runs until it holds the host outside the lock, or to its end.
+    const closer = try std.Thread.spawn(.{}, Closer.run, .{session});
+    close_in_hand_gate.awaitReached();
+    // The other caller stops the host now.
+    server.disableSubagentHost(session);
+    if (taken_in_hand.load(.seq_cst) != 0) {
+        // The close holds the host the other caller just freed. Its use would read freed memory, so it
+        // stays parked.
+        closer.detach();
+        return error.TestUnexpectedResult;
+    }
+    close_in_hand_gate.release();
+    closer.join();
+    try std.testing.expect(session.subagent_host == null);
+    server.closeSession(&state, session);
+}
+
+// fx acp's end frees a session's subagent host only in the session's close, after the close began, so no
+// client that joins after the end looked at the session, and no turn it starts, holds a freed host.
+test "fx acp's end stops a session's subagent host only after the session's close began" {
+    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    var state_open = true;
+    defer if (state_open) state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+    try handleNewSession(&state, arena, &new_msg);
+    try std.testing.expect(server.firstSession(&state).?.subagent_host != null);
+
+    var open_stops = std.atomic.Value(usize).init(0);
+    var takes = std.atomic.Value(usize).init(0);
+    prompt_test_controls.subagent_host_open_stops = &open_stops;
+    defer prompt_test_controls.subagent_host_open_stops = null;
+    prompt_test_controls.subagent_host_takes = &takes;
+    defer prompt_test_controls.subagent_host_takes = null;
+    state_open = false;
+    state.deinit();
+    try std.testing.expectEqual(@as(usize, 1), takes.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), open_stops.load(.seq_cst));
+}
+
 test "a switch away from a session drops the reports its host queued and closes its host" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
