@@ -305,4 +305,17 @@ QueueRecovery QueueRecovery -
 QueueRecovery QueueRecovery-NoNamespace LibfxRunsNotFailed
 QueueRecovery QueueRecovery-NoBareAck RecoveryAckedFirstTime
 VERDICTS
+
+# RetryOutcome.tla: how a retried prompt is answered for one message id
+# (`retryOutcome` in durable.js). The planted bug answers unsure as fresh,
+# which fails UnsureRule only; the -others config checks the other three
+# rules still hold under that bug. The witness shows an unsure state is
+# reachable, so the rule is not vacuous.
+echo "== RetryOutcome"
+tlc_verdicts <<'VERDICTS' || status=1
+RetryOutcome RetryOutcome -
+RetryOutcome RetryOutcome-mutant-unsure-fresh UnsureRule
+RetryOutcome RetryOutcome-mutant-unsure-fresh-others -
+RetryOutcome RetryOutcome-witness-unsure NoUnsureState
+VERDICTS
 exit "$status"
