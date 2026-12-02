@@ -887,8 +887,6 @@ const test_wait_ms = test_wait_seconds * std.time.ms_per_s;
 /// other things have happened.
 const long_wait_ms = 10_000;
 /// The wait where the test expects a timeout, so no event arrives within it.
-const short_wait_ms = 20;
-/// The same short wait, where the request goes to a port that refuses it.
 const quick_wait_ms = 20;
 /// The quiet window after a cancel, long enough for a stray event to show.
 const quiet_wait_ms = 200;
