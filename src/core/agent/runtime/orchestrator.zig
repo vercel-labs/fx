@@ -77,6 +77,7 @@ const execution_memory_helpers = @import("../execution_memory.zig");
 const runtime_agent = @import("agent.zig");
 const runtime_tool_admission = @import("tool_admission.zig");
 const runtime_interruption = @import("interruption.zig");
+const recovery_rules = @import("../../recovery/recovery.zig");
 const runtime_parallel_execution = @import("parallel_execution.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
 const runtime_user_hooks = @import("user_hooks.zig");
@@ -980,7 +981,7 @@ const EarlierRun = struct {
         // A turn that continues a yielded one sends the request the yield
         // stopped, so the recovery module shows no retry for it.
         const resumed: ?types.RecoveryResume = if (job.recovery_resume) |record|
-            .{ .record = record.record, .stale = record.stale, .continues = job.continuation == .yielded }
+            .{ .record = record.record, .crashes = record.crashes, .continues = job.continuation == .yielded }
         else
             null;
         return .{ .checkpoint = job.recovery_checkpoint, .resumed = resumed, .shown = job.recovery_source_already_presented };
@@ -5489,7 +5490,7 @@ fn canStopForRestart(
 /// record is saved: marked clean, as a closing fx saves it, so the next
 /// launch resumes it without counting a death, and the session marks the turn
 /// as yielded, so the launch continues it as the same turn
-/// (`tests/tla/recovery/Resume.tla` Hold, NoFalseCrashQuestion).
+/// (`tests/tla/recovery/Resume.tla` Hold, NoFalseCrash).
 /// Its start capture is settled first, so it never lands after the marker.
 /// Only a turn `canStopForRestart` allows gets here. When the clean record does
 /// not land, nothing is marked and it returns false: the request is still
@@ -7549,6 +7550,7 @@ fn traceRouteFailure(
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
     retry: bool,
 ) void {
+    if (!debug_trace.isScopeEnabled("agent")) return;
     const reason = if (completion.finish_reason) |value|
         value.label()
     else if (completion.provider_failure_cause == .gateway_stream_timeout)
@@ -8560,6 +8562,7 @@ fn processQueuedPromptInner(
                     deps,
                     finalization,
                     job,
+                    "",
                     &interrupted_persisted,
                     finish_trace.ctx,
                     within_turn_suffix.items,
@@ -9816,6 +9819,10 @@ const StepExitScope = struct {
             if (set.*) self.stream_result.?.deinit(self.arena);
         }
         if (self.request_recovery) |rr| {
+            // `deinit` clears a status still shown on every exit; an error exit
+            // reports `failed` first, unless the person cancelled: an error that
+            // leaves the step after the cancel ends the request as cancelled
+            // (`tests/tla/compaction/CompactionCancel.tla` RecoveryNeverFailsOnCancel).
             if (self.on_error) {
                 self.finalization.request_closed = rr.isClosed();
                 if (self.cancel_flag.load(.seq_cst)) {
@@ -10335,7 +10342,25 @@ fn processQueuedPromptLoop(
         step_scope.request_recovery = &request_recovery;
         // The turn's first request resumes the one a previous fx process left
         // unfinished, unless steering took the earlier run's place.
-        if (try request_recovery.start(route_fast_mode, earlier_run.takeResume()) == null) {
+        const first_send = try request_recovery.start(route_fast_mode, earlier_run.takeResume());
+        // A turn at the crash-loop guard sends nothing and is saved as failed
+        // before the error returns (`tests/tla/recovery/Resume.tla` CrashLoopStops).
+        if (request_recovery.stoppedByCrashLoop()) {
+            try deps.push_system_notice(deps.ctx, recovery_rules.crash_loop_notice);
+            try runtime_interruption.persistFailedTurnOnce(
+                deps,
+                finalization,
+                job,
+                "",
+                &interrupted_persisted,
+                step_ctx,
+                within_turn_suffix.items,
+                &stop_state.terminal_materializing,
+            );
+            finish_trace.finish("crash_loop");
+            return error.CrashLoop;
+        }
+        if (first_send == null) {
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends
             // it and a relaunch asks again
@@ -12435,6 +12460,7 @@ fn processQueuedPromptLoop(
                     deps,
                     finalization,
                     job,
+                    "",
                     &interrupted_persisted,
                     step_ctx,
                     within_turn_suffix.items,

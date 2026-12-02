@@ -148,33 +148,40 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     };
 }
 
-/// The agent a finished hook check is for (`Change.owner`). A screen change is the screen agent's. A pick and the
-/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
-/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`), and null once that agent or
-/// its instance closed: the close forgot it (`forgetAgent`), so its answer is dropped. One exception: main's model
-/// choice is the screen's selection, so main's pick applies only while main is on screen, and is dropped otherwise. A
-/// subagent keeps its own choice in its session, and a switch's notices and context need no screen, so those reach
-/// their agent wherever the screen is.
-pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
-    const App = @TypeOf(app.*);
-    const owner = taken.change.owner();
-    const screen = agents.screenAgentOf(app);
-    if (owner == .screen) return screen;
-    // The agent the check started for, while it is open: an agent or an instance that closed took its check with it.
-    const agent = if (comptime @hasDecl(App, "openAgentAt"))
-        app.openAgentAt(taken.agent_key) orelse return null
-    else if (@intFromPtr(screen) == taken.agent_key) screen else return null;
-    if (comptime @hasField(App, "main_agent")) {
-        if (owner == .pick and agent == &app.main_agent and agent != screen) return null;
-    }
-    return agent;
+/// What a finished hook check reaches: the agent it is for, or why it reaches none (`Reach`).
+pub fn GatedTarget(comptime Agent: type) type {
+    return union(enum) {
+        agent: Agent,
+        dropped: app_hook_gate_runtime.Reach,
+    };
 }
 
-/// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
-pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
+/// The one decision of where a finished hook check lands (R2.1), so every finish applies it to the right agent or
+/// names why it was dropped. A screen change is the screen agent's, in the session it was made in. A pick and the
+/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
+/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`); an agent or instance that
+/// closed took its check with it (`forgetAgent`). One exception: main's model choice is the screen's selection, so
+/// main's pick applies only while main is on screen. A subagent keeps its own choice in its session, and a switch's
+/// notices and context need no screen, so those reach their agent wherever the screen is.
+pub fn gatedTarget(app: anytype, taken: *const app_hook_gate_runtime.Taken) GatedTarget(@TypeOf(agents.screenAgentOf(app))) {
     const App = @TypeOf(app.*);
-    const agent = gatedAgent(app, taken) orelse return false;
-    return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
+    const owner = taken.change.owner();
+    const key = taken.agent_key orelse return .{ .dropped = .agent_closed };
+    const screen = agents.screenAgentOf(app);
+    const agent = switch (owner) {
+        .screen => screen,
+        .pick, .switched => (if (comptime @hasDecl(App, "openAgentAt"))
+            app.openAgentAt(key)
+        else if (@intFromPtr(screen) == key) screen else null) orelse return .{ .dropped = .agent_closed },
+    };
+    if (@intFromPtr(agent) != key) return .{ .dropped = .screen_changed };
+    if (comptime @hasField(App, "main_agent")) {
+        if (owner == .pick and agent == &app.main_agent and agent != screen) return .{ .dropped = .screen_changed };
+    }
+    if (!app_hook_gate_runtime.sameSession(taken, app_session_runtime.Runtime(App).activeSessionId(agent))) {
+        return .{ .dropped = .session_changed };
+    }
+    return .{ .agent = agent };
 }
 
 /// The instruction filter state for a context gather on this agent: the lifecycle that the user's

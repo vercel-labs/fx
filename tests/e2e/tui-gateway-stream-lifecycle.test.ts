@@ -2785,10 +2785,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const stderrPath = join(root, "stderr.log");
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
-      const streamedLine = "Streaming **bold";
-      const streamedRest = " words** and `code` here.\n\n| a | b |";
+      const openRun = "Streaming **bold";
+      const closedRun = " words** and";
+      const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
-      const fullReply = `${calibration}${streamedLine}${streamedRest}${ending}`;
+      const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
       const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
       const sgrBeforeBold = (row: string) =>
         row.slice(0, row.indexOf("bold")).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "";
@@ -2832,8 +2833,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.sendText(prompt);
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
-      held.send(streamedLine);
-      await session.waitForText("Streaming bold", 5_000);
+      held.send(openRun);
+      // An open bold run waits for its close, so no raw marker or unstyled word shows.
+      await session.waitForText("Streaming", 5_000);
+      await Bun.sleep(300);
+      const plainOpen = await session.captureFullScrollback();
+      expect(plainOpen).not.toContain("**");
+      expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
+
+      held.send(closedRun);
+      await session.waitForText("Streaming bold words", 5_000);
 
       const escapedMid = await session.captureFullScrollbackEscapes();
       const plainMid = await session.captureFullScrollback();
@@ -5241,7 +5250,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspacePath = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
-      const partial = "Streaming **bold";
+      // The bold run is closed, so it shows; the last word can still grow, so it waits.
+      const partial = "Streaming **bold** run";
       const holdState: HoldState = { started: false, cancelled: false };
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspacePath, { recursive: true });
@@ -6138,7 +6148,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           heldGatewayResponse(firstResponse, [{
             type: "text-delta",
             id: "cancelled_response",
-            delta: `${visiblePrefix}\n\n${bufferedTail}`,
+            // The space ends the open line's word, so the tail shows it.
+            delta: `${visiblePrefix}\n\n${bufferedTail} `,
           }]),
         fakeGatewayFinalText(finalText),
       ]);

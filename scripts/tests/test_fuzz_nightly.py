@@ -109,6 +109,14 @@ class RegistryTests(unittest.TestCase):
                 if target.module == "fx":
                     self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
 
+    def test_fuzz_root_imports_each_file_once(self) -> None:
+        # The membership check above passes when a file is imported twice, so
+        # a copied import line would go unseen.
+        fuzz_root = (fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig").read_text()
+        code = "\n".join(line for line in fuzz_root.splitlines() if not line.lstrip().startswith("//"))
+        imports = re.findall(r'@import\("([^"]+)"\)', code)
+        self.assertEqual([], sorted({path for path in imports if imports.count(path) > 1}))
+
     def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
         # `zig build fuzz` keeps each test whose name contains a registered
         # name, and confirm_reproducer replays raw candidates that way, so any

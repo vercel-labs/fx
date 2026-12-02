@@ -185,6 +185,12 @@ class PgsoPipelineTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 validate_temporal_link_map(invalid, obj, ("_alpha",))
         self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
+        # minos and its version fill one whole line, so a path or a longer
+        # value that holds them does not count.
+        self.assertEqual("15.0", macos._parse_minos("  name /tmp/minos 1.2/libfoo.dylib (offset 24)\n      minos 15.0\n"))
+        for invalid in ("      minos 13.0_bad\n", "      minos 13.0 x\n", "  name /tmp/minos 1.2/lib.dylib\n"):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                macos._parse_minos(invalid)
         with self.assertRaises(PgsoError):
             macos._parse_minos("      minos\n 26.0\n")
 
@@ -1927,6 +1933,20 @@ else:
 
         with self.assertRaisesRegex(PgsoError, "profile section alignment"):
             validate_profile_section_alignment(good.replace("2^14", "2^3", 1))
+        # otool -l indents each field under its "Section" line.
+        validate_profile_section_alignment("\n".join(
+            f"Section\n  sectname {name}\n   segname __DATA\n     align 2^14 (16384)\n    reloff 0"
+            for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits")
+        ))
+        # A field and its value stay on one line, and a name matches whole.
+        for invalid in (
+            good.replace("sectname __llvm_prf_cnts", "sectname\n__llvm_prf_cnts"),
+            good.replace("align 2^14 (16384)", "align\n2^14 (16384)", 1),
+            good.replace("align 2^14 (16384)", "align 2^14\n(16384)", 1),
+            good.replace("sectname __llvm_prf_cnts", "sectname __llvm_prf_cnts_x"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "profile section alignment"):
+                validate_profile_section_alignment(invalid)
 
     def good_candidate_metadata(self) -> CandidateMetadata:
         return CandidateMetadata(

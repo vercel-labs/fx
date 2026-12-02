@@ -120,6 +120,24 @@ class IrSizeTests(LlvmCase):
                 self.assertIn('"rewritten_copies": 0', result.stdout)
                 self.assertIn("@error_return", self.cleaned_ir(output))
 
+    def test_sparse_constants_ignores_indirect_call_named_like_memcpy(self) -> None:
+        source = self.assemble(
+            "indirect_memcpy",
+            ERROR_UNION
+            + "define void @f(ptr %llvm.memcpy.p0.p0.i64, ptr align 8 %out) {\n"
+            "  call void %llvm.memcpy.p0.p0.i64(ptr align 8 %out, ptr align 8 @error_return, i64 72, i1 false)\n"
+            "  ret void\n}\n",
+        )
+        result, output = self.run_pass("sparse-constants", source)
+
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_constants"])
+        self.assertEqual(0, summary["rewritten_copies"])
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("@error_return", cleaned)
+        self.assertIn("call void %llvm.memcpy.p0.p0.i64(", cleaned)
+
     def test_shared_std_helpers_become_noinline(self) -> None:
         cases = (
             ("mem.Allocator.free__func_12", True),
@@ -2378,3 +2396,74 @@ class ColdMemopsTests(LlvmCase):
         )
         self.assertEqual(2, result.returncode)
         self.assertIn("--min-bytes goes only with cold-memops", result.stderr)
+
+    def test_skips_ifunc_collision(self) -> None:
+        ir = (
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            + self.MEMOPS_DECLS
+            + "define ptr @__memcpy_impl(ptr %dst, ptr %src, i64 %n) {\n"
+            "  ret ptr %dst\n}\n"
+            "define ptr @resolve_memcpy() {\n"
+            "  ret ptr @__memcpy_impl\n}\n"
+            "@memcpy = ifunc ptr (ptr, ptr, i64), ptr @resolve_memcpy\n"
+            "define void @cold_ifunc(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        ll_path = self.root / "ifunc.ll"
+        bc_path = self.root / "ifunc.bc"
+        ll_path.write_text(ir, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_cold_memops(bc_path, "--min-bytes", "16")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_calls"])
+        self.assertEqual(1, summary["skipped_signature"])
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@memcpy.1", cleaned)
+        self.assertIn("llvm.memcpy.p0.p0.i64", cleaned)
+
+    def test_skips_private_internal_and_external_definitions(self) -> None:
+        cases = (
+            ("private", "define private ptr @memcpy(ptr %dst, ptr %src, i64 %n) {\n  ret ptr null\n}\n"),
+            ("internal", "define internal ptr @memcpy(ptr %dst, ptr %src, i64 %n) {\n  ret ptr null\n}\n"),
+            ("external", "define ptr @memcpy(ptr %dst, ptr %src, i64 %n) {\n  ret ptr null\n}\n"),
+        )
+        for name, definition in cases:
+            with self.subTest(linkage=name):
+                ir = (
+                    self.MEMOPS_DECLS
+                    + definition
+                    + "define void @cold_def(ptr %dst, ptr %src) minsize {\n"
+                    "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+                    "  ret void\n}\n"
+                )
+                result, output = self.run_cold_memops(self.assemble(f"def_{name}", ir), "--min-bytes", "16")
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual(0, summary["rewritten_calls"])
+                self.assertEqual(1, summary["skipped_signature"])
+                cleaned = self.cleaned_ir(output)
+                self.assertNotIn("@memcpy.1", cleaned)
+                cold_body = cleaned.split("define void @cold_def")[1].split("}")[0]
+                self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
+                self.assertNotIn("call ptr @memcpy(", cold_body)
+
+    def test_skips_extern_weak_declaration(self) -> None:
+        ir = (
+            self.MEMOPS_DECLS
+            + "declare extern_weak ptr @memcpy(ptr, ptr, i64)\n"
+            "define void @cold_weak(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("extern_weak", ir), "--min-bytes", "16")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_calls"])
+        self.assertEqual(1, summary["skipped_signature"])
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@memcpy.1", cleaned)
+        cold_body = cleaned.split("define void @cold_weak")[1].split("}")[0]
+        self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
+        self.assertNotIn("call ptr @memcpy(", cold_body)
