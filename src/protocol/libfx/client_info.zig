@@ -2,7 +2,7 @@
 //! that the sessions' client list writes. Each string is cut to a fixed size.
 
 const std = @import("std");
-const jsonrpc = @import("../protocol/jsonrpc.zig");
+const jsonrpc = @import("../jsonrpc.zig");
 
 const Allocator = std.mem.Allocator;
 

@@ -6035,7 +6035,7 @@ test {
     // compiles them (scripts/unit_test_shards.py).
     _ = @import("unit_test_files.zig");
     _ = @import("core/agent/runtime/journal.zig");
-    _ = @import("acp/libfx_journal.zig");
+    _ = @import("protocol/libfx/libfx_journal.zig");
     _ = @import("mcp/mcp.zig");
     _ = @import("hooks/hooks.zig");
     _ = @import("core/hooks_host/hooks_host.zig");
@@ -6071,8 +6071,9 @@ test {
     _ = @import("acp/server.zig");
     _ = @import("acp/leader.zig");
     _ = @import("acp/takeover.zig");
-    _ = @import("acp/libfx_hooks.zig");
-    _ = @import("acp/fx_messages.zig");
+    _ = @import("protocol/libfx/libfx_hooks.zig");
+    _ = @import("acp/command_output_text_fuzz.zig");
+    _ = @import("protocol/libfx/fx_messages.zig");
     _ = @import("protocol/acp/types.zig");
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");

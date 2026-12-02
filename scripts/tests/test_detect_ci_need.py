@@ -177,6 +177,14 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/agent_runtime/turn_events_sdk.mjs",
         ), libfx=False, mcp=False, turns=True)
 
+    def test_the_libfx_socket_model_and_its_rules_need_the_turn_check(self) -> None:
+        self.commit_each((
+            "tests/tla/libfx/Sockets.tla",
+            "tests/tla/libfx/sockets.cfg",
+            "tests/tla/drivers/libfx/sockets.ts",
+            "tests/tla/drivers/libfx/sdk-run.mjs",
+        ), libfx=False, mcp=False, turns=True)
+
     def test_the_turn_driver_acp_client_needs_the_acp_and_turn_checks(self) -> None:
         self.commit_each((
             "tests/tla/drivers/acp/turn_events/harness.ts",
