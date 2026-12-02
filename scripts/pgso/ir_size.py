@@ -304,7 +304,6 @@ class Llvm:
         self.IsACatchSwitchInst = f("LLVMIsACatchSwitchInst", P, P)
         self.IsACatchPadInst = f("LLVMIsACatchPadInst", P, P)
         self.IsACleanupPadInst = f("LLVMIsACleanupPadInst", P, P)
-        self.IsALandingPadInst = f("LLVMIsALandingPadInst", P, P)
         self.IsAIntrinsic = f("LLVMIsAIntrinsicInst", P, P)
         self.GEPSourceType = f("LLVMGetGEPSourceElementType", P, P)
         self.GEPNoWrapFlags = f("LLVMGEPGetNoWrapFlags", C.c_uint, P)
@@ -999,6 +998,7 @@ def zero_fill_globals(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
 
 
 ERROR_NAME_TABLE = b"__zig_error_name_table"
+ERROR_NAME_ENTRY_BYTES = 16
 ZEXT = 31
 
 
@@ -1022,7 +1022,7 @@ def _error_names(llvm: Llvm, td, table) -> list[bytes]:
         or llvm.GetLinkage(table) not in (INTERNAL_LINKAGE, PRIVATE_LINKAGE)
         or not initializer
         or llvm.TypeKind(ty) != ARRAY
-        or llvm.ABISize(td, llvm.ElementType(ty)) != 16
+        or llvm.ABISize(td, llvm.ElementType(ty)) != ERROR_NAME_ENTRY_BYTES
     ):
         raise _Skip("unexpected error name table")
     names = []
@@ -1326,9 +1326,9 @@ def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int,
         if llvm.TypeKind(src_ty) != ARRAY:
             return None
         elem_ty = llvm.ElementType(src_ty)
-        if llvm.ABISize(td, elem_ty) != 16:
+        if llvm.ABISize(td, elem_ty) != ERROR_NAME_ENTRY_BYTES:
             return None
-        byte_offset = llvm.ConstSExt(idx1) * 16
+        byte_offset = llvm.ConstSExt(idx1) * ERROR_NAME_ENTRY_BYTES
         if n == 4:
             idx2 = llvm.GetOperand(ce, 3)
             if not llvm.IsAConstantInt(idx2) or llvm.TypeKind(elem_ty) != STRUCT:
@@ -1341,7 +1341,7 @@ def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int,
         return None
     if byte_offset < 0:
         return None
-    entry_index, rem = divmod(byte_offset, 16)
+    entry_index, rem = divmod(byte_offset, ERROR_NAME_ENTRY_BYTES)
     if rem not in (0, 8) or entry_index >= count:
         return None
     return entry_index, rem
@@ -1354,8 +1354,19 @@ def _is_eh_pad(llvm: Llvm, inst) -> bool:
         llvm.IsACatchSwitchInst(inst)
         or llvm.IsACatchPadInst(inst)
         or llvm.IsACleanupPadInst(inst)
-        or llvm.IsALandingPadInst(inst)
+        or llvm.IsALandingPad(inst)
     )
+
+
+def _call_arg_max_load_align(llvm: Llvm, call, value) -> int:
+    callee = llvm.CalledValue(call)
+    if not callee or not llvm.IsAFunction(callee) or llvm.IsDeclaration(callee):
+        return 0
+    best = 0
+    for k in range(llvm.NumOperands(call) - 1):
+        if llvm.GetOperand(call, k) == value:
+            best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+    return best
 
 
 def _max_load_align(llvm: Llvm, pointer, *, allow_calls: bool = False) -> int:
@@ -1364,28 +1375,17 @@ def _max_load_align(llvm: Llvm, pointer, *, allow_calls: bool = False) -> int:
         if llvm.IsALoadInst(user):
             best = max(best, llvm.GetAlignment(user))
         elif llvm.IsAGEPInst(user):
-            for load in _users(llvm, user):
-                if llvm.IsALoadInst(load):
-                    best = max(best, llvm.GetAlignment(load))
-                elif allow_calls and llvm.IsACallInst(load):
-                    callee = llvm.CalledValue(load)
-                    if callee and llvm.IsAFunction(callee) and not llvm.IsDeclaration(callee):
-                        for k in range(llvm.NumOperands(load) - 1):
-                            if llvm.GetOperand(load, k) == user:
-                                best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+            best = max(best, _max_load_align(llvm, user, allow_calls=allow_calls))
         elif allow_calls and llvm.IsACallInst(user):
-            callee = llvm.CalledValue(user)
-            if callee and llvm.IsAFunction(callee) and not llvm.IsDeclaration(callee):
-                for k in range(llvm.NumOperands(user) - 1):
-                    if llvm.GetOperand(user, k) == pointer:
-                        best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+            best = max(best, _call_arg_max_load_align(llvm, user, pointer))
     return best
 
 
 def _slot_alignment(llvm: Llvm, table, gep, reads) -> int:
-    """Alignment for a spilled `{ ptr, i64 }` stack slot: at least 16, the
-    table's alignment, and the largest alignment of any load redirected to it."""
-    best = max(16, llvm.GetAlignment(table))
+    """Alignment for a spilled `{ ptr, i64 }` stack slot: at least
+    `ERROR_NAME_ENTRY_BYTES`, the table's alignment, and the largest alignment
+    of any load redirected to it."""
+    best = max(ERROR_NAME_ENTRY_BYTES, llvm.GetAlignment(table))
     _, _, _, gep_phis, gep_calls, entry_selects, length_selects, gep_length_phis, gep_length_calls = reads
     for sel in entry_selects:
         best = max(best, _max_load_align(llvm, sel))
@@ -1396,15 +1396,9 @@ def _slot_alignment(llvm: Llvm, table, gep, reads) -> int:
     for lphi, _ in gep_length_phis:
         best = max(best, _max_load_align(llvm, lphi))
     for call in gep_calls:
-        callee = llvm.CalledValue(call)
-        for k in range(llvm.NumOperands(call) - 1):
-            if llvm.GetOperand(call, k) == gep:
-                best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+        best = max(best, _call_arg_max_load_align(llvm, call, gep))
     for call, lf in gep_length_calls:
-        callee = llvm.CalledValue(call)
-        for k in range(llvm.NumOperands(call) - 1):
-            if llvm.GetOperand(call, k) == lf:
-                best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+        best = max(best, _call_arg_max_load_align(llvm, call, lf))
     return best
 
 
@@ -1414,7 +1408,7 @@ def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> Non
     the standard `compact-error-names` proof and rewrite handle them."""
     builder = llvm.CreateBuilder(ctx)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
-    entry_ty = llvm.ArrayType2(i8, 16)
+    entry_ty = llvm.ArrayType2(i8, ERROR_NAME_ENTRY_BYTES)
     gep_cache: dict[tuple[int, int], int] = {}
     field_cache: dict[tuple[int, int], int] = {}
 
@@ -1569,7 +1563,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 raise _Skip("error name table used other than by indexing it")
             index = llvm.GetOperand(user, 1)
             index_type = llvm.TypeOf(index)
-            if llvm.ABISize(td, llvm.GEPSourceType(user)) != 16 or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
+            if llvm.ABISize(td, llvm.GEPSourceType(user)) != ERROR_NAME_ENTRY_BYTES or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
                 fn_name, user_kind = _describe_table_user(llvm, user)
                 if fn_name:
                     summary["function"] = fn_name
@@ -1723,7 +1717,7 @@ def _instructions(llvm: Llvm, fn):
 
 def _expandable_operands(llvm: Llvm, inst) -> range:
     count = llvm.NumOperands(inst)
-    if llvm.IsAPHINode(inst) or llvm.IsALandingPad(inst) or llvm.IsAIntrinsic(inst):
+    if llvm.IsAPHINode(inst) or _is_eh_pad(llvm, inst) or llvm.IsAIntrinsic(inst):
         return range(0)
     if llvm.IsACallInst(inst) or llvm.IsAInvoke(inst) or llvm.IsACallBr(inst):
         # The last operand is the callee.
@@ -1848,7 +1842,7 @@ def _widenable_operands(llvm: Llvm, inst) -> range:
         # block, and where that block is in a region and the PHI is not, the
         # outliner can drop the region's store of the PHI's value.
         llvm.IsAPHINode(inst)
-        or llvm.IsALandingPad(inst)
+        or _is_eh_pad(llvm, inst)
         or llvm.IsAAllocaInst(inst)
         # The outliner only matches GEPs with equal indices, and struct
         # indices must stay constant.

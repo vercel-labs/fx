@@ -713,11 +713,6 @@ fn checkInstructionsAreWhitespace(request: model_contract.Request) anyerror!void
     try std.testing.expectEqualStrings("  ", request.message.instructions.?);
 }
 
-fn checkModelIsWhitespace(request: model_contract.Request) anyerror!void {
-    try std.testing.expectEqualStrings("  ", request.message.model.?);
-    try std.testing.expect(request.override().present());
-}
-
 test "a message still refuses what an empty optional field does not excuse" {
     // An empty or missing agent or message text is a mistake, not an optional field.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"\",\"message\":\"next\",\"instructions\":\"\",\"model\":\"\"}", "invalid_agent");
@@ -734,8 +729,9 @@ test "a message still refuses what an empty optional field does not excuse" {
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"effort\":\"  \"}", "invalid_effort");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"report\":\"  \"}", "invalid_report");
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"profile\":\"  \"}", "invalid_profile");
+    // A model is held to the saved model rule, which refuses a space at either end.
+    try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", "invalid_model");
     try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"instructions\":\"  \"}", checkInstructionsAreWhitespace);
-    try withMessage("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"next\",\"model\":\"  \"}", checkModelIsWhitespace);
     // A message to the parent that carries a real field is still refused.
     try expectDecodeFailure("{\"action\":\"message\",\"agent\":\"parent\",\"message\":\"done\",\"instructions\":\"\",\"effort\":\"high\"}", "invalid_parent_message");
 }

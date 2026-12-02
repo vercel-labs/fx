@@ -971,6 +971,61 @@ class OutlinedConstantTests(LlvmCase):
         self.assertIn("%pgso.expr = getelementptr inbounds i8, ptr @g, i64 16", ir)
         self.assertIn("call void @use(ptr %pgso.expr)", ir)
 
+    def test_expand_constant_exprs_leaves_catchpad_and_cleanuppad_operands_alone(self) -> None:
+        source = self.assemble(
+            "expand_eh_pads",
+            "@g = global [4 x i64] zeroinitializer\n"
+            "declare void @may_throw()\n"
+            "declare i32 @__CxxFrameHandler3(...)\n"
+            "define void @f() personality ptr @__CxxFrameHandler3 {\n"
+            "entry:\n"
+            "  invoke void @may_throw() to label %ok unwind label %cs\n"
+            "ok:\n"
+            "  ret void\n"
+            "cs:\n"
+            "  %switch = catchswitch within none [label %handler] unwind label %clean\n"
+            "handler:\n"
+            "  %cp = catchpad within %switch [ptr getelementptr inbounds (i8, ptr @g, i64 8), i32 0, ptr null]\n"
+            "  catchret from %cp to label %ok\n"
+            "clean:\n"
+            "  %cl = cleanuppad within none [ptr getelementptr inbounds (i8, ptr @g, i64 16)]\n"
+            "  cleanupret from %cl unwind to caller\n"
+            "}\n",
+        )
+        result, output = self.run_pass("expand-constant-exprs", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(0, json.loads(result.stdout)["rewritten_operands"])
+        ir = self.cleaned_ir(output)
+        self.assertIn("catchpad within %switch [ptr getelementptr inbounds (i8, ptr @g, i64 8)", ir)
+        self.assertIn("cleanuppad within none [ptr getelementptr inbounds (i8, ptr @g, i64 16)]", ir)
+
+    def test_widen_constants_leaves_catchpad_and_cleanuppad_operands_alone(self) -> None:
+        source = self.assemble(
+            "widen_eh_pads",
+            "declare void @may_throw()\n"
+            "declare i32 @__CxxFrameHandler3(...)\n"
+            "define void @f() personality ptr @__CxxFrameHandler3 {\n"
+            "entry:\n"
+            "  invoke void @may_throw() to label %ok unwind label %cs\n"
+            "ok:\n"
+            "  ret void\n"
+            "cs:\n"
+            "  %switch = catchswitch within none [label %handler] unwind label %clean\n"
+            "handler:\n"
+            "  %cp = catchpad within %switch [i16 1]\n"
+            "  catchret from %cp to label %ok\n"
+            "clean:\n"
+            "  %cl = cleanuppad within none [i16 2]\n"
+            "  cleanupret from %cl unwind to caller\n"
+            "}\n",
+        )
+        result, output = self.run_pass("widen-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(0, json.loads(result.stdout)["widened_operands"])
+        ir = self.cleaned_ir(output)
+        self.assertIn("catchpad within %switch [i16 1]", ir)
+        self.assertIn("cleanuppad within none [i16 2]", ir)
+
 
 @unittest.skipUnless(AVAILABLE, "pinned LLVM with libLLVM is not installed")
 class MinsizeFunctionTests(LlvmCase):
@@ -1816,6 +1871,113 @@ class CompactErrorNameTests(LlvmCase):
         cleaned = self.cleaned_ir(output)
         self.assertIn("@__zig_error_name_table = internal", cleaned)
         self.assertNotIn("pgso.error_name", cleaned)
+
+    def test_spilled_slot_preserves_align_32_through_phi_and_gep_calls(self) -> None:
+        source_ll = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@n2 = private unnamed_addr constant [7 x i8] c"BarBaz\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [3 x { ptr, i64 }] [\n'
+            '  { ptr, i64 } undef,\n'
+            '  { ptr, i64 } { ptr @n1, i64 3 },\n'
+            '  { ptr, i64 } { ptr @n2, i64 6 }\n'
+            '], align 16\n'
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            '@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 32\n'
+            'define internal i64 @read_align32(ptr %p) noinline {\n'
+            '  %ptr = load ptr, ptr %p, align 32\n'
+            '  %lp = getelementptr inbounds nuw i8, ptr %p, i64 8\n'
+            '  %len = load i64, ptr %lp, align 8\n'
+            '  %first = load i8, ptr %ptr, align 1\n'
+            '  %f64 = zext i8 %first to i64\n'
+            '  %sum = add i64 %len, %f64\n'
+            '  ret i64 %sum\n'
+            '}\n'
+            'define i64 @via_phi_call(i1 %c, i64 %e) noinline {\n'
+            'entry:\n'
+            '  br i1 %c, label %t, label %f\n'
+            't:\n'
+            '  br label %join\n'
+            'f:\n'
+            '  %ent = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n'
+            '  br label %join\n'
+            'join:\n'
+            '  %p = phi ptr [ @alt_pair, %t ], [ %ent, %f ]\n'
+            '  %r = call i64 @read_align32(ptr %p)\n'
+            '  ret i64 %r\n'
+            '}\n'
+            'define i64 @via_gep_call(i64 %e) noinline {\n'
+            '  %ent = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n'
+            '  %r = call i64 @read_align32(ptr %ent)\n'
+            '  ret i64 %r\n'
+            '}\n'
+            'define i32 @main() {\n'
+            '  %a = call i64 @via_phi_call(i1 false, i64 1)\n'
+            '  %b = call i64 @via_gep_call(i64 2)\n'
+            '  %sum = add i64 %a, %b\n'
+            '  %ok = icmp eq i64 %sum, 145\n'
+            '  %rc = select i1 %ok, i32 0, i32 1\n'
+            '  ret i32 %rc\n'
+            '}\n'
+        )
+        ll_path = self.root / "align32_calls.ll"
+        bc_path = self.root / "align32_calls.bc"
+        ll_path.write_text(source_ll, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_pass("compact-error-names", bc_path)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(2, json.loads(result.stdout)["spilled_reads"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertEqual(2, ir.count("alloca { ptr, i64 }, align 32"), ir)
+        self.assertEqual(2, sum(1 for line in ir.splitlines() if "store ptr " in line and ", align 32" in line), ir)
+        self.assertEqual(0, self.exit_code(bc_path))
+        self.assertEqual(0, self.exit_code(output))
+
+    def test_direct_catchpad_and_cleanuppad_constant_geps_skip_safely_and_verify(self) -> None:
+        cases = {
+            "direct_catchpad": (
+                "declare void @may_throw()\n"
+                "declare i32 @__CxxFrameHandler3(...)\n"
+                "define void @f() personality ptr @__CxxFrameHandler3 {\n"
+                "entry:\n"
+                "  invoke void @may_throw() to label %ok unwind label %cs\n"
+                "ok:\n"
+                "  ret void\n"
+                "cs:\n"
+                "  %switch = catchswitch within none [label %handler] unwind to caller\n"
+                "handler:\n"
+                "  %cp = catchpad within %switch [ptr getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 16), i32 0, ptr null]\n"
+                "  catchret from %cp to label %ok\n"
+                "}\n"
+            ),
+            "direct_cleanuppad": (
+                "declare void @may_throw()\n"
+                "declare i32 @__CxxFrameHandler3(...)\n"
+                "define void @f() personality ptr @__CxxFrameHandler3 {\n"
+                "entry:\n"
+                "  invoke void @may_throw() to label %ok unwind label %clean\n"
+                "ok:\n"
+                "  ret void\n"
+                "clean:\n"
+                "  %cp = cleanuppad within none [ptr getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 16)]\n"
+                "  cleanupret from %cp unwind to caller\n"
+                "}\n"
+            ),
+        }
+        for name, body in cases.items():
+            with self.subTest(name):
+                source = self.assemble(name, ERROR_NAMES + body)
+                result, output = self.run_pass("compact-error-names", source)
+                self.assertEqual(0, result.returncode, result.stderr)
+                summary = json.loads(result.stdout)
+                self.assertEqual("error name table used other than by indexing it", summary.get("skipped"))
+                self.assertEqual("f", summary.get("function"))
+                self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
+                cleaned = self.cleaned_ir(output)
+                self.assertIn("@__zig_error_name_table = internal", cleaned)
+                self.assertNotIn("pgso.error_name", cleaned)
 
     def test_a_module_without_an_error_table_is_unchanged(self) -> None:
         result, output = self.run_pass("compact-error-names", self.assemble("plain", "define i32 @main() {\n  ret i32 0\n}\n"))

@@ -17,7 +17,7 @@ import { artifacts, binary, targetHelpers, targetModule, testEnvironment } from 
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 
 const { startDynamicFakeGateway, FAKE_GATEWAY_MODEL } = await targetHelpers();
-const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
+const { parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT_MS = 60_000;
 const PYTHON = Bun.which("python3");
@@ -142,7 +142,9 @@ function hasOpenTurnRecovery(home: string): boolean {
   const logPath = join(store, ids[0]!, "log.jsonl");
   if (!existsSync(logPath)) return false;
   const text = readFileSync(logPath, "utf8");
-  const lines = parseCompleteJsonlLines(text);
+  // Read only after fx exited on its own (the driver throws first when it had
+  // to kill fx), so a torn last line is a bug.
+  const lines = parseEndedJsonlLines(text);
   let start = -1;
   for (const [at, line] of lines.entries()) {
     if (line.kind === "turn_started") start = at;
