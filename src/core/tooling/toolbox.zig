@@ -659,7 +659,8 @@ pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
         if (space > prefix.len / 2) prefix[0..space] else prefix
     else
         prefix;
-    return .{ .text = std.mem.trimEnd(u8, at_word, " ,;:"), .cut = true };
+    // The cut drops the punctuation and every kind of whitespace that ends it.
+    return .{ .text = std.mem.trimEnd(u8, at_word, ",;:" ++ std.ascii.whitespace), .cut = true };
 }
 
 test "the menu lists each kind under its own title with one short line" {
@@ -839,9 +840,18 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
 }
 
+test "a short line cut after a vertical tab or form feed drops it, and the punctuation before it" {
+    const vt = shortLine("abcdefgh\x0bmore", 9);
+    try std.testing.expectEqualStrings("abcdefgh", vt.text);
+    try std.testing.expect(vt.cut);
+    try std.testing.expectEqualStrings("Reads files", shortLine("Reads files,\x0b and more words here", 13).text);
+    try std.testing.expectEqualStrings("abcdefgh", shortLine("abcdefgh\x0cmore", 9).text);
+}
+
 test "a short line trims vertical tabs and form feeds as the rest of the menu does" {
     try std.testing.expectEqualStrings("", shortLine("\x0b\x0c", 80).text);
     try std.testing.expectEqualStrings("Reads a file.", shortLine("\x0bReads a file.\x0c More.", 80).text);
+    try std.testing.expectEqualStrings("Reads a file", shortLine("Reads a file\x0b\x0c", 80).text);
     try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
 }
 
