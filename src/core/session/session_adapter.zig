@@ -851,7 +851,7 @@ fn liveSession(store: *Store, arena: Allocator, scratch: Allocator, item: sm.Sum
 /// it can't be read.
 fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 {
     const raw = prefs orelse return null;
-    const Saved = struct { model: ?SavedText = null };
+    const Saved = struct { model: ?json_decode.Text = null };
     const saved = json_decode.parseFromSliceLeaky(Saved, arena, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -866,22 +866,22 @@ fn decodeUsage(a: Allocator, raw: []const u8) !types.Usage {
 }
 
 /// The blob a `moved_files` or `compaction_records` value names,
-/// `{"map":<digest>}`. A newer fx's extra fields are ignored. Borrows from
-/// `a` or `raw`.
+/// `{"map":<digest>}`, with the digest read only from a JSON string. A newer
+/// fx's extra fields are ignored. Borrows from `a` or `raw`.
 fn decodeMapRef(a: Allocator, raw: []const u8) error{ OutOfMemory, InvalidSessionFormat }![]const u8 {
-    const Value = struct { map: []const u8 };
+    const Value = struct { map: json_decode.Text };
     const value = json_decode.parseFromSliceLeaky(Value, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSessionFormat,
     };
-    return value.map;
+    return value.map.text;
 }
 
 /// The names and blob digests a map blob holds, as a moved session's and
-/// the compactor's records keep them. The caller checks each entry.
-/// Strings are in `a` or `bytes`.
-fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSessionFormat }!std.json.ArrayHashMap([]const u8) {
-    return json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), a, bytes, .{}) catch |err| switch (err) {
+/// the compactor's records keep them, each digest read only from a JSON
+/// string. The caller checks each entry. Strings are in `a` or `bytes`.
+fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSessionFormat }!std.json.ArrayHashMap(json_decode.Text) {
+    return json_decode.parseFromSliceLeaky(std.json.ArrayHashMap(json_decode.Text), a, bytes, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidSessionFormat,
     };
@@ -1355,29 +1355,11 @@ fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_
 }
 
 /// The text a `set` title, workspace, client prompt or language value
-/// holds (`SavedText`). Strings are in `a` or `raw`.
+/// holds, read only from a JSON string (`json_decode.Text`). Strings are in
+/// `a` or `raw`.
 fn decodeSavedText(a: Allocator, raw: []const u8) ![]const u8 {
-    return (try json_decode.parseFromSliceLeaky(SavedText, a, raw, .{})).text;
+    return (try json_decode.parseFromSliceLeaky(json_decode.Text, a, raw, .{})).text;
 }
-
-/// Text in a session's log, which fx writes as a JSON string. Only a JSON
-/// string is read: a typed parse of `[]const u8` also takes an array of
-/// numbers as its bytes, which can be invalid UTF-8 or a terminal's escape
-/// sequence. A JSON string's text is valid UTF-8.
-const SavedText = struct {
-    text: []const u8,
-
-    pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !SavedText {
-        return switch (try source.nextAllocMax(alloc, options.allocate.?, options.max_value_len.?)) {
-            inline .string, .allocated_string => |text| .{ .text = text },
-            else => error.UnexpectedToken,
-        };
-    }
-
-    pub fn jsonStringify(self: SavedText, writer: anytype) !void {
-        try writer.write(self.text);
-    }
-};
 
 /// The saved title as text, or null when there is none or it cannot be read.
 fn decodeOptionalTitle(arena: Allocator, raw_title: ?[]const u8) error{OutOfMemory}!?[]const u8 {
@@ -4888,7 +4870,8 @@ pub const Session = struct {
         const map = try decodeBlobMap(sa, bytes);
         const host = self.host;
         try host.moved.ensureUnusedCapacity(host.alloc, @intCast(map.map.count()));
-        for (map.map.keys(), map.map.values()) |key, hash| {
+        for (map.map.keys(), map.map.values()) |key, value| {
+            const hash = value.text;
             if (key.len > movedKeyMax or hash.len != artifact_digest.blob_hex_bytes) return error.InvalidSessionFormat;
             if (host.moved.contains(key)) continue;
             host.moved.putAssumeCapacity(try host.alloc.dupe(u8, key), hash[0..artifact_digest.blob_hex_bytes].*);
@@ -4917,7 +4900,8 @@ pub const Session = struct {
         host.mutex.lockUncancelable(io_mod.getIo());
         defer host.mutex.unlock(io_mod.getIo());
         try host.records.ensureUnusedCapacity(host.alloc, map.map.count());
-        for (map.map.keys(), map.map.values()) |name, hash| {
+        for (map.map.keys(), map.map.values()) |name, value| {
+            const hash = value.text;
             session_child_store.SessionChildCapability.validateManagedName(name) catch return error.InvalidSessionFormat;
             if (hash.len != artifact_digest.blob_hex_bytes) return error.InvalidSessionFormat;
             if (host.records.contains(name)) continue;
@@ -5458,11 +5442,11 @@ pub const slow_conversion_text = "Converting this session from the previous sess
 /// then, so an older fx, which removes a v1 folder whose fingerprint
 /// matches, never takes that folder either.
 const V1Source = struct {
-    fingerprint: []const u8 = "",
+    fingerprint: json_decode.Text = .{ .text = "" },
     left_out: []const Record = &.{},
     left_out_total: usize = 0,
 
-    const Record = struct { file: []const u8, cause: LeftOut.Cause, bytes: u64 = 0 };
+    const Record = struct { file: json_decode.Text, cause: LeftOut.Cause, bytes: u64 = 0 };
     /// The most files a copy names, which keeps its line far below the
     /// log's limit; the v1 folder keeps every file.
     const max_records = 32;
@@ -5992,7 +5976,7 @@ const Conversion = struct {
         for (c.left_out.items) |entry| {
             if (!std.mem.eql(u8, entry.member, locked.id)) continue;
             total += 1;
-            if (records.items.len < V1Source.max_records) try records.append(c.alloc, .{ .file = entry.file, .cause = entry.cause, .bytes = entry.bytes });
+            if (records.items.len < V1Source.max_records) try records.append(c.alloc, .{ .file = .{ .text = entry.file }, .cause = entry.cause, .bytes = entry.bytes });
         }
         if (total > records.items.len) debug_trace.logf("convert", "action=LeftOutUnnamed member={s} named={d} total={d}", .{ locked.id, records.items.len, total });
         try c.writeMember(session, member, locked, role, records.items, total);
@@ -6014,11 +5998,11 @@ const Conversion = struct {
         defer scratch.deinit();
         const a = scratch.allocator();
         const source = try parseV1Source(a, peeked.state.v1_source);
-        const unchanged = if (source) |known| std.mem.eql(u8, known.fingerprint, &(try v1_conversion.fingerprintOf(a, &locked.dir))) else false;
+        const unchanged = if (source) |known| std.mem.eql(u8, known.fingerprint.text, &(try v1_conversion.fingerprintOf(a, &locked.dir))) else false;
         const named: []const V1Source.Record = if (source) |known| known.left_out else &.{};
         const total = if (source) |known| known.leftOutCount() else 0;
         // What the earlier try left out, told now as this run tells its own.
-        for (named) |record| try c.addLeftOut(locked.id, try c.alloc.dupe(u8, record.file), record.bytes, record.cause);
+        for (named) |record| try c.addLeftOut(locked.id, try c.alloc.dupe(u8, record.file.text), record.bytes, record.cause);
         debug_trace.logf("convert", "action=Reused member={s} v1={s} left_out={d} named={d}", .{ locked.id, if (unchanged) "unchanged" else "kept", total, named.len });
         return .{
             .id = locked.id,
@@ -6081,7 +6065,7 @@ const Conversion = struct {
         for (c.left_out.items) |entry| if (std.mem.eql(u8, entry.member, locked.id)) try left_out.append(a, entry.file);
         const side = try sideFileLines(a, session.handle, &locked.dir, &body_folders, member.stored, left_out.items);
         try settings.appendSlice(a, side.events);
-        const source: V1Source = .{ .fingerprint = if (left_out_total > 0) "" else &member.fingerprint, .left_out = records, .left_out_total = left_out_total };
+        const source: V1Source = .{ .fingerprint = .{ .text = if (left_out_total > 0) "" else &member.fingerprint }, .left_out = records, .left_out_total = left_out_total };
         try settings.append(a, .{ .set = .{ .key = .v1_source, .value = try jsonValue(a, source) } });
         if (role == .root) {
             for (try child_state.v1ImportLines(a, role.root.registry.*, role.root.has_log)) |line| try settings.append(a, switch (line) {
@@ -6170,7 +6154,7 @@ fn parseV1Source(a: Allocator, raw: ?[]const u8) Allocator.Error!?V1Source {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    if (!source.keeps() and source.fingerprint.len != 64) return null;
+    if (!source.keeps() and source.fingerprint.text.len != 64) return null;
     return source;
 }
 
@@ -6226,7 +6210,7 @@ fn cleanLeftovers(store: *Store, alloc: Allocator, root_id: []const u8, state: *
             debug_trace.logf("convert", "action=CleanRefused session={s} err={s}", .{ id, @errorName(err) });
             continue;
         };
-        if (!std.mem.eql(u8, &fingerprint, source.fingerprint)) {
+        if (!std.mem.eql(u8, &fingerprint, source.fingerprint.text)) {
             debug_trace.logf("convert", "action=Kept session={s} reason=changed", .{id});
             continue;
         }
@@ -6491,7 +6475,7 @@ fn strayReason(store: *Store, alloc: Allocator, stray: v1_conversion.Stray) !Str
 fn convertedReason(alloc: Allocator, source: ?V1Source) ![]u8 {
     const known = source orelse V1Source{};
     const count = known.leftOutCount();
-    if (count == 1 and known.left_out.len == 1) return alloc.print("fx converted it already without {s}, so this folder keeps it", .{known.left_out[0].file});
+    if (count == 1 and known.left_out.len == 1) return alloc.print("fx converted it already without {s}, so this folder keeps it", .{known.left_out[0].file.text});
     if (count > 0) return alloc.print("fx converted it already without {d} of its files, so this folder keeps them", .{count});
     return alloc.dupe(u8, "fx converted it already, so anything an older fx added since stays only in this folder");
 }
@@ -8497,7 +8481,7 @@ fn decodeCompacted(a: Allocator, data: []const u8) error{ OutOfMemory, InvalidSe
 }
 
 const CompactedData = struct {
-    summary: SavedText,
+    summary: json_decode.Text,
     removed_turn_count: usize,
     compaction_count: usize,
     /// The first turn the compaction kept, read back to on resume.
@@ -8854,6 +8838,11 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             // A conversion's v1 source, and one with a short fingerprint.
             "{\"fingerprint\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"left_out\":[],\"left_out_total\":0}",
             "{\"fingerprint\":\"short\"}",
+            // A map's digest, a map blob's, and a v1 source's file name as
+            // arrays of numbers, which fx never writes.
+            "{\"map\":[27,91,50,74]}",
+            "{\"a.txt\":[27,91,50,74]}",
+            "{\"left_out\":[{\"file\":[27,91,50,74],\"cause\":\"too_large\"}],\"left_out_total\":1}",
             // Permission rules as fx writes them.
             "{\"schema_version\":1,\"next_generation\":1,\"rules\":[]}",
         }) ++ @import("fuzz_corpus").session_settings.*),
@@ -8905,10 +8894,18 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     } else |err| if (err == error.OutOfMemory) return err;
     // A moved session's or the compactor's map: the blob its value names,
     // and the names and digests that blob holds.
-    if (decodeMapRef(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
-    if (decodeBlobMap(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
+    // Each digest and name is read from a JSON string, so it is valid UTF-8.
+    if (decodeMapRef(a, data)) |hash| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(hash));
+    } else |err| if (err == error.OutOfMemory) return err;
+    if (decodeBlobMap(a, data)) |map| {
+        for (map.map.values()) |hash| try std.testing.expect(std.unicode.utf8ValidateSlice(hash.text));
+    } else |err| if (err == error.OutOfMemory) return err;
     // A converted session's v1 source keeps its files or names its fingerprint.
-    if (try parseV1Source(a, data)) |source| try std.testing.expect(source.keeps() or source.fingerprint.len == 64);
+    if (try parseV1Source(a, data)) |source| {
+        try std.testing.expect(source.keeps() or source.fingerprint.text.len == 64);
+        for (source.left_out) |record| try std.testing.expect(std.unicode.utf8ValidateSlice(record.file.text));
+    }
     // Every setting a resume restores at once. Each field in turn holds the
     // bytes while the others hold settings fx writes, so each decode can
     // fail after the ones before it succeeded, and the whole restore can
@@ -9799,8 +9796,29 @@ test "a session's usage, compaction and map values read as fx writes them" {
     try testing.expectEqualStrings(hash, try decodeMapRef(a, "{\"map\":\"" ++ hash ++ "\",\"future\":1}"));
     try testing.expectError(error.InvalidSessionFormat, decodeMapRef(a, "{\"mop\":1}"));
     const map = try decodeBlobMap(a, "{\"a.txt\":\"" ++ hash ++ "\"}");
-    try testing.expectEqualStrings(hash, map.map.get("a.txt").?);
+    try testing.expectEqualStrings(hash, map.map.get("a.txt").?.text);
     try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "[]"));
+}
+
+test "a map's digests and a v1 source's fingerprint and file names read only from JSON strings" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A typed parse of text also takes an array of numbers as its bytes, even
+    // bytes that are UTF-8, such as a terminal's escape sequence.
+    try testing.expectError(error.InvalidSessionFormat, decodeMapRef(a, "{\"map\":[27,91,50,74]}"));
+    try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "{\"a.txt\":[27,91,50,74]}"));
+    try testing.expect((try parseV1Source(a, "{\"left_out\":[{\"file\":[27,91,50,74],\"cause\":\"too_large\"}],\"left_out_total\":1}")) == null);
+    const named = (try parseV1Source(a, "{\"left_out\":[{\"file\":\"logs/x\",\"cause\":\"too_large\"}],\"left_out_total\":1}")).?;
+    try testing.expectEqualStrings("logs/x", named.left_out[0].file.text);
+    // A fingerprint's 64 digits as numbers.
+    var digits: std.Io.Writer.Allocating = .init(a);
+    try digits.writer.writeAll("{\"fingerprint\":[");
+    for (0..64) |i| try digits.writer.writeAll(if (i == 0) "48" else ",48");
+    try digits.writer.writeAll("]}");
+    try testing.expect((try parseV1Source(a, digits.written())) == null);
+    const fingerprint = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expectEqualStrings(fingerprint, (try parseV1Source(a, "{\"fingerprint\":\"" ++ fingerprint ++ "\"}")).?.fingerprint.text);
 }
 
 test "a child report item names its subagent and work, and one fx cannot read is null" {
@@ -18584,11 +18602,11 @@ test "fx sessions convert says a converted v1 child whose folder a cleanup kept 
 
 test "a kept subagent's reason names what its copy left out, one file by name and more by count (D62)" {
     const alloc = testing.allocator;
-    const one = [_]V1Source.Record{.{ .file = "logs/commands/replay.bin", .cause = .too_large }};
-    const two = [_]V1Source.Record{ one[0], .{ .file = "terminal/state/link", .cause = .not_regular } };
+    const one = [_]V1Source.Record{.{ .file = .{ .text = "logs/commands/replay.bin" }, .cause = .too_large }};
+    const two = [_]V1Source.Record{ one[0], .{ .file = .{ .text = "terminal/state/link" }, .cause = .not_regular } };
     const cases = [_]struct { source: ?V1Source, reason: []const u8 }{
         .{ .source = null, .reason = "fx converted it already, so anything an older fx added since stays only in this folder" },
-        .{ .source = .{ .fingerprint = "f" }, .reason = "fx converted it already, so anything an older fx added since stays only in this folder" },
+        .{ .source = .{ .fingerprint = .{ .text = "f" } }, .reason = "fx converted it already, so anything an older fx added since stays only in this folder" },
         .{ .source = .{ .left_out = &one, .left_out_total = 1 }, .reason = "fx converted it already without logs/commands/replay.bin, so this folder keeps it" },
         .{ .source = .{ .left_out = &two, .left_out_total = 2 }, .reason = "fx converted it already without 2 of its files, so this folder keeps them" },
         // A copy names the first files only; the count is all of them.
@@ -18627,7 +18645,7 @@ test "a copy names the first files it left out and counts them all (D56, D62)" {
     defer scratch.deinit();
     const peeked = try t.store.manager.peek(scratch.allocator(), id);
     const source = (try parseV1Source(scratch.allocator(), peeked.state.v1_source)).?;
-    try testing.expectEqualStrings("", source.fingerprint);
+    try testing.expectEqualStrings("", source.fingerprint.text);
     try testing.expectEqual(@as(usize, V1Source.max_records), source.left_out.len);
     try testing.expectEqual(@as(usize, total), source.left_out_total);
     try testing.expect(V1Home.exists(&t, id));
@@ -18665,9 +18683,9 @@ test "fx doctor counts each v1 folder a family's conversion kept, a subagent's i
     for (family) |id| {
         const peeked = try t.store.manager.peek(scratch.allocator(), id);
         const source = (try parseV1Source(scratch.allocator(), peeked.state.v1_source)).?;
-        try testing.expectEqualStrings("", source.fingerprint);
+        try testing.expectEqualStrings("", source.fingerprint.text);
         try testing.expectEqual(@as(usize, 1), source.left_out.len);
-        try testing.expectEqualStrings("logs/commands/replay.bin", source.left_out[0].file);
+        try testing.expectEqualStrings("logs/commands/replay.bin", source.left_out[0].file.text);
         try testing.expectEqual(LeftOut.Cause.too_large, source.left_out[0].cause);
         try testing.expectEqual(@as(u64, sm.max_blob_bytes + 1), source.left_out[0].bytes);
     }
