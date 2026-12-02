@@ -556,7 +556,7 @@ pub fn searchByQueryManaged(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.print("<tool_result_query handle=\"{s}\">\nquery: ", .{handle});
-    try std.json.Stringify.value(trimmed_query, .{}, &out.writer);
+    try text_utils.writeJsonCompact(trimmed_query, &out.writer);
     try out.writer.writeAll("\n");
 
     var matches: usize = 0;

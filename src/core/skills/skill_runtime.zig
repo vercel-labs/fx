@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -355,7 +356,7 @@ fn collectSkillEntries(
 /// share metadata names. Ordered discovery makes the first logical root the
 /// stable source and display path for each canonical candidate directory.
 const CanonicalSkillPaths = struct {
-    paths: std.StringHashMapUnmanaged(void) = .empty,
+    paths: collections.StringArrayMap(void) = .empty,
 
     fn deinit(self: *CanonicalSkillPaths, alloc: Allocator) void {
         var keys = self.paths.keyIterator();

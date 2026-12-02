@@ -2,6 +2,7 @@
 //! it gives a shell command. The caller reads the file and passes its text and
 //! the home folder. Parsing and deciding are pure: no I/O and no clock.
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const pathing = @import("../workspace/pathing.zig");
@@ -224,7 +225,7 @@ fn writeCanonical(out: *std.Io.Writer, value: std.json.Value, arena: std.mem.All
             try out.writeByte('{');
             for (keys, 0..) |key, index| {
                 if (index > 0) try out.writeByte(',');
-                try std.json.Stringify.value(key, .{}, out);
+                try text_utils.writeJsonCompact(key, out);
                 try out.writeByte(':');
                 try writeCanonical(out, object.get(key).?, arena);
             }
@@ -238,7 +239,7 @@ fn writeCanonical(out: *std.Io.Writer, value: std.json.Value, arena: std.mem.All
             }
             try out.writeByte(']');
         },
-        else => try std.json.Stringify.value(value, .{}, out),
+        else => try text_utils.writeJsonCompact(value, out),
     }
 }
 

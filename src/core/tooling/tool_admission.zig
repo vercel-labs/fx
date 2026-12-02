@@ -2409,9 +2409,9 @@ fn canonicalVisionPathCall(
     var arguments: std.Io.Writer.Allocating = .init(arena);
     defer arguments.deinit();
     try arguments.writer.writeAll("{\"paths\":");
-    try std.json.Stringify.value(canonical_paths, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(canonical_paths, &arguments.writer);
     try arguments.writer.writeAll(",\"focus\":");
-    try std.json.Stringify.value(request.focus, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(request.focus, &arguments.writer);
     try arguments.writer.writeByte('}');
     return .{
         .id = call.id,

@@ -17,6 +17,7 @@
 //! TLA+ model: `tests/tla/terminal/ShellSnapshot.tla`.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -160,7 +161,7 @@ pub const Generation = struct {
     shell_path: []const u8 = "",
     environ: Environ.Map,
     replay: []const u8 = "",
-    names: std.StringHashMapUnmanaged(void) = .empty,
+    names: collections.StringArrayMap(void) = .empty,
     zdotdir: ?[]const u8 = null,
     fingerprint: Fingerprint = .{},
     // Guarded by the owning Owner's mutex.

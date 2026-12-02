@@ -1979,7 +1979,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             var wrote = false;
             if (payload.provider) |provider| {
                 try writer.writeAll("\"provider\":");
-                try std.json.Stringify.value(provider, .{}, writer);
+                try text_utils.writeJsonCompact(provider, writer);
                 wrote = true;
             }
             if (payload.model) |model| {
@@ -2320,7 +2320,7 @@ fn writePreferences(
         try writer.writeAll(",\"ultrafast_mode\":true");
     }
     try writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(preferences.provider, .{}, writer);
+    try text_utils.writeJsonCompact(preferences.provider, writer);
     try writer.writeByte('}');
 }
 
@@ -2418,7 +2418,7 @@ fn writeHexString(writer: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try std.json.Stringify.value(bytes, .{}, writer);
+    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 fn sha256(bytes: []const u8) Digest {
@@ -3598,7 +3598,7 @@ test "a tool result piece refuses the fields a v2 session saves as items of thei
     written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
     written.display_output = "plain";
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(written, .{}, &out.writer);
+    try text_utils.writeJsonCompact(written, &out.writer);
     const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
     try std.testing.expectEqualStrings("c", again.call_id);
     try std.testing.expect(again.opened_record == null and !again.subagent_started and again.display_output == null);

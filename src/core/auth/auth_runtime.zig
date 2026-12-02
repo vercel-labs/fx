@@ -244,9 +244,9 @@ pub const FailureSnapshot = struct {
 
     pub fn writeJson(self: FailureSnapshot, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"source\":");
-        try std.json.Stringify.value(credentials.sourceLabel(self.source), .{}, writer);
+        try text_utils.writeJsonCompact(credentials.sourceLabel(self.source), writer);
         try writer.writeAll(",\"reason\":");
-        try std.json.Stringify.value(@tagName(self.reason), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(self.reason), writer);
         if (self.http_status) |status| {
             try writer.print(",\"http_status\":{d}", .{@backingInt(status)});
         }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const jsonrpc = @import("jsonrpc.zig");
 const core_types = @import("../core/shared/types.zig");
@@ -256,7 +257,7 @@ pub fn writeToolCall(
             debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
         } else {
             try w.writeAll(",\"rawInput\":");
-            try std.json.Stringify.value(value, .{}, w);
+            try text_utils.writeJsonCompact(value, w);
         }
     }
     try writeToolCallMeta(w, meta);

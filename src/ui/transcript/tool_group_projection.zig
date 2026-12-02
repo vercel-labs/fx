@@ -15737,7 +15737,7 @@ fn checkStoryRows(input: []const u8) !void {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try out.writer.writeAll("{\"path\":");
                 const path = try arena.print("/w/{s}", .{fuzz.chunk(24)});
-                std.json.Stringify.value(path, .{}, &out.writer) catch try out.writer.writeAll("\"\"");
+                text_utils.writeJsonCompact(path, &out.writer) catch try out.writer.writeAll("\"\"");
                 try out.writer.print(",\"start_line\":{d},\"line_count\":{d}}}", .{ fuzz.int(), fuzz.int() });
                 break :blk out.written();
             },
@@ -15745,7 +15745,7 @@ fn checkStoryRows(input: []const u8) !void {
             2 => blk: {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try out.writer.print("{{\"action\":\"run\",\"{s}\":", .{tool.key});
-                std.json.Stringify.value(fuzz.chunk(48), .{}, &out.writer) catch try out.writer.writeAll("\"\"");
+                text_utils.writeJsonCompact(fuzz.chunk(48), &out.writer) catch try out.writer.writeAll("\"\"");
                 try out.writer.writeByte('}');
                 break :blk out.written();
             },
@@ -15760,7 +15760,7 @@ fn checkStoryRows(input: []const u8) !void {
                 for (0..agent_count) |agent_idx| {
                     if (agent_idx > 0) try out.writer.writeByte(',');
                     switch (fuzz.byte() % 4) {
-                        0 => std.json.Stringify.value(fuzz.chunk(16), .{}, &out.writer) catch try out.writer.writeAll("\"\""),
+                        0 => text_utils.writeJsonCompact(fuzz.chunk(16), &out.writer) catch try out.writer.writeAll("\"\""),
                         1 => try out.writer.writeAll("null"),
                         2 => try out.writer.print("{d}", .{fuzz.byte()}),
                         else => try out.writer.writeAll("\"alpha\""),
@@ -15836,7 +15836,7 @@ fn checkStoryRows(input: []const u8) !void {
         }
         var arguments: std.Io.Writer.Allocating = .init(arena);
         try arguments.writer.writeAll("{\"url\":");
-        std.json.Stringify.value(url.written(), .{}, &arguments.writer) catch try arguments.writer.writeAll("\"\"");
+        text_utils.writeJsonCompact(url.written(), &arguments.writer) catch try arguments.writer.writeAll("\"\"");
         try arguments.writer.writeByte('}');
         details[index].tool_name = @constCast("web_fetch");
         details[index].activity_kind = .read;

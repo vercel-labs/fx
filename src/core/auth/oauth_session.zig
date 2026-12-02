@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1118,15 +1119,15 @@ fn stringifyKeptTeam(alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const
     const writer = &out.writer;
     try writer.writeAll("{");
     if (id) |value| {
-        try std.json.Stringify.value("team_id", .{}, writer);
+        try text_utils.writeJsonCompact("team_id", writer);
         try writer.writeAll(":");
-        try std.json.Stringify.value(value, .{}, writer);
+        try text_utils.writeJsonCompact(value, writer);
     }
     if (slug) |value| {
         if (id != null) try writer.writeAll(",");
-        try std.json.Stringify.value("team_slug", .{}, writer);
+        try text_utils.writeJsonCompact("team_slug", writer);
         try writer.writeAll(":");
-        try std.json.Stringify.value(value, .{}, writer);
+        try text_utils.writeJsonCompact(value, writer);
     }
     try writer.writeAll("}\n");
     return try out.toOwnedSlice();
@@ -1191,9 +1192,9 @@ pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
 
 fn writeField(writer: *std.Io.Writer, name: []const u8, value: []const u8) !void {
     try writer.writeAll(",");
-    try std.json.Stringify.value(name, .{}, writer);
+    try text_utils.writeJsonCompact(name, writer);
     try writer.writeAll(":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) ![]u8 {

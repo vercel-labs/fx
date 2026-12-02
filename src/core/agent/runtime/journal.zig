@@ -47,6 +47,7 @@
 //! belongs to the turn it arrives in; a follow-up waits for the turn that
 //! runs it.
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -218,15 +219,15 @@ pub const Cursor = struct {
                 }
                 if (progress.placed.len > 0) {
                     try writer.writeAll(",\"inputs\":");
-                    try std.json.Stringify.value(progress.placed, .{}, writer);
+                    try text_utils.writeJsonCompact(progress.placed, writer);
                 }
                 if (progress.model) |model| {
                     try writer.writeAll(",\"model\":");
-                    try std.json.Stringify.value(model, .{}, writer);
+                    try text_utils.writeJsonCompact(model, writer);
                 }
                 if (progress.turn_id) |id| {
                     try writer.writeAll(",\"turnId\":");
-                    try std.json.Stringify.value(id, .{}, writer);
+                    try text_utils.writeJsonCompact(id, writer);
                 }
             },
             .tool_intent => |calls| {
@@ -252,16 +253,16 @@ pub const Cursor = struct {
             },
             .input_withdrawn => |id| {
                 try writer.writeAll(",\"data\":");
-                try std.json.Stringify.value(.{ .id = id }, .{}, writer);
+                try text_utils.writeJsonCompact(.{ .id = id }, writer);
             },
             .turn_yielded => {},
             .tool_result => |result| {
                 try writer.writeAll(",\"data\":{\"id\":");
-                try std.json.Stringify.value(result.id, .{}, writer);
+                try text_utils.writeJsonCompact(result.id, writer);
                 try writer.writeAll(",\"name\":");
-                try std.json.Stringify.value(result.name, .{}, writer);
+                try text_utils.writeJsonCompact(result.name, writer);
                 try writer.print(",\"status\":\"{s}\",\"output\":", .{if (result.failed) "failure" else "success"});
-                try std.json.Stringify.value(result.output, .{}, writer);
+                try text_utils.writeJsonCompact(result.output, writer);
                 if (result.images.len > 0) {
                     try writer.writeAll(",\"images\":");
                     try session_codec.writeToolImages(writer, result.images, stored != null);
@@ -471,7 +472,7 @@ fn writeOpenTurnWith(
     if (turn_id) |id| {
         std.debug.assert(id.len > 0 and id.len <= max_turn_id_bytes);
         try writer.writeAll("\"turnId\":");
-        try std.json.Stringify.value(id, .{}, writer);
+        try text_utils.writeJsonCompact(id, writer);
         try writer.writeByte(',');
     }
     try writer.writeAll("\"progress\":");
