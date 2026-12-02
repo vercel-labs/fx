@@ -859,10 +859,6 @@ pub fn Runtime(comptime App: type) type {
             return replay_byte;
         }
 
-        /// Ends an escape sequence that has had no bytes for its timeout, such
-        /// as a lone Esc. Bytes that wait unread mean fx was slow to read, not
-        /// that the sequence stopped, so it waits and the next read may finish
-        /// it: an arrow key's tail then stays an arrow key, not Esc and text.
         /// Applies the theme monitor's reply deadlines. Like an escape
         /// sequence, a reply whose rest waits unread was only read late, so a
         /// due deadline waits while terminal bytes wait.
@@ -879,6 +875,10 @@ pub fn Runtime(comptime App: type) type {
             return probe.poll(now);
         }
 
+        /// Ends an escape sequence that has had no bytes for its timeout, such
+        /// as a lone Esc. Bytes that wait unread mean fx was slow to read, not
+        /// that the sequence stopped, so it waits and the next read may finish
+        /// it: an arrow key's tail then stays an arrow key, not Esc and text.
         pub fn flushQuietTerminalAction(app: *App, now: i64, timeout_ms: i64) input_action.TerminalInputIngress {
             if (app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms) and terminalInputWaiting(app)) return .{};
             return app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));

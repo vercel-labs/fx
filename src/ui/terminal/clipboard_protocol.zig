@@ -1319,6 +1319,16 @@ test "an open clipboard packet is due at its idle deadline" {
     try testing.expectEqual(InputOwner.resync, reader.owner);
 }
 
+test "while a clipboard packet is open, only its own deadline is due" {
+    const alloc = testing.allocator;
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    try reader.beginText(0, 1024, .text);
+    reader.beginPacket(alloc, reply_timeout_ms - 500);
+    try testing.expect(!reader.due(reply_timeout_ms));
+    try testing.expect(reader.due(reply_timeout_ms + 500));
+}
+
 test "classifyReplyStart recognizes packets and mode reports one byte at a time" {
     try testing.expectEqual(ReplyStart.packet, classifyAll(packet_prefix));
     try testing.expectEqual(ReplyStart{ .mode = .supported }, classifyAll("\x1b[?5522;2$y"));
