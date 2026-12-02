@@ -53,7 +53,6 @@ async function runTurn(onPermission) {
     fetch,
     onEvent(event) {
       if (event.type === "permission.request" || event.type === "permission.resolve") permission.push(event);
-      if (event.type === "tool_end") ends.push(event);
     },
     tools: [{
       name: "lookup",
@@ -68,7 +67,7 @@ async function runTurn(onPermission) {
   });
   try {
     const turn = agent.prompt("use lookup");
-    for await (const event of turn) void event;
+    for await (const event of turn) if (event.type === "tool_end") ends.push(event);
     assert.equal((await turn.result).stopReason, "end_turn");
     return { toolCalls, permission, ends, modelRequests };
   } finally {
@@ -90,5 +89,10 @@ const refused = await runTurn(() => "reject_once");
 assert.equal(refused.toolCalls, 0, "a refused host tool does not run");
 assert.deepEqual(refused.permission.map((event) => event.type), ["permission.request", "permission.resolve"]);
 assert.equal(refused.permission[1].optionId, "reject_once");
+
+// An answer the question does not offer refuses the call. The turn still ends, and the tool does not run.
+const unoffered = await runTurn(() => "allow-once");
+assert.equal(unoffered.toolCalls, 0, "an answer the question does not offer does not run the tool");
+assert.equal(unoffered.permission[1].optionId, null, "the SDK sends no option the question does not offer");
 
 console.log(`${backend} host tool permission passed`);
