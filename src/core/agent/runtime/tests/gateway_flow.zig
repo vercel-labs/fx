@@ -12331,6 +12331,7 @@ const ClosingPrompt = struct {
     /// holding.
     fn waitHeldOrDone(self: *ClosingPrompt) void {
         while (RequestRecovery.heldTurnsForTest() == 0 and !self.done.load(.seq_cst)) {
+            // A yield that fails only spins this loop once more.
             std.Thread.yield() catch {};
         }
     }

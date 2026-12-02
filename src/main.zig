@@ -50,6 +50,7 @@ const app_host_config_runtime = @import("core/app/app_host_config_runtime.zig");
 const app_entry_runtime = @import("core/app/app_entry_runtime.zig");
 const crash_panic = @import("core/app/crash_panic.zig");
 const acp_runner = @import("core/cli/acp_runner.zig");
+const closer = @import("core/agent/runtime/closer.zig");
 const acp_server = @import("acp/server.zig");
 const app_input_runtime = @import("core/app/app_input_runtime.zig");
 const input_full_transcript_runtime = @import("core/app/input_full_transcript_runtime.zig");
@@ -5305,8 +5306,12 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
     // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
     // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
-    hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
-    defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
+    // SIGTERM, SIGHUP, and SIGINT close fx: the closer saves every request in flight marked clean, then
+    // stops the hook groups and ends fx by the signal (`tests/tla/recovery/HeadlessClose.tla`).
+    var close_signals = closer.installAll(hooks_host.exitBySignal);
+    defer close_signals.restore();
+    // A server that ends while fx closes waits for the closer to end fx by its signal.
+    defer closer.holdWhileClosing();
     return acp_server.run(alloc, cfg);
 }
 
