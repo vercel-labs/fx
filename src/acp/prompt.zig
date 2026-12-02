@@ -37,7 +37,6 @@ const jsonrpc = @import("../protocol/jsonrpc.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
-const turn_sink = @import("../protocol/libfx/sink.zig");
 const turn_updates = @import("../protocol/libfx/turn_updates.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
@@ -132,10 +131,11 @@ const PermissionMode = types.PermissionMode;
 const ToolPermissionDecision = types.ToolPermissionDecision;
 const ToolExecutionResult = agent_runtime.ToolExecutionResult;
 const McpHasToolFn = tool_mcp_runtime.HasToolFn;
-const stripAnsiAlloc = turn_updates.stripAnsiAlloc;
 const toolUpdateContentText = turn_updates.toolUpdateContentText;
-const AgentMessageKind = turn_updates.AgentMessageKind;
 const ToolCallCard = turn_updates.ToolCallCard;
+const notice_space = turn_updates.notice_space;
+const noticeTitle = turn_updates.noticeTitle;
+const deliverNotice = turn_updates.deliverNotice;
 
 pub const TerminalOutcome = union(enum) {
     stop_reason: acp_types.StopReason,
@@ -291,32 +291,6 @@ test "ultrafastPromptAllowed requires a verified Gateway capability on the Ultra
     try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, "openai/gpt-6-astra", false, priced));
     try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, "openai/gpt-6-astra", true, .{}));
     try std.testing.expect(!ultrafastCapabilityAllowed(.gateway, "partner/gpt-6-astra", true, priced));
-}
-
-const NoticeSeverity = enum { info, warning };
-
-const notice_space = " \t\r\n";
-
-/// The title of the notice for `plain`, or null when it holds only
-/// whitespace, such as the line break the runtime sends after a line. A
-/// title stands alone, so the `[context]` tag, which is for the model, and
-/// the whitespace around the text are left out (`tests/tla/acp/AcpNotices.tla`
-/// OneNoticePerMessage).
-fn noticeTitle(plain: []const u8) ?[]const u8 {
-    const untagged = std.mem.cutPrefix(u8, plain, "[context]") orelse plain;
-    const title = std.mem.trim(u8, untagged, notice_space);
-    if (title.len > 0) return title;
-    const whole = std.mem.trim(u8, plain, notice_space);
-    return if (whole.len > 0) whole else null;
-}
-
-test "noticeTitle trims a notice and drops whitespace alone" {
-    try std.testing.expectEqualStrings("MCP description for x", noticeTitle("[context] MCP description for x\n").?);
-    try std.testing.expectEqualStrings("↻ Restarted the answer", noticeTitle("\n\n↻ Restarted the answer\n\n").?);
-    try std.testing.expectEqualStrings("[context]", noticeTitle("[context]").?);
-    try std.testing.expect(noticeTitle("\n") == null);
-    try std.testing.expect(noticeTitle(" \t\r\n") == null);
-    try std.testing.expect(noticeTitle("") == null);
 }
 
 fn fuzzNoticeTitle(_: void, smith: *std.testing.Smith) !void {
@@ -498,156 +472,6 @@ const AcpContext = struct {
         self.updates.deinit();
     }
 
-    /// `_sh.fx/session/turn_progress`, for a client that lists
-    /// `sh.fx/turnProgress` (`tests/tla/acp/AcpTurnEvents.tla` OptIn).
-    fn sendTurnProgress(self: *AcpContext) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try fx_messages.writeTurnProgressParams(&out.writer, self.session_id, self.updates.progress);
-        const audience = self.updates.sink.hold();
-        defer audience.release();
-        // A joiner gets the latest progress from the copy, whether or not a member lists it now.
-        audience.keepProgress(out.written());
-        if (self.updates.progress_sent) |sent| if (std.mem.eql(u8, sent, out.written())) return;
-        // Nothing is sent, and progress_sent is not updated, when no member lists the extension.
-        if (!audience.anyLists(.turn_progress)) return;
-        try audience.writeEach(self.alloc, sh_fx.method.session_turn_progress, .{ .extension = .turn_progress }, out.written(), null);
-        const sent = try self.alloc.dupe(u8, out.written());
-        if (self.updates.progress_sent) |old| self.alloc.free(old);
-        self.updates.progress_sent = sent;
-    }
-
-    /// `_sh.fx/session/model_call`, for each audience member that lists `sh.fx/modelCalls`.
-    fn sendModelCall(self: *AcpContext, call: types.ModelCallRecord) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try fx_messages.writeModelCallParams(self.alloc, &out.writer, self.session_id, call);
-        const audience = self.updates.sink.hold();
-        defer audience.release();
-        try audience.deliver(self.alloc, sh_fx.method.session_model_call, .{ .extension = .model_calls }, out.written(), null);
-    }
-
-    /// One compaction update to the audience, under one lock. A member that lists
-    /// `session.compaction` takes the update. A member that does not takes `done_line`, which only
-    /// a completed compaction has, and nothing otherwise.
-    fn deliverCompactionUpdate(
-        self: *AcpContext,
-        number: usize,
-        status: acp_types.CompactionStatus,
-        error_text: ?[]const u8,
-        done_line: ?[]const u8,
-    ) !void {
-        var id: [32]u8 = undefined;
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer out.deinit();
-        try acp_types.writeCompactionUpdate(&out.writer, try acp_types.writeCompactionId(&id, number), status, error_text);
-        const with = try self.updates.updateParams(out.written());
-        defer self.alloc.free(with);
-        const audience = self.updates.sink.hold();
-        defer audience.release();
-        const without = if (done_line) |text| self.doneLineParams(audience, text) else null;
-        defer if (without) |params| self.alloc.free(params);
-        try audience.deliver(self.alloc, "session/update", .compaction, with, without);
-    }
-
-    /// The params of the done line for the members that do not list `session.compaction`. Null
-    /// when the line cannot be built, which is logged. The caller holds the audience.
-    fn doneLineParams(self: *AcpContext, audience: turn_sink.Held, text: []const u8) ?[]u8 {
-        var fresh: acp_types.MessageIdBuffer = undefined;
-        const message_id = self.fallbackMessageId(audience, &fresh, .compaction);
-        return self.agentTextParams(message_id, text) catch |err| {
-            debug_trace.logf("acp", "dropped a compaction's done line reason={s}", .{@errorName(err)});
-            return null;
-        };
-    }
-
-    /// The params of a `session/update` that carries `update_json`. The caller frees them.
-    fn assistantMessageId(self: *AcpContext) []const u8 {
-        return self.messageId(.assistant);
-    }
-
-    fn operationalMessageId(self: *AcpContext) []const u8 {
-        return self.messageId(.operational);
-    }
-
-    /// The message id for a text that a member without `need` reads as a message. The operational
-    /// id when some member lacks `need`, else a fresh id in `fresh`, which leaves the owner's id
-    /// state unchanged. The caller holds the audience lock.
-    fn fallbackMessageId(self: *AcpContext, audience: turn_sink.Held, fresh: *acp_types.MessageIdBuffer, need: turn_sink.Need) []const u8 {
-        if (audience.lacks(need)) return self.operationalMessageId();
-        return fx_messages.generateMessageId(fresh);
-    }
-
-    fn messageId(self: *AcpContext, kind: AgentMessageKind) []const u8 {
-        if (self.updates.message_kind != kind) {
-            _ = fx_messages.generateMessageId(&self.updates.message_id);
-            self.updates.message_kind = kind;
-        }
-        return &self.updates.message_id;
-    }
-
-    /// Sends agent text to every member. `error.BrokenPipe` when it reached nobody, because
-    /// every client closed its output: each caller traces the text it dropped (R3.8) and
-    /// goes on.
-    fn sendAgentText(self: *AcpContext, message_id: []const u8, text: []const u8) !void {
-        const params = try self.agentTextParams(message_id, text);
-        defer self.alloc.free(params);
-        const audience = self.updates.sink.hold();
-        defer audience.release();
-        try audience.deliver(self.alloc, "session/update", .none, params, null);
-        if (audience.reachedNobody()) return error.BrokenPipe;
-    }
-
-    /// The params of an agent text chunk, with ANSI stripped. The caller frees them.
-    fn agentTextParams(self: *AcpContext, message_id: []const u8, text: []const u8) ![]u8 {
-        const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        var update: std.Io.Writer.Allocating = .init(self.alloc);
-        defer update.deinit();
-        try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain);
-        return self.updates.updateParams(update.writer.buffered());
-    }
-
-    /// The params of a notice the client shows outside the conversation (ACP v1),
-    /// or null for text that is only whitespace, which sends nothing. The caller
-    /// frees them.
-    fn noticeParams(self: *AcpContext, severity: NoticeSeverity, text: []const u8) !?[]u8 {
-        const plain = try stripAnsiAlloc(self.alloc, text);
-        defer if (plain.ptr != text.ptr) self.alloc.free(plain);
-        const title = noticeTitle(plain) orelse return null;
-        var update: std.Io.Writer.Allocating = .init(self.alloc);
-        defer update.deinit();
-        try acp_types.writeNotice(&update.writer, @tagName(severity), title);
-        return try self.updates.updateParams(update.writer.buffered());
-    }
-
-    fn sendModelRecoveryStatus(
-        self: *AcpContext,
-        status: types.RouteRecoveryStatus,
-    ) !void {
-        var update: std.Io.Writer.Allocating = .init(self.alloc);
-        defer update.deinit();
-        try fx_messages.writeModelRecoveryInfoUpdate(&update.writer, status);
-        try self.deliverRecoveryStatus(update.writer.buffered());
-    }
-
-    /// Sends a model recovery status to the members that list it, and keeps it
-    /// for a joiner that does.
-    fn deliverRecoveryStatus(self: *AcpContext, update_json: []const u8) !void {
-        const params = try self.updates.updateParams(update_json);
-        defer self.alloc.free(params);
-        const audience = self.updates.sink.hold();
-        defer audience.release();
-        try audience.deliver(self.alloc, "session/update", .{ .extension = .model_response_recovery }, params, null);
-    }
-
-    fn clearModelRecoveryStatus(self: *AcpContext) !void {
-        var update: std.Io.Writer.Allocating = .init(self.alloc);
-        defer update.deinit();
-        try fx_messages.writeModelRecoveryInfoUpdate(&update.writer, null);
-        try self.deliverRecoveryStatus(update.writer.buffered());
-    }
-
     /// Makes a stop after a failed turn refused, unless fx kept that turn: a
     /// kept turn stays end_turn, so ACP keeps it in the next prompt
     /// (`tests/tla/acp/AcpStopReasons.tla` RefusalLeavesTurnOut).
@@ -660,7 +484,7 @@ const AcpContext = struct {
     /// stopped; only the stop reason differs.
     fn refuseAfterContentFilter(self: *AcpContext) void {
         self.applyRefusalStopReason();
-        self.sendAgentText(self.operationalMessageId(), content_filter_refusal_text) catch |err| {
+        self.updates.sendAgentText(self.updates.operationalMessageId(), content_filter_refusal_text) catch |err| {
             debug_trace.logf("acp", "content filter refusal text not sent err={s}", .{@errorName(err)});
         };
     }
@@ -4468,21 +4292,22 @@ fn retainAcpGrant(raw_ctx: *anyopaque, tool_name: []const u8, target_path: []con
 /// compile until it is mapped (`tests/tla/acp/AcpTurnEvents.tla`,
 /// `tests/tla/agent_runtime/TurnEvents.tla` InOrder).
 fn emitEvent(raw_ctx: *anyopaque, event: agent_runtime.TurnEvent) !void {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     switch (event) {
         .worker => |worker| try pushWorkerEvent(raw_ctx, worker),
-        .text => |emission| try pushText(raw_ctx, emission),
-        .reasoning_delta => |delta| try pushReasoningDelta(raw_ctx, delta),
+        .text => |emission| try turn_updates.pushText(&ctx.updates, emission),
+        .reasoning_delta => |delta| try turn_updates.pushReasoningDelta(&ctx.updates, delta),
         // fx acp shows no semantic notices, so the client gets the plain
         // text, and nothing for a notice that has none.
-        .notice => |notice| if (notice.plain) |text| try pushSystemNotice(raw_ctx, text),
-        .turn_failure_notice => |notice| if (notice.plain) |text| try pushTurnFailureNotice(raw_ctx, text),
-        .hook_notice => |notice| try pushHookNotice(raw_ctx, notice.tone, notice.text),
+        .notice => |notice| if (notice.plain) |text| try turn_updates.pushSystemNotice(&ctx.updates, text),
+        .turn_failure_notice => |notice| if (notice.plain) |text| try turn_updates.pushTurnFailureNotice(&ctx.updates, text),
+        .hook_notice => |notice| try turn_updates.pushHookNotice(&ctx.updates, notice.tone, notice.text),
         .context_notice => |text| try pushContextNotice(raw_ctx, text),
         // The same path: once per session, as a notice where the client
         // shows them. ACP sends a notice as plain text, so the topic is not
         // shown.
         .session_notice => |notice| try pushContextNotice(raw_ctx, notice.text),
-        .http_error => |failure| try pushHttpError(raw_ctx, failure.status, failure.detail, failure.credential_source),
+        .http_error => |failure| try turn_updates.pushHttpError(&ctx.updates, failure.status, failure.detail, failure.credential_source),
     }
 }
 
@@ -4490,10 +4315,10 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     switch (event) {
         .tool_lifecycle => |lifecycle| try pushToolLifecycle(raw_ctx, lifecycle),
-        .diff_block => |payload| try pushDiffBlock(raw_ctx, payload),
+        .diff_block => |payload| try turn_updates.pushDiffBlock(&ctx.updates, payload),
         .route_recovery_status => |status| try pushRouteRecoveryStatus(raw_ctx, status),
         .command_output_complete => |lifecycle_id| try pushCommandOutputComplete(raw_ctx, lifecycle_id),
-        .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
+        .clear_route_recovery_status => try ctx.updates.clearModelRecoveryStatus(),
         .turn_phase_update => |update| {
             // A steer cuts the model request short, as in the fx CLI, from
             // the `thinking` that provider admission sends before the first
@@ -4503,19 +4328,19 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
                 .running, .waiting_for_subagent => .tools,
             });
             ctx.updates.progress.phase = update.phase;
-            try ctx.sendTurnProgress();
+            try ctx.updates.sendTurnProgress();
         },
         .turn_token_update => |tokens| {
             ctx.updates.progress.tokens = tokens;
-            try ctx.sendTurnProgress();
+            try ctx.updates.sendTurnProgress();
         },
         .provider_resolved => |provider| {
             const owned = try ctx.alloc.dupe(u8, provider);
             if (ctx.updates.progress.provider) |old| ctx.alloc.free(old);
             ctx.updates.progress.provider = owned;
-            try ctx.sendTurnProgress();
+            try ctx.updates.sendTurnProgress();
         },
-        .model_call => |call| try ctx.sendModelCall(call),
+        .model_call => |call| try ctx.updates.sendModelCall(call),
         // The response reports the turn's times and the tokens fx counted.
         .finish_prompt => |finished| ctx.session.turn_summary = finished.summary,
         // A permission answer's feedback is the user's own words, which the
@@ -4558,15 +4383,6 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
     }
 }
 
-const compaction_done_line_bytes: usize = 64;
-
-/// The done line a completed compaction leaves for the clients that do not list
-/// `session.compaction`: the terminal's words for the time from `began_ms` to `ended_ms`.
-fn compactionDoneLine(buf: []u8, began_ms: i64, ended_ms: i64) ?[]const u8 {
-    const seconds = @divTrunc(@max(ended_ms - began_ms, 0), std.time.ms_per_s);
-    return activity_status.compactionDoneText(buf, seconds);
-}
-
 /// The number the session's next saved compaction gets.
 fn nextCompactionNumber(session: *server.ActiveSessionState) usize {
     var latest: usize = 0;
@@ -4579,67 +4395,19 @@ fn nextCompactionNumber(session: *server.ActiveSessionState) usize {
 
 fn compactionBegin(raw_ctx: *anyopaque, _: compaction_activity.Origin, _: ?u64) compaction_activity.OperationId {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const operation: compaction_activity.OperationId = @fromBackingInt(ctx.updates.next_compaction_operation);
-    ctx.updates.next_compaction_operation += 1;
-    ctx.updates.compaction = .{
-        .operation = operation,
-        .number = nextCompactionNumber(ctx.session),
-        .began_ms = io_mod.milliTimestamp(),
-    };
-    return operation;
+    return ctx.updates.beginCompaction(nextCompactionNumber(ctx.session));
 }
 
-/// The compaction's summary or its saving started: `in_progress`, once.
+/// The compaction's summary or its saving started (`turn_updates.compactionRunning`).
 fn compactionRunning(raw_ctx: *anyopaque, operation: compaction_activity.OperationId, stage: compaction_activity.Stage) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const live = if (ctx.updates.compaction) |*value| value else return;
-    if (live.operation != operation or live.started or stage == .preparation) return;
-    live.started = true;
-    ctx.deliverCompactionUpdate(live.number, .in_progress, null, null) catch |err|
-        debug_trace.logf("acp", "compaction update failed status=in_progress err={s}", .{@errorName(err)});
+    turn_updates.compactionRunning(&ctx.updates, operation, stage);
 }
 
-/// The compaction's one end. One that ends before its summary or saving
-/// started shows nothing, unless it failed (`tests/tla/acp/AcpTurnEvents.tla`
-/// Complete).
+/// The compaction's one end (`turn_updates.compactionSettle`).
 fn compactionSettle(raw_ctx: *anyopaque, operation: compaction_activity.OperationId, feedback: compaction_activity.Feedback) void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const live = ctx.updates.compaction orelse return;
-    if (live.operation != operation) return;
-    ctx.updates.compaction = null;
-    const status: acp_types.CompactionStatus = switch (feedback.outcome) {
-        .succeeded => .completed,
-        .failed => .failed,
-        .cancelled, .no_op, .busy => .cancelled,
-    };
-    if (!live.started and status != .failed) return;
-    var line_buf: [compaction_done_line_bytes]u8 = undefined;
-    const done_line: ?[]const u8 = if (status == .completed)
-        compactionDoneLine(&line_buf, live.began_ms, io_mod.milliTimestamp())
-    else
-        null;
-    const error_text: ?[]const u8 = if (status == .failed) compactionFailureText(feedback) else null;
-    ctx.deliverCompactionUpdate(live.number, status, error_text, done_line) catch |err|
-        debug_trace.logf("acp", "compaction update failed status={s} err={s}", .{ @tagName(status), @errorName(err) });
-}
-
-test "the ACP done line uses the terminal's words, timed from the compaction's begin to its end" {
-    var buf: [compaction_done_line_bytes]u8 = undefined;
-    try std.testing.expectEqualStrings("Context compacted (2m10s)", compactionDoneLine(&buf, 1_000, 131_000).?);
-    try std.testing.expectEqualStrings("Context compacted (0s)", compactionDoneLine(&buf, 5_000, 4_000).?);
-}
-
-/// A failed compaction's error, in the words of fx's terminal without its
-/// `/compact` advice, which an ACP client can't follow.
-fn compactionFailureText(feedback: compaction_activity.Feedback) []const u8 {
-    if (feedback.publication == .uncertain) return "Compaction could not confirm saved context. Reopen the session before retrying.";
-    if (feedback.publication == .committed) return "Compaction saved context, but could not finish. Reopen the session before retrying.";
-    if (feedback.err) |err| switch (err) {
-        error.CompactionAuthenticationRejected => return "Compaction was not started. Check authentication.",
-        error.ContextCapacityExceeded => return "Context is too large to compact. Choose a model with a larger context window.",
-        else => {},
-    };
-    return if (feedback.stage == .preparation) "Compaction was not started." else "Compaction failed.";
+    turn_updates.compactionSettle(&ctx.updates, operation, feedback);
 }
 
 fn pushRouteRecoveryStatus(
@@ -4648,51 +4416,7 @@ fn pushRouteRecoveryStatus(
 ) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     if (status.kind == .content_filter) ctx.content_filter_blocked = true;
-    try ctx.sendModelRecoveryStatus(status);
-}
-
-fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const text, const message_id = switch (emission) {
-        .assistant_started => {
-            ctx.updates.message_kind = null;
-            return;
-        },
-        .assistant_source => |text| .{ text, ctx.assistantMessageId() },
-        .assistant_rendered => return,
-        // fx's own text about the turn is a notice for a client that shows
-        // them (`tests/tla/acp/AcpNotices.tla` OperationalAsNotice).
-        .assistant_restarted, .operational => |text| {
-            if (text.len == 0) return;
-            const with = ctx.noticeParams(.info, text) catch |err| {
-                debug_trace.logf("acp", "dropped {s} notice for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
-                return;
-            };
-            defer if (with) |params| ctx.alloc.free(params);
-            const what = if (emission == .operational) "operational notice" else "assistant_restarted notice";
-            deliverNotice(ctx, with, text, .operational, what);
-            return;
-        },
-        // Why a turn failed and the reply fx saves stay in the conversation:
-        // ACP v1 says an agent must not rely on a notice to report a fatal
-        // error, and session/load replays what fx saved
-        // (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage,
-        // ConversationStaysMessages).
-        .turn_failure, .saved_reply => |text| .{ text, ctx.operationalMessageId() },
-    };
-    if (text.len == 0) return;
-    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, text) catch |err| {
-        debug_trace.logf("acp", "dropped {s} text for ACP: bytes={d}: {s}", .{ @tagName(emission), text.len, @errorName(err) });
-    };
-}
-
-fn pushReasoningDelta(raw_ctx: *anyopaque, delta: []const u8) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var update: std.Io.Writer.Allocating = .init(ctx.alloc);
-    defer update.deinit();
-    try acp_types.writeAgentThoughtChunk(&update.writer, delta);
-    try ctx.updates.sendUpdate(update.written());
+    try ctx.updates.sendModelRecoveryStatus(status);
 }
 
 /// Announces a tool lifecycle event's card. A card that reached no client, because each one
@@ -4741,204 +4465,32 @@ fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void
     }
 }
 
-fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    // No system notice says why a turn ended. The text of a turn that ends on
-    // an error goes through pushTurnFailureNotice, and the one system notice
-    // that comes with a turn's end, the provider length limit warning, sits
-    // beside the reply and the max_output_tokens stop reason, so a client
-    // that ignores it loses nothing (`tests/tla/acp/AcpNotices.tla`
-    // NoTurnEndingNotice).
-    const with = ctx.noticeParams(.warning, text) catch |err| {
-        debug_trace.logf("acp", "dropped system notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        return;
-    };
-    defer if (with) |params| ctx.alloc.free(params);
-    deliverNotice(ctx, with, text, .operational, "system notice");
-}
-
-/// How a notice reaches a member whose client doesn't show ACP notices.
-const NoticeFallback = enum {
-    /// As agent text under the operational message id. The id is taken for
-    /// every member, so the reply after the notice starts a new message
-    /// (`tests/tla/acp/AcpNotices.tla` AssistantSplit).
-    operational,
-    /// As agent text under `fallbackMessageId`'s id, which leaves the owner's
-    /// message id as it was when every member shows notices.
-    shared,
-    /// Not at all: agent text outside a turn would show as a stray assistant
-    /// message.
-    none,
-};
-
-/// Sends a notice to the session's members: `with`, its ACP v1 params, to each
-/// member whose client shows notices, and `text` as agent text to the others,
-/// as `fallback` says. `with` is null for text that is only whitespace, which no
-/// notice shows. Display only: a failed send (a closed client or no memory) is
-/// traced and dropped, and the turn goes on, which still answers session/prompt
-/// with its stop reason. `what` names the notice in the trace.
-fn deliverNotice(ctx: *AcpContext, with: ?[]const u8, text: []const u8, fallback: NoticeFallback, what: []const u8) void {
-    // Without `follow_supported` the owner is the only member, so only its version is built.
-    const owner_notices: ?bool = if (comptime server.follow_supported) null else owner: {
-        const main_record = server.holdMain(ctx.session);
-        defer main_record.drop();
-        break :owner main_record.client_notices;
-    };
-    const operational_id: ?[]const u8 = if (fallback == .operational) ctx.operationalMessageId() else null;
-    const audience = ctx.updates.sink.hold();
-    defer audience.release();
-    var fresh: acp_types.MessageIdBuffer = undefined;
-    const message_id: ?[]const u8 = if (owner_notices orelse false) null else switch (fallback) {
-        .operational => operational_id,
-        .shared => ctx.fallbackMessageId(audience, &fresh, .notices),
-        .none => null,
-    };
-    const without: ?[]u8 = if (message_id) |id| ctx.agentTextParams(id, text) catch |err| {
-        debug_trace.logf("acp", "dropped {s} message for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(err) });
-        return;
-    } else null;
-    defer if (without) |params| ctx.alloc.free(params);
-    const sent = if (with) |notice|
-        audience.deliver(ctx.alloc, "session/update", .notices, notice, without)
-    else if (without) |message| message: {
-        // No notice shows text that is only whitespace, so only the members
-        // that read messages need it.
-        if (!audience.lacks(.notices)) return;
-        break :message audience.deliver(ctx.alloc, "session/update", .none, message, null);
-    } else return;
-    sent catch |err| {
-        debug_trace.logf("acp", "dropped {s} for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(err) });
-        return;
-    };
-    // Every client closed its output, and its writer dropped this notice without an error.
-    if (audience.reachedNobody()) {
-        debug_trace.logf("acp", "dropped {s} for ACP: bytes={d}: {s}", .{ what, text.len, @errorName(error.BrokenPipe) });
-    }
-}
-
-/// The text that ends a turn on an error, such as a provider's error event or
-/// a reply in the wrong language. The prompt then answers with a JSON-RPC
-/// error, so this text is the only reason the turn ended, and ACP v1 says an
-/// agent must not rely on a notice for that. It stays an agent message for
-/// every client (`tests/tla/acp/AcpNotices.tla` NoTurnEndingNotice).
-fn pushTurnFailureNotice(raw_ctx: *anyopaque, text: []const u8) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    // A failed send (a closed client or no memory) must not end the turn early: the prompt still answers with its error.
-    ctx.sendAgentText(ctx.operationalMessageId(), text) catch |err| {
-        debug_trace.logf("acp", "dropped turn failure text for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-    };
-}
-
-/// The ACP v1 severity a hook's notice shows with: a warning for a failed or dropped hook answer, `info` otherwise.
-fn hookNoticeSeverity(tone: agent_runtime.HookNoticeTone) []const u8 {
-    return switch (tone) {
-        .neutral => "info",
-        .warning => "warning",
-    };
-}
-
-/// The params of a hook's notice on `session_id` as an ACP v1 Session Notice,
-/// with the tone as its severity. The caller frees them.
-fn hookNoticeParams(alloc: Allocator, session_id: []const u8, tone: agent_runtime.HookNoticeTone, text: []const u8) ![]u8 {
-    const plain = try stripAnsiAlloc(alloc, text);
-    defer if (plain.ptr != text.ptr) alloc.free(plain);
-    var notice: std.Io.Writer.Allocating = .init(alloc);
-    defer notice.deinit();
-    try acp_types.writeNotice(&notice.writer, hookNoticeSeverity(tone), plain);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try acp_types.writeSessionUpdate(&out.writer, session_id, notice.written());
-    return try out.toOwnedSlice();
-}
-
-/// A hook's notice. A member whose client set `session.notices` gets an ACP v1
-/// Session Notice with the tone as its severity; any other member gets the
-/// notice as agent text, as before.
-fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
-    if (comptime host_target.is_wasm) return;
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const with = hookNoticeParams(ctx.alloc, ctx.session_id, tone, text) catch |err| {
-        debug_trace.logf("hooks", "dropped hook notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
-        return;
-    };
-    defer ctx.alloc.free(with);
-    deliverNotice(ctx, with, text, .operational, "hook notice");
-}
-
-/// Shows a settings or model change's hook notices on `session`. Such a change
-/// has no prompt turn, so the notices reach its members' writers and not the
-/// turn's copy. A member whose client did not set `session.notices` gets
-/// nothing: agent text outside a turn would show as a stray assistant message.
+/// Shows a settings or model change's hook notices on `session`
+/// (`turn_updates.sendSettingsHookNotices`).
 pub fn sendSettingsHookNotices(
     session: *server.ActiveSessionState,
     alloc: Allocator,
     notices: []const agent_runtime.HookNotice,
 ) void {
-    if (comptime host_target.is_wasm) return;
-    for (notices) |notice| {
-        const params = hookNoticeParams(alloc, session.session_id, notice.tone, notice.text) catch |err| {
-            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
-            continue;
-        };
-        defer alloc.free(params);
-        const audience = server.sessionSink(session).hold();
-        defer audience.release();
-        if (audience.lacks(.notices)) {
-            debug_trace.logf("hooks", "kept hook notice off ACP: a client has no notices: bytes={d}", .{notice.text.len});
-        }
-        audience.writeEach(alloc, "session/update", .notices, params, null) catch |err| {
-            debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
-        };
-    }
+    turn_updates.sendSettingsHookNotices(server.sessionSink(session), session.session_id, alloc, notices);
 }
 
 fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const session = ctx.session;
     if (!try session.session_rt.claimContextNotice(ctx.alloc, text)) return;
-    const with = ctx.noticeParams(.info, text) catch |err| {
+    const with = ctx.updates.noticeParams(.info, text) catch |err| {
         debug_trace.logf("acp", "dropped a context notice reason={s}", .{@errorName(err)});
         return;
     };
     defer if (with) |params| ctx.alloc.free(params);
-    deliverNotice(ctx, with, text, .shared, "context notice");
-}
-
-fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
-    // A diff is conversation content for every client, never a notice.
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const message_id = ctx.operationalMessageId();
-    if (payload.preview.len == 0) return;
-    // Display only: a failed send (a closed client or no memory) drops this text, but must not end the turn, which still answers session/prompt with its stop reason.
-    ctx.sendAgentText(message_id, payload.preview) catch |err| {
-        debug_trace.logf("acp", "dropped diff preview for ACP: bytes={d}: {s}", .{ payload.preview.len, @errorName(err) });
-    };
+    deliverNotice(&ctx.updates, with, text, .shared, "context notice");
 }
 
 fn pushCommandOutputComplete(raw_ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     const id = lifecycle_id orelse return;
     try ctx.updates.finishCommandOutput(id.call_id);
-}
-
-fn pushHttpError(raw_ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) !void {
-    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    var buf: [1024]u8 = undefined;
-    const auth_failure = auth_runtime.FailureSnapshot.fromHttp(status, credential_source);
-    const owned_message = if (auth_failure) |failure|
-        try failure.renderText(ctx.alloc)
-    else
-        null;
-    defer if (owned_message) |message| ctx.alloc.free(message);
-    const msg = owned_message orelse if (detail.len > 0)
-        std.mem.print(&buf, "HTTP {d}: {s}", .{ @backingInt(status), detail }) catch "HTTP error"
-    else
-        std.mem.print(&buf, "HTTP {d}", .{@backingInt(status)}) catch "HTTP error";
-    // The failure that ends the turn stays an agent message even for a
-    // client that shows notices: a failed turn returns only its stop reason,
-    // and ACP v1 says an agent must not rely on a notice to report a fatal
-    // error (`tests/tla/acp/AcpNotices.tla` FailureReportIsMessage).
-    ctx.sendAgentText(ctx.operationalMessageId(), msg) catch {};
 }
 
 fn formatToolExecutionError(_: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) ![]const u8 {
@@ -4973,12 +4525,12 @@ const AcpInputResponse = struct {
 fn tellAcpMcpDeclined(raw_ctx: *anyopaque, text: []const u8) void {
     const responder: *AcpElicitationResponderContext = @ptrCast(@alignCast(raw_ctx));
     const ctx = responder.acp;
-    const with = ctx.noticeParams(.info, text) catch |err| {
+    const with = ctx.updates.noticeParams(.info, text) catch |err| {
         debug_trace.logf("mcp", "MCP declined-question notice not sent err={s}", .{@errorName(err)});
         return;
     };
     defer if (with) |params| ctx.alloc.free(params);
-    deliverNotice(ctx, with, text, .shared, "MCP declined-question notice");
+    deliverNotice(&ctx.updates, with, text, .shared, "MCP declined-question notice");
 }
 
 fn respondToAcpMcpInput(
@@ -6693,13 +6245,13 @@ test "a hook notice is an ACP notice when the client set notices, and agent text
     const text = "Hook fail-open failed: exited with code 1: oops";
 
     setTestClientNotices(server.firstSession(&state).?, true);
-    try pushHookNotice(@ptrCast(&ctx), .warning, text);
+    try turn_updates.pushHookNotice(&ctx.updates, .warning, text);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\",\"severity\":\"warning\"") != null);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
 
     capture.bytes.clearRetainingCapacity();
     setTestClientNotices(server.firstSession(&state).?, false);
-    try pushHookNotice(@ptrCast(&ctx), .warning, text);
+    try turn_updates.pushHookNotice(&ctx.updates, .warning, text);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
 }
@@ -6742,11 +6294,6 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "agent_message_chunk") == null);
 }
 
-test "a hook's tone is the ACP notice severity" {
-    try std.testing.expectEqualStrings("info", hookNoticeSeverity(.neutral));
-    try std.testing.expectEqualStrings("warning", hookNoticeSeverity(.warning));
-}
-
 test "a failed ACP send of turn text, a diff, or a system notice is traced on the acp topic" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -6779,15 +6326,15 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
 
     // Every push still returns: a dropped display write must not end the turn.
     setTestClientNotices(session, false);
-    try pushText(@ptrCast(&ctx), .{ .assistant_source = "reply" });
-    try pushText(@ptrCast(&ctx), .{ .saved_reply = "Done." });
-    try pushSystemNotice(@ptrCast(&ctx), "plain warning");
+    try turn_updates.pushText(&ctx.updates, .{ .assistant_source = "reply" });
+    try turn_updates.pushText(&ctx.updates, .{ .saved_reply = "Done." });
+    try turn_updates.pushSystemNotice(&ctx.updates, "plain warning");
     setTestClientNotices(session, true);
-    try pushText(@ptrCast(&ctx), .{ .operational = "Asking it to continue." });
-    try pushSystemNotice(@ptrCast(&ctx), "warning");
+    try turn_updates.pushText(&ctx.updates, .{ .operational = "Asking it to continue." });
+    try turn_updates.pushSystemNotice(&ctx.updates, "warning");
     // The event is lent: the loop keeps and frees the payload.
     var preview = "+ added line".*;
-    try pushDiffBlock(@ptrCast(&ctx), .{ .preview = &preview });
+    try turn_updates.pushDiffBlock(&ctx.updates, .{ .preview = &preview });
     debug_trace.shutdown();
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -6838,11 +6385,11 @@ test "ACP message IDs rotate when the logical message kind resumes" {
     };
 
     var first: acp_types.MessageIdBuffer = undefined;
-    @memcpy(&first, ctx.operationalMessageId());
+    @memcpy(&first, ctx.updates.operationalMessageId());
     var second: acp_types.MessageIdBuffer = undefined;
-    @memcpy(&second, ctx.assistantMessageId());
+    @memcpy(&second, ctx.updates.assistantMessageId());
     var third: acp_types.MessageIdBuffer = undefined;
-    @memcpy(&third, ctx.operationalMessageId());
+    @memcpy(&third, ctx.updates.operationalMessageId());
 
     try std.testing.expect(!std.mem.eql(u8, &first, &second));
     try std.testing.expect(!std.mem.eql(u8, &second, &third));
@@ -6961,7 +6508,7 @@ test "ACP stream adapter forwards raw Markdown and suppresses rendered duplicate
     };
 
     var writer_failed = false;
-    failed_ctx.sendAgentText(failed_ctx.assistantMessageId(), "writer failure probe") catch {
+    failed_ctx.updates.sendAgentText(failed_ctx.updates.assistantMessageId(), "writer failure probe") catch {
         writer_failed = true;
     };
     try std.testing.expect(writer_failed);
@@ -8921,7 +8468,7 @@ test "an audience member gets each update in the owner's bytes, and turn progres
     // Turn progress goes only to the member that lists it.
     const owner_before = owner_wire.bytes.items.len;
     const follower_before = follower_wire.bytes.items.len;
-    try ctx.sendTurnProgress();
+    try ctx.updates.sendTurnProgress();
     try std.testing.expect(owner_wire.bytes.items.len > owner_before);
     try std.testing.expect(std.mem.find(u8, owner_wire.bytes.items[owner_before..], sh_fx.method.session_turn_progress) != null);
     try std.testing.expectEqual(follower_before, follower_wire.bytes.items.len);
@@ -8988,14 +8535,14 @@ test "two clients of a session get the same bytes for a turn's text, tool call a
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
     defer ctx.deinitPublishedToolCalls();
 
-    try ctx.sendAgentText(ctx.assistantMessageId(), "Reading the file.");
+    try ctx.updates.sendAgentText(ctx.updates.assistantMessageId(), "Reading the file.");
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const call_id = try ctx.sendToolCallPending(arena_state.allocator(), .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" });
     try ctx.updates.sendToolCallCompletedWithCommandResult(call_id, "one line", null);
-    const notice = (try ctx.noticeParams(.info, "Heads up.")).?;
+    const notice = (try ctx.updates.noticeParams(.info, "Heads up.")).?;
     defer alloc.free(notice);
-    deliverNotice(&ctx, notice, "Heads up.", .shared, "test notice");
+    deliverNotice(&ctx.updates, notice, "Heads up.", .shared, "test notice");
 
     const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
     defer alloc.free(owner);
@@ -9288,7 +8835,7 @@ test "a running turn's copy keeps each update in order, with the params each kin
 
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"thinking\"}}");
     _ = try ctx.sendToolCallPending(arena_state.allocator(), .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" });
-    try ctx.sendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "test-model" });
+    try ctx.updates.sendModelCall(.{ .at_ms = 1, .provider = "gateway", .model = "test-model" });
 
     const entries = session.running_copy.entries.items;
     try std.testing.expectEqual(@as(usize, 3), entries.len);
@@ -9334,10 +8881,10 @@ test "a running turn's copy keeps only its latest turn progress" {
     defer ctx.deinitPublishedToolCalls();
 
     ctx.updates.progress.provider = try alloc.dupe(u8, "first");
-    try ctx.sendTurnProgress();
+    try ctx.updates.sendTurnProgress();
     if (ctx.updates.progress.provider) |old| alloc.free(old);
     ctx.updates.progress.provider = try alloc.dupe(u8, "second");
-    try ctx.sendTurnProgress();
+    try ctx.updates.sendTurnProgress();
 
     const progress = session.running_copy.progress orelse return error.TestExpectedEqual;
     try std.testing.expect(std.mem.find(u8, progress, "second") != null);
@@ -9364,7 +8911,7 @@ test "releasing a running turn's copy frees its entries and its progress" {
     defer ctx.deinitPublishedToolCalls();
 
     try ctx.updates.sendUpdate("{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"one\"}}");
-    try ctx.sendTurnProgress();
+    try ctx.updates.sendTurnProgress();
     try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
     try std.testing.expect(session.running_copy.progress != null);
 
@@ -9399,8 +8946,8 @@ test "a running turn's copy stops at its limit, and later updates are counted as
     const chunk = try alloc.alloc(u8, 1 << 20);
     defer alloc.free(chunk);
     @memset(chunk, 'x');
-    const message_id = ctx.assistantMessageId();
-    for (0..18) |_| try ctx.sendAgentText(message_id, chunk);
+    const message_id = ctx.updates.assistantMessageId();
+    for (0..18) |_| try ctx.updates.sendAgentText(message_id, chunk);
 
     const copy = &session.running_copy;
     try std.testing.expect(copy.entries.items.len < 18);

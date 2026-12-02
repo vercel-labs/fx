@@ -639,7 +639,7 @@ pub const RequestRecovery = struct {
     ///
     /// - TUI (`app_callbacks.agentEmit`): copies the event
     ///   with `std.heap.c_allocator` and queues it under `worker_mutex`.
-    /// - ACP (`AcpContext.sendModelRecoveryStatus`): formats into a local
+    /// - ACP (`TurnUpdates.sendModelRecoveryStatus`): formats into a local
     ///   writer and writes one frame under `Writer.mutex` (`src/protocol/libfx/writer.zig`); libfx's
     ///   writer callback queues under its own mutex. The allocator is the
     ///   server loop's (`processAllocator()` for `fx acp`, `c_allocator` for

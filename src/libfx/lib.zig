@@ -92,6 +92,8 @@ pub const display_width = @import("../core/shared/display_width.zig");
 pub const compaction_activity = @import("../core/output/compaction_activity.zig");
 pub const command_output_content = @import("../core/tooling/command_output_content.zig");
 pub const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
+pub const activity_status = @import("../core/output/activity_status.zig");
+pub const auth_runtime = @import("../core/auth/auth_runtime.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
