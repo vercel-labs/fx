@@ -189,6 +189,11 @@ const Task = struct {
                 self.renewal_account_id,
                 null,
             ) catch |err| {
+                // A cancel is no renewal failure: the lookup ends with no message.
+                if (err == error.Cancelled) {
+                    self.finished();
+                    return;
+                }
                 debug_trace.logf("credits", "lookup could not renew source={t} err={s}", .{ renewal.source, @errorName(err) });
                 const message = if (auth_runtime.classifyCredentialFailure(renewal.source, err).requiresSignIn())
                     renewal_sign_in_message
@@ -344,4 +349,56 @@ test "credits lookup shutdown cancels a stalled fetch and waits for it" {
 
     try std.testing.expect(lookup.task == null);
     try std.testing.expect(!fake.released.load(.seq_cst));
+}
+
+/// Every request ends as a cancel, as after a Ctrl-C during a renewal.
+const CancelledRenewal = struct {
+    fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+fn traceText(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer file.close(zio);
+    return io_mod.readFileToEnd(alloc, &file, 8192);
+}
+
+test "credits lookup ends a cancelled sign-in renewal as a cancel, with no failure message or trace" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("expired-access", "team_fixture", 1);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, .{
+        .transport = CancelledRenewal.provider,
+        .source = .fx_login,
+        .account_id = null,
+    }, 0));
+    var result = takeWhenDone(&lookup);
+    defer result.deinit();
+    try std.testing.expect(result.snapshot.err_message == null);
+    try std.testing.expect(result.renewed == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
+
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "lookup could not renew") == null);
 }
