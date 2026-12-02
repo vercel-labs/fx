@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import {
@@ -7846,12 +7846,14 @@ describe("acp: model-independent", () => {
         expect(secondSystem).toContain("which fx renders in the terminal");
 
         expect(client.stderr).toBe("");
-        await client.close();
+        // fx ends on its own when its input closes, so its log is read strictly: a torn last line is a bug.
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
 
         // v2 keeps the prompt as one setting in the session's own log
         // (D46): nothing beside the log can go bad on its own.
         const log = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-        const prompts = parseCompleteJsonlLines<any>(log)
+        const prompts = parseEndedJsonlLines<any>(log)
           .filter((line) => line.kind === "set" && line.key === "client_prompt");
         expect(prompts).toHaveLength(1);
         expect(JSON.stringify(prompts[0].value)).toContain(marker);
