@@ -837,6 +837,39 @@ test "command risk note sees a removal after a redirection in a skipped word" {
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("CI=a>&2 diff a b", 1, "").?);
 }
 
+test "command notes skip a command after a syntax error next to a redirection" {
+    // sh, dash, bash, and zsh reject `)>`, `>)`, `>;`, and `<;`, so no
+    // command runs, and zsh exits 1 for it.
+    for ([_][]const u8{ "CI=a)>out rm -rf /tmp/x", "CI=a>; rm -rf /tmp/x", "CI=a<; rm -rf /tmp/x" }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+    }
+    try std.testing.expect(semantic_exit_annotation("CI=a)>out diff a b", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("CI=a>) grep foo", 1, "") == null);
+}
+
+test "command notes skip a command after a two-byte redirection with no target" {
+    // sh, dash, bash, and zsh run no command for any of these.
+    for ([_][]const u8{
+        "CI=a>&; rm -rf /tmp/x",
+        "CI=a<&; rm -rf /tmp/x",
+        "CI=a>|; rm -rf /tmp/x",
+        "CI=a>&& rm -rf /tmp/x",
+        "CI=a>&&>out rm -rf /tmp/x",
+        "env CI=a>&; rm -rf /tmp/x",
+        "nice -5>&; rm -rf /tmp/x",
+        "stdbuf -oL>&; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+    }
+    for ([_][]const u8{ "CI=a>&; grep foo", "CI=a<&; grep foo", "CI=a>|; grep foo", "CI=a>; grep foo", "CI=a>&&>out diff a b" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // With its target, the redirection leaves the next command its note.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>&2; rm -rf /tmp/x").?);
+}
+
 test "command risk note sees a removal after a skipped word with a substitution" {
     for ([_][]const u8{
         "CI=$(echo a); rm -rf /tmp/x",
@@ -1002,6 +1035,15 @@ test "semantic annotation reads line continuations as the shell does" {
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n\\\n# note", 1, "").?);
     // `|\<newline>|` is `||`, which gets no note, as `||` does: the exit can come from either side.
     try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
+}
+
+test "semantic annotation reads a redirection to stdout as part of the command" {
+    // `2>&1` sends errors to stdout and starts no background job, so `grep` ran last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar 2>&1", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar &>out", 1, "").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b <&0", 1, "").?);
+    // `>|` writes the file `grep`, so `ls` ran last and its exit means nothing here.
+    try std.testing.expect(semantic_exit_annotation("ls >| grep", 1, "") == null);
 }
 
 test "command risk note sees a substitution opened across a line continuation" {

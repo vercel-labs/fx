@@ -212,13 +212,15 @@ inline fn phraseIdxForCode(c: u8) ?u8 {
     return null;
 }
 
+const max_packed_args: usize = 24;
+
 const ArgKind = enum { str, enum_tag, error_name, u64_val, i64_val, bool_val };
 
 const CompiledTemplate = struct {
     tmpl: [*:0]const u8,
     word_count: usize,
     arg_count: usize,
-    kinds: [24]ArgKind,
+    kinds: [max_packed_args]ArgKind,
 };
 
 fn isSliceOrPtrToByteArray(comptime T: type) bool {
@@ -233,129 +235,150 @@ fn isSliceOrPtrToByteArray(comptime T: type) bool {
     return false;
 }
 
-fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
-    @setEvalBranchQuota(500_000);
-    const info = @typeInfo(Args).@"struct";
-    if (info.field_types.len > 24) return null;
-    for (scope) |c| if (c < 0x20 or c > 0x7e) return null;
-    if (event) |ev| {
-        for (ev) |c| if (c < 0x20 or c > 0x7e) return null;
+const PackedSpec = struct {
+    op: u8,
+    kind: ArgKind,
+    words: usize,
+};
+
+fn isPrintableAscii(comptime text: []const u8) bool {
+    for (text) |c| {
+        if (c < 0x20 or c > 0x7e) return false;
     }
+    return true;
+}
 
-    var raw: [fmt.len]u8 = undefined;
-    var raw_len: usize = 0;
-    var kinds: [24]ArgKind = undefined;
-    var arg_idx: usize = 0;
-    var word_count: usize = 0;
+fn classifyIntArg(comptime FT: type) ?PackedSpec {
+    const ti = @typeInfo(FT);
+    if (ti != .int or ti.int.bits == 0 or ti.int.bits > 64) return null;
+    if (ti.int.signedness == .signed) {
+        return .{ .op = op_i64, .kind = .i64_val, .words = 1 };
+    }
+    return .{ .op = op_u64, .kind = .u64_val, .words = 1 };
+}
 
+fn classifySpec(comptime spec: []const u8, comptime FT: type) ?PackedSpec {
+    if (spec.len == 0) {
+        if (FT == bool) return .{ .op = op_bool, .kind = .bool_val, .words = 1 };
+        return classifyIntArg(FT);
+    }
+    if (spec.len != 1) return null;
+    return switch (spec[0]) {
+        's' => if (isSliceOrPtrToByteArray(FT)) .{ .op = op_str, .kind = .str, .words = 2 } else null,
+        't' => switch (@typeInfo(FT)) {
+            .@"enum" => .{ .op = op_str, .kind = .enum_tag, .words = 2 },
+            .@"union" => |u| if (u.tag_type != null) .{ .op = op_str, .kind = .enum_tag, .words = 2 } else null,
+            .error_set => .{ .op = op_str, .kind = .error_name, .words = 2 },
+            else => null,
+        },
+        'd' => classifyIntArg(FT),
+        'x' => blk: {
+            const ti = @typeInfo(FT);
+            if (ti != .int or ti.int.signedness != .unsigned or ti.int.bits == 0 or ti.int.bits > 64) break :blk null;
+            break :blk .{ .op = op_hex, .kind = .u64_val, .words = 1 };
+        },
+        else => null,
+    };
+}
+
+fn ParsedFormatBody(comptime max_len: usize) type {
+    return struct {
+        raw: [max_len]u8,
+        raw_len: usize,
+        kinds: [max_packed_args]ArgKind,
+        arg_count: usize,
+        word_count: usize,
+    };
+}
+
+fn parseFormatBody(comptime fmt: []const u8, comptime field_types: []const type) ?ParsedFormatBody(fmt.len) {
+    var res: ParsedFormatBody(fmt.len) = .{
+        .raw = undefined,
+        .raw_len = 0,
+        .kinds = undefined,
+        .arg_count = 0,
+        .word_count = 0,
+    };
     var i: usize = 0;
     while (i < fmt.len) {
         const c = fmt[i];
         if (c == '{') {
             if (i + 1 < fmt.len and fmt[i + 1] == '{') {
-                raw[raw_len] = '{';
-                raw_len += 1;
+                res.raw[res.raw_len] = '{';
+                res.raw_len += 1;
                 i += 2;
                 continue;
             }
             const close = std.mem.findScalarPos(u8, fmt, i + 1, '}') orelse return null;
-            const spec = fmt[i + 1 .. close];
-            if (arg_idx >= info.field_types.len) return null;
-            const FT = info.field_types[arg_idx];
-            if (spec.len == 1 and spec[0] == 's') {
-                if (!isSliceOrPtrToByteArray(FT)) return null;
-                raw[raw_len] = op_str;
-                raw_len += 1;
-                kinds[arg_idx] = .str;
-                word_count += 2;
-            } else if (spec.len == 1 and spec[0] == 't') {
-                switch (@typeInfo(FT)) {
-                    .@"enum" => kinds[arg_idx] = .enum_tag,
-                    .@"union" => |u| if (u.tag_type != null) {
-                        kinds[arg_idx] = .enum_tag;
-                    } else return null,
-                    .error_set => kinds[arg_idx] = .error_name,
-                    else => return null,
-                }
-                raw[raw_len] = op_str;
-                raw_len += 1;
-                word_count += 2;
-            } else if (spec.len == 1 and spec[0] == 'd') {
-                const ti = @typeInfo(FT);
-                if (ti != .int or ti.int.bits == 0 or ti.int.bits > 64) return null;
-                if (ti.int.signedness == .signed) {
-                    raw[raw_len] = op_i64;
-                    kinds[arg_idx] = .i64_val;
-                } else {
-                    raw[raw_len] = op_u64;
-                    kinds[arg_idx] = .u64_val;
-                }
-                raw_len += 1;
-                word_count += 1;
-            } else if (spec.len == 1 and spec[0] == 'x') {
-                const ti = @typeInfo(FT);
-                if (ti != .int or ti.int.signedness != .unsigned or ti.int.bits == 0 or ti.int.bits > 64) return null;
-                raw[raw_len] = op_hex;
-                raw_len += 1;
-                kinds[arg_idx] = .u64_val;
-                word_count += 1;
-            } else if (spec.len == 0) {
-                if (FT == bool) {
-                    raw[raw_len] = op_bool;
-                    kinds[arg_idx] = .bool_val;
-                } else {
-                    const ti = @typeInfo(FT);
-                    if (ti != .int or ti.int.bits == 0 or ti.int.bits > 64) return null;
-                    if (ti.int.signedness == .signed) {
-                        raw[raw_len] = op_i64;
-                        kinds[arg_idx] = .i64_val;
-                    } else {
-                        raw[raw_len] = op_u64;
-                        kinds[arg_idx] = .u64_val;
-                    }
-                }
-                raw_len += 1;
-                word_count += 1;
-            } else {
-                return null;
-            }
-            arg_idx += 1;
+            if (res.arg_count >= field_types.len) return null;
+            const packed_spec = classifySpec(fmt[i + 1 .. close], field_types[res.arg_count]) orelse return null;
+            res.raw[res.raw_len] = packed_spec.op;
+            res.raw_len += 1;
+            res.kinds[res.arg_count] = packed_spec.kind;
+            res.word_count += packed_spec.words;
+            res.arg_count += 1;
             i = close + 1;
-        } else if (c == '}') {
-            if (i + 1 < fmt.len and fmt[i + 1] == '}') {
-                raw[raw_len] = '}';
-                raw_len += 1;
-                i += 2;
-                continue;
-            }
-            return null;
-        } else {
-            if (c < 0x20 or c > 0x7e) return null;
-            raw[raw_len] = c;
-            raw_len += 1;
-            i += 1;
+            continue;
+        }
+        if (c == '}') {
+            if (i + 1 >= fmt.len or fmt[i + 1] != '}') return null;
+            res.raw[res.raw_len] = '}';
+            res.raw_len += 1;
+            i += 2;
+            continue;
+        }
+        if (c < 0x20 or c > 0x7e) return null;
+        res.raw[res.raw_len] = c;
+        res.raw_len += 1;
+        i += 1;
+    }
+    if (res.arg_count != field_types.len) return null;
+    return res;
+}
+
+fn writeScopeHeader(out: []u8, comptime scope: []const u8, comptime scope_id: ?u8) usize {
+    if (scope_id) |id| {
+        out[0] = id;
+        return 1;
+    }
+    out[0] = scope_inline_marker;
+    @memcpy(out[1 .. 1 + scope.len], scope);
+    out[1 + scope.len] = op_scope_sep;
+    return 1 + scope.len + 1;
+}
+
+fn matchPhraseAt(comptime raw: []const u8, pos: usize) ?struct { code: u8, len: usize } {
+    if (pos + 1 >= raw.len) return null;
+    const second = raw[pos + 1];
+    const bucket = phrase_buckets[raw[pos]];
+    for (bucket[0]..bucket[1]) |idx| {
+        const start = phrase_offsets[idx];
+        const plen = phrase_offsets[idx + 1] - start;
+        if (pos + plen > raw.len or phrase_blob[start + 1] != second) continue;
+        if (std.mem.eql(u8, raw[pos + 2 .. pos + plen], phrase_blob[start + 2 .. start + plen])) {
+            return .{ .code = phraseCodeForIdx(idx), .len = plen };
         }
     }
-    if (arg_idx != info.field_types.len) return null;
+    return null;
+}
 
+fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8, comptime fmt: []const u8, comptime Args: type) ?CompiledTemplate {
+    @setEvalBranchQuota(500_000);
+    const info = @typeInfo(Args).@"struct";
+    if (!info.is_tuple or info.field_types.len > max_packed_args) return null;
+    if (!isPrintableAscii(scope)) return null;
+    if (event) |ev| {
+        if (!isPrintableAscii(ev)) return null;
+    }
+
+    const parsed = parseFormatBody(fmt, info.field_types) orelse return null;
+    const raw_slice = parsed.raw[0..parsed.raw_len];
     const scope_id = findScopeId(scope);
     const scope_hdr_len: usize = if (scope_id != null) 1 else 1 + scope.len + 1;
     const ev_hdr_len: usize = if (event) |ev| ev.len + 1 else 0;
 
-    const raw_slice = raw[0..raw_len];
-    var out: [scope_hdr_len + ev_hdr_len + raw_len]u8 = undefined;
-    var out_len: usize = 0;
-
-    if (scope_id) |id| {
-        out[0] = id;
-        out_len = 1;
-    } else {
-        out[0] = scope_inline_marker;
-        @memcpy(out[1 .. 1 + scope.len], scope);
-        out[1 + scope.len] = op_scope_sep;
-        out_len = 1 + scope.len + 1;
-    }
-
+    var out: [scope_hdr_len + ev_hdr_len + parsed.raw_len]u8 = undefined;
+    var out_len: usize = writeScopeHeader(&out, scope, scope_id);
     if (event) |ev| {
         @memcpy(out[out_len .. out_len + ev.len], ev);
         out_len += ev.len;
@@ -364,37 +387,16 @@ fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8
     }
 
     var pos: usize = 0;
-    while (pos < raw_len) {
-        const first = raw_slice[pos];
-        var matched: ?u8 = null;
-        var matched_len: usize = 1;
-        if (pos + 1 < raw_len) {
-            const second = raw_slice[pos + 1];
-            const bucket = phrase_buckets[first];
-            for (bucket[0]..bucket[1]) |idx| {
-                const start = phrase_offsets[idx];
-                const end = phrase_offsets[idx + 1];
-                const plen = end - start;
-                if (pos + plen <= raw_len and phrase_blob[start + 1] == second) {
-                    var eq = true;
-                    var k: usize = 2;
-                    while (k < plen) : (k += 1) {
-                        if (raw_slice[pos + k] != phrase_blob[start + k]) {
-                            eq = false;
-                            break;
-                        }
-                    }
-                    if (eq) {
-                        matched = phraseCodeForIdx(idx);
-                        matched_len = plen;
-                        break;
-                    }
-                }
-            }
+    while (pos < parsed.raw_len) {
+        if (matchPhraseAt(raw_slice, pos)) |m| {
+            out[out_len] = m.code;
+            out_len += 1;
+            pos += m.len;
+        } else {
+            out[out_len] = raw_slice[pos];
+            out_len += 1;
+            pos += 1;
         }
-        out[out_len] = matched orelse first;
-        out_len += 1;
-        pos += matched_len;
     }
 
     const final_len = out_len;
@@ -410,9 +412,9 @@ fn compilePackedTemplate(comptime scope: []const u8, comptime event: ?[]const u8
     };
     return .{
         .tmpl = &static.bytes,
-        .word_count = word_count,
-        .arg_count = arg_idx,
-        .kinds = kinds,
+        .word_count = parsed.word_count,
+        .arg_count = parsed.arg_count,
+        .kinds = parsed.kinds,
     };
 }
 
@@ -1318,6 +1320,54 @@ test "terminalPreview drops only the ESC before a multi-byte character, so the l
     try std.testing.expect(std.unicode.utf8ValidateSlice(result));
 }
 
+test "terminalPreview keeps each ESC row's bytes and drops only the escape" {
+    const rows = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\x1b\xf0\x9f\x98\x80", .expected = "\xf0\x9f\x98\x80" },
+        .{ .input = "\x1bA\xd0\xaf", .expected = "\xd0\xaf" },
+        .{ .input = "\x1b\x7f", .expected = "" },
+        .{ .input = "\x1b\x80", .expected = "\x80" },
+        .{ .input = "\x1b", .expected = "" },
+        .{ .input = "a\x7fb", .expected = "a?b" },
+        .{ .input = "a\x01b", .expected = "a?b" },
+        .{ .input = "a\tb", .expected = "a b" },
+    };
+    for (rows) |row| {
+        var buf: [64]u8 = undefined;
+        const result = terminalPreview(buf[0..], row.input);
+        try std.testing.expectEqualStrings(row.expected, result);
+        for (result) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+        if (std.unicode.utf8ValidateSlice(row.input)) {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+        }
+    }
+}
+
+test "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid" {
+    try std.testing.fuzz({}, fuzzTerminalPreview, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b",
+        }) ++ @import("fuzz_corpus").terminal_preview.*),
+    });
+}
+
+test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_preview);
+}
+
+fn fuzzTerminalPreview(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [600]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const text = input_buffer[0..len];
+
+    var out_buffer: [512]u8 = undefined;
+    const result = terminalPreview(out_buffer[0..], text);
+    for (result) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    if (std.unicode.utf8ValidateSlice(preview(text, 512))) {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+    }
+}
+
 test "trace lines encode every non-ASCII and control byte" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
@@ -1898,6 +1948,14 @@ test "rare trace specifiers and dynamic callers fall back cleanly and match std.
     });
     try expectLogMatchesStdPrint(alloc, path, false, "core", "newline\nliteral", .{});
     try expectEventMatchesStdPrint(alloc, path, false, "tool", "rare_ev", .{ .turn_id = 2 }, "ms={d:.3}", .{@as(f64, 1.5)});
+
+    // Non-tuple (named) structs fall back cleanly and match std.Io.Writer.print.
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "n={d}", .{ .n = @as(u64, 7) });
+    try expectLogMatchesStdPrint(alloc, path, false, "core", "label={[label]s} count={[count]d}", .{
+        .label = @as([]const u8, "named"),
+        .count = @as(u64, 42),
+    });
+    try expectEventMatchesStdPrint(alloc, path, false, "tool", "named_ev", .{ .turn_id = 3 }, "n={d}", .{ .n = @as(u64, 9) });
 
     // Dynamic scope and event entry points.
     var dyn_scope_buf = "dynamic_scope".*;

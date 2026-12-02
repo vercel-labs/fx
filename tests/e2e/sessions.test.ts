@@ -979,6 +979,42 @@ test("fx sessions repairs an entry that a lost index write left behind (D107)", 
   }
 }, TIMEOUT * 3);
 
+test("a listing of v1 sessions writes the rows it verified, and the next listing reuses them (D107)", async () => {
+  const fixture = createFixture("fx-v1-catalog-cache-");
+  const gateway = startFakeGateway([]);
+  try {
+    const ids = copyV1Fixture(fixture.home, "plain", 2);
+    const cachePath = join(fixture.home, ".fx", "sessions", ".resume-catalog");
+    const listing = async () => JSON.parse((await command(fixture, gateway, ["sessions", "--all", "--json"])).stdout);
+
+    const first = await listing();
+    expect(first.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(existsSync(cachePath)).toBe(true);
+    const written = statSync(cachePath);
+
+    // The rows it wrote are the ones it verified, so the next listing answers
+    // from them and the file stays as it is.
+    const second = await listing();
+    expect(second.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+    expect(statSync(cachePath).mtimeMs).toBe(written.mtimeMs);
+
+    // A folder that changes is read again, and its row follows it.
+    const changed = ids[1]!;
+    const metadataPath = join(fixture.home, ".fx", "sessions", changed, "session.json");
+    const metadata = JSON.parse(readFileSync(metadataPath, "utf8"));
+    writeFileSync(metadataPath, JSON.stringify({ ...metadata, title: "CACHED_ROW_REFUSED" }));
+    const third = await listing();
+    const row = third.sessions.find((session: any) => session.id === changed);
+    expect(row.title).toBe("CACHED_ROW_REFUSED");
+    expect(statSync(cachePath).mtimeMs).not.toBe(written.mtimeMs);
+    // And the untouched session kept answering from its row.
+    expect(third.sessions.map((session: any) => session.id).sort()).toEqual([...ids].sort());
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 3);
+
 test("a listing with a held index lock answers within one wait (D107, R2.3)", async () => {
   const fixture = createFixture("fx-v2-index-lock-");
   const gateway = startFakeGateway([
@@ -1712,12 +1748,9 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     expect(typeof kept).toBe("number");
     const path = join(storeRoot(fixture.home), id, "log.jsonl");
     const text = readFileSync(path, "utf8");
-    // fx exited on its own, and writes one record per line, so a record's index is its raw line's index.
-    // The text ends in a newline, so the raw lines are the records and one empty text after the last
-    // newline: a blank line inside the log would shift the indexes, and fails here.
+    // fx exited on its own and writes one record per line, so a record's index is its raw line's index: the strict reader refuses a blank line, so the indexes line up.
     const records = parseEndedJsonlLines<any>(text);
     const raw = text.split("\n");
-    expect(raw).toHaveLength(records.length + 1);
     const at = records.findIndex((record) => record.kind === "item" && record.type === "user" && record.turn === kept);
     expect(at).toBeGreaterThan(0);
     raw[at] = raw[at]!.replace("request.", "requast.");
