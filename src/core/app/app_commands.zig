@@ -1470,20 +1470,28 @@ pub fn Handlers(comptime App: type) type {
             closeInlineCommandMenusIfPresent(app);
         }
 
-        /// Gives back the draft that a Ctrl+P model picker flow set aside,
-        /// because the flow closes (`closeQueryMenus`). What the composer
-        /// still holds is the flow's effort or fast stage once the catalog
-        /// closed, so it is dropped, with a trace when there is any. False
-        /// when no Ctrl+P flow holds a draft.
-        fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+        /// Closes the model picker that set the person's draft aside, because
+        /// another surface takes the composer (`closeQueryMenus`), and gives
+        /// the draft back. What the composer still holds is the picker's
+        /// query, or a Ctrl+P stage once its catalog closed, so it is dropped,
+        /// with a trace when there is any. A picker opened for an agent's
+        /// model lets go of that agent, so its card comes back. False when no
+        /// picker holds a draft.
+        fn giveBackModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
-            if (app.input_runtime.model_picker_draft == null) return false;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return false;
             const query_bytes = app.input_runtime.edit_state.input.items.len;
             if (query_bytes > 0) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, query_bytes });
+                debug_trace.logf("input", "model picker closed and its query cleared reason={s} picker={t} query_bytes={d}", .{ reason, picker, query_bytes });
             }
-            return app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
+            // Cleared before the draft comes back: a draft that itself reads
+            // `/model ...` would keep the picker's target, so the card would
+            // never return.
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (picker == .agent_choice) app.model_choice_target = null;
+            }
+            return app.input_runtime.giveBackModelPickerDraft(app.alloc);
         }
 
         /// The menus `closeQueryMenus` closes, in its order; a trace names
@@ -1496,9 +1504,10 @@ pub fn Handlers(comptime App: type) type {
         /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
         /// `agent`'s session picker, whose row's open is dropped too
         /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. A Ctrl+P
-        /// flow, in its catalog or its inline stages, gives back the draft it
-        /// set aside, so no menu closed here leaves state behind. Every path
+        /// skill list is not one: its query is part of the draft. A model
+        /// picker that set the person's draft aside, Ctrl+P or the picker
+        /// opened for an agent's model, gives it back, so no menu closed here
+        /// leaves state behind. Every path
         /// that replaces such a menu closes it here. True when one closed.
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
@@ -1559,12 +1568,13 @@ pub fn Handlers(comptime App: type) type {
                 }
                 clearClosedMenuQuery(app, reason, names[0..len]);
             }
-            // A Ctrl+P flow lent the composer to the catalog or its inline
-            // effort and fast stages, so its draft comes back here, as Esc
-            // gives it back. Left set aside, the next key or paste would be
-            // dropped to restore it (`settleModelPickerDraft`), and Ctrl+C
-            // would back out of a flow that is no longer open.
-            const gave_back = giveBackShortcutModelPickerDraft(app, reason);
+            // A model picker that set the person's draft aside (Ctrl+P, in its
+            // catalog or its inline stages, or the picker opened for an
+            // agent's model) closes here too, and the draft comes back once.
+            // Left set aside, the next key or paste would be dropped to bring
+            // it back (`settleModelPickerDraft`), and Ctrl+C would back out of
+            // a picker that is no longer open.
+            const gave_back = giveBackModelPickerDraft(app, reason);
             return closed_count > 0 or gave_back;
         }
 

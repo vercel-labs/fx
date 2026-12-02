@@ -1909,8 +1909,9 @@ pub fn Bindings(comptime App: type) type {
                 // picker already picks main's model for main's own worker.
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.card_model_picker_draft != null) return;
-                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
+                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
+                        if (picker == .agent_choice or agent.role != .subagent) return;
+                    }
                 }
                 // A picker this agent's own worker opened changes that agent's
                 // model, so the choice reaches the subagent that waits, not
@@ -1925,7 +1926,7 @@ pub fn Bindings(comptime App: type) type {
                 // The picker borrows the composer as its query box; the
                 // person's draft goes back when the pick or the close is done.
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, "worker_model_picker");
-                app.input_runtime.stashModelPickerDraft();
+                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
                 try input_completion_runtime.CompletionRuntime(App).openCurrentModelPicker(app);
             }
         }
@@ -1940,9 +1941,11 @@ pub fn Bindings(comptime App: type) type {
                 const reason = "worker_google_api_key_prompt";
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
-                    if (app.input_runtime.card_model_picker_draft != null) return;
-                    // Main's own Ctrl+P picker already serves main's worker.
-                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
+                    // A picker opened for an agent's model holds the composer,
+                    // and main's own Ctrl+P picker already serves main's worker.
+                    if (app.input_runtime.modelPickerHoldingDraft()) |picker| {
+                        if (picker == .agent_choice or agent.role != .subagent) return;
+                    }
                 }
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
                 // flow gives its draft back as its menus close.
@@ -3451,9 +3454,7 @@ test "worker bridge model picker callback stays out of the borrowed composer" {
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
-    app.input_runtime.model_picker_draft = composer_stash.State.capture(
-        app.input_runtime.composerStashView(),
-    );
+    app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
 
     try deps.open_model_picker(deps.ctx);
@@ -3476,18 +3477,16 @@ test "worker bridge model picker callback over a Ctrl+P picker serves a subagent
     try app.selected_model.appendSlice(app.alloc, current_model);
     app.agent().role = .subagent;
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
-    app.input_runtime.model_picker_draft = composer_stash.State.capture(
-        app.input_runtime.composerStashView(),
-    );
+    app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
     try app.input_runtime.textReplacementState().replace(app.alloc, "pro");
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
 
     try deps.open_model_picker(deps.ctx);
 
     try std.testing.expect(app.model_choice_target == app.agent());
-    try std.testing.expect(app.input_runtime.model_picker_draft == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
 }
 
 test "worker bridge model picker callback stays out of a card's model picker" {
@@ -3501,7 +3500,7 @@ test "worker bridge model picker callback stays out of a card's model picker" {
     app.model_completion_values = &completions;
     try app.selected_model.appendSlice(app.alloc, current_model);
     try app.input_runtime.textReplacementState().replace(app.alloc, "typed draft");
-    app.input_runtime.stashModelPickerDraft();
+    app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
     try app.input_runtime.textReplacementState().replace(app.alloc, "/model pro");
     const deps = Bindings(FakeApp).workerEventHandlers((&app).agent());
 
@@ -3509,7 +3508,7 @@ test "worker bridge model picker callback stays out of a card's model picker" {
 
     // The open picker keeps its query, and the draft it set aside stays.
     try std.testing.expectEqualStrings("/model pro", app.input_runtime.edit_state.input.items);
-    try std.testing.expectEqualStrings("typed draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expectEqualStrings("typed draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
 }
 
 test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and restores usage_draft into model_picker_draft" {
@@ -3533,8 +3532,8 @@ test "B1829 T5: workerBridgeOpenModelPicker closes /usage, clears query, and res
 
     try std.testing.expect(!app.input_runtime.usage_menu.active);
     try std.testing.expect(app.input_runtime.usage_draft == null);
-    try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
-    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.card_model_picker_draft.?.edit.input.items);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
+    try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
     try std.testing.expectEqualStrings("/model ", app.input_runtime.edit_state.input.items);
 }
 

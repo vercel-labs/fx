@@ -2579,10 +2579,10 @@ test "app_upgrade_runtime auto-restart holds while any stashed or off-screen dra
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.model_picker_draft = try captureStashText(alloc, "ctrl+p draft");
+        app.input_runtime.model_picker_draft = .{ .picker = .ctrl_p, .draft = try captureStashText(alloc, "ctrl+p draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
-                if (a.input_runtime.model_picker_draft) |*d| d.deinit(a.alloc);
+                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
                 a.input_runtime.model_picker_draft = null;
             }
         }.clear);
@@ -2591,11 +2591,11 @@ test "app_upgrade_runtime auto-restart holds while any stashed or off-screen dra
         var app = TestApp{ .alloc = alloc };
         defer app.deinit();
         app.upgrader.state = .ready;
-        app.input_runtime.card_model_picker_draft = try captureStashText(alloc, "card picker draft");
+        app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashText(alloc, "card picker draft") };
         try expectAutoRestartHeldUntilCleared(&app, struct {
             fn clear(a: *TestApp) void {
-                if (a.input_runtime.card_model_picker_draft) |*d| d.deinit(a.alloc);
-                a.input_runtime.card_model_picker_draft = null;
+                if (a.input_runtime.model_picker_draft) |*d| d.draft.deinit(a.alloc);
+                a.input_runtime.model_picker_draft = null;
             }
         }.clear);
     }
@@ -2751,7 +2751,7 @@ test "app_upgrade_runtime ctrl+g waits for idle while input_runtime keeps a stas
     var app = TestApp{ .alloc = alloc };
     defer app.deinit();
     app.upgrader.state = .ready;
-    app.input_runtime.card_model_picker_draft = try captureStashBrowsedDraft(alloc, "browsed-away draft");
+    app.input_runtime.model_picker_draft = .{ .picker = .agent_choice, .draft = try captureStashBrowsedDraft(alloc, "browsed-away draft") };
 
     // Ctrl+G never refuses: the browsed-away draft holds the restart until it is cleared.
     var deps_state = TestDepsState{};
@@ -2762,8 +2762,8 @@ test "app_upgrade_runtime ctrl+g waits for idle while input_runtime keeps a stas
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(!app.should_exit);
 
-    if (app.input_runtime.card_model_picker_draft) |*draft| draft.deinit(alloc);
-    app.input_runtime.card_model_picker_draft = null;
+    if (app.input_runtime.model_picker_draft) |*set_aside| set_aside.draft.deinit(alloc);
+    app.input_runtime.model_picker_draft = null;
     Runtime(TestApp).collectUpgradeFacts(&app);
     try std.testing.expect(app.should_exit);
 }

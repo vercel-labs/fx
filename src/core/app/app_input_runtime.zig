@@ -2052,19 +2052,10 @@ pub fn Runtime(comptime App: type) type {
         /// back once the query is gone (`settleModelChoiceTarget`).
         fn exitModelPickerShortcutIfActive(app: *App, agent: *AppAgent, reason: []const u8) bool {
             if (comptime !@hasField(App, "model_cache")) return false;
-            if (app.input_runtime.model_picker_draft != null) {
-                // The catalog's query, or an effort or fast stage's, is traced
-                // once, and the draft comes back.
-                _ = app_commands.Handlers(App).closeQueryMenus(app, agent, reason);
-            } else if (app.input_runtime.card_model_picker_draft != null) {
-                debug_trace.logf("input", "card model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
-                // Cleared before the draft comes back: a draft that itself
-                // reads `/model ...` would keep the picker's target, so the
-                // card would never return.
-                if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
-            } else return false;
+            if (app.input_runtime.modelPickerHoldingDraft() == null) return false;
+            // The picker's query, or a Ctrl+P stage's, is traced once, and
+            // the draft comes back.
+            _ = app_commands.Handlers(App).closeQueryMenus(app, agent, reason);
             app.shell.render_requests.request(.footer);
             return true;
         }
@@ -2893,19 +2884,11 @@ pub fn Runtime(comptime App: type) type {
         /// verbatim when the picker closes, whether a model was picked or not.
         fn openModelPickerShortcut(app: *App) !void {
             if (comptime !@hasField(App, "model_cache")) return;
-            if (app.input_runtime.model_picker_draft != null) {
-                // Unreachable through the keyboard (Ctrl+P backs out of an
-                // active flow first); recover a stranded draft rather than
-                // overwrite it.
-                debug_trace.logf("input", "model picker draft stashed with menu closed; restoring before reopen", .{});
-                restoreModelPickerDraft(app);
-            }
             // Before the draft is set aside: a menu's query is not a draft,
-            // and closing a query menu gives back a Ctrl+P draft.
+            // and closing a query menu gives back a draft another model
+            // picker set aside.
             closeMenusForModelCatalog(app);
-            app.input_runtime.model_picker_draft = composer_stash.State.capture(
-                app.input_runtime.composerStashView(),
-            );
+            app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
             showModelCatalog(app) catch |err| {
                 restoreModelPickerDraft(app);
                 return err;
@@ -2913,54 +2896,40 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn restoreModelPickerDraft(app: *App) void {
-            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) {
+            if (app.input_runtime.giveBackModelPickerDraft(app.alloc)) {
                 app.shell.render_requests.request(.footer);
             }
         }
 
-        /// Ctrl+P lends the composer to the whole model picker flow: the
-        /// catalog, then the inline effort and fast stages. Once neither owns
-        /// it (a model was applied, Esc dismissed a stage, or an edit left the
-        /// `/model` query), the stashed draft comes back.
+        /// A model picker lends the composer for its whole flow: Ctrl+P's
+        /// catalog, then its inline effort and fast stages, or the `/model`
+        /// picker opened for an agent's model. Once nothing owns it (a model
+        /// was applied, Esc dismissed a stage, or an edit left the `/model`
+        /// query), the set-aside draft comes back. A picker opened for an
+        /// agent's model is settled with its target instead
+        /// (`settleModelChoiceTarget`), so a stale stash never keeps Enter
+        /// from submitting.
         pub fn settleModelPickerDraft(app: *App) void {
-            settleCardModelPickerDraft(app);
-            if (app.input_runtime.model_picker_draft == null) return;
+            const picker = app.input_runtime.modelPickerHoldingDraft() orelse return;
+            if (comptime @hasField(App, "model_choice_target")) {
+                if (picker == .agent_choice and app.model_choice_target != null) return;
+            }
             if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
             const leftover_bytes = app.input_runtime.edit_state.input.items.len;
             if (leftover_bytes > 0) {
                 debug_trace.logf(
                     "input",
-                    "model picker flow ended; discarding borrowed composer bytes={d} to restore the draft",
-                    .{leftover_bytes},
+                    "model picker flow ended; discarding borrowed composer bytes={d} picker={t} to restore the draft",
+                    .{ leftover_bytes, picker },
                 );
             }
             restoreModelPickerDraft(app);
         }
 
-        /// A card's "Change model" lends the composer the same way. Once its
-        /// picker no longer holds it (Esc dismissed it, or an edit left the
-        /// `/model` query), the draft comes back, so a stale stash never
-        /// keeps Enter from submitting. A picker opened for a subagent's
-        /// wait is settled with its target (`settleModelChoiceTarget`).
-        fn settleCardModelPickerDraft(app: *App) void {
-            if (app.input_runtime.card_model_picker_draft == null) return;
-            if (comptime @hasField(App, "model_choice_target")) {
-                if (app.model_choice_target != null) return;
-            }
-            if (modelMenuActive(app) or completion_rt.hasModelQuery(app)) return;
-            const leftover_bytes = app.input_runtime.edit_state.input.items.len;
-            if (leftover_bytes > 0) {
-                debug_trace.logf("input", "card model picker ended; discarding borrowed composer bytes={d} to restore the draft", .{leftover_bytes});
-            }
-            app.input_runtime.inputResetState().clearCurrent(app.alloc);
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
-            app.shell.render_requests.request(.footer);
-        }
-
-        /// A Ctrl+P or a card's model picker still holds the composer until
-        /// its draft comes back, even once its query is gone.
+        /// A model picker still holds the composer until its draft comes
+        /// back, even once its query is gone.
         fn modelPickerDraftStashed(app: *App) bool {
-            return app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null;
+            return app.input_runtime.modelPickerHoldingDraft() != null;
         }
 
         /// Surfaces that own the keyboard make Ctrl+P a no-op instead of
@@ -9652,7 +9621,7 @@ test "B1829 T3a: Right arrow under /effort and other composer-borrowing menus ne
             .model => app.model_cache.menu.active = true,
             .model_draft => {
                 try feedRoutingBytes(&app, "keep");
-                app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+                app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
                 app.model_cache.menu.active = true;
             },
             .session => app.agent().session_persistence.session_picker.active = true,
@@ -9691,7 +9660,7 @@ test "B1829 T3b: bracketed paste of $skill under composer-borrowing catalog menu
             .model => app.model_cache.menu.active = true,
             .model_draft => {
                 try feedRoutingBytes(&app, "keep");
-                app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+                app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
                 app.model_cache.menu.active = true;
             },
             .session => app.agent().session_persistence.session_picker.active = true,
@@ -12348,14 +12317,14 @@ test "app_input_runtime Enter on a query a card's model picker cannot match keep
         .media_type = try alloc.dupe(u8, "image/png"),
     });
     try app.input_runtime.textReplacementState().replace(alloc, "draft [Image #1]");
-    app.input_runtime.stashModelPickerDraft();
+    app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
     try app.input_runtime.textReplacementState().replace(alloc, "/model zzz");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expect(app.last_command == null);
     try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
-    try std.testing.expect(app.input_runtime.card_model_picker_draft != null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .agent_choice);
 }
 
 test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model picker switches the model and gives the draft back" {
@@ -12366,14 +12335,14 @@ test "app_input_runtime Enter on a typed /model <id> <effort> in a card's model 
     const efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     app.setGatewayControls(model, &efforts, false);
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-    app.input_runtime.stashModelPickerDraft();
+    app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
     try app.input_runtime.textReplacementState().replace(alloc, "/model " ++ model ++ " high");
 
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
 
     try std.testing.expectEqual(@as(usize, 1), app.preference_commit_count);
     try std.testing.expectEqualStrings(model, app.selected_model.items);
-    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 }
 
@@ -12382,7 +12351,7 @@ test "app_input_runtime a card's model picker keeps Ctrl+T and bound chords out 
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-    app.input_runtime.stashModelPickerDraft();
+    app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
     // Esc dismissed the picker. A subagent's picker keeps the draft set aside
     // until the next tick settles its target.
@@ -12398,13 +12367,13 @@ test "app_input_runtime Esc over a card's model picker gives the draft back, so 
     var app = try RoutingFakeApp.init(alloc);
     defer app.deinit();
     try app.input_runtime.textReplacementState().replace(alloc, "/help");
-    app.input_runtime.stashModelPickerDraft();
+    app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
     try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
     try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
     try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 0);
 
-    try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+    try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
     try std.testing.expectEqualStrings("/help", app.input_runtime.edit_state.input.items);
     try Runtime(RoutingFakeApp).handleByte(&app, '\r', RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expectEqualStrings("/help", app.last_command.?);
@@ -12423,14 +12392,14 @@ test "app_input_runtime ctrl+c and ctrl+d over a card's model picker give the dr
         });
         try app.input_runtime.textReplacementState().replace(alloc, "draft [Image #1]");
         // A card's "Change model" sets the draft aside and borrows the composer.
-        app.input_runtime.stashModelPickerDraft();
+        app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
         try app.input_runtime.textReplacementState().replace(alloc, "/model ");
 
         try Runtime(RoutingFakeApp).handleByte(&app, byte, RoutingFakeApp.input_byte_limit, 100);
 
         try std.testing.expectEqualStrings("draft [Image #1]", app.input_runtime.edit_state.input.items);
         try std.testing.expectEqual(@as(usize, 1), app.agent().pending_images.items.len);
-        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
         try std.testing.expect(!app.should_exit);
         try std.testing.expect(!app.input_runtime.gestures.ctrlCExitArmed());
     }
