@@ -4,16 +4,16 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
-    _ = @import("acp/fx_messages.zig");
+    _ = @import("protocol/libfx/fx_messages.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
-    _ = @import("acp/libfx_steering.zig");
+    _ = @import("protocol/libfx/libfx_steering.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/prompt.zig");
-    _ = @import("acp/prompt_test_controls.zig");
+    _ = @import("protocol/libfx/prompt_test_controls.zig");
     _ = @import("acp/server.zig");
     _ = @import("acp/sessions.zig");
-    _ = @import("acp/tool_call_presentation.zig");
+    _ = @import("protocol/libfx/tool_call_presentation.zig");
     _ = @import("acp/transport.zig");
     _ = @import("builtins/browser_workspace_tools.zig");
     _ = @import("builtins/commands.zig");

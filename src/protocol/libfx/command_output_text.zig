@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const Allocator = std.mem.Allocator;
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 
 /// Command output arrives in chunks cut at byte counts, so a chunk can end
 /// partway through a UTF-8 character. Holds that unfinished end, at most

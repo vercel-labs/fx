@@ -6072,7 +6072,7 @@ test {
     _ = @import("acp/leader.zig");
     _ = @import("acp/takeover.zig");
     _ = @import("acp/libfx_hooks.zig");
-    _ = @import("acp/fx_messages.zig");
+    _ = @import("protocol/libfx/fx_messages.zig");
     _ = @import("protocol/acp/types.zig");
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("core/mcp_host/model.zig");

@@ -10,7 +10,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
 const acp_types = @import("../protocol/acp/types.zig");
-const fx_messages = @import("fx_messages.zig");
+const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const journal = @import("../core/agent/runtime/journal.zig");
 
