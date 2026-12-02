@@ -251,6 +251,20 @@ function startLogoutIssuer(
   };
 }
 
+// The v1 listing keeps a derived index of what it read, so a listing leaves
+// every session file as it was and may add this one row file beside them.
+const derivedSessionIndex = `sessions${sep}.resume-catalog`;
+
+function snapshotSessionData(root: string): string[] {
+  return (
+    snapshotTree(root)
+      .filter((entry) => !entry.startsWith(`${derivedSessionIndex}|`))
+      // A directory's size counts its entries, so the index changes it. Its
+      // mode and the entries beside it are what must not move.
+      .map((entry) => entry.replace(/^(.*\|dir\|[^|]+)\|.*$/, "$1"))
+  );
+}
+
 function snapshotTree(root: string): string[] {
   const entries: string[] = [];
   const visit = (path: string, relative: string): void => {
@@ -5090,7 +5104,7 @@ describe("cli: sessions", () => {
         );
         expect(fixture.status).toBe(0);
 
-        const before = snapshotTree(join(home, ".fx"));
+        const before = snapshotSessionData(join(home, ".fx"));
         const listed = await runFx(["sessions", "--json"], {
           cwd: workspaceRoot,
           env: { HOME: home },
@@ -5125,7 +5139,7 @@ describe("cli: sessions", () => {
             },
           ],
         });
-        expect(snapshotTree(join(home, ".fx"))).toEqual(before);
+        expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
 
         const latest = await runFx(["session", "last", "--json"], {
           cwd: workspaceRoot,
@@ -5145,7 +5159,7 @@ describe("cli: sessions", () => {
           history_len: 1,
           conversation_language: "en",
         });
-        expect(snapshotTree(join(home, ".fx"))).toEqual(before);
+        expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
 
         const detail = await runFx(
           ["session", "--id", "benchmark-session-00", "--json"],
@@ -5162,7 +5176,10 @@ describe("cli: sessions", () => {
         expect(failure.code).toBe("InvalidSessionFormat");
         expect(failure.error).toContain("AccessDenied");
         expect(failure.error).toContain("run `fx doctor`");
-        expect(snapshotTree(join(home, ".fx"))).toEqual(before);
+        expect(snapshotSessionData(join(home, ".fx"))).toEqual(before);
+        // The rows the listing read are kept, so the next one need not read
+        // these sessions again; no session file changed.
+        expect(existsSync(join(home, ".fx", "sessions", ".resume-catalog"))).toBe(true);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }
