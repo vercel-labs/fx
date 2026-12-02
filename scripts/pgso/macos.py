@@ -687,7 +687,8 @@ def _parse_architecture(header: str) -> str:
 
 
 def _parse_minos(load_commands: str) -> str:
-    match = re.search(r"\bminos[ \t]+(\d+(?:\.\d+)+)", load_commands)
+    # minos and its version fill one whole line, as otool prints them.
+    match = re.search(r"^[ \t]*minos[ \t]+(\d+(?:\.\d+)+)[ \t]*$", load_commands, re.MULTILINE)
     if match is None:
         raise PgsoError("could not parse minimum macOS version")
     return match.group(1)

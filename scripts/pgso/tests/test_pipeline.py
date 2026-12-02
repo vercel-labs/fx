@@ -185,6 +185,12 @@ class PgsoPipelineTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 validate_temporal_link_map(invalid, obj, ("_alpha",))
         self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
+        # minos and its version fill one whole line, so a path or a longer
+        # value that holds them does not count.
+        self.assertEqual("15.0", macos._parse_minos("  name /tmp/minos 1.2/libfoo.dylib (offset 24)\n      minos 15.0\n"))
+        for invalid in ("      minos 13.0_bad\n", "      minos 13.0 x\n", "  name /tmp/minos 1.2/lib.dylib\n"):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                macos._parse_minos(invalid)
         with self.assertRaises(PgsoError):
             macos._parse_minos("      minos\n 26.0\n")
 
