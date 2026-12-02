@@ -30,6 +30,13 @@
       "expect": "SdkAnswersYes"
     },
     {
+      "id": "unoffered_runs",
+      "config": "sockets-mutation-unoffered-runs.cfg",
+      "breaks": "An answer the question did not offer lets the call run, instead of being refused.",
+      "change": "HostAnswers stores an unoffered answer as it came, and RunTool gains the disjunct (Bug = \"unoffered_runs\" /\\\\ answer[c] = Unoffered)",
+      "expect": "AskWithoutPolicy"
+    },
+    {
       "id": "no_unknown_error",
       "config": "sockets-mutation-unregistered-no-error.cfg",
       "breaks": "A call to a name the host did not register never ends with the tool error.",
@@ -56,6 +63,13 @@
       "breaks": "A call that the host answered yes runs after power is off.",
       "change": "RunTool guard  power = \"on\"  becomes  (power = \"on\" \\/ Bug = \"run_after_off\")",
       "expect": "PowerOffStops"
+    },
+    {
+      "id": "answer_reused",
+      "config": "sockets-mutation-answer-reused.cfg",
+      "breaks": "A yes given for one call is reused for a second call that libfx never asked about, and that call runs.",
+      "change": "RunTool gains the disjunct (Bug = \"answer_reused\" /\\\\ answer[c] = \"none\" /\\\\ some call has answer yes), and its answer becomes yes (only when Bug is answer_reused)",
+      "expect": "AskWithoutPolicy"
     }
   ]
 }

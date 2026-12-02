@@ -36,6 +36,8 @@ const ROWS: Row[] = [
   { config: "mutant-leave-keeps-queue", expect: "LeftInputNeverRuns" },
   { config: "mutant-last-no-cancel", expect: "LastLeaverRule" },
   { config: "mutant-b-free-freed", expect: "SessionFreedWhenIdle" },
+  { config: "mutant-b-holder-keeps-open", expect: "LastHolderCloses" },
+  { config: "mutant-b-stale-close", expect: "StaysOpenWhileMember" },
   { config: "simulate-ideal-a", expect: "simulate" },
   { config: "simulate-nonideal-a", expect: "simulate" },
   { config: "simulate-ideal-b", expect: "simulate" },
