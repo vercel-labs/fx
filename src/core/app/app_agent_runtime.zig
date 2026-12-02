@@ -147,14 +147,34 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     };
 }
 
-/// Whether a finished hook check still targets the screen agent (or an active card model-picker subagent) and its session.
+/// The agent a finished hook check changes. A picker's pick owns its target from the moment it was submitted: it is the
+/// agent the check started for (`Taken.agent_key`), whatever pickers opened or closed while its hooks ran, and null once
+/// that agent is gone. Any other change is the screen agent's.
+pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
+    const App = @TypeOf(app.*);
+    const picked = switch (taken.change) {
+        .model => |change| change.picker != null,
+        .setting => |change| change.picked != null,
+        .permission_mode, .model_switched => false,
+    };
+    const screen = agents.screenAgentOf(app);
+    if (!picked) return screen;
+    if (@intFromPtr(screen) == taken.agent_key) return screen;
+    if (comptime @hasField(App, "main_agent")) {
+        if (@intFromPtr(&app.main_agent) == taken.agent_key) return &app.main_agent;
+    }
+    if (comptime @hasField(App, "child_agents")) {
+        for (app.child_agents.items) |child| {
+            if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
+        }
+    }
+    return null;
+}
+
+/// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
 pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
     const App = @TypeOf(app.*);
-    const agent = switch (taken.change) {
-        .model => |change| if (change.picker != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
-        .setting => |change| if (change.picked != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
-        .permission_mode, .model_switched => agents.screenAgentOf(app),
-    };
+    const agent = gatedAgent(app, taken) orelse return false;
     return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
 }
 
