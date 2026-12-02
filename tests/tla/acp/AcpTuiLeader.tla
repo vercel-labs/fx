@@ -292,16 +292,22 @@ Again ==
     /\ UNCHANGED leaderVars
     /\ UNCHANGED turnVars
 
-\* A joiner loads a TUI-led session that it found, with AcpJoin's Load.
-JoinLoad ==
+\* A joiner lists itself on a TUI-led session that it found, with AcpJoin's first
+\* step: a load writes the replay and lists the joiner, a resume only lists it.
+JoinListLoad ==
     /\ fstep = "found" /\ foundOk /\ leads[fconn] /\ fconn \in Tui
-    /\ J!Load(Reader)
+    /\ J!LoadList(Reader)
     /\ UNCHANGED <<leaderVars, readerVars>>
 
-\* A joiner resumes a TUI-led session that it found, with AcpJoin's Resume.
-JoinResume ==
+JoinListResume ==
     /\ fstep = "found" /\ foundOk /\ leads[fconn] /\ fconn \in Tui
-    /\ J!Resume(Reader)
+    /\ J!ResumeList(Reader)
+    /\ UNCHANGED <<leaderVars, readerVars>>
+
+\* The listed joiner's answer, with AcpJoin's second step. The turn's updates wait
+\* for it (AcpJoin's Joining).
+JoinAnswer ==
+    /\ (J!AnswerLoad(Reader) \/ J!AnswerResume(Reader))
     /\ UNCHANGED <<leaderVars, readerVars>>
 
 \* The joined connection closes the session, with AcpJoin's Close.
@@ -335,7 +341,7 @@ Next ==
         \/ Start(p) \/ Listen(p) \/ Fail(p) \/ Lock(p) \/ Takeover(p)
         \/ Empty(p) \/ Record(p) \/ Clear(p) \/ Unlock(p) \/ Exit(p) \/ Crash(p)
     \/ Read \/ Connect \/ Ask \/ Again
-    \/ JoinLoad \/ JoinResume \/ JoinClose \/ MutJoinLoad
+    \/ JoinListLoad \/ JoinListResume \/ JoinAnswer \/ JoinClose \/ MutJoinLoad
     \/ TurnStart \/ TurnSend \/ TurnSave \/ TurnSendTail \/ TurnRelease
 
 \* Weak fairness: a holder that can record its socket does so, and a holder that

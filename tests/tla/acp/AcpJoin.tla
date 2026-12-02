@@ -12,6 +12,10 @@
 (*   then a notice when the copy dropped any, then the answer. A resume    *)
 (*   gives only the answer. After its answer, a joined connection gets     *)
 (*   each update once, in order.                                           *)
+(* - A join is two steps under one audience lock: the replay and the      *)
+(*   listing, then the answer. Until the answer is written, no update      *)
+(*   reaches the joiner: Send and SendTail wait (sessions.zig joinSession, *)
+(*   which holds audience_mutex from the listing to the answer).           *)
 (* - The running copy keeps the running turn's updates in order, up to     *)
 (*   its limit. After it drops one, it keeps no later one. Saving the      *)
 (*   turn commits it to the log and frees the copy in the same step.       *)
@@ -88,6 +92,26 @@ SendItem == [t |-> turn, k |-> sent + 1]
 \* A joined connection gets every update: a loaded or a resumed one.
 Audience(j) == joiner[j] \in {"loaded", "resumed"}
 
+\* A joiner is listed, or resuming, and its answer is not written yet. fx holds the
+\* audience lock until the answer is written (sessions.zig joinSession), so no
+\* update waits in between: Send and SendTail wait while a join is open.
+Joining == \E j \in Joiners : joiner[j] \in {"listed", "resuming"}
+
+\* The audience lock is held: Send and SendTail wait. The planted early-answer
+\* drops it for every join. The planted early-resume drops it for a resume only,
+\* so a load keeps it.
+Blocked ==
+    IF JoinPlanted = "early-answer" THEN FALSE
+    ELSE IF JoinPlanted = "early-resume" THEN (\E j \in Joiners : joiner[j] = "listed")
+    ELSE Joining
+
+\* What a joiner is sent. The planted bugs also send to a joiner whose answer is
+\* not written yet: early-answer to either kind, early-resume to a resume.
+Hears(j) ==
+    Audience(j)
+    \/ (JoinPlanted = "early-answer" /\ joiner[j] \in {"listed", "resuming"})
+    \/ (JoinPlanted = "early-resume" /\ joiner[j] = "resuming")
+
 \* The copy keeps the next update while it has room and has dropped none.
 Keeps == ~dropped /\ Len(copy) < Limit
 
@@ -151,11 +175,12 @@ Start ==
 Send ==
     /\ phase = "running"
     /\ sent < MaxSends
+    /\ ~Blocked
     /\ sent' = sent + 1
     /\ runItems' = Append(runItems, SendItem)
     /\ owner' = Append(owner, SendItem)
-    /\ got' = [j \in Joiners |-> IF Audience(j) THEN Append(got[j], SendItem) ELSE got[j]]
-    /\ early' = [j \in Joiners |-> early[j] \/ (joiner[j] = "listed" /\ Audience(j))]
+    /\ got' = [j \in Joiners |-> IF Hears(j) THEN Append(got[j], SendItem) ELSE got[j]]
+    /\ early' = [j \in Joiners |-> early[j] \/ (joiner[j] \in {"listed", "resuming"} /\ Hears(j))]
     /\ copy' = IF Keeps THEN Append(copy, SendItem) ELSE copy
     /\ dropped' = (dropped \/ ~Keeps)
     /\ UNCHANGED <<turn, phase, log, joiner, mark, skip, closedLen, changed>>
@@ -177,10 +202,11 @@ Save ==
 \* RunningCopy.add).
 SendTail ==
     /\ phase = "saved"
+    /\ ~Blocked
     /\ phase' = "ending"
     /\ owner' = Append(owner, TailItem(turn))
-    /\ got' = [j \in Joiners |-> IF Audience(j) THEN Append(got[j], TailItem(turn)) ELSE got[j]]
-    /\ early' = [j \in Joiners |-> early[j] \/ (joiner[j] = "listed" /\ Audience(j))]
+    /\ got' = [j \in Joiners |-> IF Hears(j) THEN Append(got[j], TailItem(turn)) ELSE got[j]]
+    /\ early' = [j \in Joiners |-> early[j] \/ (joiner[j] \in {"listed", "resuming"} /\ Hears(j))]
     /\ copy' = IF Keeps THEN Append(copy, TailItem(turn)) ELSE copy
     /\ dropped' = (dropped \/ ~Keeps)
     /\ UNCHANGED <<turn, sent, runItems, log, joiner, mark, skip, closedLen, changed>>
@@ -221,6 +247,37 @@ Resume(j) ==
     /\ mark' = [mark EXCEPT ![j] = Len(owner)]
     /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, skip, closedLen, early, changed>>
 
+\* The join in its two steps, as fx writes it under the audience lock. A load
+\* writes the saved turns, the running copy, and the notice, and lists the joiner
+\* (sessions.zig joinSession, replayRunningCopy, then listMemberLocked). The answer
+\* is written after that, and only then is the joiner in the audience. A resume
+\* lists the joiner and gives its answer.
+LoadList(j) ==
+    /\ Rules /\ joiner[j] = "out"
+    /\ joiner' = [joiner EXCEPT ![j] = "listed"]
+    /\ got' = [got EXCEPT ![j] = log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>)]
+    /\ mark' = [mark EXCEPT ![j] = Len(owner)]
+    /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, closedLen, early, changed>>
+
+AnswerLoad(j) ==
+    /\ joiner[j] = "listed"
+    /\ joiner' = [joiner EXCEPT ![j] = "loaded"]
+    /\ got' = [got EXCEPT ![j] = Append(got[j], Ans)]
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed>>
+
+ResumeList(j) ==
+    /\ Rules /\ joiner[j] = "out"
+    /\ joiner' = [joiner EXCEPT ![j] = "resuming"]
+    /\ mark' = [mark EXCEPT ![j] = Len(owner)]
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, got, skip, closedLen, early, changed>>
+
+AnswerResume(j) ==
+    /\ joiner[j] = "resuming"
+    /\ joiner' = [joiner EXCEPT ![j] = "resumed"]
+    /\ got' = [got EXCEPT ![j] = Append(got[j], Ans)]
+    /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, mark, skip, closedLen, early, changed>>
+
 \* A joined connection closes the session, or ends: it leaves the audience
 \* (server.zig:4915, handleCloseSession; server.zig:1471, detachFollower).
 Close(j) ==
@@ -242,25 +299,6 @@ FollowerChange(j) ==
     /\ changed' = changed
     /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got, mark, skip, closedLen, early>>
 
-\* Planted (JoinPlanted = "early-answer"): a live update reaches a joiner before
-\* its answer. The update is sent inside the join's one step, so the joiner gets
-\* the replay, the update, and then the answer.
-EarlyAnswer(j) ==
-    /\ JoinPlanted = "early-answer"
-    /\ Rules /\ joiner[j] = "out" /\ phase = "running" /\ sent < MaxSends
-    /\ sent' = sent + 1
-    /\ runItems' = Append(runItems, SendItem)
-    /\ owner' = Append(owner, SendItem)
-    /\ copy' = IF Keeps THEN Append(copy, SendItem) ELSE copy
-    /\ dropped' = (dropped \/ ~Keeps)
-    /\ joiner' = [joiner EXCEPT ![j] = "loaded"]
-    /\ got' = [k \in Joiners |->
-                 IF k = j THEN log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>) \o <<SendItem>> \o <<Ans>>
-                 ELSE IF Audience(k) THEN Append(got[k], SendItem) ELSE got[k]]
-    /\ mark' = [mark EXCEPT ![j] = Len(owner)]
-    /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]
-    /\ UNCHANGED <<turn, phase, log, closedLen, early, changed>>
-
 Next ==
     \/ Start
     \/ Send
@@ -268,14 +306,16 @@ Next ==
     \/ SendTail
     \/ Release
     \/ \E j \in Joiners :
-        \/ Load(j)
-        \/ Resume(j)
-        \/ EarlyAnswer(j)
+        \/ LoadList(j)
+        \/ AnswerLoad(j)
+        \/ ResumeList(j)
+        \/ AnswerResume(j)
         \/ Close(j)
         \/ FollowerChange(j)
 
 \* Weak fairness: a joiner that may load does so.
-Spec == Init /\ [][Next]_vars /\ \A j \in Joiners : WF_vars(Load(j))
+Spec == Init /\ [][Next]_vars
+    /\ \A j \in Joiners : WF_vars(LoadList(j)) /\ WF_vars(AnswerLoad(j)) /\ WF_vars(AnswerResume(j))
 
 -----------------------------------------------------------------------------
 \* Forbids a variable outside its type.
@@ -285,7 +325,7 @@ TypeOK ==
     /\ sent \in 0..MaxSends
     /\ dropped \in BOOLEAN
     /\ changed \in BOOLEAN
-    /\ joiner \in [Joiners -> {"out", "loaded", "resumed", "closed"}]
+    /\ joiner \in [Joiners -> {"out", "listed", "resuming", "loaded", "resumed", "closed"}]
     /\ early \in [Joiners -> BOOLEAN]
     /\ mark \in [Joiners -> Nat]
     /\ closedLen \in [Joiners -> Nat]
@@ -328,5 +368,9 @@ DropIsNoted == phase = "running" => (Len(copy) < Len(runItems) => dropped)
 
 \* Forbids a run in which no connection that asks to join ever gets its answer.
 JoinWorks == <>(\E j \in Joiners : joiner[j] \in {"loaded", "resumed"})
+
+\* Witness: a joiner's answer is pending while the audience lock is held. It must
+\* be violated, so the window that AnswerFirst guards is reached.
+WitnessListed == ~(\E j \in Joiners : joiner[j] \in {"listed", "resuming"})
 
 =============================================================================

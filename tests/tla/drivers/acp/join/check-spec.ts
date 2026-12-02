@@ -16,8 +16,15 @@ type Replacement = { from: string; to: string };
 type Mutant = { id: string; note: string; replacements: Replacement[]; expect: string };
 
 const AUDIENCE = String.raw`Audience(j) == joiner[j] \in {"loaded", "resumed"}`;
-const NEXT_LOAD = String.raw`        \/ Load(j)`;
+const NEXT_LOAD = String.raw`        \/ LoadList(j)` + "\n" + String.raw`        \/ AnswerLoad(j)`;
 const NEXT_HEAD = "\nNext ==\n";
+
+// The audience lock of a join: Send and SendTail wait while a joiner is listed.
+// The planted lock-free mutants replace these guards with TRUE.
+const SEND_GUARD = [String.raw`    /\ ~Blocked`, String.raw`    /\ sent' = sent + 1`].join("\n");
+const SEND_NO_GUARD = [String.raw`    /\ TRUE`, String.raw`    /\ sent' = sent + 1`].join("\n");
+const TAIL_GUARD = [String.raw`    /\ ~Blocked`, String.raw`    /\ phase' = "ending"`].join("\n");
+const TAIL_NO_GUARD = [String.raw`    /\ TRUE`, String.raw`    /\ phase' = "ending"`].join("\n");
 
 // The planted bugs that split a join into two actions. Each one is put in the
 // spec before Next, and Next runs the two halves where Load(j) ran.
@@ -101,6 +108,8 @@ const MUTANTS: Mutant[] = [
     id: "list-before-replay",
     note: "the joiner is listed before the replay, so an update sent between the two lands before the replay",
     replacements: [
+      { from: SEND_GUARD, to: SEND_NO_GUARD },
+      { from: TAIL_GUARD, to: TAIL_NO_GUARD },
       { from: NEXT_LOAD, to: "        \\/ ListR(j)\n        \\/ ReplayR(j)" },
       { from: NEXT_HEAD, to: `\n${LIST_THEN_REPLAY}\n\nNext ==\n` },
       { from: AUDIENCE, to: String.raw`Audience(j) == joiner[j] \in {"loaded", "resumed", "listed"}` },
@@ -111,6 +120,8 @@ const MUTANTS: Mutant[] = [
     id: "list-before-answer",
     note: "the joiner is listed, and gets updates, before its answer is written",
     replacements: [
+      { from: SEND_GUARD, to: SEND_NO_GUARD },
+      { from: TAIL_GUARD, to: TAIL_NO_GUARD },
       { from: NEXT_LOAD, to: "        \\/ ListA(j)\n        \\/ AnsA(j)" },
       { from: NEXT_HEAD, to: `\n${LIST_THEN_ANSWER}\n\nNext ==\n` },
       { from: AUDIENCE, to: String.raw`Audience(j) == joiner[j] \in {"loaded", "resumed", "listed"}` },

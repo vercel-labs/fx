@@ -58,6 +58,12 @@
 # when the copy dropped part of the turn, and the answer; a resume gives the
 # answer and the updates after it; a follower changes nothing. Its Today config
 # shows fx before the join, where a second connection's load is refused.
+# A join is two steps under the audience lock (LoadList and AnswerLoad, ResumeList and
+# AnswerResume), and no update reaches a joiner before its answer (AnswerFirst). The
+# AcpJoin-early-answer rows plant a live update before the answer: early-resume breaks
+# AnswerFirst alone (its -others config holds), early-answer also breaks LoadSeesAll,
+# since a load's notice must be followed by its answer. AcpJoin-witness-listed shows
+# that the window is reached.
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
@@ -338,6 +344,10 @@ MCAcpCompactionAudience AcpCompactionAudience-simulate-nonideal simulate -simula
 MCAcpJoin MCAcpJoin -
 MCAcpJoin AcpJoinToday temporal
 MCAcpJoin AcpJoin-early-answer AnswerFirst
+MCAcpJoin AcpJoin-early-answer-resume AnswerFirst
+MCAcpJoin AcpJoin-early-answer-resume-others -
+MCAcpJoin AcpJoin-early-answer-notice LoadSeesAll
+MCAcpJoin AcpJoin-witness-listed WitnessListed
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSharedInput MCAcpSharedInput -
