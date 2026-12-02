@@ -160,7 +160,7 @@ STORE_BYTES = 8
 # sparse-constants: a constant too large for leaf stores alone, such as a
 # struct's default value, is copied as a zero fill plus stores of its nonzero
 # leaves, at most this many and this many bytes.
-ZERO_FILL_COPY_MAX_LEAVES = 64
+ZERO_FILL_COPY_MAX_LEAVES = 128
 ZERO_FILL_COPY_MAX_BYTES = 512
 MEMSET_SITE_BYTES = 16
 # overlay-constants: at most this share of a member's bytes may be defined
@@ -471,7 +471,7 @@ def _leaves(llvm: Llvm, td, value, base: int, out: list) -> None:
         raise _Skip("too many defined bytes")
 
 
-def _copy_leaves(llvm: Llvm, td, init) -> tuple[list, bool]:
+def _copy_leaves(llvm: Llvm, td, init, *, ctx=None, byteorder: str | None = None) -> tuple[list, bool]:
     """The leaves a rewritten copy of `init` stores, and whether it zero-fills
     the copied bytes first. A constant within the leaf limits stores every
     defined leaf, zeros included; a larger one stores only its nonzero leaves
@@ -484,13 +484,35 @@ def _copy_leaves(llvm: Llvm, td, init) -> tuple[list, bool]:
         if str(skip) not in ("too many defined bytes", "too many defined leaves", "large defined array"):
             raise
     leaves = []
-    _nonzero_leaves(llvm, td, init, 0, leaves, ZERO_FILL_COPY_MAX_LEAVES, ZERO_FILL_COPY_MAX_BYTES)
+    _nonzero_leaves(
+        llvm,
+        td,
+        init,
+        0,
+        leaves,
+        ZERO_FILL_COPY_MAX_LEAVES,
+        ZERO_FILL_COPY_MAX_BYTES,
+        ctx=ctx,
+        byteorder=byteorder,
+    )
     return leaves, True
+
+
+def _datalayout_byteorder(llvm: Llvm, mod) -> str | None:
+    dl = llvm.GetDL(mod)
+    if not dl:
+        return None
+    if dl.startswith(b"e"):
+        return "little"
+    if dl.startswith(b"E"):
+        return "big"
+    return None
 
 
 def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     ctx, mod = llvm.load(source)
     td = llvm.CreateTD(llvm.GetDL(mod))
+    byteorder = _datalayout_byteorder(llvm, mod)
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     builder = llvm.CreateBuilder(ctx)
     align_kind = llvm.kind("align")
@@ -532,7 +554,7 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
                     raise _Skip("volatile copy")
                 copies.append((user, llvm.ConstZExt(length)))
                 use = llvm.NextUse(use)
-            leaves, zero_fill = _copy_leaves(llvm, td, init)
+            leaves, zero_fill = _copy_leaves(llvm, td, init, ctx=ctx, byteorder=byteorder)
             extra = 0
             for _, length in copies:
                 if any(offset < length < offset + width for offset, _, width, _ in leaves):
@@ -789,6 +811,9 @@ def _nonzero_leaves(
     out: list,
     max_leaves: int = ZERO_FILL_MAX_STORES,
     max_bytes: int = ZERO_FILL_MAX_STORED_BYTES,
+    *,
+    ctx=None,
+    byteorder: str | None = None,
 ) -> None:
     """Collects (offset, constant, size, alignment) for each defined nonzero
     scalar in `value`; undefined and zero parts hold nothing to restore."""
@@ -799,17 +824,70 @@ def _nonzero_leaves(
     if kind == STRUCT:
         for i in range(llvm.CountStructElems(ty)):
             _nonzero_leaves(
-                llvm, td, llvm.AggElem(value, i), base + llvm.OffsetOfElement(td, ty, i), out, max_leaves, max_bytes
+                llvm,
+                td,
+                llvm.AggElem(value, i),
+                base + llvm.OffsetOfElement(td, ty, i),
+                out,
+                max_leaves,
+                max_bytes,
+                ctx=ctx,
+                byteorder=byteorder,
             )
         return
     if kind == ARRAY:
         element = llvm.ElementType(ty)
+        if (
+            ctx is not None
+            and byteorder is not None
+            and llvm.IsAConstantDataSequential(value)
+            and llvm.TypeKind(element) == INTEGER
+            and llvm.IntWidth(element) == 8
+        ):
+            length = C.c_size_t()
+            raw = C.string_at(llvm.GetAsString(value, C.byref(length)), length.value)
+            n = len(raw)
+            i = 0
+            while i < n:
+                while i < n and raw[i] == 0:
+                    i += 1
+                if i >= n:
+                    break
+                end = i + 1
+                while end < n and raw[end] != 0:
+                    end += 1
+                while i < end:
+                    rem = end - i
+                    if rem >= 8:
+                        w, width_ty = 8, llvm.Int64Ty(ctx)
+                    elif rem >= 4:
+                        w, width_ty = 4, llvm.Int32Ty(ctx)
+                    elif rem >= 2:
+                        w, width_ty = 2, llvm.Int16Ty(ctx)
+                    else:
+                        w, width_ty = 1, llvm.Int8Ty(ctx)
+                    word = int.from_bytes(raw[i:i + w], byteorder)
+                    out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
+                    if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
+                        raise _Skip("too many nonzero bytes")
+                    i += w
+            return
         stride = llvm.ABISize(td, element)
         for i in range(llvm.ArrayLen(ty)):
             item = llvm.AggElem(value, i)
             if not item:
                 raise _Skip("unreadable array element")
-            _nonzero_leaves(llvm, td, item, base + i * stride, out, max_leaves, max_bytes)
+            _nonzero_leaves(
+                llvm,
+                td,
+                item,
+                base + i * stride,
+                out,
+                max_leaves,
+                max_bytes,
+                ctx=ctx,
+                byteorder=byteorder,
+            )
         return
     scalar = (
         (kind == INTEGER and llvm.IsAConstantInt(value))
