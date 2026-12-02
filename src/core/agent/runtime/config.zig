@@ -1,6 +1,6 @@
 const std = @import("std");
 const toolbox = @import("../../tooling/toolbox.zig");
-const skill_invocation = @import("../../skills/skill_invocation.zig");
+const skill_invocation = @import("../../skills/skills.zig").skill_invocation;
 const types = @import("../../shared/types.zig");
 const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
 const session_child_store = @import("../../session/session_child_store.zig");

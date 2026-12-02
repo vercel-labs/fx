@@ -105,11 +105,11 @@ pub const mode_registry = @import("../core/modes/mode_registry.zig");
 // The engine areas the host (src/main.zig, src/core/app/, src/core/cli/) reaches through
 // these names (plan row L16); scripts/check_libfx_boundary.py closes each area as it lands.
 pub const compactor = @import("compactor/compactor.zig");
-pub const skill_runtime = @import("../core/skills/skill_runtime.zig");
-pub const skill_contract = @import("../core/skills/skill_contract.zig");
-pub const skill_loading = @import("../core/skills/skill_loading.zig");
-pub const skill_invocation = @import("../core/skills/skill_invocation.zig");
-pub const skill_commands = @import("../core/skills/skill_commands.zig");
+pub const skill_runtime = @import("../core/skills/skills.zig").skill_runtime;
+pub const skill_contract = @import("../core/skills/skills.zig").skill_contract;
+pub const skill_loading = @import("../core/skills/skills.zig").skill_loading;
+pub const skill_invocation = @import("../core/skills/skills.zig").skill_invocation;
+pub const skill_commands = @import("../core/skills/skills.zig").skill_commands;
 pub const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 pub const mcp_elicitation = @import("../core/mcp/elicitation.zig");
 pub const mcp_elicitation_interaction = @import("../core/mcp/elicitation_interaction.zig");
