@@ -6,6 +6,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -445,7 +446,8 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer app.hook_job.finish();
-            try writeHookNotices(app, output.out, .neutral);
+            // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
+            if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
             if (output.cancelled) {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = "/hook test was cancelled. Its hooks were stopped." }, true);
@@ -2740,6 +2742,51 @@ test "quit command requests resume handoff before exit" {
         app_session_runtime.ResumeHandoffIntent.requested,
         app.agent().session_persistence.resume_handoff_intent,
     );
+}
+
+/// The parts of the App that `collectHookVerbFacts` reads and writes. `shown` joins every notice body with a newline.
+const HookJobFakeApp = struct {
+    alloc: std.mem.Allocator,
+    hook_job: app_hook_job_runtime.State = .{},
+    shell: struct { render_requests: RenderRequestsFake = .{} } = .{},
+    shown: std.ArrayList(u8) = .empty,
+
+    const RenderRequestsFake = struct {
+        fn request(_: *RenderRequestsFake, _: anytype) void {}
+    };
+
+    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.shown.appendSlice(self.alloc, notice.body);
+        try self.shown.append(self.alloc, '\n');
+    }
+
+    fn deinit(self: *HookJobFakeApp) void {
+        self.hook_job.deinit();
+        self.shown.deinit(self.alloc);
+    }
+};
+
+test "a /hook test whose cancel flag lands after its last check shows the cancel notice, not its result" {
+    const alloc = std.testing.allocator;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var app = HookJobFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try app.hook_job.start(home, home, true, &test_words);
+    const job = app.hook_job.job.?;
+    if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
+    // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
+    job.cancel.store(true, .seq_cst);
+    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
+
+    try Handlers(HookJobFakeApp).collectHookVerbFacts(&app);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
 }
 
 const ClipboardCommandFakeApp = struct {
