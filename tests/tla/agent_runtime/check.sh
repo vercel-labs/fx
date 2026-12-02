@@ -98,8 +98,15 @@
 #
 # turn-events*.cfg check what the loop tells a front end through
 # AgentRuntimeDeps.emit: in order, every event, and its lent payload freed
-# once, by the loop. turn-events-today.cfg is fx before it, whose push_event
-# and push_diff_block took the loop's payload (LoopFrees). Each
+# once, by the loop; and what the client sees of the turn: one turn at a
+# time, one end, each ask resolved once, each tool result after its call,
+# nothing after the end, a cancel that ends the turn as cancelled, a loop that
+# emits nothing after a cancel but the end and its open call's end, a
+# cancelled turn that ends (a temporal property, under LiveSpec's fairness),
+# and, in libfx mode, a cancel that hands the queued steers back. turn-events.cfg is fx acp and fx
+# ask, turn-events-queued.cfg the TUI, and turn-events-libfx.cfg the Node
+# addon and fx-core.wasm. turn-events-today.cfg is fx before emit, whose
+# push_event and push_diff_block took the loop's payload (LoopFrees). Each
 # turn-events-mutation-*.cfg plants one defect, checked against the rule it
 # names alone:
 #
@@ -108,9 +115,27 @@
 #   no-free           the loop never frees what it emitted                NoLeak
 #   drop-kind         a front end drops notices                           Complete
 #   bypass-queue      the TUI shows text ahead of its queue               InOrder
+#   second-turn       a second prompt starts a turn while one runs        OneTurnAtATime
+#   double-end        the loop emits the end twice                        EndsOnce
+#   answer-twice      a cancel resolves the ask, and its answer counts    AskResolvedOnce
+#   result-first      the first call's result comes before the call       ResultAfterCall
+#   late-event        text comes after the end                            NothingAfterEnd
+#   cancel-as-done    the end of a cancelled turn says it is done         CancelEnds
+#   drop-steers       a cancelled libfx turn drops its queued steers      CancelHandsBack
+#   cancel-late       the loop runs the rest of the turn after a cancel   StopsAfterCancel
+#   cancel-hang       the loop emits nothing after a cancel, not the end  CancelledTurnEnds
+#   no-end            the loop never emits the end                        CancelledTurnEnds
+#   result-twice      the loop emits each tool_end twice                  ResultAfterCall
 #
-# TurnEventsTrace.tla checks turns of the built fx binary against that model;
-# tests/tla/drivers/agent_runtime/turn_events.ts runs it.
+# Each of the last eleven also has a turn-events-mutation-<name>-others.cfg,
+# which must pass: the defect breaks only the rule it names. cancel-hang and
+# no-end break a temporal property, so their configs check it alone and
+# expect "temporal".
+#
+# TurnEventsTrace.tla checks turns of the built fx binary against that model,
+# after TurnEventsRules.tla checks each turn against the rules of
+# TurnRules.tla; tests/tla/drivers/agent_runtime/turn_events.ts runs both on
+# fx acp, fx ask, the TUI, the Node addon, and fx-core.wasm.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -177,10 +202,33 @@ ResponseLanguage response-language-mutation-retry-twice OneCorrection
 ResponseLanguage response-language-mutation-tools-reject CallsKept
 MCTurnEvents turn-events -
 MCTurnEvents turn-events-queued -
+MCTurnEvents turn-events-libfx -
 MCTurnEvents turn-events-today LoopFrees
 MCTurnEvents turn-events-mutation-keep-lent MemorySafe
 MCTurnEvents turn-events-mutation-free-in-front MemorySafe
 MCTurnEvents turn-events-mutation-no-free NoLeak
 MCTurnEvents turn-events-mutation-drop-kind Complete
 MCTurnEvents turn-events-mutation-bypass-queue InOrder
+MCTurnEvents turn-events-mutation-second-turn OneTurnAtATime
+MCTurnEvents turn-events-mutation-second-turn-others -
+MCTurnEvents turn-events-mutation-double-end EndsOnce
+MCTurnEvents turn-events-mutation-double-end-others -
+MCTurnEvents turn-events-mutation-answer-twice AskResolvedOnce
+MCTurnEvents turn-events-mutation-answer-twice-others -
+MCTurnEvents turn-events-mutation-result-first ResultAfterCall
+MCTurnEvents turn-events-mutation-result-first-others -
+MCTurnEvents turn-events-mutation-late-event NothingAfterEnd
+MCTurnEvents turn-events-mutation-late-event-others -
+MCTurnEvents turn-events-mutation-cancel-as-done CancelEnds
+MCTurnEvents turn-events-mutation-cancel-as-done-others -
+MCTurnEvents turn-events-mutation-drop-steers CancelHandsBack
+MCTurnEvents turn-events-mutation-drop-steers-others -
+MCTurnEvents turn-events-mutation-cancel-late StopsAfterCancel
+MCTurnEvents turn-events-mutation-cancel-late-others -
+MCTurnEvents turn-events-mutation-cancel-hang temporal
+MCTurnEvents turn-events-mutation-cancel-hang-others -
+MCTurnEvents turn-events-mutation-no-end temporal
+MCTurnEvents turn-events-mutation-no-end-others -
+MCTurnEvents turn-events-mutation-result-twice ResultAfterCall
+MCTurnEvents turn-events-mutation-result-twice-others -
 VERDICTS

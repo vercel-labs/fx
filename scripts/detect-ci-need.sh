@@ -82,14 +82,25 @@
 # helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts and
 # tests/evals/eval-helpers.ts.
 #
-# All six run when the change touches build.zig, build.zig.zon,
+# turns: the turn event driver, tests/tla/drivers/agent_runtime/turn_events.ts,
+# runs on every pull request on fx acp, fx ask, and the TUI. It also runs on
+# the Node addon and fx-core.wasm, which the Model drivers job then builds,
+# only when the change touches the turn's code or its check: sdk/, the
+# Node-API and WebAssembly core entry points, src/libfx/, src/acp/,
+# src/core/agent/, the turn event models in tests/tla/agent_runtime/
+# (TurnEvents*, TurnRules.tla, MCTurnEvents.tla, and turn-events*), the
+# driver and its runners (tests/tla/drivers/agent_runtime/turn_events*), the
+# ACP client it loads (tests/tla/drivers/acp/turn_events/), or the shared
+# driver code in tests/tla/drivers/lib/.
+#
+# All seven run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
 # the base it diffs against. A change to shared code the checks also run, such
 # as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
 # reason to force every check.
 #
-# Writes libfx, mcp, transcript_window, subagent, managed_execution, and acp,
-# each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
+# Writes libfx, mcp, transcript_window, subagent, managed_execution, acp, and
+# turns, each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
 # when those files are set. Exits non-zero when either revision cannot be read,
 # so the checks fail instead of passing without having looked at the change.
 set -euo pipefail
@@ -108,12 +119,14 @@ transcript_window=false
 subagent=false
 managed_execution=false
 acp=false
+turns=false
 libfx_reasons=()
 mcp_reasons=()
 transcript_window_reasons=()
 subagent_reasons=()
 managed_execution_reasons=()
 acp_reasons=()
+turns_reasons=()
 
 require_libfx() {
   libfx=true
@@ -145,6 +158,11 @@ require_acp() {
   acp_reasons+=("$1")
 }
 
+require_turns() {
+  turns=true
+  turns_reasons+=("$1")
+}
+
 require_all() {
   require_libfx "$1"
   require_mcp "$1"
@@ -152,6 +170,7 @@ require_all() {
   require_subagent "$1"
   require_managed_execution "$1"
   require_acp "$1"
+  require_turns "$1"
 }
 
 for revision in "$base" "$head"; do
@@ -276,6 +295,16 @@ while IFS= read -r -d '' path; do
     tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
       require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
+  # The turn event driver's libfx surfaces. Many of these paths start other
+  # checks in the arms above, so they are checked here on their own.
+  case "$path" in
+    sdk/* | src/napi_*.zig | src/wasm_core_main.zig | src/libfx/* | src/acp/* | src/core/agent/*)
+      require_turns "$path: code a turn runs through on libfx changed" ;;
+    tests/tla/agent_runtime/TurnEvents* | tests/tla/agent_runtime/TurnRules.tla | tests/tla/agent_runtime/MCTurnEvents.tla | tests/tla/agent_runtime/turn-events*)
+      require_turns "$path: turn event model changed" ;;
+    tests/tla/drivers/agent_runtime/turn_events* | tests/tla/drivers/acp/turn_events/* | tests/tla/drivers/lib/*)
+      require_turns "$path: turn event driver or its shared code changed" ;;
+  esac
 done < "$tmp"
 
 # Prints whether one check runs, and why. The reasons follow the name and
@@ -309,6 +338,7 @@ report "transcript window" "$transcript_window" ${transcript_window_reasons[@]+"
 report "subagent and session-write" "$subagent" ${subagent_reasons[@]+"${subagent_reasons[@]}"}
 report "shell quiet notice" "$managed_execution" ${managed_execution_reasons[@]+"${managed_execution_reasons[@]}"}
 report ACP "$acp" ${acp_reasons[@]+"${acp_reasons[@]}"}
+report "turn events on libfx" "$turns" ${turns_reasons[@]+"${turns_reasons[@]}"}
 
 if [ -n "${GITHUB_OUTPUT:-}" ]; then
   {
@@ -318,5 +348,6 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     printf 'subagent=%s\n' "$subagent"
     printf 'managed_execution=%s\n' "$managed_execution"
     printf 'acp=%s\n' "$acp"
+    printf 'turns=%s\n' "$turns"
   } >>"$GITHUB_OUTPUT"
 fi
