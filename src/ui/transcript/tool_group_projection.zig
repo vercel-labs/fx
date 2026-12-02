@@ -8451,7 +8451,7 @@ fn expansionClose(command: []const u8, tokens: []const command_lex.ArgvToken, in
     const after_dollar = token.start > 0 and command[token.start - 1] == '$';
     return switch (token.value[0]) {
         '(' => if (after_dollar) ')' else null,
-        '{' => if (after_dollar or (token.end < command.len and !std.ascii.isWhitespace(command[token.end]))) '}' else null,
+        '{' => if (after_dollar or (token.end < command.len and !command_lex.is_whitespace(command[token.end]))) '}' else null,
         else => null,
     };
 }
@@ -8560,7 +8560,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, " \t\r\n;&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -9030,7 +9030,7 @@ const ShortTextScan = struct {
                 continue;
             }
             if (c == '\\') continue;
-            if (std.ascii.isWhitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -16491,6 +16491,22 @@ test "a command with a here-document shows its steps, whatever the document says
     // Core folds a command's lines into one for its row; the document still
     // ends its step at the delimiter.
     try std.testing.expectEqualStrings("cat, sleep", (try shortCommand(a, "cat <<'EOF' launch marker line EOF sleep 300")).?);
+    // A `\r` is part of the delimiter word, so a line that reads `EOF` does
+    // not close the document, and `ls` is in its body.
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<EOF\rX\nEOF\nls -la")).?);
+}
+
+test "a carriage return stays inside the shell word a short command reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `{\recho` is one word to the shell, not a `{ ... }` group, so the short
+    // form names no `echo a` step.
+    try std.testing.expect(try shortCommand(a, "{\recho a; }\nls -la") == null);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "{ echo a; }\nls -la")).?);
+    // `CI=1\rpython3` is one assignment and names no program.
+    try std.testing.expectEqualStrings(unnamed_command, unnamedCommandName("CI=1\rpython3"));
+    try std.testing.expectEqualStrings("python3", unnamedCommandName("CI=1 python3"));
 }
 
 test "a failed command's reason is the error it reports, not code it printed" {
