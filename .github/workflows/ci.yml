@@ -390,6 +390,12 @@ jobs:
           SURFACES: ${{ steps.need.outputs.turns == 'true' && 'acp,ask,tui,napi,wasm' || 'acp,ask,tui' }}
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/turn_events.ts --surface "$SURFACES" --self-check
 
+      # libfx's sockets on the Node addon and fx-core.wasm built above, with fx acp
+      # as the full-host control: the model's configs, then every run against the design.
+      - name: Check libfx's sockets on the Node addon, fx-core.wasm and fx acp
+        if: steps.need.outputs.turns == 'true'
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" sh tests/tla/libfx/check.sh --driver
+
       - name: Walk the TUI's close paths along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
 
@@ -1735,6 +1741,7 @@ jobs:
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
             tests/tla/import_rules/check.sh
+            tests/tla/libfx/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
             tests/tla/mods/check.sh

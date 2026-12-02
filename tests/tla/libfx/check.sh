@@ -31,9 +31,9 @@
 # --driver also runs drivers/libfx/sockets.ts: it runs each case on the built
 # artifacts (zig-out/lib/libfx.node, zig-out/bin/fx-core.wasm, zig-out/bin/fx)
 # and has TLC check each trace against SocketsTrace.tla. It needs the builds
-# first, and it is the one part of this check that runs the real code. The
-# flag stays until the design lands, as tests/AGENTS.md describes for drivers
-# that need code not yet in the tree.
+# first, and it is the one part of this check that runs the real code. CI's
+# Model drivers job runs it with --driver after it builds the addon and
+# fx-core.wasm, when scripts/detect-ci-need.sh reports a libfx change.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
