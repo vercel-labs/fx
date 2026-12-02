@@ -52,7 +52,7 @@ ROOT_DIR = "src"
 # end, as in `"abc\\"`, does not close the string.
 
 
-def string_pattern(close: str) -> str:
+def _string_pattern(close: str) -> str:
     return rf'"(?:[^"\\\n]|\\.?)*(?:(?P<{close}>")|$)'
 
 
@@ -62,8 +62,8 @@ TOKEN = re.compile(
     rf"""
     (?P<comment>//[^\n]*)
     | (?P<multiline>\\\\[^\n]*)
-    | (?P<quoted>@{string_pattern("quoted_close")})
-    | (?P<string>{string_pattern("string_close")})
+    | (?P<quoted>@{_string_pattern("quoted_close")})
+    | (?P<string>{_string_pattern("string_close")})
     | (?P<char>'(?:[^'\\\n]|\\.?)*(?:'|$))
     | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
     | (?P<number>[0-9][A-Za-z0-9_]*)
