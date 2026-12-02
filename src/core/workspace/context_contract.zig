@@ -623,7 +623,7 @@ const current_inventory = [_]EntrypointInventory{
         .entrypoint = .interactive,
         .assembly_path = "main.App.enqueuePrompt -> app_agent_runtime.processQueuedPrompt -> agent_runtime dependencies",
         .static_context = "builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot before enqueue, then adds scoped deltas from effective structured tool targets",
-        .transient_context = "tool_runtime transient context each model step: env_context, captured permission mode, background runtime, non-live background history",
+        .transient_context = "tool_runtime transient context each model step: env_context, the live permission mode, background runtime, non-live background history",
         .tools = "App.snapshotModelToolProjection pairs full tool advertisement with included custom-provider guidance after permission and deferred MCP discovery",
         .permission = "PermissionEngine mode, persistent rules, and session grants are enforced by interactive permission prompts",
         .session = "live SessionRuntime history plus persisted session/log/artifact stores when enabled",
@@ -645,7 +645,7 @@ const current_inventory = [_]EntrypointInventory{
         .entrypoint = .acp,
         .assembly_path = "acp.prompt.handlePrompt -> agent_runtime dependencies",
         .static_context = "builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot from accepted local resources before each ACP prompt, then adds scoped tool-target deltas",
-        .transient_context = "tool_runtime transient context each model step using the prompt-captured permission mode, ACP session state, and noninteractive tool/update callbacks",
+        .transient_context = "tool_runtime transient context each model step using the session's live permission mode, ACP session state, and noninteractive tool/update callbacks",
         .tools = "mode-filtered paired tool advertisement and included custom-provider guidance with ACP session permission rules, deferred MCP discovery",
         .permission = "ACP session mode ask/auto; approval-required actions map to refusal or policy decisions instead of terminal prompts",
         .session = "active ACP session id, selected model, mode, persisted history on load, and session runtime history",
@@ -823,7 +823,7 @@ test "entrypoint context inventory snapshot documents current deltas" {
         \\- entrypoint: interactive
         \\  assembly_path: main.App.enqueuePrompt -> app_agent_runtime.processQueuedPrompt -> agent_runtime dependencies
         \\  static_context: builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot before enqueue, then adds scoped deltas from effective structured tool targets
-        \\  transient_context: tool_runtime transient context each model step: env_context, captured permission mode, background runtime, non-live background history
+        \\  transient_context: tool_runtime transient context each model step: env_context, the live permission mode, background runtime, non-live background history
         \\  tools: App.snapshotModelToolProjection pairs full tool advertisement with included custom-provider guidance after permission and deferred MCP discovery
         \\  permission: PermissionEngine mode, persistent rules, and session grants are enforced by interactive permission prompts
         \\  session: live SessionRuntime history plus persisted session/log/artifact stores when enabled
@@ -841,7 +841,7 @@ test "entrypoint context inventory snapshot documents current deltas" {
         \\- entrypoint: ACP
         \\  assembly_path: acp.prompt.handlePrompt -> agent_runtime dependencies
         \\  static_context: builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot from accepted local resources before each ACP prompt, then adds scoped tool-target deltas
-        \\  transient_context: tool_runtime transient context each model step using the prompt-captured permission mode, ACP session state, and noninteractive tool/update callbacks
+        \\  transient_context: tool_runtime transient context each model step using the session's live permission mode, ACP session state, and noninteractive tool/update callbacks
         \\  tools: mode-filtered paired tool advertisement and included custom-provider guidance with ACP session permission rules, deferred MCP discovery
         \\  permission: ACP session mode ask/auto; approval-required actions map to refusal or policy decisions instead of terminal prompts
         \\  session: active ACP session id, selected model, mode, persisted history on load, and session runtime history
