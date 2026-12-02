@@ -229,6 +229,13 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const @"a\\u{62}" = @import("x.zig");\nconst t = ab.f;\n'), [])
         self.assertEqual(unused('const @"a\\x20b" = @import("x.zig");\n'), ["a b"])
 
+    def test_a_quoted_name_spelled_like_the_import_builtin_is_not_an_import(self) -> None:
+        # Only the builtin @import starts an import; a function named @"@import" does not.
+        for call in ('@"@import"', '@"\\x40import"'):
+            with self.subTest(call=call):
+                source = 'fn @"@import"(p: []const u8) u8 {\n    _ = p;\n    return 0;\n}\nconst x = ' + call + '("a.zig");\n'
+                self.assertEqual(unused(source), [])
+
     def test_a_closed_quoted_name_is_a_name(self) -> None:
         self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
         self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])

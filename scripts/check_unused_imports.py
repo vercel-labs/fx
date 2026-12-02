@@ -121,7 +121,11 @@ def import_end(toks: list[Token], const_index: int) -> int | None:
     j = const_index + 1
     if j >= len(toks) or toks[j].kind != "ident":
         return None
-    if text(j + 1) != "=" or text(j + 2) != "@import" or text(j + 3) != "(":
+    if text(j + 1) != "=" or text(j + 3) != "(":
+        return None
+    # Only the builtin starts an import: a quoted name such as @"@import" or
+    # @"\x40import" has the same text but names a declaration.
+    if j + 2 >= len(toks) or toks[j + 2].kind != "builtin" or toks[j + 2].text != "@import":
         return None
     j += 4
     if j >= len(toks) or toks[j].kind != "string":
