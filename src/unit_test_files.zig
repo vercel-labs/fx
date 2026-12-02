@@ -703,6 +703,7 @@ test {
     _ = @import("protocol/libfx/libfx_steering.zig");
     _ = @import("protocol/libfx/prompt_test_controls.zig");
     _ = @import("protocol/libfx/tool_call_presentation.zig");
+    _ = @import("protocol/libfx/writer.zig");
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/agent/subagent.zig");

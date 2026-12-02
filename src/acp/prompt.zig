@@ -34,7 +34,7 @@ const host_attachments = @import("../core/hosts/host_attachments.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const image_data = @import("../core/images/image_data.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
-const transport = @import("transport.zig");
+const frame_writer = @import("../protocol/libfx/writer.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
@@ -1488,7 +1488,7 @@ test "a host tool request whose write fails leaves nothing in the outbound regis
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, failEveryFrame);
+    state.writer = frame_writer.Writer.initCallback(null, failEveryFrame);
 
     const result = try callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "todo", "call_1", "{}", 1024, null);
     // A broken pipe says the client is gone (`host_tool_gone_text`).
@@ -1567,13 +1567,13 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     };
 
     var answered_first = AnswerAndCancel{ .session = session, .connection = connection, .alloc = alloc, .answers_first = true };
-    state.writer = transport.Writer.initCallback(&answered_first, AnswerAndCancel.onFrame);
+    state.writer = frame_writer.Writer.initCallback(&answered_first, AnswerAndCancel.onFrame);
     const kept = try callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "lookup", "call_1", "{}", 1024, flag);
     try std.testing.expectEqualStrings("host ok", kept.success);
 
     flag.store(false, .seq_cst);
     var cancelled_first = AnswerAndCancel{ .session = session, .connection = connection, .alloc = alloc, .answers_first = false };
-    state.writer = transport.Writer.initCallback(&cancelled_first, AnswerAndCancel.onFrame);
+    state.writer = frame_writer.Writer.initCallback(&cancelled_first, AnswerAndCancel.onFrame);
     try std.testing.expectError(error.Cancelled, callHostTool(@ptrCast(server.firstSession(&state).?), alloc, "lookup", "call_2", "{}", 1024, flag));
     try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
 }
@@ -1587,7 +1587,7 @@ test "a permission request whose write fails leaves nothing in the outbound regi
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, failPermissionRequestFrame);
+    state.writer = frame_writer.Writer.initCallback(null, failPermissionRequestFrame);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -1611,7 +1611,7 @@ test "a journal flush whose write fails leaves nothing in the outbound registry"
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, failEveryFrame);
+    state.writer = frame_writer.Writer.initCallback(null, failEveryFrame);
 
     try std.testing.expectError(error.JournalFlushFailed, flushJournal(server.firstSession(&state).?, alloc));
     try std.testing.expectEqual(@as(usize, 0), server.firstSession(&state).?.outbound.pending.count());
@@ -4444,7 +4444,7 @@ test "an ACP session's workspace captures watch its turn cancel, not the flag a 
         .v2 = @ptrFromInt(@alignOf(session_adapter.Session)),
         .capture_home = "/tmp/home",
     };
-    session.client_writer = transport.Writer.initCallback(&session, server.forwardToMain);
+    session.client_writer = frame_writer.Writer.initCallback(&session, server.forwardToMain);
     const context = workspaceCaptureContext(&session).?;
     try std.testing.expectEqual(@as(?*const std.atomic.Value(bool), &session.turn_cancel), context.cancel);
 }
@@ -6299,7 +6299,7 @@ test "FXC-2427: an MCP identity lookup that runs out of memory fails the pending
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, discardFrameForTest);
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
     const call: ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
 
     // Each allocation in turn fails, once. An out-of-memory error that the card
@@ -6341,7 +6341,7 @@ test "FXC-2586: pendingToolCallId reports call_unknown when the card write fails
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, failEveryFrame);
+    state.writer = frame_writer.Writer.initCallback(null, failEveryFrame);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
@@ -6359,7 +6359,7 @@ test "FXC-2586: ResumeRerun passes OutOfMemory up when its card cannot be announ
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, discardFrameForTest);
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
     // A host tool lets the rerun reach its card. The flag is already set, so
     // the host call stops before it allocates or waits for the client.
     var host_tool = builtin_tools.registry.lookup("read_file").?.*;
@@ -6411,7 +6411,7 @@ test "FXC-2427: recordToolCallFailed passes OutOfMemory up when its card cannot 
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, discardFrameForTest);
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
@@ -6432,7 +6432,7 @@ test "FXC-2427: recordToolCallRejected passes OutOfMemory up when its card canno
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, discardFrameForTest);
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
@@ -6453,7 +6453,7 @@ test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be an
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, discardFrameForTest);
+    state.writer = frame_writer.Writer.initCallback(null, discardFrameForTest);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
@@ -7283,7 +7283,7 @@ test "ACP command progress joins characters split per call and stream and escape
     defer state.deinit();
     var capture: ProgressCapture = .{ .alloc = alloc };
     defer capture.out.deinit(alloc);
-    state.writer = transport.Writer.initCallback(&capture, ProgressCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&capture, ProgressCapture.write);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
@@ -7323,7 +7323,7 @@ test "ACP command output from a worker thread keeps its own lock beside the turn
     defer state.deinit();
     var capture: ProgressCapture = .{ .alloc = alloc };
     defer capture.out.deinit(alloc);
-    state.writer = transport.Writer.initCallback(&capture, ProgressCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&capture, ProgressCapture.write);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = server.firstSession(&state).?, .turn = &turn_settings, .session_id = "session_1" };
@@ -7389,7 +7389,7 @@ test "a hook notice is an ACP notice when the client set notices, and agent text
     defer turn_settings.deinit(alloc);
     var capture: HookNoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
-    state.writer = transport.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&capture, HookNoticeCapture.write);
     var ctx = AcpContext{
         .alloc = alloc,
         .host = state.host,
@@ -7435,7 +7435,7 @@ test "a settings hook notice reaches an ACP client only when it set notices" {
     defer state.deinit();
     var capture: HookNoticeCapture = .{};
     defer capture.bytes.deinit(alloc);
-    state.writer = transport.Writer.initCallback(&capture, HookNoticeCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&capture, HookNoticeCapture.write);
     const session = server.firstSession(&state).?;
     const notices = [_]agent_runtime.HookNotice{.{ .tone = .warning, .text = "Hook guard failed: exited with code 1: oops" }};
 
@@ -7471,7 +7471,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
     var state: server.ServerState = undefined;
     try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
     defer state.deinit();
-    state.writer = transport.Writer.initCallback(null, failEveryFrame);
+    state.writer = frame_writer.Writer.initCallback(null, failEveryFrame);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -7510,7 +7510,7 @@ test "a failed ACP send of turn text, a diff, or a system notice is traced on th
         try lines.appendSlice(alloc, line[scope_at..]);
         try lines.append(alloc, '\n');
     }
-    // The first failed write closes the client's output once (`transport.Writer.writeFailed`).
+    // The first failed write closes the client's output once (`frame_writer.Writer.writeFailed`).
     // The writer drops every later notification without an error, and each send still
     // traces what it dropped.
     try std.testing.expectEqualStrings(
@@ -8016,7 +8016,7 @@ fn initTestAcpState(proc: *server.Host, state: *server.ServerState, alloc: Alloc
     state.* = .{
         .alloc = alloc,
         .host = proc,
-        .writer = transport.Writer.init(),
+        .writer = frame_writer.Writer.init(),
         .launch = .{ .root = owned_workspace },
         .api_key = api_key,
         .credential_source = .ai_gateway_api_key,
@@ -9638,7 +9638,7 @@ test "an audience member gets each update in the owner's bytes, and turn progres
     defer state.deinit();
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     state.extensions = sh_fx.Set.initMany(&.{.turn_progress});
     const session = server.firstSession(&state).?;
     // The main client's record copies its extensions when the session opens, before this test sets them.
@@ -9649,7 +9649,7 @@ test "an audience member gets each update in the owner's bytes, and turn progres
     var follower = server.ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, WireCapture.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -9683,12 +9683,12 @@ test "an audience member whose write fails is dropped, and the owner still gets 
     defer state.deinit();
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
     var follower = server.ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, refuseWrite),
+        .writer = frame_writer.Writer.initCallback(null, refuseWrite),
     };
     defer follower.deinit();
     try server.joinMemberForTest(session, &follower);
@@ -9712,7 +9712,7 @@ test "an audience member whose writer has stopped is dropped after the next upda
     defer state.deinit();
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
 
     var follower_wire = WireCapture{ .alloc = alloc };
@@ -9720,7 +9720,7 @@ test "an audience member whose writer has stopped is dropped after the next upda
     var follower = server.ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(&follower_wire, WireCapture.write),
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
     };
     defer follower.deinit();
     // Its client closed: the writer drops later notifications without an error.
@@ -9747,7 +9747,7 @@ test "a running turn's copy keeps each update in order, with the params each kin
     defer state.deinit();
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -9796,7 +9796,7 @@ test "a running turn's copy keeps only its latest turn progress" {
     // The owner's frames go to a capture, not to stdout: the test runner reads stdout as its protocol.
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -9826,7 +9826,7 @@ test "releasing a running turn's copy frees its entries and its progress" {
     // The owner's frames go to a capture, not to stdout: the test runner reads stdout as its protocol.
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -9858,7 +9858,7 @@ test "a running turn's copy stops at its limit, and later updates are counted as
     defer state.deinit();
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -9891,7 +9891,7 @@ test "a turn's save empties its running copy, a later update waits for the turn'
     // The owner's frames go to a capture, not to stdout: the test runner reads stdout as its protocol.
     var owner_wire = WireCapture{ .alloc = alloc };
     defer owner_wire.deinit();
-    state.writer = transport.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
     const session = server.firstSession(&state).?;
     var turn_settings = try TurnSettings.capture(alloc, session);
     defer turn_settings.deinit(alloc);
@@ -9950,7 +9950,7 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     const Silent = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
-    state.writer = transport.Writer.initCallback(null, Silent.write);
+    state.writer = frame_writer.Writer.initCallback(null, Silent.write);
     server.firstSession(&state).?.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
         .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
         .language = types.ConversationLanguage.default(),
@@ -10150,7 +10150,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
             state.initialized = true;
             setTestClientInitialized(server.firstSession(&state).?);
             var responder: Responder = .{ .state = &state };
-            state.writer = transport.Writer.initCallback(&responder, Responder.write);
+            state.writer = frame_writer.Writer.initCallback(&responder, Responder.write);
             if (case.add_web_fetch_ask_rule) {
                 server.firstSession(&state).?.permission_rules = try testPermissionRuleSet(test_alloc, "web_fetch", "domain:example.com", .ask);
             }
@@ -10422,7 +10422,7 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
     };
 
     var shared = Shared{};
-    state.writer = transport.Writer.initCallback(&shared, Shared.onWrite);
+    state.writer = frame_writer.Writer.initCallback(&shared, Shared.onWrite);
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
     defer turn_settings.deinit(alloc);
     var ctx = AcpContext{
@@ -10519,7 +10519,7 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
         }
     };
     var counter = CountingWriter{};
-    state.writer = transport.Writer.initCallback(&counter, CountingWriter.write);
+    state.writer = frame_writer.Writer.initCallback(&counter, CountingWriter.write);
 
     ctx.finishOpenToolCalls("Tool failed");
     try std.testing.expectEqual(@as(usize, 0), counter.writes);
@@ -10529,7 +10529,7 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
     ctx.published_tool_calls.getPtr(call.id).?.card = .finished;
     try std.testing.expect(!ctx.finalUpdateSent(call.id));
 
-    state.writer = transport.Writer.initCallback(&shared, Shared.onWrite);
+    state.writer = frame_writer.Writer.initCallback(&shared, Shared.onWrite);
     const provider_call: ToolCall = .{
         .id = "call_uaf_provider_1",
         .name = "exa_search",
@@ -10540,7 +10540,7 @@ test "B2118 T1: concurrent sendToolCallPending with same call.id and failing wri
     try std.testing.expectError(error.BrokenPipe, ctx.sendToolCallPending(provider_arena.allocator(), provider_call));
 
     counter.writes = 0;
-    state.writer = transport.Writer.initCallback(&counter, CountingWriter.write);
+    state.writer = frame_writer.Writer.initCallback(&counter, CountingWriter.write);
     try std.testing.expect(!ctx.hasPublishedToolCall(provider_call.id));
     try ctx.sendProviderTerminal(provider_call.id, .{ .kind = .completed, .summary = "ok" }, "Search ok");
     try std.testing.expectEqual(@as(usize, 0), counter.writes);
@@ -10653,7 +10653,7 @@ test "B2118 T2: concurrent sendToolCallPending with same call.id sends pending t
 
     var frame_log = FrameLog{ .alloc = alloc };
     defer frame_log.deinit();
-    state.writer = transport.Writer.initCallback(&frame_log, FrameLog.write);
+    state.writer = frame_writer.Writer.initCallback(&frame_log, FrameLog.write);
 
     var hook = HookAllocator{ .backing = alloc, .target_len = call.id.len };
     var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
@@ -10769,7 +10769,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
     state.initialized = true;
     setTestClientInitialized(server.firstSession(&state).?);
     var responder = RejectResponder{ .state = &state };
-    state.writer = transport.Writer.initCallback(&responder, RejectResponder.write);
+    state.writer = frame_writer.Writer.initCallback(&responder, RejectResponder.write);
 
     const ask_rules = try testPermissionRuleSet(alloc, "web_fetch", "domain:example.com", .ask);
     server.firstSession(&state).?.permission_rules = ask_rules;
