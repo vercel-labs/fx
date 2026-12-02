@@ -2811,7 +2811,7 @@ test "a queued prompt's record text is the text its turn's parse gives" {
         defer parsed.deinit(alloc);
         const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
         defer json.deinit();
-        const queued = try server.queuedPromptText(alloc, json.value.object);
+        const queued = try queuedPromptText(alloc, json.value.object);
         defer alloc.free(queued);
         std.testing.expectEqualStrings(parsed.text, queued) catch |err| {
             std.debug.print("prompt: {s}\n", .{params});
@@ -2838,7 +2838,7 @@ test "a queued prompt the turn's parse refuses keeps its text blocks only" {
         } else |_| {}
         const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
         defer json.deinit();
-        const queued = try server.queuedPromptText(alloc, json.value.object);
+        const queued = try queuedPromptText(alloc, json.value.object);
         defer alloc.free(queued);
         try std.testing.expectEqualStrings("keep", queued);
     }
@@ -3058,6 +3058,73 @@ fn ownedCallIds(alloc: Allocator, value: std.json.Value) Allocator.Error![][]u8 
     return ids.toOwnedSlice(alloc);
 }
 
+/// A turn's text from its prompt's blocks: a text block's text, `[Image #N]` for each image, and
+/// a resource's text under its `File:` line, each on a line of its own. The turn's parse and a
+/// queued prompt's accepted record (`queuedPromptText`) both join it here.
+const PromptText = struct {
+    buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PromptText, alloc: Allocator) void {
+        self.buf.deinit(alloc);
+    }
+
+    fn startLine(self: *PromptText, alloc: Allocator) Allocator.Error!void {
+        if (self.buf.items.len > 0) try self.buf.append(alloc, '\n');
+    }
+
+    fn addText(self: *PromptText, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        try self.startLine(alloc);
+        try self.buf.appendSlice(alloc, text);
+    }
+
+    fn addImage(self: *PromptText, alloc: Allocator, id: usize) Allocator.Error!void {
+        // Room for the longest id a usize holds.
+        var placeholder: [64]u8 = undefined;
+        try self.startLine(alloc);
+        try self.buf.appendSlice(alloc, image_attachments.formatImagePlaceholder(&placeholder, id) catch unreachable);
+    }
+
+    fn addResource(self: *PromptText, alloc: Allocator, uri: []const u8, text: []const u8) Allocator.Error!void {
+        try self.startLine(alloc);
+        if (uri.len > 0) {
+            try self.buf.appendSlice(alloc, "File: ");
+            try self.buf.appendSlice(alloc, uri);
+            try self.buf.append(alloc, '\n');
+        }
+        try self.buf.appendSlice(alloc, text);
+    }
+};
+
+/// The text a queued prompt's accepted record keeps: the text its turn's parse gives `params`,
+/// with its images numbered from 1, so a prompt with only an image still has a record. A prompt
+/// the parse refuses keeps its text blocks only, and its turn refuses it when it runs. The parse
+/// reads no host attachments here: only a libfx host has them, and the turn takes them. Caller
+/// owns the text.
+pub fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var parsed = parsePromptValue(alloc, .{ .object = params }, 1, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return textBlocksText(alloc, params),
+    };
+    defer parsed.deinit(alloc);
+    return alloc.dupe(u8, parsed.text);
+}
+
+/// The text blocks of `params`'s prompt, joined as a turn joins them. Caller owns the text.
+fn textBlocksText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var text: PromptText = .{};
+    errdefer text.deinit(alloc);
+    const prompt = params.get("prompt") orelse return text.buf.toOwnedSlice(alloc);
+    if (prompt != .array) return text.buf.toOwnedSlice(alloc);
+    for (prompt.array.items) |block| {
+        if (block != .object) continue;
+        const kind = block.object.get("type") orelse continue;
+        const value = block.object.get("text") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) continue;
+        try text.addText(alloc, value.string);
+    }
+    return text.buf.toOwnedSlice(alloc);
+}
+
 fn parsePromptInputWithFirstImageId(
     alloc: Allocator,
     params_json: []const u8,
@@ -3068,33 +3135,44 @@ fn parsePromptInputWithFirstImageId(
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch
         return .{ .text = try alloc.dupe(u8, "") };
     defer parsed.deinit();
+    return parsePromptValue(alloc, parsed.value, first_image_id, attachments);
+}
 
-    if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
+/// `parsePromptInputWithFirstImageId` on params that are already parsed. `first_image_id` is at
+/// least 1. The result owns copies of what it keeps from `params`.
+fn parsePromptValue(
+    alloc: Allocator,
+    params: std.json.Value,
+    first_image_id: usize,
+    attachments: ?host_attachments.Store,
+) !ParsedPromptInput {
+    std.debug.assert(first_image_id != 0);
+    if (params != .object) return .{ .text = try alloc.dupe(u8, "") };
 
-    const continue_recovery = acp_types.metaBool(parsed.value.object, "sh.fx/continueRecovery") orelse false;
-    const fresh_output = acp_types.metaBool(parsed.value.object, "sh.fx/freshOutput") orelse false;
-    const input_id: ?[]const u8 = if (acp_types.metaField(parsed.value.object, "sh.fx/inputId")) |value|
+    const continue_recovery = acp_types.metaBool(params.object, "sh.fx/continueRecovery") orelse false;
+    const fresh_output = acp_types.metaBool(params.object, "sh.fx/freshOutput") orelse false;
+    const input_id: ?[]const u8 = if (acp_types.metaField(params.object, "sh.fx/inputId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
     else
         null;
-    const input_accepted = acp_types.metaBool(parsed.value.object, "sh.fx/inputAccepted") orelse false;
-    const turn_id: ?[]const u8 = if (acp_types.metaField(parsed.value.object, "sh.fx/turnId")) |value|
+    const input_accepted = acp_types.metaBool(params.object, "sh.fx/inputAccepted") orelse false;
+    const turn_id: ?[]const u8 = if (acp_types.metaField(params.object, "sh.fx/turnId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
     else
         null;
-    const rerun_value = acp_types.metaField(parsed.value.object, "sh.fx/rerun");
+    const rerun_value = acp_types.metaField(params.object, "sh.fx/rerun");
     // A JavaScript host gives a time it can hold as a number.
-    const yield_at_ms: ?i64 = if (acp_types.metaInteger(parsed.value.object, "sh.fx/yieldAt")) |ms|
+    const yield_at_ms: ?i64 = if (acp_types.metaInteger(params.object, "sh.fx/yieldAt")) |ms|
         if (ms > 0 and ms <= max_host_time_ms) ms else null
     else
         null;
 
-    const prompt_arr = parsed.value.object.get("prompt") orelse
+    const prompt_arr = params.object.get("prompt") orelse
         return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
     if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
 
-    var text_buf: std.ArrayList(u8) = .empty;
-    defer text_buf.deinit(alloc);
+    var prompt_text: PromptText = .{};
+    defer prompt_text.deinit(alloc);
     var targets: std.ArrayList(context_contract.ApplicableTarget) = .empty;
     defer {
         for (targets.items) |target| alloc.free(@constCast(target.path));
@@ -3119,10 +3197,7 @@ fn parsePromptInputWithFirstImageId(
 
         if (std.mem.eql(u8, block_type.string, "text")) {
             if (block.object.get("text")) |text_val| {
-                if (text_val == .string) {
-                    if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-                    try text_buf.appendSlice(alloc, text_val.string);
-                }
+                if (text_val == .string) try prompt_text.addText(alloc, text_val.string);
             }
         } else if (std.mem.eql(u8, block_type.string, "image")) {
             const media_type_value = block.object.get("mimeType") orelse return error.InvalidPromptImage;
@@ -3151,11 +3226,7 @@ fn parsePromptInputWithFirstImageId(
 
             const image_id = std.math.add(usize, first_image_id, pending_images.items.len) catch
                 return error.ImageIdOverflow;
-            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-            var placeholder: std.Io.Writer.Allocating = .init(alloc);
-            defer placeholder.deinit();
-            try image_attachments.writeImagePlaceholder(&placeholder.writer, image_id);
-            try text_buf.appendSlice(alloc, placeholder.writer.buffered());
+            try prompt_text.addImage(alloc, image_id);
 
             const media_type = try alloc.dupe(u8, media_type_value.string);
             errdefer alloc.free(media_type);
@@ -3202,15 +3273,7 @@ fn parsePromptInputWithFirstImageId(
                         }
                     }
                     if (resource.object.get("text")) |text_val| {
-                        if (text_val == .string) {
-                            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-                            if (uri.len > 0) {
-                                try text_buf.appendSlice(alloc, "File: ");
-                                try text_buf.appendSlice(alloc, uri);
-                                try text_buf.append(alloc, '\n');
-                            }
-                            try text_buf.appendSlice(alloc, text_val.string);
-                        }
+                        if (text_val == .string) try prompt_text.addResource(alloc, uri, text_val.string);
                     }
                 }
             }
@@ -3218,7 +3281,7 @@ fn parsePromptInputWithFirstImageId(
     }
 
     var result = ParsedPromptInput{
-        .text = try alloc.dupe(u8, text_buf.items),
+        .text = try alloc.dupe(u8, prompt_text.buf.items),
         .continue_recovery = continue_recovery,
         .fresh_output = fresh_output,
         .input_accepted = input_accepted,
