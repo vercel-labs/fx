@@ -1,6 +1,6 @@
 const std = @import("std");
 const toolbox = @import("../core/tooling/toolbox.zig");
-const acp_types = @import("types.zig");
+const acp_types = @import("../protocol/acp/types.zig");
 const server = @import("server.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");

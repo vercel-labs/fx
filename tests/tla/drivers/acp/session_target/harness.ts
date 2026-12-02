@@ -18,7 +18,7 @@ export type Observation = {
   detail?: unknown;
 };
 
-/// The size limit of one request frame in src/acp/jsonrpc.zig
+/// The size limit of one request frame in src/acp/transport.zig
 /// (`frame_resource_byte_limit`).
 export const FRAME_LIMIT = 8 * 1024 * 1024;
 

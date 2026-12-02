@@ -16,8 +16,10 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 /// Every wasm surface sets `.durable_sessions = false`, so v2 accepted-input
 /// records and notices compile out of all wasm builds under that shared rule.
 pub const has_v2_session_store = runtime_profile.host.durable_sessions;
-const jsonrpc = @import("jsonrpc.zig");
-const acp_types = @import("types.zig");
+const jsonrpc = @import("../protocol/jsonrpc.zig");
+const transport = @import("transport.zig");
+const acp_types = @import("../protocol/acp/types.zig");
+const fx_messages = @import("fx_messages.zig");
 const client_info = @import("client_info.zig");
 const sessions = @import("sessions.zig");
 const leader_mod = @import("leader.zig");
@@ -77,7 +79,7 @@ const prompt_line = @import("prompt_line.zig");
 const connection = @import("connection.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_journal = @import("libfx_journal.zig");
-const sh_fx = @import("sh_fx.zig");
+const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
 const workspace_binding = @import("workspace_binding.zig");
@@ -332,7 +334,7 @@ pub const Member = struct {
     /// The process host, which outlives every connection.
     host: *Host,
     gone: bool = false,
-    writer: *jsonrpc.Writer,
+    writer: *transport.Writer,
     initialized: bool,
     terminal_ui: bool,
     client_notices: bool,
@@ -450,7 +452,7 @@ pub const ActiveSessionState = struct {
     /// The writer a turn sends its updates and requests through. Its callback hands
     /// each frame to the session's main connection, so a turn holds no connection.
     /// `openSession` sets it, because the callback needs the session's address.
-    client_writer: jsonrpc.Writer = undefined,
+    client_writer: transport.Writer = undefined,
     /// The client requests this session's turns have open, with their answers.
     outbound: SessionOutbound = .{},
     /// Guards `members`, and keeps one turn's updates in order across every
@@ -669,7 +671,7 @@ pub const ServerState = struct {
     /// The process's shared parts: its store, leader, session table, catalog,
     /// and runtimes. Every connection of the process points at the same host.
     host: *Host,
-    writer: jsonrpc.Writer,
+    writer: transport.Writer,
     /// This connection's id, which its waiting input carries (see `ConnectionId`).
     connection_id: ConnectionId = no_connection,
     initialized: bool = false,
@@ -1049,7 +1051,7 @@ test "ACP credential preparation preserves the existing borrowed credential" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .writer = transport.Writer.initCallback(null, Discard.write),
     };
     defer state.deinit();
     test_host.subagent_authority_mutex = .init;
@@ -1076,7 +1078,7 @@ test "ACP provider routes are host-managed only when configured and never leak i
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .writer = transport.Writer.initCallback(null, Discard.write),
     };
     defer state.deinit();
     test_host.subagent_authority_mutex = .init;
@@ -1382,7 +1384,7 @@ pub const Audience = struct {
 
     /// Whether every member's writer has stopped, the main's included: each client closed its
     /// output, so the update just sent reached nobody. A stopped writer drops a notification
-    /// without an error (`jsonrpc.Writer.writeFailed`), so the turn goes on; a caller that must
+    /// without an error (`transport.Writer.writeFailed`), so the turn goes on; a caller that must
     /// know, such as a tool call's pending card or a display send that traces what it dropped
     /// (R3.8), asks here.
     pub fn reachedNobody(self: *Audience) bool {
@@ -1930,7 +1932,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     try reserveMemberLocked(session, state.host.alloc);
     const opener = try takePendingMember(state);
     errdefer opener.drop();
-    session.client_writer = jsonrpc.Writer.initCallback(session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(session, forwardToMain);
     // The connection defaults for new sessions are copied now, so this session keeps them when its main client changes.
     session.context_limits = state.context_limits;
     session.toolbox_behind = state.toolbox_behind;
@@ -2168,7 +2170,7 @@ fn writePartialCopyNotice(member: *Member, alloc: Allocator, session_id: []const
         try acp_types.writeNotice(&update.writer, "info", partial_copy_notice);
     } else {
         var message_id_storage: acp_types.MessageIdBuffer = undefined;
-        const message_id = acp_types.generateMessageId(&message_id_storage);
+        const message_id = fx_messages.generateMessageId(&message_id_storage);
         try acp_types.writeAgentMessageChunk(&update.writer, message_id, partial_copy_notice);
     }
     var params: std.Io.Writer.Allocating = .init(alloc);
@@ -2992,7 +2994,7 @@ pub fn run(alloc: Allocator, cfg: Config) !void {
     defer if (comptime !build_options.libfx) command_auth.shutdown();
     var host = Host.open(alloc, cfg);
     defer host.deinit();
-    const served = runServer(alloc, cfg, jsonrpc.Reader.init(), jsonrpc.Writer.init(), .{ .lead = true, .host = &host });
+    const served = runServer(alloc, cfg, transport.Reader.init(), transport.Writer.init(), .{ .lead = true, .host = &host });
     waitForSessionsToEnd(&host);
     return served;
 }
@@ -3007,8 +3009,8 @@ fn waitForSessionsToEnd(host: *Host) void {
 pub fn runWithTransport(
     alloc: Allocator,
     cfg: Config,
-    reader_value: jsonrpc.Reader,
-    writer_value: jsonrpc.Writer,
+    reader_value: transport.Reader,
+    writer_value: transport.Writer,
 ) !void {
     try configureProcessTrace(cfg);
     defer if (comptime !build_options.libfx) command_auth.shutdown();
@@ -3020,8 +3022,8 @@ pub fn runWithTransport(
 fn runServer(
     alloc: Allocator,
     cfg: Config,
-    reader_value: jsonrpc.Reader,
-    writer_value: jsonrpc.Writer,
+    reader_value: transport.Reader,
+    writer_value: transport.Writer,
     options: RunOptions,
 ) !void {
     var state = ServerState{
@@ -3170,7 +3172,7 @@ fn copyLeadingIds(context: ?*anyopaque, alloc: Allocator) error{OutOfMemory}![][
 /// `runServer` the stdio connection runs, with the process's host, and the socket's
 /// reader and writer. It never leads, so it starts no leader. It returns after its
 /// own `deinit`, which the leader waits for.
-fn runSocketConnection(context: ?*anyopaque, reader: jsonrpc.Reader, writer: jsonrpc.Writer) void {
+fn runSocketConnection(context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void {
     const host: *Host = @ptrCast(@alignCast(context.?));
     runServer(host.alloc, host.cfg, reader, writer, .{
         .host = host,
@@ -5890,7 +5892,7 @@ fn freeActivePrompt(active: *ActivePrompt) void {
 fn publishStartingSteers(session: *ActiveSessionState, alloc: Allocator, steers: []const libfx_steering.Steer) void {
     for (steers) |steer| {
         var message_id_storage: acp_types.MessageIdBuffer = undefined;
-        const message_id = acp_types.generateMessageId(&message_id_storage);
+        const message_id = fx_messages.generateMessageId(&message_id_storage);
         var audience = lockAudience(session);
         defer audience.unlock();
         _ = deliverUserChunk(&audience, alloc, session.session_id, .{ .sender = steer.from, .message_id = message_id, .content = .{ .steer = .{
@@ -6088,7 +6090,7 @@ fn publishPromptOutcome(active: *ActivePrompt, from: ConnectionId, id: ?jsonrpc.
 fn stopResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, usage: bool) ![]u8 {
     var response: std.Io.Writer.Allocating = .init(active.alloc);
     defer response.deinit();
-    try acp_types.writePromptResponseWithUsage(
+    try fx_messages.writePromptResponseWithUsage(
         &response.writer,
         stop_reason,
         active.usage,
@@ -6522,7 +6524,7 @@ const TokenPassFixture = struct {
         self.state = .{
             .alloc = alloc,
             .host = &self.host,
-            .writer = jsonrpc.Writer.init(),
+            .writer = transport.Writer.init(),
             .api_key = &self.api_key,
             .credential_source = .ai_gateway_api_key,
         };
@@ -7195,7 +7197,7 @@ fn writeInitializeAnswer(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Req
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try acp_types.writeInitializeResponse(&out.writer, capabilities);
+    try acp_types.writeInitializeResponse(&out.writer, build_options.app_version, capabilities);
     try state.writer.writeResponse(alloc, id, out.writer.buffered());
 }
 
@@ -7582,7 +7584,7 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+        .writer = transport.Writer.initCallback(&capture, Capture.write),
         .selected_model = &model,
     };
     state.host.cfg.auth_mode = .host_managed;
@@ -7641,7 +7643,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = jsonrpc.Writer.init(),
+        .writer = transport.Writer.init(),
         .selected_model = &model,
     };
     state.host.cfg.minimal_kernel = false;
@@ -7656,7 +7658,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
         },
     });
     var active: ActiveSessionState = undefined;
-    active.client_writer = jsonrpc.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
     active.provider = .gateway;
     active.subagent_host = null;
 
@@ -7835,7 +7837,7 @@ fn answerSenderLocked(
     traceDroppedAnswer(session, id, "sender_left", null);
 }
 
-fn writeAnswer(writer: *jsonrpc.Writer, alloc: Allocator, id: ?jsonrpc.RequestId, answer: Answer) !void {
+fn writeAnswer(writer: *transport.Writer, alloc: Allocator, id: ?jsonrpc.RequestId, answer: Answer) !void {
     switch (answer) {
         .response => |body| try writer.writeResponse(alloc, id, body),
         .rpc_error => |rpc_error| try writer.writeError(alloc, id, rpc_error),
@@ -8674,13 +8676,13 @@ test "ACP ultrafast disable applies to volatile SDK sessions without a durable s
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = jsonrpc.Writer.init(),
+        .writer = transport.Writer.init(),
         .configured_ultrafast_mode = true,
         .process_ultrafast_override = true,
     };
     state.host.cfg.minimal_kernel = true;
     var active: ActiveSessionState = undefined;
-    active.client_writer = jsonrpc.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
     active.v2 = null;
     active.wasm_state = null;
     active.ultrafast_mode = true;
@@ -9087,7 +9089,7 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
 
     try std.testing.expectEqualStrings("apply", applySessionMode(registry, &session, "apply").?.id);
     try std.testing.expectEqualStrings("apply", session.mode);
@@ -9275,7 +9277,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .writer = transport.Writer.initCallback(null, Discard.write),
     };
     state.host.cfg.minimal_kernel = true;
     var session: ActiveSessionState = .{
@@ -9295,7 +9297,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
@@ -9330,10 +9332,10 @@ test "ACP outbound waiters resolve to deny on cancellation" {
     var state = ServerState{
         .alloc = std.testing.allocator,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+        .writer = transport.Writer.initCallback(&capture, Capture.write),
     };
     var session: ActiveSessionState = undefined;
-    session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
     session.prompt = null;
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
@@ -9361,10 +9363,10 @@ test "ACP client input end gives a pending request no client and refuses new one
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.init(),
+        .writer = transport.Writer.init(),
     };
     var session: ActiveSessionState = undefined;
-    session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
     session.outbound = .{};
@@ -9396,7 +9398,7 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+        .writer = transport.Writer.initCallback(&capture, Capture.write),
     };
     var session: ActiveSessionState = .{
         .session_id = @constCast("session"),
@@ -9415,7 +9417,7 @@ test "ACP session cancel_flag refuses new outbound requests until a new prompt c
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
     defer session.outbound.pending.deinit(alloc);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
@@ -9449,10 +9451,10 @@ test "ACP outbound responses correlate out of order and ignore unknown ids" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.init(),
+        .writer = transport.Writer.init(),
     };
     var session: ActiveSessionState = undefined;
-    session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
     try attachOpenerForTest(&session, &state);
     defer releaseTestSession(&state, &session);
     session.outbound = .{};
@@ -9500,10 +9502,10 @@ test "ACP client requests of every kind get their own answer, a cancel, or the c
         var state = ServerState{
             .alloc = alloc,
             .host = &test_host,
-            .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+            .writer = transport.Writer.initCallback(&capture, Capture.write),
         };
         var session: ActiveSessionState = undefined;
-        session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+        session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
         try attachOpenerForTest(&session, &state);
         defer releaseTestSession(&state, &session);
         session.outbound = .{};
@@ -9573,10 +9575,10 @@ test "ACP a waiter blocked on the client wakes for each kind of answer, cancel, 
         var state = ServerState{
             .alloc = alloc,
             .host = &test_host,
-            .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+            .writer = transport.Writer.initCallback(&capture, Capture.write),
         };
         var session: ActiveSessionState = undefined;
-        session.client_writer = jsonrpc.Writer.initCallback(&session, forwardToMain);
+        session.client_writer = transport.Writer.initCallback(&session, forwardToMain);
         try attachOpenerForTest(&session, &state);
         defer releaseTestSession(&state, &session);
         session.outbound = .{};
@@ -9654,7 +9656,7 @@ test "a main's leave parked after its record leaves keeps its copy unanswered un
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leaver_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leaver_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9662,7 +9664,7 @@ test "a main's leave parked after its record leaves keeps its copy unanswered un
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9708,7 +9710,7 @@ test "a main that leaves takes its copy of the question away, and the follower k
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leaver_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leaver_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9717,7 +9719,7 @@ test "a main that leaves takes its copy of the question away, and the follower k
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_cancels, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&follower_cancels, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9747,7 +9749,7 @@ test "a permission question sends one request to each client, under that client'
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leader_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leader_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9756,7 +9758,7 @@ test "a permission question sends one request to each client, under that client'
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&follower_frames, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9789,7 +9791,7 @@ test "a permission question offers allow for this session only to the client tha
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9797,7 +9799,7 @@ test "a permission question offers allow for this session only to the client tha
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9836,7 +9838,7 @@ test "a permission question drops a client whose write fails and keeps the other
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leader_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leader_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9844,7 +9846,7 @@ test "a permission question drops a client whose write fails and keeps the other
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, FailingFrames.write),
+        .writer = transport.Writer.initCallback(null, FailingFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9873,7 +9875,7 @@ test "a decision cancels each other written request of the question, and not the
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leader_cancels, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leader_cancels, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9882,7 +9884,7 @@ test "a decision cancels each other written request of the question, and not the
     var first = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&first_cancels, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&first_cancels, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9891,7 +9893,7 @@ test "a decision cancels each other written request of the question, and not the
     var second = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&second_cancels, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&second_cancels, CountingWriter.write),
         .connection_id = 3,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9920,7 +9922,7 @@ test "refused answers change nothing and send nothing: an option not offered, a 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leader_cancels, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leader_cancels, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9929,7 +9931,7 @@ test "refused answers change nothing and send nothing: an option not offered, a 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_cancels, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&follower_cancels, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9968,7 +9970,7 @@ test "the last target's leave denies the question at once" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -9976,7 +9978,7 @@ test "the last target's leave denies the question at once" {
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10001,7 +10003,7 @@ test "a joiner gets its own request for the open question, with its own id" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&leader_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&leader_frames, CountingWriter.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10010,7 +10012,7 @@ test "a joiner gets its own request for the open question, with its own id" {
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&joiner_frames, CountingWriter.write),
+        .writer = transport.Writer.initCallback(&joiner_frames, CountingWriter.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10081,7 +10083,7 @@ test "a join during a parked leave waits for it, and is listed after the new mai
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10089,7 +10091,7 @@ test "a join during a parked leave waits for it, and is listed after the new mai
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10097,7 +10099,7 @@ test "a join during a parked leave waits for it, and is listed after the new mai
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 3,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10138,7 +10140,7 @@ test "a session request that reads its target before a leave and its follow afte
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10146,7 +10148,7 @@ test "a session request that reads its target before a leave and its follow afte
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 2,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10178,7 +10180,7 @@ test "a turn that holds the main record reads its client field after the member 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .connection_id = 1,
         .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
     };
@@ -10213,7 +10215,7 @@ test "ACP legacy URL publication owns partial allocations" {
             var state = ServerState{
                 .alloc = alloc,
                 .host = &test_host,
-                .writer = jsonrpc.Writer.init(),
+                .writer = transport.Writer.init(),
             };
             defer state.deinit();
             const reserved = try reserveLegacyUrl(
@@ -10247,7 +10249,7 @@ test "ACP legacy URL state requires consent and completion" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.init(),
+        .writer = transport.Writer.init(),
     };
     defer state.deinit();
     const origin = tool_mcp_runtime.InputOrigin{
@@ -10407,7 +10409,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
     });
     defer v2.close();
     var active: ActiveSessionState = undefined;
-    active.client_writer = jsonrpc.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
     active.session_write_mutex = .init;
     active.wasm_state = null;
     active.v2 = v2;
@@ -10449,7 +10451,7 @@ test "ACP ultrafast writes preserve v2 baselines across other preference changes
 test "ACP model commits honor the active session write boundary" {
     const alloc = std.testing.allocator;
     var active: ActiveSessionState = undefined;
-    active.client_writer = jsonrpc.Writer.initCallback(&active, forwardToMain);
+    active.client_writer = transport.Writer.initCallback(&active, forwardToMain);
     active.v2 = null;
     active.session_write_mutex = .init;
     active.model = try alloc.dupe(u8, "old-model");
@@ -10508,13 +10510,13 @@ fn testCredentialServer(host: *Host, alloc: Allocator) ServerState {
     return .{
         .alloc = alloc,
         .host = host,
-        .writer = jsonrpc.Writer.initCallback(null, Discard.write),
+        .writer = transport.Writer.initCallback(null, Discard.write),
     };
 }
 
 fn testCodexSession(state: *ServerState, session: *ActiveSessionState, alloc: Allocator, token: []const u8) !void {
     session.* = undefined;
-    session.client_writer = jsonrpc.Writer.initCallback(session, forwardToMain);
+    session.client_writer = transport.Writer.initCallback(session, forwardToMain);
     // Publishing locks the settings mutex and checks the provider, so both
     // must be set; `undefined` would leave them as garbage.
     session.settings_mutex = .init;
@@ -10700,7 +10702,7 @@ test "a session is in the shared table until it closes, and a follower is droppe
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
         .launch = .{ .root = launch_root },
     };
     defer state.deinit();
@@ -10737,7 +10739,7 @@ test "a session is in the shared table until it closes, and a follower is droppe
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardFrames.write),
     };
     defer follower.deinit();
     try joinMemberForTest(session, &follower);
@@ -10826,7 +10828,7 @@ test "a follower that leaves after the owner left while it read its standing clo
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -10834,7 +10836,7 @@ test "a follower that leaves after the owner left while it read its standing clo
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -10865,7 +10867,7 @@ test "a queued prompt's answer is written on the connection that sent it, not on
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -10873,7 +10875,7 @@ test "a queued prompt's answer is written on the connection that sent it, not on
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -10937,7 +10939,7 @@ test "the clients list goes to the members that list sh.fx/sessionClients, and t
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -10946,7 +10948,7 @@ test "the clients list goes to the members that list sh.fx/sessionClients, and t
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -10970,7 +10972,7 @@ test "the main client's takeover makes the next client in join order main in the
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -10979,7 +10981,7 @@ test "the main client's takeover makes the next client in join order main in the
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11009,7 +11011,7 @@ test "no clients list is written once no member is left" {
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11018,7 +11020,7 @@ test "no clients list is written once no member is left" {
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11053,7 +11055,7 @@ test "a member whose write fails is dropped, and the list goes out again without
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11062,7 +11064,7 @@ test "a member whose write fails is dropped, and the list goes out again without
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11092,7 +11094,7 @@ fn initModelCallsPair(alloc: Allocator, test_host: *Host, owner_wire: *ClientsWi
         .owner = .{
             .alloc = alloc,
             .host = test_host,
-            .writer = jsonrpc.Writer.initCallback(owner_wire, ClientsWire.write),
+            .writer = transport.Writer.initCallback(owner_wire, ClientsWire.write),
             .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
             .connection_id = 1,
             .extensions = .initMany(&.{.model_calls}),
@@ -11100,7 +11102,7 @@ fn initModelCallsPair(alloc: Allocator, test_host: *Host, owner_wire: *ClientsWi
         .follower = .{
             .alloc = alloc,
             .host = test_host,
-            .writer = jsonrpc.Writer.initCallback(follower_wire, ClientsWire.write),
+            .writer = transport.Writer.initCallback(follower_wire, ClientsWire.write),
             .connection_id = 2,
         },
     };
@@ -11122,7 +11124,7 @@ test "a main whose write fails hands its update to the next client with the para
     var listing = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&listing_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&listing_wire, ClientsWire.write),
         .connection_id = 3,
         .extensions = .initMany(&.{.model_calls}),
     };
@@ -11197,7 +11199,7 @@ test "a listing member's prompt chunk names the sender, and the sender gets no c
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11206,7 +11208,7 @@ test "a listing member's prompt chunk names the sender, and the sender gets no c
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11230,7 +11232,7 @@ test "a member that does not list sh.fx/sessionClients gets its prompt chunk wit
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11239,7 +11241,7 @@ test "a member that does not list sh.fx/sessionClients gets its prompt chunk wit
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11264,7 +11266,7 @@ test "a steer group's chunks each name their own sender, for the listing members
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11273,7 +11275,7 @@ test "a steer group's chunks each name their own sender, for the listing members
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11310,7 +11312,7 @@ test "with every member listing sh.fx/sessionClients, a user chunk is built once
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11319,7 +11321,7 @@ test "with every member listing sh.fx/sessionClients, a user chunk is built once
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11351,7 +11353,7 @@ test "with listing and non-listing members, a user chunk is built once for each 
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11360,7 +11362,7 @@ test "with listing and non-listing members, a user chunk is built once for each 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, ClientsWire.write),
         .connection_id = 2,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11368,7 +11370,7 @@ test "with listing and non-listing members, a user chunk is built once for each 
     var third = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&third_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&third_wire, ClientsWire.write),
         .connection_id = 3,
     };
     defer third.deinit();
@@ -11403,7 +11405,7 @@ test "a joiner's replay of a running image names the sender only for a listing j
     var owner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, ClientsWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
         .extensions = .initMany(&.{.session_clients}),
@@ -11412,7 +11414,7 @@ test "a joiner's replay of a running image names the sender only for a listing j
     var plain = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&plain_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&plain_wire, ClientsWire.write),
         .connection_id = 2,
     };
     defer plain.deinit();
@@ -11427,7 +11429,7 @@ test "a joiner's replay of a running image names the sender only for a listing j
     var listing = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&listing_wire, ClientsWire.write),
+        .writer = transport.Writer.initCallback(&listing_wire, ClientsWire.write),
         .connection_id = 3,
         .extensions = .initMany(&.{.session_clients}),
     };
@@ -11460,7 +11462,7 @@ test "a steer's outcome is written on the connection that sent the steer" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11468,7 +11470,7 @@ test "a steer's outcome is written on the connection that sent the steer" {
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11495,7 +11497,7 @@ test "an answer to a connection that has left the session is dropped, and no con
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11503,7 +11505,7 @@ test "an answer to a connection that has left the session is dropped, and no con
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11537,7 +11539,7 @@ test "a follower that does not list usage gets its answer without the usage meta
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11545,7 +11547,7 @@ test "a follower that does not list usage gets its answer without the usage meta
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11583,7 +11585,7 @@ test "a write that fails to a follower drops it and is traced, and the owner's t
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11591,7 +11593,7 @@ test "a write that fails to a follower drops it and is traced, and the owner's t
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, refuseAnswer),
+        .writer = transport.Writer.initCallback(null, refuseAnswer),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11633,7 +11635,7 @@ test "a next turn that fails to start answers each waiting prompt and steer with
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11641,7 +11643,7 @@ test "a next turn that fails to start answers each waiting prompt and steer with
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11778,7 +11780,7 @@ test "a prompt that arrives after the close has begun is refused, and starts no 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11786,7 +11788,7 @@ test "a prompt that arrives after the close has begun is refused, and starts no 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11822,7 +11824,7 @@ test "a claim waits while a finished turn is being joined, and claims the slot o
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11830,7 +11832,7 @@ test "a claim waits while a finished turn is being joined, and claims the slot o
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -11948,7 +11950,7 @@ test "a reap that finds a join under way waits for it, and joins nothing once th
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -11956,7 +11958,7 @@ test "a reap that finds a join under way waits for it, and joins nothing once th
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12037,7 +12039,7 @@ test "a close waits while a follower holds a use, and frees the session only aft
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12045,7 +12047,7 @@ test "a close waits while a follower holds a use, and frees the session only aft
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12112,7 +12114,7 @@ test "after a close has taken the session out of the table, retain finds nothing
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12120,7 +12122,7 @@ test "after a close has taken the session out of the table, retain finds nothing
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12192,7 +12194,7 @@ test "a follower's prompt on an idle session starts a turn on that session, and 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12201,7 +12203,7 @@ test "a follower's prompt on an idle session starts a turn on that session, and 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12239,7 +12241,7 @@ test "a follower's queued prompt and steer, sent while the owner's turn runs, ar
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12248,7 +12250,7 @@ test "a follower's queued prompt and steer, sent while the owner's turn runs, ar
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12319,7 +12321,7 @@ test "a follower's $/cancel_request withdraws its own queued prompt, and not the
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12328,7 +12330,7 @@ test "a follower's $/cancel_request withdraws its own queued prompt, and not the
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12394,7 +12396,7 @@ test "two prompts that arrive together on an idle session start one turn, and th
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12403,7 +12405,7 @@ test "two prompts that arrive together on an idle session start one turn, and th
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12475,7 +12477,7 @@ test "a follower's $/cancel_request with its own running prompt's id stops that 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12484,7 +12486,7 @@ test "a follower's $/cancel_request with its own running prompt's id stops that 
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12529,7 +12531,7 @@ test "a follower's $/cancel_request with the same request id number as the owner
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
         .launch = .{ .root = launch_root },
         .connection_id = 1,
     };
@@ -12538,7 +12540,7 @@ test "a follower's $/cancel_request with the same request id number as the owner
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -12587,7 +12589,7 @@ const CancelPair = struct {
         self.state = .{
             .alloc = alloc,
             .host = &self.host,
-            .writer = jsonrpc.Writer.initCallback(&self.owner_wire, AnswerWire.write),
+            .writer = transport.Writer.initCallback(&self.owner_wire, AnswerWire.write),
             .launch = .{ .root = try alloc.dupe(u8, "/tmp/workspace") },
             .connection_id = 1,
         };
@@ -12595,7 +12597,7 @@ const CancelPair = struct {
         self.follower = .{
             .alloc = alloc,
             .host = &self.host,
-            .writer = jsonrpc.Writer.initCallback(&self.follower_wire, AnswerWire.write),
+            .writer = transport.Writer.initCallback(&self.follower_wire, AnswerWire.write),
             .connection_id = 2,
             .initialized = true,
         };
@@ -12742,7 +12744,7 @@ test "a session/cancel for a session this connection neither owns nor follows ge
     var stranger = ServerState{
         .alloc = alloc,
         .host = &pair.host,
-        .writer = jsonrpc.Writer.initCallback(&stranger_wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&stranger_wire, AnswerWire.write),
         .connection_id = 3,
         .initialized = true,
     };
@@ -13314,7 +13316,7 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
@@ -13349,7 +13351,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
 
     // The write fails with an I/O error and then succeeds. It is not `BrokenPipe`: that one means the
     // client closed for good, so the writer drops later notifications and refuses later frames
-    // (`jsonrpc.Writer.dropping`), and no client comes back on it.
+    // (`transport.Writer.dropping`), and no client comes back on it.
     const FailingWriter = struct {
         fail_writes: bool = true,
         frames: std.ArrayList(u8) = .empty,
@@ -13369,7 +13371,7 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&capture, FailingWriter.write),
+        .writer = transport.Writer.initCallback(&capture, FailingWriter.write),
     };
     defer state.deinit();
     var value = try acceptedInputTestSession(alloc, "s-withdraw", null);
@@ -13420,7 +13422,7 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&wire, AnswerWire.write),
+        .writer = transport.Writer.initCallback(&wire, AnswerWire.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
@@ -13479,7 +13481,7 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks without allocati
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, v2.id(), v2), null);
@@ -13524,7 +13526,7 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
     };
     defer state.deinit();
     const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-trace", null), null);
@@ -13584,7 +13586,7 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+        .writer = transport.Writer.initCallback(&capture, Capture.write),
     };
     defer state.deinit();
     var value = try acceptedInputTestSession(alloc, "s-google-missing", null);

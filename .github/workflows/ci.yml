@@ -171,6 +171,12 @@ jobs:
       - name: Test the libfx boundary check
         run: python3 -m unittest scripts.tests.test_check_libfx_boundary
 
+      - name: Check protocol boundary
+        run: ./scripts/check-protocol-boundary.sh
+
+      - name: Test the protocol boundary check
+        run: python3 -m unittest scripts.tests.test_check_protocol_boundary
+
       - name: Check mod store boundary
         run: ./scripts/check-mods-store-boundary.sh
 
@@ -1700,6 +1706,7 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-mods-store-boundary.sh
+            scripts/check-protocol-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh

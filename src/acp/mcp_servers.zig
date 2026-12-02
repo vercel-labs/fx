@@ -1,6 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
-const acp_types = @import("types.zig");
+const acp_types = @import("../protocol/acp/types.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");

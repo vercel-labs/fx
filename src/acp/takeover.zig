@@ -5,7 +5,7 @@
 const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
-const jsonrpc = @import("jsonrpc.zig");
+const transport = @import("transport.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
@@ -22,7 +22,7 @@ const socket_name = leader_mod.socket_name;
 
 /// Stands in for the connection runner in tests that only need a socket to answer.
 const NoopRunner = struct {
-    fn run(context: ?*anyopaque, reader: jsonrpc.Reader, writer: jsonrpc.Writer) void {
+    fn run(context: ?*anyopaque, reader: transport.Reader, writer: transport.Writer) void {
         _ = context;
         _ = reader;
         _ = writer;
