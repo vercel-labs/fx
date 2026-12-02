@@ -12,6 +12,7 @@
     ir_size.py --libllvm <libLLVM.dylib> minsize-functions <in.bc> <out.json>
     ir_size.py --libllvm <libLLVM.dylib> no-outline <in.bc> <out.bc> --functions <names.txt>
     ir_size.py --libllvm <libLLVM.dylib> name-functions <in.bc> <out.bc>
+    ir_size.py --libllvm <libLLVM.dylib> cold-memops [--min-bytes N] <in.bc> <out.bc>
 
 outline-helpers marks small shared std helpers as noinline: the allocator's
 slice free, remap, and aligned allocation, the writer's write, writeAll,
@@ -176,6 +177,15 @@ OVERLAY_BLOB = b"pgso.overlaid_constants"
 ZERO_FILL_MIN_BYTES = 4096
 ZERO_FILL_MAX_STORED_BYTES = 64
 ZERO_FILL_MAX_STORES = 8
+# cold-memops: inside minsize functions, rewrite non-volatile constant-length
+# llvm.memcpy / llvm.memmove / llvm.memset intrinsics strictly longer than this
+# many bytes into nobuiltin libc calls so codegen does not unroll them inline.
+COLD_MEMOP_MIN_BYTES = 16
+COLD_MEMOP_INTRINSICS = {
+    "llvm.memcpy.p0.p0.i64": ("memcpy", False),
+    "llvm.memmove.p0.p0.i64": ("memmove", False),
+    "llvm.memset.p0.i64": ("memset", True),
+}
 
 P = C.c_void_p
 STRUCT, ARRAY, INTEGER, POINTER = 10, 11, 8, 12
@@ -275,6 +285,7 @@ class Llvm:
         self.CreateEnumAttr = f("LLVMCreateEnumAttribute", P, P, C.c_uint, C.c_ulonglong)
         self.CreateStringAttr = f("LLVMCreateStringAttribute", P, P, C.c_char_p, C.c_uint, C.c_char_p, C.c_uint)
         self.AddAttr = f("LLVMAddAttributeAtIndex", None, P, C.c_uint, P)
+        self.AddCallSiteAttr = f("LLVMAddCallSiteAttribute", None, P, C.c_uint, P)
         self.GetEnumAttrAt = f("LLVMGetEnumAttributeAtIndex", P, P, C.c_uint, C.c_uint)
         self.CallSiteEnumAttr = f("LLVMGetCallSiteEnumAttribute", P, P, C.c_uint, C.c_uint)
         self.EnumAttrValue = f("LLVMGetEnumAttributeValue", C.c_ulonglong, P)
@@ -382,6 +393,7 @@ class Llvm:
         self.IsAStoreInst = f("LLVMIsAStoreInst", P, P)
         self.IsASelectInst = f("LLVMIsASelectInst", P, P)
         self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
+        self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
 
     def _fn(self, name, res, *args):
         fn = getattr(self.lib, name)
@@ -1930,6 +1942,121 @@ def name_functions(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> di
     return {"pass": "name-functions", "named_functions": named}
 
 
+def cold_memops(
+    llvm: Llvm,
+    source: pathlib.Path,
+    output: pathlib.Path,
+    *,
+    min_bytes: int = COLD_MEMOP_MIN_BYTES,
+) -> dict:
+    """Inside `minsize` functions, rewrite non-volatile constant-length memory
+    intrinsics strictly larger than `min_bytes` into `nobuiltin` libc calls.
+
+    Hot functions without `minsize` keep inline copies and fills; volatile
+    operations, variable lengths, inline-only intrinsics, and lengths at or
+    under `min_bytes` are left untouched.
+    """
+    if min_bytes < 0:
+        raise PassError("--min-bytes must be non-negative")
+    ctx, mod = llvm.load(source)
+    minsize_kind = llvm.kind("minsize")
+    nobuiltin_attr = llvm.CreateEnumAttr(ctx, llvm.kind("nobuiltin"), 0)
+    ptr_ty = llvm.PointerType(ctx, 0)
+    i32_ty = llvm.Int32Ty(ctx)
+    i64_ty = llvm.Int64Ty(ctx)
+    builder = llvm.CreateBuilder(ctx)
+    libc_targets: dict[str, tuple[object, object] | None] = {}
+
+    def get_libc_target(libc_name: str, is_memset: bool):
+        if libc_name in libc_targets:
+            return libc_targets[libc_name]
+        param_tys = (P * 3)(ptr_ty, i32_ty if is_memset else ptr_ty, i64_ty)
+        fn_type = llvm.FunctionType(ptr_ty, param_tys, 3, 0)
+        existing = llvm.GetNamedFunction(mod, libc_name.encode())
+        if existing:
+            if llvm.GlobalValueType(existing) != fn_type:
+                libc_targets[libc_name] = None
+                return None
+            target_fn = existing
+        else:
+            target_fn = llvm.AddFunction(mod, libc_name.encode(), fn_type)
+        libc_targets[libc_name] = (target_fn, fn_type)
+        return libc_targets[libc_name]
+
+    summary = {
+        "pass": "cold-memops",
+        "min_bytes": min_bytes,
+        "minsize_functions": 0,
+        "rewritten_memcpy": 0,
+        "rewritten_memmove": 0,
+        "rewritten_memset": 0,
+        "rewritten_calls": 0,
+        "rewritten_bytes": 0,
+        "skipped_non_minsize": 0,
+        "skipped_volatile": 0,
+        "skipped_non_constant": 0,
+        "skipped_small": 0,
+        "skipped_signature": 0,
+    }
+    fn = llvm.FirstFunction(mod)
+    while fn:
+        if not llvm.IsDeclaration(fn):
+            fn_name = llvm.name(fn)
+            if fn_name not in ("memcpy", "memmove", "memset"):
+                is_minsize = bool(llvm.GetEnumAttrAt(fn, FUNCTION_INDEX, minsize_kind))
+                if is_minsize:
+                    summary["minsize_functions"] += 1
+                for inst in _instructions(llvm, fn):
+                    if not llvm.IsACallInst(inst):
+                        continue
+                    callee = llvm.CalledValue(inst)
+                    spec = COLD_MEMOP_INTRINSICS.get(llvm.name(callee) if callee else "")
+                    if spec is None:
+                        continue
+                    if not is_minsize:
+                        summary["skipped_non_minsize"] += 1
+                        continue
+                    if llvm.NumArgOperands(inst) != 4:
+                        continue
+                    vol = llvm.GetOperand(inst, 3)
+                    if not llvm.IsAConstantInt(vol) or llvm.ConstZExt(vol) != 0:
+                        summary["skipped_volatile"] += 1
+                        continue
+                    length = llvm.GetOperand(inst, 2)
+                    if not llvm.IsAConstantInt(length):
+                        summary["skipped_non_constant"] += 1
+                        continue
+                    n = int(llvm.ConstZExt(length))
+                    if n <= min_bytes:
+                        summary["skipped_small"] += 1
+                        continue
+                    libc_name, is_memset = spec
+                    resolved = get_libc_target(libc_name, is_memset)
+                    if resolved is None:
+                        summary["skipped_signature"] += 1
+                        continue
+                    libc_fn, fn_type = resolved
+                    llvm.PositionBefore(builder, inst)
+                    dst = llvm.GetOperand(inst, 0)
+                    src_or_val = llvm.GetOperand(inst, 1)
+                    if is_memset:
+                        src_or_val = llvm.BuildZExt(builder, src_or_val, i32_ty, b"")
+                    call = llvm.BuildCall2(
+                        builder, fn_type, libc_fn, (P * 3)(dst, src_or_val, length), 3, b""
+                    )
+                    llvm.AddCallSiteAttr(call, FUNCTION_INDEX, nobuiltin_attr)
+                    loc = llvm.DebugLoc(inst)
+                    if loc:
+                        llvm.SetDebugLoc(call, loc)
+                    llvm.Erase(inst)
+                    summary[f"rewritten_{libc_name}"] += 1
+                    summary["rewritten_calls"] += 1
+                    summary["rewritten_bytes"] += n
+        fn = llvm.NextFunction(fn)
+    llvm.save(mod, output)
+    return summary
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--libllvm", required=True, type=pathlib.Path)
@@ -1949,16 +2076,20 @@ def main(argv: list[str] | None = None) -> int:
             "minsize-functions",
             "no-outline",
             "name-functions",
+            "cold-memops",
         ),
     )
     parser.add_argument("source", type=pathlib.Path)
     parser.add_argument("output", type=pathlib.Path, nargs="?")
     parser.add_argument("--functions", type=pathlib.Path)
+    parser.add_argument("--min-bytes", type=int)
     args = parser.parse_args(argv)
     if (args.output is None) != (args.command in ("check-outlined", "dropped-outputs")):
         parser.error("check-outlined and dropped-outputs take only an input; the other commands need an output")
     if (args.functions is None) == (args.command == "no-outline"):
         parser.error("--functions goes with no-outline, and only with it")
+    if args.min_bytes is not None and args.command != "cold-memops":
+        parser.error("--min-bytes goes only with cold-memops")
     try:
         llvm = Llvm(args.libllvm)
         if args.command == "check-outlined":
@@ -1967,6 +2098,9 @@ def main(argv: list[str] | None = None) -> int:
             summary = dropped_outputs(llvm, args.source)
         elif args.command == "no-outline":
             summary = no_outline(llvm, args.source, args.output, args.functions)
+        elif args.command == "cold-memops":
+            min_bytes = COLD_MEMOP_MIN_BYTES if args.min_bytes is None else args.min_bytes
+            summary = cold_memops(llvm, args.source, args.output, min_bytes=min_bytes)
         else:
             run = {
                 "outline-helpers": outline_helpers,

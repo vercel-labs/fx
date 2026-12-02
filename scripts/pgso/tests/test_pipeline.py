@@ -779,7 +779,7 @@ print('{{}}')""",
         self.assertEqual(("-passes=iroutliner",), IR_OUTLINER_FLAGS)
         self.assertEqual(
             (
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
             ),
             OUTLINE_CLEANUP_FLAGS,
         )
@@ -801,6 +801,7 @@ print('{{}}')""",
             (
                 "-machine-outliner-reruns=1",
                 "-homogeneous-prolog-epilog",
+                "-tail-merge-size=1",
             ),
             FX_CODEGEN_FLAGS,
         )
@@ -879,7 +880,7 @@ print('{{}}')""",
         self.assertEqual(
             (
                 str(self.toolchain.opt),
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
                 "-internalize-public-api-list=main,_mh_execute_header",
                 str(self.paths.outlined_bitcode),
                 "-o",
@@ -1117,7 +1118,7 @@ pathlib.Path(sys.argv[sys.argv.index('-map') + 1]).write_bytes({link_map!r}.enco
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_ir}",
                 "artifact -filetype=obj -O=2 "
-                "-machine-outliner-reruns=1 -homogeneous-prolog-epilog "
+                "-machine-outliner-reruns=1 -homogeneous-prolog-epilog -tail-merge-size=1 "
                 f"{self.paths.profile_use_bitcode} -o "
                 f"{self.paths.profile_use_object}",
                 "probe cc -### -target aarch64-macos -O2 -Wl,-dead_strip -s "
@@ -1569,7 +1570,7 @@ print('_main T ---------------- 0')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(16, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1598,7 +1599,7 @@ print('_main T ---------------- 0')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(15, len(lines))
+        self.assertEqual(16, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1618,17 +1619,21 @@ print('_main T ---------------- 0')""",
         self.assertTrue((self.paths.logs / "check-outlined-profile-use.json").is_file())
         rounds = json.loads((self.paths.logs / "outline-rounds-profile-use.json").read_text())
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
-        self.assertIn("-passes=internalize,constmerge,globaldce,mergefunc,verify", lines[8])
+        self.assertIn(
+            "-passes=internalize,function(gvn-sink),globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+            lines[8],
+        )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[8])
         self.assertTrue(lines[9].startswith("ir_size --libllvm "))
         self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[9])
         self.assertIn("overlay-constants ", lines[10])
         self.assertIn("zero-fill-globals ", lines[11])
         self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("-passes=globaldce,verify", lines[13])
-        self.assertTrue(lines[13].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[14])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted"):
+        self.assertIn("cold-memops ", lines[13])
+        self.assertIn("-passes=globaldce,verify", lines[14])
+        self.assertTrue(lines[14].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[15])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".memops"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
