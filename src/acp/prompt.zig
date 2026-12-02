@@ -98,6 +98,7 @@ const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
+const member_tools = @import("member_tools.zig");
 const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 const tool_runtime = @import("../core/tooling/tool_runtime.zig");
 const command_output_content = @import("../core/tooling/command_output_content.zig");
@@ -1349,7 +1350,7 @@ const AcpContext = struct {
 fn activeToolSet(session: *server.ActiveSessionState) tool_set_contract.ToolSet {
     const main_record = server.holdMain(session);
     defer main_record.drop();
-    return tool_call_presentation.activeToolSet(main_record);
+    return member_tools.activeToolSet(main_record);
 }
 
 /// Runs again, through the host, the calls of a resumed turn the host asked

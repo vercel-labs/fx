@@ -31,6 +31,7 @@ const session_runtime = @import("../core/session/session.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_call_presentation = @import("../protocol/libfx/tool_call_presentation.zig");
+const member_tools = @import("member_tools.zig");
 const runtime_tool_presentation = @import("../core/agent/runtime/tool_presentation.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
@@ -2196,7 +2197,7 @@ fn sendExecutionHistory(
         defer session.tool_identities_mutex.unlock(io_mod.getIo());
         break :frames try planExecutionReplay(
             arena_state.allocator(),
-            tool_call_presentation.activeToolRegistry(state),
+            member_tools.activeToolRegistry(state),
             sessionHost(state, session),
             &session.tool_identities,
             .{

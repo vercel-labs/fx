@@ -6072,6 +6072,7 @@ test {
     _ = @import("acp/leader.zig");
     _ = @import("acp/takeover.zig");
     _ = @import("acp/libfx_hooks.zig");
+    _ = @import("acp/command_output_text_fuzz.zig");
     _ = @import("protocol/libfx/fx_messages.zig");
     _ = @import("protocol/acp/types.zig");
     _ = @import("protocol/spec/schemas.zig");

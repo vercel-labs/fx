@@ -61,6 +61,23 @@ pub const output_contracts = @import("../core/output/output_contracts.zig");
 pub const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
 // The wasm root's panic handler: it installs this as its own `panic`.
 pub const wasm_panic = @import("../core/hosts/wasm_panic.zig");
+// The engine files and build options src/protocol/libfx/ reaches; later slices replace them with API names.
+pub const build_options = @import("build_options");
+pub const debug_trace = @import("../core/shared/debug_trace.zig");
+pub const text_utils = @import("../core/shared/text_utils.zig");
+pub const types = @import("../core/shared/types.zig");
+pub const json_decode = @import("../core/shared/json_decode.zig");
+pub const json_depth = @import("../core/shared/json_depth.zig");
+pub const local_time = @import("../core/shared/local_time.zig");
+pub const hold_marker = @import("../core/shared/hold_marker.zig");
+pub const host_target = @import("../core/hosts/target.zig");
+pub const runtime_profile = @import("../core/hosts/runtime_profile.zig");
+pub const command_contract = @import("../core/execution/command_contract.zig");
+pub const catalog_state = @import("../core/mcp/catalog_state.zig");
+pub const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+pub const tool_presentation = @import("../core/tooling/tool_presentation.zig");
+pub const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
+pub const toolbox = @import("../core/tooling/toolbox.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
