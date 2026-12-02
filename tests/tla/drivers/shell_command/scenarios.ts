@@ -233,7 +233,7 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
       const events = join(home, ".fx", "sessions", id, "events.jsonl");
       return existsSync(events) && readFileSync(events, "utf8").includes(LOOP_STOP);
     });
-  const ended: ObservedTurn["ended"] = expired || exitCode === null ? "unknown"
+  const ended: ObservedTurn["ended"] = expired || child.signalCode !== null ? "unknown"
     : askedAfterLast ? "final" : guardReported ? "guard" : "unknown";
   const turn: ObservedTurn = { name: spec.name, calls, ended };
   writeFileSync(join(root, "observation.json"), JSON.stringify({

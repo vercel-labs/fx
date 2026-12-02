@@ -8,6 +8,7 @@
 //! handles count up from 1 and stay far below 2^31 in one process, so the two
 //! never meet in the runtime's `calls` map.
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const owner_client = @import("owner_client.zig");
@@ -299,7 +300,7 @@ pub const Shared = struct {
         const id = sharedId(handle) orelse return;
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-        std.json.Stringify.value(values, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(values, &out.writer) catch return error.OutOfMemory;
         // The session's answer to a 2026 input request: say when the owner
         // didn't hear, since the call then ends as unsupported input.
         s.client.send(.{ .respond = .{ .id = id, .values = out.written() } }) catch |err| {

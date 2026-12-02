@@ -23,7 +23,7 @@ pub const ToolIdentity = struct {
 /// Returns the displayable part of a server-provided tool title, or null when
 /// it has none.
 pub fn usableDisplayTitle(title: []const u8) ?[]const u8 {
-    const trimmed = std.mem.trim(u8, title, " \t\r\n");
+    const trimmed = std.mem.trim(u8, title, &std.ascii.whitespace);
     if (trimmed.len == 0 or !std.unicode.utf8ValidateSlice(trimmed)) return null;
     for (trimmed) |byte| if (byte < 0x20 or byte == 0x7f) return null;
     return text_utils.utf8PrefixByBytes(trimmed, max_tool_display_title_bytes);
@@ -105,4 +105,13 @@ fn hashOptionalField(
     const present = [_]u8{@intFromBool(value != null)};
     hasher.update(&present);
     if (value) |bytes| hashField(hasher, bytes);
+}
+
+const testing = std.testing;
+
+test "a tool title wrapped in vertical tabs or form feeds is trimmed, and one inside it is refused" {
+    try testing.expectEqualStrings("Read file", usableDisplayTitle("\x0bRead file\x0c") orelse return error.TestUnexpectedResult);
+    try testing.expectEqualStrings("Read file", usableDisplayTitle(" \x0c Read file\x0b\n") orelse return error.TestUnexpectedResult);
+    try testing.expect(usableDisplayTitle("Read\x0bfile") == null);
+    try testing.expect(usableDisplayTitle("\x0c\x0b") == null);
 }

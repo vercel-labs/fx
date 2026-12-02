@@ -437,7 +437,7 @@ test "token pass: a compaction retry uses another Token Pass family" {
 }
 
 test "token pass: a team with Token Pass starts on the Token Pass default" {
-    const builtin_default = "spacexai/grok-4.7";
+    const builtin_default = "google/gemini-4-neon";
     try std.testing.expectEqualStrings(default_model, startModel(builtin_default, true));
     try std.testing.expectEqualStrings(builtin_default, startModel(builtin_default, false));
 

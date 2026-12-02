@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import pathlib
@@ -777,7 +779,7 @@ print('{{}}')""",
         self.assertEqual(("-passes=iroutliner",), IR_OUTLINER_FLAGS)
         self.assertEqual(
             (
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
             ),
             OUTLINE_CLEANUP_FLAGS,
         )
@@ -877,7 +879,7 @@ print('{{}}')""",
         self.assertEqual(
             (
                 str(self.toolchain.opt),
-                "-passes=internalize,constmerge,globaldce,mergefunc,verify",
+                "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
                 "-internalize-public-api-list=main,_mh_execute_header",
                 str(self.paths.outlined_bitcode),
                 "-o",
@@ -1504,6 +1506,44 @@ print('{{}}')""",
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
 
+    def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
+        profdata = self.write_executable(
+            "bad-attr-profdata",
+            """import pathlib,sys
+args = sys.argv[1:]
+output = pathlib.Path(args[args.index('-o') + 1])
+if args[0] == 'show':
+    output.write_text('  fx;startup.cold:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n')
+else:
+    output.write_bytes(b'merged')""",
+        )
+        opt = self.write_executable(
+            "bad-attr-opt",
+            """import pathlib,sys
+pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'BC\\xc0\\xdeprobe')""",
+        )
+        for payload in ("null", "[]", "42"):
+            with self.subTest(payload=payload):
+                ir_size = self.write_executable(
+                    f"bad-attr-ir-size-{payload.strip('[]') or 'list'}",
+                    f"""import pathlib,sys
+pathlib.Path(sys.argv[-1]).write_text({payload!r})
+print('{{}}')""",
+                )
+                paths = PipelinePaths.create(self.root / f"run-bad-attr-{payload.strip('[]') or 'list'}")
+                toolchain = dataclasses.replace(self.toolchain, llvm_profdata=profdata, opt=opt, ir_size=ir_size)
+                paths.bitcode.write_bytes(b"same bitcode")
+                paths.merged_profile.write_bytes(b"production profile")
+                paths.startup_profiles.mkdir(parents=True)
+                (paths.startup_profiles / "direct-help.profdata").write_bytes(b"startup")
+                with self.assertRaisesRegex(PgsoError, "non-object JSON"):
+                    exempt_cold_startup_functions(
+                        toolchain,
+                        paths,
+                        sha256_file(paths.bitcode),
+                        ("direct-help",),
+                    )
+
     def test_startup_exemption_fails_when_a_startup_profile_is_missing(self) -> None:
         self.paths.bitcode.write_bytes(b"same bitcode")
         self.paths.merged_profile.write_bytes(b"production profile")
@@ -1567,7 +1607,7 @@ print('_main T ---------------- 0')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(16, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1596,7 +1636,7 @@ print('_main T ---------------- 0')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(15, len(lines))
+        self.assertEqual(16, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1616,17 +1656,21 @@ print('_main T ---------------- 0')""",
         self.assertTrue((self.paths.logs / "check-outlined-profile-use.json").is_file())
         rounds = json.loads((self.paths.logs / "outline-rounds-profile-use.json").read_text())
         self.assertEqual({"excluded": [], "rounds": [{"dropped_outputs": [], "excluded": [], "outlined_functions": 0, "round": 1}]}, rounds)
-        self.assertIn("-passes=internalize,constmerge,globaldce,mergefunc,verify", lines[8])
+        self.assertIn(
+            "-passes=internalize,globalopt,ipsccp,deadargelim,constmerge,globaldce,mergefunc,verify",
+            lines[8],
+        )
         self.assertIn(f"{outlined} -o {self.paths.profile_use_bitcode}", lines[8])
         self.assertTrue(lines[9].startswith("ir_size --libllvm "))
         self.assertIn(f"sparse-constants {self.paths.profile_use_bitcode} ", lines[9])
         self.assertIn("overlay-constants ", lines[10])
         self.assertIn("zero-fill-globals ", lines[11])
         self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("-passes=globaldce,verify", lines[13])
-        self.assertTrue(lines[13].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[14])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted"):
+        self.assertIn("cold-memops ", lines[13])
+        self.assertIn("-passes=globaldce,verify", lines[14])
+        self.assertTrue(lines[14].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[15])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".memops"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
@@ -1653,6 +1697,122 @@ sys.stderr.write('optimizer warning')""",
                 self.paths,
                 sha256_file(self.paths.bitcode),
             )
+
+    def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
+        actions = self.root / "skip-actions"
+        ir_size = self.write_executable(
+            "skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({
+        "pass": "compact-error-names",
+        "skipped": "error name table used other than by indexing it",
+        "function": "demo.fn",
+        "user_kind": "constant_expr(gep)",
+    }))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        with self.assertRaisesRegex(
+            PgsoError,
+            r"compact-error-names skipped: error name table used other than by indexing it \(in demo\.fn, user=constant_expr\(gep\)\)",
+        ):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+            )
+
+    def test_profile_use_warns_and_continues_when_non_fx_size_pass_skips(self) -> None:
+        actions = self.root / "non-fx-skip-actions"
+        ir_size = self.write_executable(
+            "non-fx-skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({
+        "pass": "compact-error-names",
+        "skipped": "error name table used other than by indexing it",
+        "function": "demo.test_fn",
+        "user_kind": "constant_expr(gep)",
+    }))
+else:
+    print('{}')""",
+        )
+        paths = PipelinePaths.create(self.root / "run-unit-tests", selector="unit_tests")
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        paths.bitcode.write_bytes(b"same bitcode")
+        paths.merged_profile.write_bytes(b"profile")
+
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            result = apply_profile(
+                toolchain,
+                paths,
+                sha256_file(paths.bitcode),
+            )
+
+        self.assertEqual(paths.profile_use_bitcode, result)
+        output = captured.getvalue()
+        self.assertIn(
+            "[pgso] warning: unit_tests: compact-error-names skipped: "
+            "error name table used other than by indexing it (in demo.test_fn, user=constant_expr(gep))",
+            output,
+        )
+        logged = json.loads((paths.logs / "compact-error-names.json").read_text())
+        self.assertIn("error name table used other than by indexing it", logged["stdout"])
+
+    def test_check_size_pass_not_skipped_rejects_non_object_json(self) -> None:
+        from scripts.pgso.pipeline import _check_size_pass_not_skipped
+
+        for payload in ("null", "[]", "42", '"ok"'):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(PgsoError, "non-object JSON summary"):
+                    _check_size_pass_not_skipped("compact-error-names", payload, selector="fx")
+
+    def test_profile_use_allows_compact_error_names_skip_when_no_table(self) -> None:
+        actions = self.root / "notable-actions"
+        ir_size = self.write_executable(
+            "notable-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({"pass": "compact-error-names", "skipped": "no error name table"}))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+        )
 
     def test_compiler_runtime_probe_requires_one_absolute_archive(self) -> None:
         archive = self.root / "libcompiler_rt.a"
@@ -1720,6 +1880,25 @@ sys.stderr.write('optimizer warning')""",
                 ir.write_text("\n".join(marker for marker in markers if marker != missing))
                 with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing"):
                     verify_release_safe_ir(ir)
+
+    def test_release_safe_ir_accepts_static_panic_messages(self) -> None:
+        markers = [
+            "@llvm.uadd.with.overflow.i64",
+            "integer overflow",
+            '@0 = private constant [20 x i8] c"index out of bounds\\00"',
+            '@1 = private constant [24 x i8] c"attempt to unwrap error\\00"',
+            "attempt to use null value",
+            "reached unreachable code",
+        ]
+        ir = self.root / "candidate.ll"
+        ir.write_text("\n".join(markers))
+        verify_release_safe_ir(ir)
+
+        # A longer message that only starts with the same words is not the panic.
+        markers[2] = '@0 = private constant [26 x i8] c"index out of bounds today\\00"'
+        ir.write_text("\n".join(markers))
+        with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing: bounds panic"):
+            verify_release_safe_ir(ir)
 
     def test_instrumented_profile_sections_require_16_kib_alignment(self) -> None:
         good = "\n".join(

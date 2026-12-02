@@ -2,14 +2,17 @@ const std = @import("std");
 
 // Share one stable sort across element types to avoid duplicating generic code.
 // Runs of `run_length` are sorted by insertion, then merged bottom-up through
-// a stack buffer. Only those inner loops, which compare elements, are
-// compiled per type, so comparisons inline as they do in std.mem.sort; the
-// schedule, the buffer, and the fallback are shared. A merge whose runs are
-// both larger than the buffer falls back to in-place SymMerge (Kim and
-// Kutzner, 2004), whose smaller merges and rotations use the buffer again.
+// a stack buffer. The insertion loop, merge loops, stack buffer, schedule, and
+// in-place SymMerge fallback (Kim and Kutzner, 2004) are all shared once across
+// types; only a thin type-erased comparator thunk is compiled per call site.
 
 /// Byte order of two strings, as a `sort` comparator.
 pub fn lessThanBytes(_: void, lhs: []const u8, rhs: []const u8) bool {
+    return std.mem.lessThan(u8, lhs, rhs);
+}
+
+/// Byte order of two mutable strings, as a `sort` comparator.
+pub fn lessThanOwnedBytes(_: void, lhs: []u8, rhs: []u8) bool {
     return std.mem.lessThan(u8, lhs, rhs);
 }
 
@@ -29,86 +32,11 @@ pub fn sort(
             return @as(*const Ctx, @ptrCast(@alignCast(user_ctx))).*;
         }
 
-        fn typed(base: [*]u8) [*]T {
-            return @ptrCast(@alignCast(base));
-        }
-
         fn less(user_ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool {
             const lhs_elem: *const T = @ptrCast(@alignCast(lhs));
             const rhs_elem: *const T = @ptrCast(@alignCast(rhs));
             return lessThanFn(userCtx(user_ctx), lhs_elem.*, rhs_elem.*);
         }
-
-        fn insertion(user_ctx: *const anyopaque, base: [*]u8, len: usize) void {
-            const ctx = userCtx(user_ctx);
-            const elems = typed(base);
-            var i: usize = 1;
-            while (i < len) : (i += 1) {
-                const item = elems[i];
-                // Stops at the first element not greater than the item, which
-                // keeps equal elements in their original order.
-                var j = i;
-                while (j > 0 and lessThanFn(ctx, item, elems[j - 1])) : (j -= 1) {
-                    elems[j] = elems[j - 1];
-                }
-                elems[j] = item;
-            }
-        }
-
-        fn mergeFromLeft(user_ctx: *const anyopaque, base: [*]u8, a: usize, m: usize, b: usize, buf: [*]u8) void {
-            const ctx = userCtx(user_ctx);
-            const elems = typed(base);
-            const tmp = typed(buf);
-            const left_len = m - a;
-            @memcpy(tmp[0..left_len], elems[a..m]);
-            var left: usize = 0;
-            var right = m;
-            var out = a;
-            while (left < left_len and right < b) : (out += 1) {
-                if (lessThanFn(ctx, elems[right], tmp[left])) {
-                    elems[out] = elems[right];
-                    right += 1;
-                } else {
-                    elems[out] = tmp[left];
-                    left += 1;
-                }
-            }
-            @memcpy(elems[out..][0 .. left_len - left], tmp[left..left_len]);
-        }
-
-        /// Merges each pair of `width`-long runs of `source` into `dest`.
-        fn mergePass(user_ctx: *const anyopaque, source: [*]u8, dest: [*]u8, len: usize, width: usize) void {
-            const ctx = userCtx(user_ctx);
-            const src = typed(source);
-            const dst = typed(dest);
-            var start: usize = 0;
-            while (start < len) : (start += 2 * width) {
-                const m = @min(start + width, len);
-                const b = @min(start + 2 * width, len);
-                var left = start;
-                var right = m;
-                var out = start;
-                while (left < m and right < b) : (out += 1) {
-                    if (lessThanFn(ctx, src[right], src[left])) {
-                        dst[out] = src[right];
-                        right += 1;
-                    } else {
-                        dst[out] = src[left];
-                        left += 1;
-                    }
-                }
-                @memcpy(dst[out..][0 .. m - left], src[left..m]);
-                out += m - left;
-                @memcpy(dst[out..][0 .. b - right], src[right..b]);
-            }
-        }
-
-        const kernels: Kernels = .{
-            .less = less,
-            .insertion = insertion,
-            .merge_from_left = mergeFromLeft,
-            .merge_pass = mergePass,
-        };
     };
     // Zero-bit contexts have no address to smuggle through anyopaque; the
     // thunk reconstructs the value instead.
@@ -116,7 +44,7 @@ pub fn sort(
         .base = @ptrCast(items.ptr),
         .elem_size = @sizeOf(T),
         .user_ctx = if (comptime @sizeOf(Ctx) == 0) @ptrCast(&zero_bit_sentinel) else @ptrCast(&context),
-        .kernels = &thunks.kernels,
+        .less = thunks.less,
     };
     sortView(items.len, &view, @alignOf(T) <= buffer_align);
 }
@@ -133,22 +61,13 @@ const run_length = 16;
 const buffer_bytes = 8192;
 const buffer_align = 16;
 
-/// The per-type loops that compare elements.
-const Kernels = struct {
-    less: *const fn (user_ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool,
-    /// Sorts `len` elements at `base` by insertion.
-    insertion: *const fn (user_ctx: *const anyopaque, base: [*]u8, len: usize) void,
-    /// Merges [a, m) and [m, b) through `buf`, which holds the left run.
-    merge_from_left: *const fn (user_ctx: *const anyopaque, base: [*]u8, a: usize, m: usize, b: usize, buf: [*]u8) void,
-    /// Merges each pair of `width`-long runs of `source` into `dest`.
-    merge_pass: *const fn (user_ctx: *const anyopaque, source: [*]u8, dest: [*]u8, len: usize, width: usize) void,
-};
+const LessFn = *const fn (user_ctx: *const anyopaque, lhs: *const anyopaque, rhs: *const anyopaque) bool;
 
 const ErasedView = struct {
     base: [*]u8,
     elem_size: usize,
     user_ctx: *const anyopaque,
-    kernels: *const Kernels,
+    less: LessFn,
 
     fn at(view: *const ErasedView, index: usize) [*]u8 {
         return view.base + index * view.elem_size;
@@ -159,13 +78,11 @@ const ErasedView = struct {
     }
 
     fn lessPtr(view: *const ErasedView, lhs: [*]const u8, rhs: [*]const u8) bool {
-        return view.kernels.less(view.user_ctx, @ptrCast(lhs), @ptrCast(rhs));
+        return view.less(view.user_ctx, @ptrCast(lhs), @ptrCast(rhs));
     }
 
-    fn swap(view: *const ErasedView, a: usize, b: usize) void {
+    fn swapPtrs(view: *const ErasedView, lhs: [*]u8, rhs: [*]u8) void {
         var tmp: [64]u8 = undefined;
-        const lhs = view.at(a);
-        const rhs = view.at(b);
         var offset: usize = 0;
         while (offset < view.elem_size) {
             const n = @min(tmp.len, view.elem_size - offset);
@@ -175,15 +92,104 @@ const ErasedView = struct {
             offset += n;
         }
     }
+
+    fn swap(view: *const ErasedView, a: usize, b: usize) void {
+        view.swapPtrs(view.at(a), view.at(b));
+    }
 };
 
+fn insertionSort(view: *const ErasedView, base: [*]u8, len: usize, scratch: ?[]u8) void {
+    const size = view.elem_size;
+    if (scratch) |buf| {
+        if (size <= buf.len) {
+            const item_buf = buf[0..size];
+            var i: usize = 1;
+            while (i < len) : (i += 1) {
+                @memcpy(item_buf, (base + i * size)[0..size]);
+                var j = i;
+                while (j > 0 and view.lessPtr(item_buf.ptr, base + (j - 1) * size)) : (j -= 1) {
+                    @memcpy((base + j * size)[0..size], (base + (j - 1) * size)[0..size]);
+                }
+                if (j != i) @memcpy((base + j * size)[0..size], item_buf);
+            }
+            return;
+        }
+    }
+    var i: usize = 1;
+    while (i < len) : (i += 1) {
+        var j = i;
+        while (j > 0 and view.lessPtr(base + j * size, base + (j - 1) * size)) : (j -= 1) {
+            view.swapPtrs(base + j * size, base + (j - 1) * size);
+        }
+    }
+}
+
+fn mergeFromLeft(view: *const ErasedView, a: usize, m: usize, b: usize, buf: [*]u8) void {
+    const size = view.elem_size;
+    const left_len = m - a;
+    @memcpy(buf[0 .. left_len * size], view.at(a)[0 .. left_len * size]);
+    var left: usize = 0;
+    var right = m;
+    var out = a;
+    while (left < left_len and right < b) : (out += 1) {
+        const right_ptr = view.at(right);
+        const left_ptr = buf + left * size;
+        if (view.lessPtr(right_ptr, left_ptr)) {
+            @memcpy(view.at(out)[0..size], right_ptr[0..size]);
+            right += 1;
+        } else {
+            @memcpy(view.at(out)[0..size], left_ptr[0..size]);
+            left += 1;
+        }
+    }
+    if (left < left_len) {
+        @memcpy(view.at(out)[0 .. (left_len - left) * size], (buf + left * size)[0 .. (left_len - left) * size]);
+    }
+}
+
+fn mergePass(view: *const ErasedView, source: [*]u8, dest: [*]u8, len: usize, width: usize) void {
+    const size = view.elem_size;
+    var start: usize = 0;
+    while (start < len) : (start += 2 * width) {
+        const m = @min(start + width, len);
+        const b = @min(start + 2 * width, len);
+        var left = start;
+        var right = m;
+        var out = start;
+        while (left < m and right < b) : (out += 1) {
+            const right_ptr = source + right * size;
+            const left_ptr = source + left * size;
+            if (view.lessPtr(right_ptr, left_ptr)) {
+                @memcpy((dest + out * size)[0..size], right_ptr[0..size]);
+                right += 1;
+            } else {
+                @memcpy((dest + out * size)[0..size], left_ptr[0..size]);
+                left += 1;
+            }
+        }
+        if (left < m) {
+            const rem = (m - left) * size;
+            @memcpy((dest + out * size)[0..rem], (source + left * size)[0..rem]);
+            out += m - left;
+        }
+        if (right < b) {
+            const rem = (b - right) * size;
+            @memcpy((dest + out * size)[0..rem], (source + right * size)[0..rem]);
+        }
+    }
+}
+
 fn sortView(len: usize, view: *const ErasedView, buffer_fits_alignment: bool) void {
-    if (len <= run_length) return view.kernels.insertion(view.user_ctx, view.base, len);
+    if (len <= run_length) {
+        var small_buf: [256]u8 align(buffer_align) = undefined;
+        const scratch: ?[]u8 = if (buffer_fits_alignment and view.elem_size <= small_buf.len) &small_buf else null;
+        return insertionSort(view, view.base, len, scratch);
+    }
     var storage: [buffer_bytes]u8 align(buffer_align) = undefined;
     const buffer: ?[]u8 = if (buffer_fits_alignment and view.elem_size <= buffer_bytes) &storage else null;
     var lo: usize = 0;
     while (lo < len) : (lo += run_length) {
-        view.kernels.insertion(view.user_ctx, view.at(lo), @min(run_length, len - lo));
+        insertionSort(view, view.at(lo), @min(run_length, len - lo), buffer);
     }
     var width: usize = run_length;
     if (buffer) |buf| {
@@ -194,7 +200,7 @@ fn sortView(len: usize, view: *const ErasedView, buffer_fits_alignment: bool) vo
             var source = view.base;
             var dest = buf.ptr;
             while (width < len) : (width *= 2) {
-                view.kernels.merge_pass(view.user_ctx, source, dest, len, width);
+                mergePass(view, source, dest, len, width);
                 std.mem.swap([*]u8, &source, &dest);
             }
             if (source != view.base) @memcpy(view.base[0..bytes], source[0..bytes]);
@@ -215,7 +221,7 @@ fn merge(view: *const ErasedView, a: usize, m: usize, b: usize, buffer: ?[]u8) v
     if (!view.lessThan(m, m - 1)) return;
     const size = view.elem_size;
     if (buffer) |buf| {
-        if ((m - a) * size <= buf.len) return view.kernels.merge_from_left(view.user_ctx, view.base, a, m, b, buf.ptr);
+        if ((m - a) * size <= buf.len) return mergeFromLeft(view, a, m, b, buf.ptr);
     }
     symMerge(view, a, m, b, buffer);
 }

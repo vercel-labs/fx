@@ -1307,6 +1307,25 @@ const JsHostSessionOwner = struct {
         if (self.revision) |revision| alloc.free(revision);
         self.* = undefined;
     }
+
+    /// Replaces `state` and `revision` after a store commit while keeping the
+    /// original `state.id` allocation alive, so borrowed slices returned by
+    /// `activeSessionId` (such as `lifecycle.scope.session_id` held across a
+    /// multi-step turn) stay valid for the lifetime of this session owner.
+    pub fn replaceCommitted(
+        self: *JsHostSessionOwner,
+        alloc: Allocator,
+        next_state: session_codec.DurableSessionState,
+        revision: []u8,
+    ) void {
+        var next = next_state;
+        std.debug.assert(std.mem.eql(u8, self.state.id, next.id));
+        std.mem.swap([]u8, &self.state.id, &next.id);
+        if (self.revision) |old_revision| alloc.free(old_revision);
+        self.state.deinit(alloc);
+        self.state = next;
+        self.revision = revision;
+    }
 };
 
 pub const PendingCancelledCommand = struct {

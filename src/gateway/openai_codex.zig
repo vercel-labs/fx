@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const chatgpt_oauth = @import("../core/auth/chatgpt_oauth.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -93,11 +94,11 @@ pub fn buildRequest(
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"store\":false,\"stream\":true,\"input\":[");
     // The stable prompt leads `input`, so later requests share its bytes as a cached prefix.
     try writer.writeAll("{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":");
-    try std.json.Stringify.value(instructions.written(), .{}, writer);
+    try text_utils.writeJsonCompact(instructions.written(), writer);
     try writer.writeAll("}]}");
     const developer_end = out.written().len;
     try writer.writeByte(',');
@@ -109,7 +110,7 @@ pub fn buildRequest(
 
     _ = try responses_protocol.writeTools(writer, alloc, request.tools);
     try writer.writeAll(",\"tool_choice\":");
-    try std.json.Stringify.value(request.tool_choice.label(), .{}, writer);
+    try text_utils.writeJsonCompact(request.tool_choice.label(), writer);
     try writer.writeAll(",\"parallel_tool_calls\":true,\"include\":[\"reasoning.encrypted_content\"]");
     // Codex exposes Fast mode as its priority service tier for supported
     // ChatGPT subscription models.
@@ -119,11 +120,11 @@ pub fn buildRequest(
     if (request.response_format) |format| {
         if (format.schema != .object) return error.InvalidStructuredResponseSchema;
         try writer.writeAll(",\"format\":{\"type\":\"json_schema\",\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         try writer.writeAll(",\"description\":");
-        try std.json.Stringify.value(format.description, .{}, writer);
+        try text_utils.writeJsonCompact(format.description, writer);
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll(",\"strict\":true}");
     }
     try writer.writeByte('}');
@@ -131,7 +132,7 @@ pub fn buildRequest(
     if (request.provider_options.reasoning) |effort| {
         const label = if (std.mem.eql(u8, effort.label(), "minimal")) "low" else effort.label();
         try writer.writeAll(",\"reasoning\":{\"effort\":");
-        try std.json.Stringify.value(label, .{}, writer);
+        try text_utils.writeJsonCompact(label, writer);
         try writer.writeAll(",\"summary\":\"auto\"}");
     }
     // The ChatGPT Codex endpoint chooses the model's output limit and rejects

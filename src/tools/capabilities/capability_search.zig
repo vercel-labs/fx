@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const result_store = @import("../../core/session/result_store.zig");
 const capability_retrieval = @import("../../core/tooling/capability_retrieval.zig");
@@ -153,7 +154,7 @@ fn renderCombined(
     try out.writer.writeAll("],\"mcp_tools\":[");
     for (mcp_tools, 0..) |value, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     try out.writer.print(
         "],\"counts\":{{\"skills\":{d},\"mcp_tools\":{d}}},\"total_matches\":{{\"skills\":{d},\"mcp_tools\":{d}}}",
@@ -174,27 +175,27 @@ fn renderCombined(
     }
     if (authentication_required) |value| {
         try out.writer.writeAll(",\"authentication_required\":");
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     if (mcp_state) |value| {
         try out.writer.writeAll(",\"mcp_state\":");
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     if (mcp_error) |value| {
         try out.writer.writeAll(",\"mcp_error\":");
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     if (mcp_context_limit) |value| {
         try out.writer.writeAll(",\"mcp_context_limit\":");
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     if (mcp_unavailable) |value| {
         try out.writer.writeAll(",\"mcp_unavailable\":");
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     if (mcp_next_cursor) |value| if (value == .string) {
         try out.writer.writeAll(",\"next_cursor\":");
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     };
     try out.writer.writeByte('}');
     return out.toOwnedSlice();

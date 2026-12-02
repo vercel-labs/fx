@@ -38,26 +38,34 @@ BANNED = ("src/ui/", "src/core/app/")
 
 # What Zig allows between two tokens: space and line comments. A comment runs
 # to the end of its line, so the import below can't end one early and match
-# text inside it.
+# text inside it. Two gaps never sit side by side, as in `{GAP},?{GAP}`: a run
+# of space could then be split between them in every way, which is quadratic.
 GAP = r"(?:\s|//[^\n]*(?![^\n]))*"
 STRING = r'"(?:[^"\\\n]|\\.)*"'
+# A string, char literal, or quoted name that is not closed on its line runs
+# to the line's end, where Zig reports it, so the next line is read as code. A
+# closed-only pattern would retry from each quote inside it, which is
+# quadratic on a long line.
+OPEN_STRING = r'"(?:[^"\\\n]|\\.?)*(?:"|$)'
+OPEN_CHAR = r"'(?:[^'\\\n]|\\.?)*(?:'|$)"
 # One step of reading Zig source, tried in this order at each position: an
 # import call, or one whole token that may hold the text of one (a comment, a
 # multiline string line, a string, a char literal, a quoted name, any other
-# builtin), or a run of text that can't start any of them.
+# builtin), or a run of text that can't start any of them. No string, char
+# literal, or comment runs past its line.
 SOURCE = re.compile(
     rf"""
-    (?P<import>@import(?![A-Za-z0-9_]){GAP}\({GAP}(?P<path>{STRING}){GAP},?{GAP}\))
+    (?P<import>@import(?![A-Za-z0-9_]){GAP}\({GAP}(?P<path>{STRING}){GAP}(?:,{GAP})?\))
     | //[^\n]*
     | \\\\[^\n]*
-    | {STRING}
-    | '(?:[^'\\\n]|\\.)*'
-    | @{STRING}
+    | {OPEN_STRING}
+    | {OPEN_CHAR}
+    | @{OPEN_STRING}
     | @[A-Za-z_][A-Za-z0-9_]*
     | [^"'/\\@]+
     | .
     """,
-    re.VERBOSE | re.DOTALL,
+    re.VERBOSE | re.MULTILINE,
 )
 ESCAPE = re.compile(r"\\(x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}|.)")
 SIMPLE_ESCAPES = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", '"': '"', "'": "'"}
@@ -80,17 +88,31 @@ class CheckError(Exception):
 
 
 def string_value(literal: str) -> str:
-    """The text of a Zig string literal's contents, with its escapes decoded."""
+    """The text of a Zig string literal's contents, with its escapes decoded as
+    Zig reads them: `\\xNN` is one byte and `\\u{...}` is the UTF-8 of a code
+    point. An escape Zig rejects, such as a code point past U+10FFFF or a
+    surrogate, stays as written, so the path names no file."""
 
-    def decode(match: re.Match[str]) -> str:
+    def escape_bytes(match: re.Match[str]) -> bytes:
         escape = match.group(1)
-        if escape[0] == "x":
-            return chr(int(escape[1:], 16))
+        if escape[0] == "x" and len(escape) == 3:
+            return bytes([int(escape[1:], 16)])
         if escape[0] == "u" and len(escape) > 1:
-            return chr(int(escape[2:-1], 16))
-        return SIMPLE_ESCAPES.get(escape, match.group(0))
+            code_point = int(escape[2:-1], 16)
+            if code_point <= 0x10FFFF and not 0xD800 <= code_point <= 0xDFFF:
+                return chr(code_point).encode("utf-8")
+            return match.group(0).encode("utf-8")
+        return SIMPLE_ESCAPES.get(escape, match.group(0)).encode("utf-8")
 
-    return ESCAPE.sub(decode, literal)
+    out = bytearray()
+    written = 0
+    for match in ESCAPE.finditer(literal):
+        out += literal[written : match.start()].encode("utf-8")
+        out += escape_bytes(match)
+        written = match.end()
+    out += literal[written:].encode("utf-8")
+    # Bytes that are not UTF-8 stay as the same bytes in a file name.
+    return out.decode("utf-8", errors="surrogateescape")
 
 
 def import_paths(text: str) -> list[tuple[int, str]]:

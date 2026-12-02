@@ -6301,7 +6301,7 @@ describe("cli: credits", () => {
         expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
         expect(saved()).toEqual(["no_pass"]);
         await ask([], "NO_PASS_ASK");
-        expect(models()[3]).toBe("spacexai/grok-4.7");
+        expect(models()[3]).toBe("google/gemini-4-neon");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -6528,7 +6528,7 @@ describe("cli: credits", () => {
         // A run that saves its session waits for the check, which says the
         // team has no Token Pass, and saves that.
         await ask([], "SAVING_ASK");
-        expect(models()).toEqual(["spacexai/grok-4.7"]);
+        expect(models()).toEqual(["google/gemini-4-neon"]);
         expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
         const savedBytes = readFileSync(savedPath);
         const before = snapshotTree(home);
@@ -6850,6 +6850,44 @@ describe("cli: ask input validation", () => {
     },
     TIMEOUT,
   );
+
+  // A child saves its model, so its model override is held to the saved model rule before any child exists. With no
+  // catalog to check it against, a CR LF in the override reached the child and failed it only on its resume.
+  test("a subagent model override with a control byte is refused at admission and starts no child", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    const gateway = startDynamicFakeGateway((body: string) => {
+      if (body.includes("You are the subagent")) return fakeGatewayFinalText("CHILD_DONE\n");
+      if (body.includes('"override_call"')) return fakeGatewayFinalText("PARENT_DONE\n");
+      return fakeGatewayToolCall("override_call", "subagent", {
+        request: { action: "message", agent: "worker", model: "x\r\ny", message: "Reply CHILD_DONE." },
+      });
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "override-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      });
+      const result = await runFx(["ask", "--json", "Delegate one reply."], { cwd: home, env, timeoutMs: 60_000 });
+      expect({ code: result.code, stderr: result.stderr }).toMatchObject({ code: 0 });
+      expect(gateway.requests.filter((request) => request.body.includes("You are the subagent"))).toHaveLength(0);
+      const told = gateway.requests[1]!.body;
+      expect(told).toContain('\\"error_code\\":\\"invalid_model\\"');
+      expect(told).toContain("no control character and no space at either end");
+      expect(JSON.parse(result.stdout).output).toBe("PARENT_DONE\n");
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });
 
 describe("cli: session", () => {

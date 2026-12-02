@@ -706,7 +706,7 @@ pub fn writeDurableBytes(writer: *std.Io.Writer, bytes: []const u8) !void {
     }
 
     try writer.writeAll("{\"encoding\":\"base64\",\"data\":\"");
-    try std.base64.standard.Encoder.encodeWriter(writer, bytes);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes);
     try writer.writeAll("\"}");
 }
 
@@ -731,11 +731,12 @@ pub fn parseDurableBytes(alloc: Allocator, value: std.json.Value) ![]u8 {
             }
 
             const encoded = data_entry.value_ptr.string;
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            const decoder = @import("../shared/base64_decode.zig").standard;
+            const decoded_len = decoder.calcSizeForSlice(encoded) catch
                 return error.InvalidDurableBytes;
             const decoded = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(decoded);
-            std.base64.standard.Decoder.decode(decoded, encoded) catch
+            decoder.decode(decoded, encoded) catch
                 return error.InvalidDurableBytes;
             if (std.unicode.utf8ValidateSlice(decoded)) return error.InvalidDurableBytes;
 
@@ -1014,8 +1015,17 @@ pub const ImageSources = struct {
     names: ?*ImageResolver = null,
 };
 
+const ImageWriteMode = union(enum) {
+    embed,
+    blobs: ImageBlobs,
+    names: ImageNames,
+};
+
 pub fn writeHistoryTurn(writer: *std.Io.Writer, turn: session.HistoryTurn) !void {
-    return writeHistoryTurnTo(writer, turn, {});
+    return writeHistoryTurnTo(writer, turn, .embed) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
 }
 
 /// Like `writeHistoryTurn`, but appends inline image bytes to `image_blobs`
@@ -1025,19 +1035,16 @@ pub fn writeHistoryTurnWithImageBlobs(
     turn: session.HistoryTurn,
     image_blobs: ImageBlobs,
 ) !void {
-    return writeHistoryTurnTo(writer, turn, image_blobs);
+    return writeHistoryTurnTo(writer, turn, .{ .blobs = image_blobs });
 }
 
 /// Like `writeHistoryTurn`, but names the images `names.stored` holds
 /// instead of writing their bytes.
 pub fn writeHistoryTurnNamingImages(writer: *std.Io.Writer, turn: session.HistoryTurn, names: ImageNames) !void {
-    return writeHistoryTurnTo(writer, turn, names);
+    return writeHistoryTurnTo(writer, turn, .{ .names = names });
 }
 
-/// `image_blobs` is `void` to embed inline image bytes, `ImageBlobs` to
-/// collect them, or `ImageNames` to name stored ones. The choice is comptime
-/// so durable writers keep their error set.
-fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_blobs: anytype) !void {
+noinline fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_mode: ImageWriteMode) !void {
     switch (turn) {
         .compacted_summary => |entry| {
             try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
@@ -1050,18 +1057,18 @@ fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_b
         },
         .assistant => |entry| {
             try writer.writeAll("{\"kind\":\"assistant\",\"user\":");
-            try writeUserTurn(writer, entry.user, image_blobs);
+            try writeUserTurn(writer, entry.user, image_mode);
             try writer.writeAll(",\"assistant\":");
             try writeDurableBytes(writer, entry.assistant);
             try writer.writeAll(",\"provider_replay\":");
-            try std.json.Stringify.value(entry.provider_replay, .{}, writer);
+            try text_utils.writeJsonCompact(entry.provider_replay, writer);
             try writer.writeAll(",\"execution\":");
-            try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_blobs);
+            try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_mode == .names);
             try writer.writeByte('}');
         },
         .interrupted => |entry| {
             try writer.writeAll("{\"kind\":\"interrupted\",\"user\":");
-            try writeUserTurn(writer, entry.user, image_blobs);
+            try writeUserTurn(writer, entry.user, image_mode);
             try writer.writeAll(",\"assistant\":");
             try writeOptionalDurableBytes(writer, entry.assistant);
             try writer.writeAll(",\"tool_call\":");
@@ -1083,7 +1090,7 @@ fn writeHistoryTurnTo(writer: *std.Io.Writer, turn: session.HistoryTurn, image_b
             }
             if (hasDurableExecutionMemory(entry.execution)) {
                 try writer.writeAll(",\"execution\":");
-                try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_blobs);
+                try writeExecutionMemoryJsonFrom(writer, entry.execution, .durable, .{}, image_mode == .names);
             }
             if (entry.cancelled_command) |presentation| {
                 try writer.writeAll(",\"cancelled_command\":");
@@ -1412,7 +1419,7 @@ fn writeState(writer: *std.Io.Writer, state: DurableSessionState) !void {
         try writer.writeAll(",\"ultrafast_mode\":true");
     }
     try writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(state.preferences.provider, .{}, writer);
+    try text_utils.writeJsonCompact(state.preferences.provider, writer);
     try writer.writeAll("},\"history\":[");
     for (state.history, 0..) |turn, i| {
         if (i > 0) try writer.writeByte(',');
@@ -1538,13 +1545,16 @@ fn parsePermissionState(
 }
 
 pub fn writeRecoveryCheckpoint(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, null, {});
+    return writeRecoveryCheckpointFrom(writer, checkpoint, null, .embed) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
 }
 
 /// Like `writeRecoveryCheckpoint`, but names the images `names.stored` holds
 /// instead of writing their bytes.
 pub fn writeRecoveryCheckpointNamingImages(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, names: ImageNames) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, null, names);
+    return writeRecoveryCheckpointFrom(writer, checkpoint, null, .{ .names = names });
 }
 
 /// How many items of each list in an open turn's execution an earlier
@@ -1559,16 +1569,19 @@ pub const ExecutionCounts = struct {
 /// execution items after `from`: what a progress adds to the one before it,
 /// which holds the rest.
 pub fn writeRecoveryCheckpointDelta(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, from: ExecutionCounts) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, from, {});
+    return writeRecoveryCheckpointFrom(writer, checkpoint, from, .embed) catch |err| switch (err) {
+        error.OutOfMemory => unreachable,
+        else => |e| return e,
+    };
 }
 
 /// Like `writeRecoveryCheckpointDelta`, but names the tool images the host
 /// stored instead of writing their bytes.
 pub fn writeRecoveryCheckpointDeltaNamingImages(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, from: ExecutionCounts, names: ImageNames) !void {
-    return writeRecoveryCheckpointFrom(writer, checkpoint, from, names);
+    return writeRecoveryCheckpointFrom(writer, checkpoint, from, .{ .names = names });
 }
 
-fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, delta: ?ExecutionCounts, image_mode: anytype) !void {
+noinline fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheckpoint, delta: ?ExecutionCounts, image_mode: ImageWriteMode) !void {
     if (checkpoint.disposition == .history_only) return error.InvalidDurableField;
     if (delta) |from| {
         const execution = checkpoint.execution;
@@ -1587,7 +1600,7 @@ fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheck
     try writer.writeAll(",\"assistant_source\":");
     try writeDurableBytes(writer, checkpoint.assistant_source);
     try writer.writeAll(",\"execution\":");
-    try writeExecutionMemoryJsonFrom(writer, checkpoint.execution, .durable, delta orelse .{}, image_mode);
+    try writeExecutionMemoryJsonFrom(writer, checkpoint.execution, .durable, delta orelse .{}, image_mode == .names);
     try writer.writeAll(",\"cause\":");
     try writeJsonString(writer, @tagName(checkpoint.cause));
     try writer.writeAll(",\"action\":");
@@ -1595,7 +1608,7 @@ fn writeRecoveryCheckpointFrom(writer: *std.Io.Writer, checkpoint: RecoveryCheck
     try writer.writeAll(",\"tool_state\":");
     try writeJsonString(writer, @tagName(checkpoint.tool_state));
     try writer.writeAll(",\"authority\":{\"provider\":");
-    try std.json.Stringify.value(checkpoint.authority.provider, .{}, writer);
+    try text_utils.writeJsonCompact(checkpoint.authority.provider, writer);
     try writer.writeAll(",\"model\":");
     try writeDurableBytes(writer, checkpoint.authority.model);
     try writer.writeAll(",\"credential_source\":");
@@ -2039,16 +2052,11 @@ fn parseTurnAuthority(alloc: Allocator, value: std.json.Value) !TurnAuthority {
     };
 }
 
-fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_blobs: anytype) !void {
-    const Mode = @TypeOf(image_blobs);
-    comptime switch (Mode) {
-        void, ImageBlobs, ImageNames => {},
-        else => @compileError("image_blobs must be void, ImageBlobs or ImageNames"),
-    };
-    const blobs: ?ImageBlobs = switch (Mode) {
-        ImageBlobs => image_blobs,
-        ImageNames => image_blobs.blobs,
-        else => null,
+noinline fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_mode: ImageWriteMode) !void {
+    const blobs: ?ImageBlobs = switch (image_mode) {
+        .blobs => |b| b,
+        .names => |n| n.blobs,
+        .embed => null,
     };
     try writer.writeAll("{\"text\":");
     try writeDurableBytes(writer, user.text);
@@ -2068,7 +2076,11 @@ fn writeUserTurn(writer: *std.Io.Writer, user: session.UserTurn, image_blobs: an
         // image the host stored is named instead; its name is the digest,
         // and its size lets an open choose the images it keeps unread.
         if (image.inline_data) |inline_data| {
-            if (Mode == ImageNames and image_blobs.stored.holds(image)) {
+            const is_named = switch (image_mode) {
+                .names => |n| n.stored.holds(image),
+                else => false,
+            };
+            if (is_named) {
                 try writer.writeAll(",\"inline_ref\":");
                 try writeJsonString(writer, image.snapshot_sha256.?);
                 try writer.print(",\"inline_size\":{d}", .{inline_data.len});
@@ -2118,19 +2130,17 @@ pub noinline fn writeExecutionMemoryJson(
     execution: session.ExecutionMemory,
     format: ExecutionMemoryJsonFormat,
 ) !void {
-    return writeExecutionMemoryJsonFrom(writer, execution, format, .{}, {});
+    return writeExecutionMemoryJsonFrom(writer, execution, format, .{}, false);
 }
 
 /// `writeExecutionMemoryJson` with each list starting after `from` items.
-/// The caller checks that every list holds at least that many. `image_mode`
-/// is as for `writeHistoryTurnTo`; only `ImageNames` changes how tool images
-/// are written.
-fn writeExecutionMemoryJsonFrom(
+/// The caller checks that every list holds at least that many.
+noinline fn writeExecutionMemoryJsonFrom(
     writer: *std.Io.Writer,
     execution: session.ExecutionMemory,
     format: ExecutionMemoryJsonFormat,
     from: ExecutionCounts,
-    image_mode: anytype,
+    name_tool_images: bool,
 ) !void {
     std.debug.assert(from.tool_steps <= execution.tool_steps.len and from.files <= execution.files.len and from.steering <= execution.steering.len);
     // Version 11 adds `context_notes` (D93), version 12 `runtime_context`
@@ -2159,7 +2169,7 @@ fn writeExecutionMemoryJsonFrom(
         "{\"schema_version\":3,\"tool_steps\":[");
     for (execution.tool_steps[from.tool_steps..], 0..) |step, i| {
         if (i > 0) try writer.writeByte(',');
-        try writeExecutionToolStep(writer, step, format, image_mode);
+        try writeExecutionToolStep(writer, step, format, name_tool_images);
     }
     try writer.writeAll("],\"files\":[");
     for (execution.files[from.files..], 0..) |file, i| {
@@ -2182,7 +2192,7 @@ fn writeExecutionMemoryJsonFrom(
             try writer.writeAll("{\"text\":");
             try writeExecutionBytes(writer, note.text, format);
             try writer.print(",\"after_tool_step_count\":{d},\"sources\":", .{note.after_tool_step_count});
-            try std.json.Stringify.value(note.sources, .{}, writer);
+            try text_utils.writeJsonCompact(note.sources, writer);
             try writer.writeByte('}');
         }
     }
@@ -2224,9 +2234,9 @@ fn executionHasEffort(execution: session.ExecutionMemory) bool {
 
 fn writeTurnEffort(writer: *std.Io.Writer, execution: session.ExecutionMemory) !void {
     try writer.writeAll(",\"turn_effort\":");
-    if (execution.turn_effort) |*effort| try std.json.Stringify.value(effort.label(), .{}, writer) else try writer.writeAll("null");
+    if (execution.turn_effort) |*effort| try text_utils.writeJsonCompact(effort.label(), writer) else try writer.writeAll("null");
     try writer.writeAll(",\"effort_update\":");
-    if (execution.effort_update) |*update| try std.json.Stringify.value(update.label(), .{}, writer) else try writer.writeAll("null");
+    if (execution.effort_update) |*update| try text_utils.writeJsonCompact(update.label(), writer) else try writer.writeAll("null");
 }
 
 fn writeOptionalRuntimeContext(writer: *std.Io.Writer, texts: ?[]const []u8, format: ExecutionMemoryJsonFormat) !void {
@@ -2257,12 +2267,12 @@ fn writeToolboxRecords(writer: *std.Io.Writer, execution: session.ExecutionMemor
     }
 }
 
-fn writeExecutionToolStep(writer: *std.Io.Writer, step: session.ToolExecutionStep, format: ExecutionMemoryJsonFormat, image_mode: anytype) !void {
+noinline fn writeExecutionToolStep(writer: *std.Io.Writer, step: session.ToolExecutionStep, format: ExecutionMemoryJsonFormat, name_tool_images: bool) !void {
     try writer.writeAll("{\"assistant\":");
     try writeOptionalExecutionBytes(writer, step.assistant, format);
     if (format == .durable) {
         try writer.writeAll(",\"provider_replay\":");
-        try std.json.Stringify.value(step.provider_replay, .{}, writer);
+        try text_utils.writeJsonCompact(step.provider_replay, writer);
     }
     try writer.writeAll(",\"tool_calls\":[");
     for (step.tool_calls, 0..) |tool_call, call_index| {
@@ -2272,7 +2282,7 @@ fn writeExecutionToolStep(writer: *std.Io.Writer, step: session.ToolExecutionSte
     try writer.writeAll("],\"tool_results\":[");
     for (step.tool_results, 0..) |result, result_index| {
         if (result_index > 0) try writer.writeByte(',');
-        try writeExecutionToolResult(writer, result, format, image_mode);
+        try writeExecutionToolResult(writer, result, format, name_tool_images);
     }
     try writer.writeAll("]}");
 }
@@ -2331,7 +2341,7 @@ pub const ExecutionHashes = struct {
 pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !ExecutionHashes {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeUserTurn(&out.writer, checkpoint.user, {});
+    try writeUserTurn(&out.writer, checkpoint.user, .embed);
     const user = std.hash.Wyhash.hash(0, out.written());
     const execution = checkpoint.execution;
     const tool_steps = try alloc.alloc(u64, execution.tool_steps.len);
@@ -2347,7 +2357,7 @@ pub fn executionHashes(alloc: Allocator, checkpoint: RecoveryCheckpoint) !Execut
         for (results) |*result| result.created_at_ms = 0;
         var stable = step;
         stable.tool_results = results;
-        try writeExecutionToolStep(&out.writer, stable, .durable, {});
+        try writeExecutionToolStep(&out.writer, stable, .durable, false);
         hash.* = std.hash.Wyhash.hash(0, out.written());
     }
     const files = try alloc.alloc(u64, execution.files.len);
@@ -2427,11 +2437,11 @@ fn writeExecutionToolCall(
     try writer.writeByte('}');
 }
 
-fn writeExecutionToolResult(
+noinline fn writeExecutionToolResult(
     writer: *std.Io.Writer,
     result: session.PersistedToolResult,
     format: ExecutionMemoryJsonFormat,
-    image_mode: anytype,
+    name_tool_images: bool,
 ) !void {
     if (format == .durable and
         result.review_feedback and
@@ -2499,7 +2509,7 @@ fn writeExecutionToolResult(
             try writeDurableBytes(writer, handle);
         } else if (result.tool_images.len > 0) {
             try writer.writeAll(",\"tool_images\":");
-            writeToolImagesTo(writer, result.tool_images, @TypeOf(image_mode) == ImageNames) catch |err| switch (err) {
+            writeToolImagesTo(writer, result.tool_images, name_tool_images) catch |err| switch (err) {
                 error.InvalidSourceRef, error.InvalidImage => return error.InvalidSessionFormat,
                 else => |write_err| return write_err,
             };
@@ -3608,7 +3618,7 @@ fn writeToolImagesTo(writer: *std.Io.Writer, images: []const types.ToolImage, na
             try writeJsonString(writer, &image.name.?);
             try writer.writeAll(",\"dropped\":true");
         } else if (naming and image.name != null) {
-            const size = std.base64.standard.Decoder.calcSizeForSlice(image.data) catch return error.InvalidImage;
+            const size = @import("../shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch return error.InvalidImage;
             try writer.writeAll(",\"inline_ref\":");
             try writeJsonString(writer, &image.name.?);
             try writer.print(",\"inline_size\":{d}", .{size});
@@ -3727,8 +3737,8 @@ fn parseNamedToolImage(alloc: Allocator, object: std.json.ObjectMap, sources: Im
     const bytes = resolved orelse return ownedToolImage(alloc, try alloc.dupe(u8, ""), mime_type, source_ref, name);
     defer alloc.free(bytes);
     if (bytes.len != size) return error.InvalidSessionFormat;
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     // The same admission as an image written inline.
     image_data.validateImage(alloc, encoded, mime_type) catch |err| {
         alloc.free(encoded);
@@ -4156,7 +4166,7 @@ fn parseHexIdentifier(hex: []const u8) ![16]u8 {
     return result;
 }
 
-noinline fn writeOptionalDurableBytes(writer: *std.Io.Writer, value: anytype) !void {
+noinline fn writeOptionalDurableBytes(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |bytes| {
         try writeDurableBytes(writer, bytes);
     } else {
@@ -4173,7 +4183,7 @@ fn writeOptionalU32(writer: *std.Io.Writer, value: ?u32) !void {
 }
 
 noinline fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try std.json.Stringify.value(bytes, .{}, writer);
+    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 noinline fn validateSessionId(value: []const u8) !void {
@@ -4516,7 +4526,7 @@ test "durable tool image validation preserves the session format error contract"
             .provider_native = false,
             .created_at_ms = 0,
             .tool_images = &images,
-        }, .durable, {}));
+        }, .durable, false));
     }
 }
 
@@ -5018,7 +5028,7 @@ test "review feedback durable codec rejects invalid provenance and unknown field
     result.review_feedback = true;
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    try writeExecutionToolResult(&encoded.writer, result, .durable, {});
+    try writeExecutionToolResult(&encoded.writer, result, .durable, false);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
     defer parsed.deinit();
     const cases = [_]struct { status: []const u8, provider_native: bool, marker: std.json.Value }{
@@ -5044,7 +5054,7 @@ test "review feedback durable codec rejects invalid provenance and unknown field
         invalid.provider_native = native;
         try std.testing.expectError(
             error.InvalidSessionFormat,
-            writeExecutionToolResult(&encoded.writer, invalid, .durable, {}),
+            writeExecutionToolResult(&encoded.writer, invalid, .durable, false),
         );
     }
 }
@@ -5056,7 +5066,7 @@ test "review feedback defaults old durable results without inspecting output" {
     result.output = @constCast("Security review held this action.");
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    try writeExecutionToolResult(&encoded.writer, result, .durable, {});
+    try writeExecutionToolResult(&encoded.writer, result, .durable, false);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, encoded.written(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value.object.swapRemove("review_feedback"));

@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
@@ -219,7 +220,7 @@ fn validate_arguments(alloc: Allocator, text: []const u8) Error!void {
 }
 
 fn validate_history(alloc: Allocator, messages: []const types.ChatMessage) Error!void {
-    var pending: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var pending: collections.StringArrayMap([]const u8) = .empty;
     defer pending.deinit(alloc);
     for (messages) |message| {
         if (message.role == .tool) {
@@ -311,9 +312,9 @@ fn write_replay(writer: *std.Io.Writer, alloc: Allocator, message: types.ChatMes
     while (fields.next()) |entry| {
         if (std.mem.eql(u8, entry.key_ptr.*, association_field)) continue;
         try writer.writeByte(',');
-        try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
         try writer.writeByte(':');
-        try std.json.Stringify.value(entry.value_ptr.*, .{}, writer);
+        try text_utils.writeJsonCompact(entry.value_ptr.*, writer);
     }
 }
 
@@ -368,7 +369,7 @@ fn write_image_url_part_raw(writer: *std.Io.Writer, media_type: []const u8, byte
     var offset: usize = 0;
     while (offset < bytes.len) {
         const end = @min(offset + 3 * 1024, bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}}");
@@ -388,7 +389,7 @@ fn write_user_content_parts(
     if (message.content) |content| {
         if (content.len > 0) {
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try std.json.Stringify.value(content, .{}, writer);
+            try text_utils.writeJsonCompact(content, writer);
             try writer.writeByte('}');
             wrote_part = true;
         }
@@ -419,7 +420,7 @@ fn write_tool_image_follow_up(writer: *std.Io.Writer, alloc: Allocator, tool_nam
         try alloc.print("Tool results returned {d} image(s).", .{images.len});
     defer alloc.free(label);
     try writer.writeAll("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(label, .{}, writer);
+    try text_utils.writeJsonCompact(label, writer);
     try writer.writeByte('}');
     for (images) |image| {
         try writer.writeByte(',');
@@ -445,7 +446,7 @@ fn flush_tool_image_follow_up(
 
 fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provider.RequestData, options: Options, functions: []const function_tools.Function, projection: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     try writer.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true},\"messages\":[");
     var count: usize = 0;
     // Images from tool results buffer across each contiguous tool-message run
@@ -467,28 +468,28 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
             if (count != 0) try writer.writeByte(',');
             count += 1;
             try writer.writeAll("{\"role\":");
-            try std.json.Stringify.value(@tagName(message.role), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(message.role), writer);
             try writer.writeAll(",\"content\":");
             if (message.role == .user and (message.images.len != 0 or carries_verified)) {
                 try write_user_content_parts(writer, alloc, message, if (carries_verified) verified else &.{});
             } else {
-                try std.json.Stringify.value(message.content, .{}, writer);
+                try text_utils.writeJsonCompact(message.content, writer);
             }
             try write_replay(writer, alloc, message);
             if (message.role == .tool) {
                 try writer.writeAll(",\"tool_call_id\":");
-                try std.json.Stringify.value(projection.resolve(message.tool_call_id.?), .{}, writer);
+                try text_utils.writeJsonCompact(projection.resolve(message.tool_call_id.?), writer);
             }
             if (message.tool_calls.len != 0) {
                 try writer.writeAll(",\"tool_calls\":[");
                 for (message.tool_calls, 0..) |call, index| {
                     if (index != 0) try writer.writeByte(',');
                     try writer.writeAll("{\"id\":");
-                    try std.json.Stringify.value(projection.resolve(call.id), .{}, writer);
+                    try text_utils.writeJsonCompact(projection.resolve(call.id), writer);
                     try writer.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
-                    try std.json.Stringify.value(call.name, .{}, writer);
+                    try text_utils.writeJsonCompact(call.name, writer);
                     try writer.writeAll(",\"arguments\":");
-                    try std.json.Stringify.value(call.arguments_json, .{}, writer);
+                    try text_utils.writeJsonCompact(call.arguments_json, writer);
                     try writer.writeAll("}}");
                 }
                 try writer.writeByte(']');
@@ -511,13 +512,13 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
         for (functions, 0..) |function, index| {
             if (index != 0) try writer.writeByte(',');
             try writer.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
-            try std.json.Stringify.value(function.name, .{}, writer);
+            try text_utils.writeJsonCompact(function.name, writer);
             try writer.writeAll(",\"description\":");
             try model_tool_schema.writeCappedDescriptionJsonString(alloc, writer, function.description);
             try writer.writeAll(",\"parameters\":");
             switch (function.schema) {
                 .builtin => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
-                .dynamic => |schema| try std.json.Stringify.value(schema, .{}, writer),
+                .dynamic => |schema| try text_utils.writeJsonCompact(schema, writer),
             }
             try writer.writeAll("}}");
         }
@@ -527,23 +528,23 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
         if (options.tool_choice_mode == .send) {
             const choice: types.ToolChoice = if (request.vision_mode == .required) .required else request.tool_choice;
             try writer.writeAll(",\"tool_choice\":");
-            try std.json.Stringify.value(@tagName(choice), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(choice), writer);
         }
         if (request.provider_options.parallel_tool_calls) |parallel| {
             try writer.writeAll(",\"parallel_tool_calls\":");
-            try std.json.Stringify.value(parallel, .{}, writer);
+            try text_utils.writeJsonCompact(parallel, writer);
         }
     }
     if (request.max_output_tokens) |limit| try writer.print(",\"{s}\":{d}", .{ @tagName(options.output_limit_field), limit });
     if (request.response_format) |format| {
         try writer.writeAll(",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         if (format.description.len != 0) {
             try writer.writeAll(",\"description\":");
-            try std.json.Stringify.value(format.description, .{}, writer);
+            try text_utils.writeJsonCompact(format.description, writer);
         }
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll("}}");
     }
     // Last, so every field above is fx's own: the settings cannot name one.
@@ -777,9 +778,9 @@ pub const Reducer = struct {
         try out.writer.writeByte('{');
         for (reasoning_fields, self.reasoning) |key, part| {
             if (part.presence == .absent) continue;
-            try std.json.Stringify.value(key, .{}, &out.writer);
+            try text_utils.writeJsonCompact(key, &out.writer);
             try out.writer.writeByte(':');
-            try std.json.Stringify.value(if (part.presence == .value) part.bytes.items else @as(?[]const u8, null), .{}, &out.writer);
+            try text_utils.writeJsonCompact(if (part.presence == .value) part.bytes.items else @as(?[]const u8, null), &out.writer);
             try out.writer.writeByte(',');
         }
         const details = self.reasoning_details;
@@ -797,7 +798,7 @@ pub const Reducer = struct {
         try out.writer.writeAll("\"" ++ association_field ++ "\":[");
         for (self.tools.items, 0..) |tool, index| {
             if (index != 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(tool.id.?, .{}, &out.writer);
+            try text_utils.writeJsonCompact(tool.id.?, &out.writer);
         }
         try out.writer.writeAll("]}");
         if (out.written().len > @min(self.limits.reasoning_bytes, types.ProviderReplay.max_bytes)) return error.ReplayTooLarge;
@@ -2441,9 +2442,9 @@ test "chat completions returns unadvertised names and invalid arguments as sent"
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.writeAll("{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"function\":{\"name\":");
-        try std.json.Stringify.value(case.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(case.name, &out.writer);
         try out.writer.writeAll(",\"arguments\":");
-        try std.json.Stringify.value(case.arguments, .{}, &out.writer);
+        try text_utils.writeJsonCompact(case.arguments, &out.writer);
         try out.writer.writeAll("}}]}}]}");
         try test_accept(&reducer, out.written());
         var result = try test_finish(&reducer, test_tools_finish);

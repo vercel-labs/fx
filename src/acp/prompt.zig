@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const fake_server = @import("../core/mcp_host/fake_server.zig");
@@ -473,7 +474,7 @@ const AcpContext = struct {
     /// card stands. Keys are owned copies of provider call ids so the ID
     /// stays stable from permission review through execution, and are freed
     /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` R3.9).
-    published_tool_calls: std.StringHashMapUnmanaged(PublishedToolCall) = .empty,
+    published_tool_calls: collections.StringArrayMap(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
     /// Calls whose command output ended partway through a character. A
     /// command's worker thread sends its output, and keeps sending after
@@ -1369,6 +1370,51 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+/// Answers a host tool request with `result_json`. When `once` is set, it arms
+/// the allocator first, so the next allocation fails: the parse of the answer.
+const AnswerHostToolResult = struct {
+    state: *server.ServerState,
+    result_json: []const u8,
+    once: ?*testing_allocator.OneShotFailure = null,
+
+    fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        if (std.mem.find(u8, bytes, "libfx/tool_call") == null) return;
+        const self: *AnswerHostToolResult = @ptrCast(@alignCast(raw.?));
+        if (self.once) |once| once.fail_index = once.index;
+        const state = self.state;
+        const io = io_mod.getIo();
+        state.outbound_mutex.lockUncancelable(io);
+        defer state.outbound_mutex.unlock(io);
+        const pending = state.pending_outbound.getPtr(state.next_outbound_request_id - 1) orelse return;
+        pending.response = .{ .result_json = try state.alloc.dupe(u8, self.result_json) };
+        state.outbound_cond.broadcast(io);
+    }
+};
+
+test "FXC-2206: a host tool result whose parse runs out of memory returns OutOfMemory, and bad JSON stays an invalid result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var answer: AnswerHostToolResult = .{ .state = &state, .result_json = "{\"content\":\"host ok\"}", .once = &once };
+    state.writer = jsonrpc.Writer.initCallback(&answer, AnswerHostToolResult.onFrame);
+    try std.testing.expectError(error.OutOfMemory, callHostTool(&state, once.allocator(), "lookup", "call_1", "{}", 1024, null));
+    try std.testing.expect(once.induced);
+
+    var bad = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer bad.deinit();
+    var bad_answer: AnswerHostToolResult = .{ .state = &bad, .result_json = "{" };
+    bad.writer = jsonrpc.Writer.initCallback(&bad_answer, AnswerHostToolResult.onFrame);
+    const result = try callHostTool(&bad, alloc, "lookup", "call_2", "{}", 1024, null);
+    switch (result) {
+        .failure => |text| try std.testing.expectEqualStrings("Host tool returned an invalid result", text),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1471,15 +1517,14 @@ fn callHostTool(
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer params.deinit();
     params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(
+    text_utils.writeJsonCompact(
         if (state.active_session) |*session| session.session_id else "",
-        .{},
         &params.writer,
     ) catch return error.OutOfMemory;
     params.writer.writeAll(",\"name\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(name, .{}, &params.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(name, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"toolCallId\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(call_id, .{}, &params.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(call_id, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"input\":") catch return error.OutOfMemory;
     params.writer.writeAll(arguments_json) catch return error.OutOfMemory;
     params.writer.writeByte('}') catch return error.OutOfMemory;
@@ -1512,8 +1557,10 @@ fn callHostTool(
     }
     const raw = response.result_json orelse
         return .{ .failure = try alloc.dupe(u8, "Host tool returned no result") };
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") },
+    };
     defer parsed.deinit();
     if (parsed.value != .object) {
         return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
@@ -1725,6 +1772,67 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     };
 }
 
+const PromptExitScope = struct {
+    state: *server.ServerState,
+    session: *server.ActiveSessionState,
+    alloc: Allocator,
+    unused_v2_input_id: ?u64 = null,
+    prior_image_catalog: ?*?[]types.ImageAttachment = null,
+    prompt_input: ?*ParsedPromptInput = null,
+    clear_pending_prompt_id: bool = false,
+    ctx: ?*AcpContext = null,
+    end_observer_turn: bool = false,
+    recovery_checkpoint: ?*?session_codec.RecoveryCheckpoint = null,
+    native_taken: ?*?session_runtime.SessionRuntime.TakenTurn = null,
+    tool_projection: ?*tool_projection_mod.EffectiveToolProjection = null,
+    owned_prompt: ?[]const u8 = null,
+    skill_catalog: ?*skill_runtime.CatalogLease = null,
+    host_instructions: ?[]const u8 = null,
+    context_history: ?[]types.HistoryTurn = null,
+    context_snapshot: ?*context_contract.GatheredContextSnapshot = null,
+    authorized_image_catalog: ?[]types.ImageAttachment = null,
+    sign_in: ?*TurnSignIn = null,
+    first_grants: ?[]types.PermissionGrant = null,
+    dynamic_tool_arena: ?*std.heap.ArenaAllocator = null,
+    complete_title_task: bool = false,
+
+    noinline fn release(self: *const PromptExitScope) void {
+        if (self.complete_title_task and self.session.title_task != null) {
+            completeAcpTitleTask(self.state, self.session);
+        }
+        if (self.dynamic_tool_arena) |arena| arena.deinit();
+        if (self.first_grants) |grants| types.freePermissionGrantSlice(self.alloc, grants);
+        if (self.sign_in) |s| s.deinit(self.alloc);
+        if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.context_snapshot) |snap| snap.deinit(self.alloc);
+        if (self.context_history) |hist| types.freeHistoryTurnSlice(self.alloc, hist);
+        if (self.host_instructions) |s| self.alloc.free(s);
+        if (self.skill_catalog) |cat| cat.deinit();
+        if (self.owned_prompt) |s| self.alloc.free(s);
+        if (self.tool_projection) |proj| proj.deinit(self.alloc);
+        if (comptime server.has_v2_session_store) {
+            if (self.native_taken) |taken_ptr| {
+                if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
+            }
+        }
+        if (self.recovery_checkpoint) |cp_ptr| {
+            if (cp_ptr.*) |*cp| cp.deinit(self.alloc);
+        }
+        if (self.end_observer_turn) {
+            if (self.ctx.?.observer) |observer| {
+                observer.endTurn(if (self.session.cancel_flag.load(.seq_cst)) .cancelled else .failed, null);
+            }
+        }
+        if (self.ctx) |ctx| ctx.deinitPublishedToolCalls();
+        if (self.clear_pending_prompt_id) self.session.pending_prompt_id = null;
+        if (self.prompt_input) |pi| pi.deinit(self.alloc);
+        if (self.prior_image_catalog) |cat_ptr| {
+            if (cat_ptr.*) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        }
+        if (self.unused_v2_input_id) |id| withdrawUnusedV2Input(self.session, id);
+    }
+};
+
 pub fn handlePromptWithInputId(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1737,29 +1845,28 @@ pub fn handlePromptWithInputId(
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
     };
-    var unused_v2_input_id = v2_input_id;
-    errdefer withdrawUnusedV2Input(session, unused_v2_input_id);
+    var scope: PromptExitScope = .{
+        .state = state,
+        .session = session,
+        .alloc = alloc,
+        .unused_v2_input_id = v2_input_id,
+    };
+    defer scope.release();
     const selected = server.selectCredentialForProvider(state, session.provider) catch |err| {
         const message = switch (err) {
             error.GoogleSignInRequired => credentials.google_sign_in_required_message,
             error.GoogleSessionDamaged => credentials.google_session_damaged_message,
             else => return err,
         };
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{ .rpc_error = .{ .code = ErrorCode.invalid_request, .message = message } };
     };
     if (!selected) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
             .message = server.missingCredentialMessage(session.provider),
         } };
     }
     if (!ultrafastPromptAllowed(state, session)) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
             .message = "Ultrafast mode requires a verified compatible Gateway model",
@@ -1767,8 +1874,6 @@ pub fn handlePromptWithInputId(
     }
 
     const params = msg.params_raw orelse {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{
             .rpc_error = .{
                 .code = ErrorCode.invalid_params,
@@ -1777,16 +1882,17 @@ pub fn handlePromptWithInputId(
         };
     };
 
-    var prior_image_catalog = try session.session_rt.snapshotImageCatalog(alloc, &.{});
-    defer types.freeImageAttachmentSlice(alloc, prior_image_catalog);
+    var prior_image_catalog_opt: ?[]types.ImageAttachment = try session.session_rt.snapshotImageCatalog(alloc, &.{});
+    scope.prior_image_catalog = &prior_image_catalog_opt;
     // A journaled session's open turn carries the images it was given.
     if (session.journal) |journal| {
         if (journal.pending_resume) |pending| {
-            const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog, pending.interruptedTurn());
-            types.freeImageAttachmentSlice(alloc, prior_image_catalog);
-            prior_image_catalog = merged;
+            const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog_opt.?, pending.interruptedTurn());
+            types.freeImageAttachmentSlice(alloc, prior_image_catalog_opt.?);
+            prior_image_catalog_opt = merged;
         }
     }
+    const prior_image_catalog = prior_image_catalog_opt.?;
     const next_image_id = (try image_attachments.calculate_next_image_id(prior_image_catalog)).next_id;
     var prompt_input = parsePromptInputWithFirstImageId(
         alloc,
@@ -1794,30 +1900,22 @@ pub fn handlePromptWithInputId(
         next_image_id,
         state.cfg.host_attachments,
     ) catch |err| {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return promptInputFailure(err);
     };
-    defer prompt_input.deinit(alloc);
+    scope.prompt_input = &prompt_input;
     if (prompt_input.pending_images.len > 0) {
         if (session.wasm_state == null and session.v2 == null) {
             // libfx kernel session: images stay in memory and ride the kernel
             // checkpoint, so no filesystem snapshot backend is needed.
             if (!fitsLibfxPrompt(prompt_input.pending_images)) {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(error.PromptImagesTooLarge);
             }
             prompt_input.captureImagesInline(alloc) catch |err| {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(err);
             };
             if (session.journal) |*journal| try prompt_input.noteStoredImages(state.alloc, journal);
         } else {
             if (comptime host_target.is_wasm) {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(error.UnsupportedPromptImage);
             }
             var temporary_snapshot_dir: ?[]u8 = null;
@@ -1827,13 +1925,9 @@ pub fn handlePromptWithInputId(
             const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir);
             defer alloc.free(snapshot_dir);
             prompt_input.captureImages(alloc, snapshot_dir) catch |err| {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(err);
             };
             image_attachments.inlineCapturedSnapshots(alloc, prompt_input.images) catch |err| {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(err);
             };
         }
@@ -1841,8 +1935,6 @@ pub fn handlePromptWithInputId(
     const prompt_text = prompt_input.text;
 
     if (prompt_input.continue_recovery and prompt_text.len != 0) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{
             .rpc_error = .{
                 .code = ErrorCode.invalid_params,
@@ -1851,8 +1943,6 @@ pub fn handlePromptWithInputId(
         };
     }
     if (!prompt_input.continue_recovery and prompt_text.len == 0) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{
             .rpc_error = .{
                 .code = ErrorCode.invalid_params,
@@ -1866,7 +1956,7 @@ pub fn handlePromptWithInputId(
     try refreshProjectContext(state, alloc, session);
 
     session.pending_prompt_id = msg.id;
-    defer session.pending_prompt_id = null;
+    scope.clear_pending_prompt_id = true;
 
     var ctx = AcpContext{
         .alloc = alloc,
@@ -1877,7 +1967,7 @@ pub fn handlePromptWithInputId(
         .captured_permission_mode = captured_permission_mode,
         .current_prompt_input = &prompt_input,
     };
-    defer ctx.deinitPublishedToolCalls();
+    scope.ctx = &ctx;
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
@@ -1885,10 +1975,10 @@ pub fn handlePromptWithInputId(
         hook_bridge.init(alloc, &state.writer, session.session_id, turn_id, hook_config);
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
-    defer if (ctx.observer) |observer| observer.endTurn(if (session.cancel_flag.load(.seq_cst)) .cancelled else .failed, null);
+    scope.end_observer_turn = true;
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
-    defer if (recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
+    scope.recovery_checkpoint = &recovery_checkpoint;
     var continued_turn: ?continuation.Stop = null;
     var recovery_resume: ?types.RecoveryResume = null;
     // A native resume takes its turn out of the history until the continued
@@ -1896,9 +1986,7 @@ pub fn handlePromptWithInputId(
     // continuation and puts the turn back, so the next prompt, a retry, and a
     // reload all still read the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
-    defer if (comptime server.has_v2_session_store) {
-        if (native_taken) |taken| returnStoppedTurn(state.alloc, session, taken);
-    };
+    scope.native_taken = &native_taken;
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -2010,29 +2098,29 @@ pub fn handlePromptWithInputId(
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
-    defer tool_projection.deinit(alloc);
+    scope.tool_projection = &tool_projection;
 
     const owned_prompt = try alloc.dupe(
         u8,
         if (recovery_checkpoint) |checkpoint| checkpoint.user.text else prompt_text,
     );
-    defer alloc.free(owned_prompt);
+    scope.owned_prompt = owned_prompt;
 
     var skill_catalog: skill_runtime.CatalogLease = if (!state.cfg.minimalKernel()) state.skills.acquireCatalog() else .{};
-    defer if (!state.cfg.minimalKernel()) skill_catalog.deinit();
+    if (!state.cfg.minimalKernel()) scope.skill_catalog = &skill_catalog;
     const host_instructions = try client_instructions.compose(
         alloc,
         state.host_instructions,
         session.client_system_prompt,
     );
-    defer alloc.free(host_instructions);
+    scope.host_instructions = host_instructions;
     for (state.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);
 
     session.session_rt.setConversationLanguageFromUserMessage(owned_prompt);
     const context_history = try session.session_rt.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, context_history);
+    scope.context_history = context_history;
     var context_snapshot = try state.context_snapshot.dupe(alloc);
-    defer context_snapshot.deinit(alloc);
+    scope.context_snapshot = &context_snapshot;
     // The ACP client sends what its person typed. A continued turn keeps the
     // author of the message that opened it, so one a subagent's report opened
     // trusts the user's last request when it starts, never the report, as the
@@ -2044,15 +2132,15 @@ pub fn handlePromptWithInputId(
         prior_image_catalog
     else
         try session.session_rt.snapshotImageCatalog(alloc, current_images);
-    defer if (recovery_checkpoint == null) types.freeImageAttachmentSlice(alloc, authorized_image_catalog);
+    if (recovery_checkpoint == null) scope.authorized_image_catalog = authorized_image_catalog;
 
     var sign_in = try TurnSignIn.capture(alloc, state, session);
-    defer sign_in.deinit(alloc);
+    scope.sign_in = &sign_in;
     const first_grants = try copySessionGrants(alloc, state, session);
-    defer types.freePermissionGrantSlice(alloc, first_grants);
+    scope.first_grants = first_grants;
     var job: worker_runtime.QueuedPrompt = .{
         .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else 0,
-        .input_id = unused_v2_input_id,
+        .input_id = scope.unused_v2_input_id,
         .prompt = @constCast(owned_prompt),
         .author = prompt_author,
         .images = @constCast(current_images),
@@ -2083,7 +2171,7 @@ pub fn handlePromptWithInputId(
     session.context_used.store(0, .release);
     const deps = agentRuntimeDeps(&ctx);
     var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
-    defer dynamic_tool_arena.deinit();
+    scope.dynamic_tool_arena = &dynamic_tool_arena;
     const initial_dynamic_tools = try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
     var agent_config = buildAgentConfig(state, session, .{
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
@@ -2103,8 +2191,8 @@ pub fn handlePromptWithInputId(
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
-    defer if (session.title_task != null) completeAcpTitleTask(state, session);
-    unused_v2_input_id = null;
+    scope.complete_title_task = true;
+    scope.unused_v2_input_id = null;
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
         .view = state.lifecycle_view,
         .scope = .{
@@ -2646,20 +2734,21 @@ fn parsePromptInput(alloc: Allocator, params_json: []const u8) !ParsedPromptInpu
 /// the returned bytes.
 fn decodePromptImageData(alloc: Allocator, data_value: std.json.Value) ![]u8 {
     if (data_value != .string) return error.InvalidPromptImage;
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(data_value.string) catch
+    const decoder = @import("../core/shared/base64_decode.zig").standard;
+    const decoded_len = decoder.calcSizeForSlice(data_value.string) catch
         return error.InvalidPromptImage;
     if (decoded_len == 0) return error.InvalidPromptImage;
     if (decoded_len > image_attachments.max_image_bytes) {
         return error.ImageTooLarge;
     }
-    if (std.base64.standard.Encoder.calcSize(decoded_len) != data_value.string.len) {
+    if (std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(decoded_len) != data_value.string.len) {
         return error.InvalidPromptImage;
     }
     const decoded = try alloc.alloc(u8, decoded_len);
     errdefer alloc.free(decoded);
     // The standard decoder rejects non-zero padding bits, so canonical
     // validation needs no second encoded buffer.
-    std.base64.standard.Decoder.decode(decoded, data_value.string) catch
+    decoder.decode(decoded, data_value.string) catch
         return error.InvalidPromptImage;
     return decoded;
 }
@@ -3625,11 +3714,13 @@ fn requestAcpPermission(
 }
 
 fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch
-        return error.InvalidToolArgumentsJson;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolArgumentsJson,
+    };
     defer parsed.deinit();
     if (jsonrpc.exceedsValueDepth(parsed.value)) return error.InvalidToolArgumentsJson;
-    try std.json.Stringify.value(parsed.value, .{}, writer);
+    try text_utils.writeJsonCompact(parsed.value, writer);
 }
 
 fn writePermissionOption(
@@ -5414,7 +5505,7 @@ fn finishAcpUrlElicitations(
             var params: std.Io.Writer.Allocating = .init(alloc);
             defer params.deinit();
             params.writer.writeAll("{\"elicitationId\":") catch continue;
-            std.json.Stringify.value(id, .{}, &params.writer) catch continue;
+            text_utils.writeJsonCompact(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;
             responder.acp.state.writer.writeNotification(
                 alloc,
@@ -6308,6 +6399,21 @@ test "ACP permission arguments are validated and reserialized before emission" {
         writeValidatedToolArguments(alloc, &malformed.writer, "{\"path\":}"),
     );
     try std.testing.expectEqual(@as(usize, 0), malformed.written().len);
+}
+
+test "FXC-2206: ACP permission arguments return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectError(
+        error.OutOfMemory,
+        writeValidatedToolArguments(once.allocator(), &out.writer, "{\"path\":\"README.md\"}"),
+    );
+    try std.testing.expect(once.induced);
+    try std.testing.expectError(
+        error.InvalidToolArgumentsJson,
+        writeValidatedToolArguments(std.testing.allocator, &out.writer, "{\"path\":}"),
+    );
 }
 
 test "acp exposes web_search progress updates" {
@@ -8822,7 +8928,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                     _ = try agent_runtime.processAgentPrompt(&state.active_session.?.session_rt.agent, &deps, null, .{
                         .view = state.lifecycle_view,
                         .scope = .{ .kind = .acp, .workspace_root = ws, .session_id = "session_1" },
-                        .outcome_allocator = arena,
+                        .outcome_allocator = test_alloc,
                     }, config, job);
                 },
             }

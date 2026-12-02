@@ -464,7 +464,7 @@ fn parseHookInput(arena: Allocator, text: []const u8) ![]hook_engine.Field {
     var entries = parsed.object.iterator();
     while (entries.next()) |entry| : (index += 1) {
         var out: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(entry.value_ptr.*, .{}, &out.writer);
+        try text_utils.writeJsonCompact(entry.value_ptr.*, &out.writer);
         fields[index] = .{ .key = entry.key_ptr.*, .value = .{ .json = try out.toOwnedSlice() } };
     }
     return fields;

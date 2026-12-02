@@ -554,17 +554,18 @@ fn windowSize(image: types.ImageAttachment) WindowSize {
 fn toolWindowSize(image: types.ToolImage) WindowSize {
     if (image.droppedFromSession()) return .dropped;
     if (image.data.len == 0) return .none;
-    return .{ .bytes = std.base64.standard.Decoder.calcSizeForSlice(image.data) catch image.data.len };
+    return .{ .bytes = @import("../core/shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch image.data.len };
 }
 
 /// The name of a tool image's bytes, which one held inline takes when it
 /// leaves the window, so it is saved dropped like a stored one; null for
 /// bytes that are not base64.
 fn inlineToolImageName(alloc: Allocator, data: []const u8) Allocator.Error!?session_codec.ImageName {
-    const size = std.base64.standard.Decoder.calcSizeForSlice(data) catch return null;
+    const decoder = @import("../core/shared/base64_decode.zig").standard;
+    const size = decoder.calcSizeForSlice(data) catch return null;
     const bytes = try alloc.alloc(u8, size);
     defer alloc.free(bytes);
-    std.base64.standard.Decoder.decode(bytes, data) catch return null;
+    decoder.decode(bytes, data) catch return null;
     return session_codec.imageNameOf(bytes);
 }
 
@@ -1312,9 +1313,9 @@ fn windowTestToolImages(alloc: Allocator, size: usize, named: bool) ![]types.Too
     const bytes = try alloc.alloc(u8, size);
     defer alloc.free(bytes);
     @memset(bytes, 't');
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(size));
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(size));
     errdefer alloc.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     const mime_type = try alloc.dupe(u8, "image/png");
     errdefer alloc.free(mime_type);
     const images = try alloc.alloc(types.ToolImage, 1);
