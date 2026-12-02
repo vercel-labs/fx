@@ -17991,9 +17991,14 @@ test "the picker's listing tells v2's sessions first, before v1's folders, and t
     try testing.expectEqualStrings("v2-new", first.ids[0]);
     try testing.expectEqualStrings("v2-old", first.ids[1]);
     try testing.expectEqual(@as(usize, 3), list.items.len);
-    var has_v1 = false;
-    for (list.items) |summary| has_v1 = has_v1 or std.mem.eql(u8, summary.id, v1_id);
-    try testing.expect(has_v1);
+    // The merged list names v2's two and v1's one, each once.
+    for ([_][]const u8{ "v2-new", "v2-old", v1_id }) |id| {
+        var seen: usize = 0;
+        for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+            seen += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), seen);
+    }
 }
 
 test "-c says the remembered session cannot be read when v1's bookmark is not a file (D86)" {
@@ -18060,13 +18065,19 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
         list.deinit(alloc);
     }
     try testing.expectEqual(@as(usize, 3), list.items.len);
-    for (list.items) |summary| {
-        try testing.expect(std.mem.eql(u8, summary.id, plain) or std.mem.eql(u8, summary.id, empty) or std.mem.eql(u8, summary.id, family[0]));
+    for ([_][]const u8{ plain, empty, family[0] }) |id| {
+        var seen: usize = 0;
+        for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+            seen += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), seen);
     }
     const Listing = struct {
         fn run(failing: Allocator, home: []const u8) !void {
             var roots = try v1_conversion.listRoots(failing, home, null);
             defer roots.deinit(failing);
+            // The sweep's own oracle is that a failing allocator neither
+            // crashes nor leaks; the test above names these three sessions.
             try testing.expectEqual(@as(usize, 3), roots.summaries.items.len);
         }
     };
@@ -18158,6 +18169,13 @@ test "a FIFO in a v1 session never blocks the listing or its conversion, which r
             list.deinit(alloc);
         }
         try testing.expectEqual(@as(usize, 2), list.items.len);
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         try testing.expectError(error.InvalidSessionFormat, openConverted(&t, ids[1]));
         try testing.expect(V1Home.exists(&t, ids[1]));
         const s = try openConverted(&t, ids[0]);
@@ -19233,6 +19251,14 @@ test "a v1 folder whose kind cannot be told stays listed and is reported unreada
         list.deinit(alloc);
     }
     try testing.expectEqual(@as(usize, 2), list.items.len);
+    // Both are listed, the unreadable one included, each once.
+    for ([_][]const u8{ roots[0], v1_unknown_id }) |id| {
+        var seen: usize = 0;
+        for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+            seen += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), seen);
+    }
 
     var report = try convertAll(&t.store, alloc);
     defer report.deinit(alloc);
