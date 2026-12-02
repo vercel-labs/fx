@@ -120,7 +120,7 @@ pub fn captureAdmission(
 ) AdmissionError!AdmissionSnapshot {
     validateId(input.parent_id) catch return error.InvalidAdmissionItem;
     validateId(input.source_id) catch return error.InvalidAdmissionItem;
-    validateBoundedText(input.model, max_model_bytes) catch return error.InvalidModel;
+    durable_model.validate(input.model) catch return error.InvalidModel;
     // Integration names mirror the parent's MCP catalog, which is already
     // bounded per server by the MCP tool limits, so they carry no count cap.
     if (input.tool_names.len > max_admission_items or
@@ -296,6 +296,19 @@ test "a subagent model override up to the durable model bound is admitted and a 
         .model = &refused_model,
         .effort = .auto,
     }));
+}
+
+test "a subagent model override with a control byte or an outer space is refused by the saved model rule" {
+    const alloc = std.testing.allocator;
+    const refused = [_][]const u8{ "x\r\ny", "x\ty", " openai/gpt-5", "openai/gpt-5\n" };
+    for (refused) |model| {
+        try std.testing.expectError(error.InvalidModel, captureAdmission(alloc, .{
+            .parent_id = "01J00000000000000000000000",
+            .source_id = "01J00000000000000000000000",
+            .model = model,
+            .effort = .auto,
+        }));
+    }
 }
 
 test "admission accepts more integration names than the admission item cap" {
