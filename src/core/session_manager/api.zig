@@ -1028,10 +1028,16 @@ const api_tests = struct {
         for (expected, 0..) |id, i| try testing.expectEqualStrings(id, items[i].id);
     }
 
-    /// `expectListedExactly` for a list that is already ids.
-    fn expectIdsExactly(ids: []const []const u8, expected: []const []const u8) !void {
-        try testing.expectEqual(expected.len, ids.len);
-        for (expected, 0..) |id, i| try testing.expectEqualStrings(id, ids[i]);
+    /// `expectIdSet` for a page's rows rather than a list of ids.
+    fn expectListedSet(items: anytype, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, items.len);
+        for (expected) |id| {
+            var seen: usize = 0;
+            for (items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
     }
 
     /// Holds that `ids` names exactly `expected`, once each, in any order: the
@@ -1495,6 +1501,10 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        // Released below, once the listing has been checked; an assertion that
+        // fails first must not leak the handle.
+        var released = false;
+        defer if (!released) p.release();
         _ = try p.append(&.{ .turn_started, piece, .turn_committed });
         const p_id = try gpa.dupe(u8, p.id());
         defer gpa.free(p_id);
@@ -1522,6 +1532,7 @@ const api_tests = struct {
 
         try testing.expectError(error.Busy, m.delete(p_id));
         p.release();
+        released = true;
         try m.delete(p_id);
         try testing.expectError(error.NotFound, m.read(gpa, c_id, .start, .forward, 1));
         const after = try listIds(m, .all);
@@ -2080,13 +2091,13 @@ const api_tests = struct {
         // wanted a write. A bound tied to the wait itself, not to what the
         // first listing happened to cost, so a slow machine cannot pass it
         // for the wrong reason.
-        const one = try timeList(m, kept, &.{});
+        const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
             defer gpa.free(path);
             try f.tmp.dir.deleteTree(io, path);
         }
-        const many = try timeList(m, kept, &.{ gone[0], gone[1], gone[2] });
+        const many = try timeList(m, &.{kept}, &.{ gone[0], gone[1], gone[2] });
         releaseIndexLockOfTest(m, lock);
         held = false;
 
@@ -2094,19 +2105,17 @@ const api_tests = struct {
         try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
     }
 
-    /// Times one listing and holds it to what it must answer: the session
-    /// that is still there, and none of the folders that are gone.
-    fn timeList(m: *api.Manager, kept: []const u8, gone: []const []const u8) !u64 {
+    /// Times one listing and holds it to what it must answer: exactly these
+    /// sessions, once each, and none of `gone`.
+    fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
         const started = std.Io.Timestamp.now(io, .awake);
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
-        var found = false;
+        try expectListedSet(page.items, expected);
         for (page.items) |item| {
-            if (std.mem.eql(u8, item.id, kept)) found = true;
             for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
         }
-        try testing.expect(found);
         return elapsed;
     }
 
