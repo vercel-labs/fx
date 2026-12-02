@@ -1446,10 +1446,7 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
         }) catch |err| return unsafeSnapshotPathError(err);
     }
 
-    var name_buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
     if (name.len > std.Io.Dir.max_name_bytes) return error.NameTooLong;
-    @memcpy(name_buf[0..name.len], name);
-    name_buf[name.len] = 0;
 
     // Nonblocking open prevents a FIFO at the snapshot path from hanging until a writer opens it.
     var flags: std.posix.O = .{
@@ -1461,7 +1458,7 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = io_mod.openat(parent.handle, name_buf[0..name.len], flags, 0) catch |err| switch (err) {
+    const fd = io_mod.openat(parent.handle, name, flags, 0) catch |err| switch (err) {
         error.NoDevice => return error.NotRegularFile,
         else => return unsafeSnapshotPathError(err),
     };
