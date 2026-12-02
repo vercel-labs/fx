@@ -9534,7 +9534,7 @@ test "an own_resend item names a try after the first, and any other one names no
     try testing.expectEqual(@as(?u32, 2), try named);
     const newer: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":7,\"future\":1}");
     try testing.expectEqual(@as(?u32, 7), try newer);
-    for ([_][]const u8{ "{\"try\":1}", "{\"try\":0}", "{\"try\":-1}", "{\"try\":4294967296}", "{\"try\":true}", "{\"bad\":2}", "[]", "", "not json", "{\"try\":" }) |data| {
+    for ([_][]const u8{ "{\"try\":1}", "{\"try\":0}", "{\"try\":-1}", "{\"try\":4294967296}", "{\"try\":true}", "{\"bad\":2}", "[]", "", "not json", "{\"try\":}" }) |data| {
         const none: Allocator.Error!?u32 = parseOwnResend(a, data);
         try testing.expectEqual(@as(?u32, null), try none);
     }
