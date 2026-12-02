@@ -326,6 +326,18 @@ class MainTests(unittest.TestCase):
         ):
             self.assertIn(shown, err)
 
+    def test_a_path_that_is_not_utf8_is_checked_and_printed_safely(self) -> None:
+        # Git lists the path's bytes; the bytes that are not UTF-8 print as \\xNN.
+        path = "src/b\udc9b\udcff.zig"
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                (pathlib.Path(tmp) / "b\udc9b\udcff.zig").write_bytes(b"")
+            except (OSError, UnicodeEncodeError):
+                self.skipTest("this file system refuses file names that are not UTF-8")
+        code, err = self.run_main({path: b'const io = @import("io.zig");\n'})
+        self.assertEqual(code, 1)
+        self.assertEqual(err, "Unused imports; delete each line:\n  src/b\\x9b\\xff.zig:1: io\n")
+
     def test_an_unreadable_path_is_printed_safely(self) -> None:
         code, err = self.run_main({"src/a\x07.zig": b"\xff\n"})
         self.assertEqual(code, 1)

@@ -230,7 +230,9 @@ def tracked_zig_files(root: Path) -> list[str]:
         cwd=root,
         check=True,
         capture_output=True,
-    ).stdout.decode("utf-8")
+    ).stdout.decode("utf-8", errors="surrogateescape")
+    # A path that is not UTF-8 keeps its bytes, so the file is still read, and
+    # `display` prints those bytes as \\xNN.
     return sorted(path for path in listed.split("\0") if path)
 
 
