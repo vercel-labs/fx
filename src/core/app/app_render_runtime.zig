@@ -6798,7 +6798,7 @@ fn publishResumedHistory(
         if (!std.mem.startsWith(u8, line, label)) continue;
         // A gap or a repeat shows as the expected and the found row number.
         const number = line[label.len..];
-        const number_end = std.mem.indexOfScalar(u8, number, ' ') orelse number.len;
+        const number_end = std.mem.findScalar(u8, number, ' ') orelse number.len;
         try std.testing.expectEqual(next_row, try std.fmt.parseInt(usize, number[0..number_end], 10));
         next_row += 1;
         last_row_end = lines.index orelse text.len;

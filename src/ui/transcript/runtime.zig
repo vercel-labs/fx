@@ -2284,6 +2284,35 @@ test "committed transcript source is not cached while released rows are still pu
     }
 }
 
+test "a source cached for a new content revision drops the sources of older revisions" {
+    const alloc = std.testing.allocator;
+    var runtime = TranscriptRuntime{ .layout = testLayoutWithRows(8) };
+    runtime.layout.cols = 40;
+    defer runtime.deinit(alloc);
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-0\n", .unknown_raw);
+    // The same revision at two widths: both stay, as navigation needs.
+    var narrow = try runtime.cachedTranscriptSource(alloc);
+    narrow.deinit(alloc);
+    runtime.layout.cols = 41;
+    var wide = try runtime.cachedTranscriptSource(alloc);
+    wide.deinit(alloc);
+    const first_revision = runtime.notebook.full_transcript_content_revision;
+    try std.testing.expect(runtime.notebook.compact_transcript_source_cache.find(first_revision, 40, false) != null);
+    try std.testing.expect(runtime.notebook.compact_transcript_source_cache.find(first_revision, 41, false) != null);
+
+    // A content change makes them unreachable: the revision only grows, so
+    // keeping them would hold a full copy of the history each.
+    _ = try runtime.appendRawTranscriptEntryClassified(alloc, "row-1\n", .unknown_raw);
+    try std.testing.expect(runtime.notebook.full_transcript_content_revision != first_revision);
+    var next = try runtime.cachedTranscriptSource(alloc);
+    next.deinit(alloc);
+    var held: usize = 0;
+    for (runtime.notebook.compact_transcript_source_cache.entries) |entry| {
+        if (entry != null) held += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), held);
+}
+
 test "compact transcript cache survives navigation and invalidates on content change" {
     const alloc = std.testing.allocator;
     var runtime = TranscriptRuntime{
@@ -5312,6 +5341,14 @@ const CompactTranscriptSourceCache = struct {
         alloc: Allocator,
         replacement: CachedCompactTranscriptSource,
     ) *TranscriptPreparationSource {
+        // The content revision only grows, so a source of another revision
+        // is never found again; each holds a full copy of the history.
+        for (&self.entries) |*entry| {
+            if (entry.*) |*cached| if (cached.content_revision != replacement.content_revision) {
+                cached.source.deinit(alloc);
+                entry.* = null;
+            };
+        }
         var index = self.next_replacement;
         for (self.entries, 0..) |entry, candidate| {
             if (entry == null) {
