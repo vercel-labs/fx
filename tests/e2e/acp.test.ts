@@ -2733,6 +2733,19 @@ async function expectRefusedWhileRunning(follower: LeaderSocketClient, sessionId
   expect(refused.answer.error).toEqual({ code: -32600, message: "Prompt already in progress" });
 }
 
+/// A shell tool call whose command runs until the test lets it end. A steer waits while a tool
+/// runs, on every surface (the shell tool's rule), so a test holds a steer waiting with it for as
+/// long as it needs. The session must be in full-access mode, so the command runs without review.
+function heldShellTool(dir: string, id = "held_shell") {
+  const started = join(dir, `${id}.started`);
+  const go = join(dir, `${id}.go`);
+  return {
+    response: fakeShellRun(id, `touch '${started}'; while [ ! -f '${go}' ]; do sleep 0.05; done; echo HELD_TOOL_DONE`),
+    waitUntilRunning: () => waitForPath(started, TIMEOUT),
+    release: () => writeFileSync(go, ""),
+  };
+}
+
 describe("acp: model-independent", () => {
   test("response waits continue across an internal read slice timeout", async () => {
     let reads = 0;
@@ -7716,16 +7729,8 @@ describe("acp: model-independent", () => {
     "ACP runs a waiting steer as the next turn when the turn is cancelled",
     async () => {
       const root = createIsolatedRoot("fx-acp-steer-cancel-");
-      const firstRequest = deferred<void>();
-      const releaseFirst = deferred<void>();
-      const gateway = startFakeGateway([
-        async () => {
-          firstRequest.resolve();
-          await releaseFirst.promise;
-          return finalText("too late");
-        },
-        finalText("Doing something else."),
-      ]);
+      const tool = heldShellTool(root.root);
+      const gateway = startFakeGateway([tool.response, finalText("Doing something else.")]);
       try {
         client = await AcpClient.create({
           cwd: root.workspace,
@@ -7735,10 +7740,11 @@ describe("acp: model-independent", () => {
         const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
         expect(created.error).toBeUndefined();
         await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
 
         sendPrompt(client, 200, "Start a long task.");
-        await firstRequest.promise;
-        // Nothing has streamed, so the steer waits for the turn's next request.
+        // A shell tool runs, so the steer waits for the turn's next request.
+        await tool.waitUntilRunning();
         sendSteeringPrompt(client, 201, "Actually stop and do something else.");
         sendPrompt(client, 202, "Unopted prompt marks steering as queued.");
         expect((await readResponse(client, 202)).error.code).toBe(-32600);
@@ -7759,6 +7765,67 @@ describe("acp: model-independent", () => {
         expect(shown?.params.update._meta["sh.fx/steerInput"].requestId).toBe(201);
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1]!.body).toContain("Actually stop and do something else.");
+        expect(client.stderr).toBe("");
+      } finally {
+        tool.release();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "ACP cuts a model request short for a steer that arrives before its first byte, and the late reply never reaches the client",
+    async () => {
+      // Once fx has sent the model request and no tool call has started, a steer stops it, even
+      // before the first byte (src/protocol/spec/sh-fx.md, "Steers"). The test waits for the cut,
+      // the turn's next request, before it releases the first reply, so the order is the same on
+      // every run.
+      const root = createIsolatedRoot("fx-acp-steer-before-bytes-");
+      const firstRequest = deferred<void>();
+      const releaseFirst = deferred<void>();
+      const gateway = startFakeGateway([
+        async () => {
+          firstRequest.resolve();
+          await releaseFirst.promise;
+          return finalText("LATE_FIRST_REPLY");
+        },
+        finalText("AFTER_STEER"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine();
+
+        sendPrompt(client, 300, "Start a long task.");
+        await firstRequest.promise;
+        sendSteeringPrompt(client, 301, "Also check the tests.");
+        // The refusal is answered after the steer, so the session holds the steer by then.
+        sendPrompt(client, 302, "Unopted prompt marks steering as queued.");
+        expect((await readResponse(client, 302)).error.code).toBe(-32600);
+        await waitForCondition("the request the steer cut short to go out again with the steer", () => gateway.requests.length === 2, TIMEOUT);
+        releaseFirst.resolve();
+
+        const { responses, messages } = await readUntilResponses(client, [300, 301]);
+        expect(responses.get(300)!.result.stopReason).toBe("end_turn");
+        expect(responses.get(301)!.result.stopReason).toBe("end_turn");
+        expect(responses.get(301)!.result._meta["sh.fx/steeringDelivery"]).toBe("absorbed");
+        const replyText = messages
+          .filter((message) => message.params?.update?.sessionUpdate === "agent_message_chunk")
+          .map((message) => String(message.params.update.content?.text ?? ""))
+          .join("");
+        expect(replyText).toContain("AFTER_STEER");
+        expect(replyText).not.toContain("LATE_FIRST_REPLY");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).toContain("Also check the tests.");
+        expect(gateway.requests[1]!.body).not.toContain("LATE_FIRST_REPLY");
         expect(client.stderr).toBe("");
       } finally {
         releaseFirst.resolve();
@@ -21688,12 +21755,89 @@ describe("acp: model-independent", () => {
     "a session/close answers the opener's waiting steer and queued prompt with -32800 before its own answer, and the follower's session stays open",
     async () => {
       const root = createShortIsolatedRoot("fx-acp-close-answers-");
+      const tool = heldShellTool(root.root);
+      // Spare replies let a wrongly run steer or queued prompt finish, so the check fails on its answer, not on a hang.
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        tool.response,
+        finalText("RUNNING_DONE"),
+        finalText("FOLLOWER_AFTER_CLOSE"),
+        finalText("SPARE_REPLY"),
+      ]);
+      let owner: AcpClient | undefined;
+      let follower: LeaderSocketClient | undefined;
+      try {
+        const started = await ownerWithSession(root, gateway);
+        owner = started.owner;
+        const mode = (await owner.request("session/set_mode", { sessionId: started.sessionId, modeId: "full-access" }, 9)) as any;
+        expect(mode.error).toBeUndefined();
+        follower = await followSession(started.socket, started.sessionId, root);
+
+        sendPrompt(owner, 10, "RUNNING_PROMPT");
+        // A shell tool runs, so the steer waits for the turn's next request, and the queued prompt for the turn's end.
+        await tool.waitUntilRunning();
+        owner.send({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "session/prompt",
+          params: { sessionId: started.sessionId, prompt: [{ type: "text", text: "STEER_TEXT" }], _meta: { "sh.fx/delivery": "steer" } },
+        });
+        owner.send({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "session/prompt",
+          params: { sessionId: started.sessionId, prompt: [{ type: "text", text: "QUEUED_TEXT" }], _meta: { "sh.fx/delivery": "queue" } },
+        });
+        // A request the owner sends after both is answered once the session has taken them.
+        const barrier = (await owner.request("session/set_mode", { sessionId: started.sessionId, modeId: "full-access" }, 13)) as any;
+        expect(barrier.error).toBeUndefined();
+
+        const closed = (await owner.request("session/close", { sessionId: started.sessionId }, 14)) as any;
+        expect(closed.error).toBeUndefined();
+        expect(closed.result).toEqual({});
+        const answers = owner.rawLines.map((line) => JSON.parse(line)).filter((message) => "result" in message || "error" in message);
+        const answerIndex = (id: number) => answers.findIndex((message) => message.id === id);
+        for (const id of [11, 12]) {
+          expect(answers[answerIndex(id)]?.error?.code).toBe(-32800);
+          expect(answerIndex(id)).toBeLessThan(answerIndex(14));
+        }
+
+        tool.release();
+        const after = await follower.request("session/prompt", {
+          sessionId: started.sessionId,
+          prompt: [{ type: "text", text: "FOLLOWER_AFTER_CLOSE" }],
+          _meta: { "sh.fx/delivery": "queue" },
+        });
+        expect(after.answer.error).toBeUndefined();
+        expect(after.answer.result.stopReason).toBe("end_turn");
+        expect(gateway.requests.some((request) => request.body.includes("STEER_TEXT") || request.body.includes("QUEUED_TEXT"))).toBe(false);
+        expect(gateway.requests.some((request) => request.body.includes("FOLLOWER_AFTER_CLOSE"))).toBe(true);
+        expect(owner.stderr).toBe("");
+      } finally {
+        tool.release();
+        follower?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a steer sent before the held reply's first byte cuts the request short, and a session/close answers the steer the turn took with cancelled",
+    async () => {
+      // Once fx has sent the model request and no tool call has started, a steer stops it, even
+      // before the first byte (src/protocol/spec/sh-fx.md, "Steers"). The close is sent only after
+      // the cut request went out again with the steer, so the order is the same on every run, and
+      // that request's reply waits until the test releases it, so the turn runs at the close.
+      const root = createShortIsolatedRoot("fx-acp-close-steer-order-");
       const heldReply = deferred<Response>();
-      // Two spare replies let a wrongly run steer or queued prompt finish, so the check fails on its answer, not on a hang.
+      const heldNext = deferred<Response>();
       const gateway = startFakeGateway([
         finalText("TURN_ONE"),
         () => heldReply.promise,
-        finalText("NO_WITHDRAWN_REPLY"),
+        () => heldNext.promise,
         finalText("FOLLOWER_AFTER_CLOSE"),
       ]);
       let owner: AcpClient | undefined;
@@ -21711,27 +21855,25 @@ describe("acp: model-independent", () => {
           method: "session/prompt",
           params: { sessionId: started.sessionId, prompt: [{ type: "text", text: "STEER_TEXT" }], _meta: { "sh.fx/delivery": "steer" } },
         });
-        owner.send({
-          jsonrpc: "2.0",
-          id: 12,
-          method: "session/prompt",
-          params: { sessionId: started.sessionId, prompt: [{ type: "text", text: "QUEUED_TEXT" }], _meta: { "sh.fx/delivery": "queue" } },
-        });
-        // A request the owner sends after both is answered once the session has taken them.
-        const barrier = (await owner.request("session/set_mode", { sessionId: started.sessionId, modeId: "auto" }, 13)) as any;
-        expect(barrier.error).toBeUndefined();
+        await waitForCondition(
+          "the cut request to go out again with the steer",
+          () => gateway.requests.length === 3 && gateway.requests[2]!.body.includes("STEER_TEXT"),
+          TIMEOUT,
+        );
 
         const closed = (await owner.request("session/close", { sessionId: started.sessionId }, 14)) as any;
         expect(closed.error).toBeUndefined();
         expect(closed.result).toEqual({});
         const answers = owner.rawLines.map((line) => JSON.parse(line)).filter((message) => "result" in message || "error" in message);
         const answerIndex = (id: number) => answers.findIndex((message) => message.id === id);
-        for (const id of [11, 12]) {
-          expect(answers[answerIndex(id)]?.error?.code).toBe(-32800);
+        for (const id of [10, 11]) {
+          expect(answers[answerIndex(id)]?.result?.stopReason).toBe("cancelled");
           expect(answerIndex(id)).toBeLessThan(answerIndex(14));
         }
 
-        heldReply.resolve(finalText("RUNNING_DONE"));
+        // The turn goes on for the follower.
+        heldNext.resolve(finalText("TURN_GOES_ON"));
+        await follower.waitForMessage(agentChunk("TURN_GOES_ON"), "the turn's reply after the close");
         const after = await follower.request("session/prompt", {
           sessionId: started.sessionId,
           prompt: [{ type: "text", text: "FOLLOWER_AFTER_CLOSE" }],
@@ -21739,11 +21881,10 @@ describe("acp: model-independent", () => {
         });
         expect(after.answer.error).toBeUndefined();
         expect(after.answer.result.stopReason).toBe("end_turn");
-        expect(gateway.requests.some((request) => request.body.includes("STEER_TEXT") || request.body.includes("QUEUED_TEXT"))).toBe(false);
-        expect(gateway.requests.some((request) => request.body.includes("FOLLOWER_AFTER_CLOSE"))).toBe(true);
         expect(owner.stderr).toBe("");
       } finally {
         heldReply.resolve(finalText("RUNNING_DONE"));
+        heldNext.resolve(finalText("TURN_GOES_ON"));
         follower?.close();
         await owner?.close();
         gateway.stop();
@@ -22004,22 +22145,25 @@ describe("acp: model-independent", () => {
     "a steer that started a turn is answered cancelled when its client closes the session while another client remains, and the turn goes on for the other client",
     async () => {
       const root = createShortIsolatedRoot("fx-acp-close-group-steer-");
-      const first = heldFakeGatewayFinalText();
+      const tool = heldShellTool(root.root);
       const second = heldFakeGatewayFinalText();
-      // The opener cancels the first reply, so the follower's steer waits and then starts the next turn. That turn's
-      // reply waits until the test releases it, so the follower can close while the turn runs.
-      const gateway = startFakeGateway([finalText("TURN_ONE"), first.response, second.response, finalText("OPENER_AFTER_CLOSE")]);
+      // The first reply runs a shell tool, so the follower's steer waits. The opener cancels the turn, and the steer
+      // starts the next turn. That turn's reply waits until the test releases it, so the follower can close while the
+      // turn runs.
+      const gateway = startFakeGateway([finalText("TURN_ONE"), tool.response, second.response, finalText("OPENER_AFTER_CLOSE")]);
       let owner: AcpClient | undefined;
       let follower: LeaderSocketClient | undefined;
       try {
         const started = await ownerWithSession(root, gateway);
         const opener = started.owner;
         owner = opener;
+        const mode = (await opener.request("session/set_mode", { sessionId: started.sessionId, modeId: "full-access" }, 9)) as any;
+        expect(mode.error).toBeUndefined();
         const joined = await followSession(started.socket, started.sessionId, root);
         follower = joined;
 
         sendPrompt(opener, 10, "RUNNING_PROMPT");
-        await waitForCondition("the first model reply", () => gateway.requests.length === 2, TIMEOUT);
+        await tool.waitUntilRunning();
         const steerId = joined.start("session/prompt", {
           sessionId: started.sessionId,
           prompt: [{ type: "text", text: "GROUP_STEER" }],
@@ -22057,7 +22201,7 @@ describe("acp: model-independent", () => {
         expect(afterClose.filter((message) => message.method === "session/update" || message.id === steerId)).toEqual([]);
         expect(opener.stderr).toBe("");
       } finally {
-        first.dispose();
+        tool.release();
         second.dispose();
         follower?.close();
         await owner?.close();
