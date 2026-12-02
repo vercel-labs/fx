@@ -5533,6 +5533,202 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
     }
 }
 
+/// The `session/update` lines of `out` that a history replay sends, with the
+/// session id shown as `<sid>` and each random 32-digit message id as `<id>`.
+/// The caller frees the result.
+fn replayLinesForTest(alloc: Allocator, out: []const u8, sid: []const u8) ![]u8 {
+    const kinds = [_][]const u8{ "user_message_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "compaction_update" };
+    var kept: std.ArrayList(u8) = .empty;
+    defer kept.deinit(alloc);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        for (kinds) |kind| {
+            var tag_buf: [64]u8 = undefined;
+            const tag = try std.mem.print(&tag_buf, "\"sessionUpdate\":\"{s}\"", .{kind});
+            if (std.mem.find(u8, line, "\"method\":\"session/update\"") != null and std.mem.find(u8, line, tag) != null) {
+                try kept.appendSlice(alloc, line);
+                try kept.append(alloc, '\n');
+                break;
+            }
+        }
+    }
+    const named = try std.mem.replaceOwned(u8, alloc, kept.items, sid, "<sid>");
+    defer alloc.free(named);
+    var hidden: std.ArrayList(u8) = .empty;
+    errdefer hidden.deinit(alloc);
+    var index: usize = 0;
+    while (index < named.len) {
+        var end = index;
+        while (end < named.len and std.ascii.isHex(named[end]) and !std.ascii.isUpper(named[end])) end += 1;
+        if (end - index == 32) {
+            try hidden.appendSlice(alloc, "<id>");
+        } else if (end > index) {
+            try hidden.appendSlice(alloc, named[index..end]);
+        } else {
+            try hidden.append(alloc, named[index]);
+            end = index + 1;
+        }
+        index = end;
+    }
+    return hidden.toOwnedSlice(alloc);
+}
+
+// Pins the bytes a `session/load` replays to a client that lists tool calls,
+// steering and compactions, and to a plain one: user text and an image, the
+// agent's text, a shell call with its command result, an MCP call with its
+// recorded server and title, absorbed steering, a compaction, and the notice
+// for an accepted prompt that was not delivered. The expected bytes are the
+// ones fx sent before the replay's senders moved to `src/protocol/libfx/`.
+test "a session/load replays every kind of saved item with the same bytes for each kind of client" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Client = struct { rich: bool, expected: []const u8 };
+    const clients = [_]Client{
+        .{ .rich = true, .expected =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Build it and look at this."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==","mimeType":"image/png"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"Running the build."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_run","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"printf ok"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_run","status":"completed","content":[{"type":"content","content":{"type":"text","text":"exit_code=0\n<stdout>\nok\n</stdout>\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-2","content":{"type":"text","text":"The build passed."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-3","content":{"type":"text","text":"Also check the docs."},"_meta":{"sh.fx/steerInput":{"requestId":null}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_docs","name":"mcp_docs_search","title":"Search the docs","kind":"other","status":"pending","rawInput":{"query":"replay"},"_meta":{"sh.fx/toolCall":{"internal":false,"mcp":{"server":"docs","tool":"search"}}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_docs","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Found 3 pages."}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-4","content":{"type":"text","text":"Done."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"compaction_update","compactionId":"compaction-1","status":"completed"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-2-0","content":{"type":"text","text":"Anything else?"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-2-1","content":{"type":"text","text":"No."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1 prompt you sent before fx stopped was not delivered:\n\nPlease update the README too."}}}}
+        ++ "\n" },
+        .{ .rich = false, .expected =
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"text","text":"Build it and look at this."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-0","content":{"type":"image","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==","mimeType":"image/png"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-1","content":{"type":"text","text":"Running the build."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_run","name":"shell","title":"Running","kind":"execute","status":"pending","rawInput":{"action":"run","command":"printf ok"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_run","status":"completed","content":[{"type":"content","content":{"type":"text","text":"exit_code=0\n<stdout>\nok\n</stdout>\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-2","content":{"type":"text","text":"The build passed."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-1-3","content":{"type":"text","text":"Also check the docs."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call","toolCallId":"call_docs","name":"mcp_docs_search","title":"Search the docs","kind":"other","status":"pending","rawInput":{"query":"replay"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_docs","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Found 3 pages."}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-1-4","content":{"type":"text","text":"Done."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"user_message_chunk","messageId":"turn-2-0","content":{"type":"text","text":"Anything else?"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"turn-2-1","content":{"type":"text","text":"No."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"1 prompt you sent before fx stopped was not delivered:\n\nPlease update the README too."}}}}
+        ++ "\n" },
+    };
+    for (clients) |client| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home_path);
+        const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace_path);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+        defer capture.close(io_mod.getIo());
+        var test_host = server.testHost(arena);
+        defer test_host.deinit();
+        var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+        defer state.deinit();
+        state.host.cfg.auth_mode = .host_managed;
+        state.credential_source = .host_managed;
+        state.host.cfg.allow_acp_mcp = false;
+        state.host.cfg.home_override = home_path;
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        if (client.rich) {
+            state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .prompt_delivery });
+            state.client_compaction = true;
+        }
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        const session = server.firstSession(&state).?;
+        const v2 = session.v2.?;
+        try session.tool_identities.remember(state.host.alloc, .{ .v2 = v2 }, "mcp_docs_search", .{
+            .server = try arena.dupe(u8, "docs"),
+            .tool = try arena.dupe(u8, "search"),
+            .title = try arena.dupe(u8, "Search the docs"),
+        });
+
+        const png = [_]u8{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82 };
+        var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(&png, &digest, .{});
+        const digest_hex = std.fmt.bytesToHex(digest, .lower);
+        var images = [_]types.ImageAttachment{.{
+            .id = 1,
+            .path = try arena.dupe(u8, "shot.png"),
+            .media_type = try arena.dupe(u8, "image/png"),
+            .inline_data = try arena.dupe(u8, &png),
+            .snapshot_sha256 = try arena.dupe(u8, &digest_hex),
+        }};
+        var calls_one = [_]types.ToolCall{.{ .id = "call_run", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}" }};
+        var results_one = [_]types.PersistedToolResult{.{
+            .tool_call_id = try arena.dupe(u8, "call_run"),
+            .tool_name = try arena.dupe(u8, "shell"),
+            .status = .success,
+            .output = try arena.dupe(u8, "exit_code=0\n<stdout>\nok\n</stdout>\n"),
+            .output_bytes = 31,
+            .stored_output_bytes = 31,
+        }};
+        var calls_two = [_]types.ToolCall{.{ .id = "call_docs", .name = "mcp_docs_search", .arguments_json = "{\"query\":\"replay\"}" }};
+        var results_two = [_]types.PersistedToolResult{.{
+            .tool_call_id = try arena.dupe(u8, "call_docs"),
+            .tool_name = try arena.dupe(u8, "mcp_docs_search"),
+            .status = .success,
+            .output = try arena.dupe(u8, "Found 3 pages."),
+            .output_bytes = 14,
+            .stored_output_bytes = 14,
+        }};
+        var steps = [_]types.ToolExecutionStep{
+            .{ .assistant = try arena.dupe(u8, "Running the build."), .tool_calls = &calls_one, .tool_results = &results_one },
+            .{ .tool_calls = &calls_two, .tool_results = &results_two },
+        };
+        var steering = [_]types.PersistedSteering{.{
+            .text = try arena.dupe(u8, "Also check the docs."),
+            .assistant_prefix = try arena.dupe(u8, "The build passed."),
+            .after_tool_step_count = 1,
+        }};
+        var first_turn: types.HistoryTurn = .{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "Build it and look at this."), .images = &images },
+            .assistant = try arena.dupe(u8, "Done."),
+            .execution = .{ .tool_steps = &steps, .steering = &steering },
+        } };
+        try v2.prepareTurn(&first_turn);
+        try v2.commitTurn(first_turn, types.ConversationLanguage.default());
+        try v2.commitCompaction(.{ .summary = try arena.dupe(u8, "The build passed."), .removed_turn_count = 1, .compaction_count = 1 }, false, null);
+        try v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "Anything else?") },
+            .assistant = try arena.dupe(u8, "No."),
+        } }, types.ConversationLanguage.default());
+        _ = try v2.recordInputAccepted("Please update the README too.");
+        const sid = try arena.dupe(u8, session.session_id);
+        server.closeSession(&state, session);
+
+        var load_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-load.jsonl", .{ .read = true });
+        defer load_capture.close(io_mod.getIo());
+        state.writer = .{ .stdout = load_capture };
+        var load_msg = jsonrpc.Message{
+            .id = .{ .integer = 2 },
+            .method = "session/load",
+            .params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{sid}),
+        };
+        try handleLoadSession(&state, arena, &load_msg);
+        try load_capture.sync(io_mod.getIo());
+        var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-load.jsonl", .{});
+        defer read_back.close(io_mod.getIo());
+        const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+        defer alloc.free(out);
+        const replayed = try replayLinesForTest(alloc, out, sid);
+        defer alloc.free(replayed);
+        try std.testing.expectEqualStrings(client.expected, replayed);
+    }
+}
+
 test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
