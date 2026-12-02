@@ -3619,23 +3619,27 @@ describe("effect-aware command permissions", () => {
         .split("\n")
         .map((line) => JSON.parse(line) as Record<string, unknown>);
       expect(lines[0]).toMatchObject({ type: "fx_trace" });
+      // The signal hits an idle TUI blocked inside libc/libSystem, outside fx's
+      // own executable image, so pc_offset is omitted instead of reporting a
+      // bogus ASLR-dependent offset.
       expect(lines[1]).toMatchObject({
         type: "fatal_error",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
-        pc_offset: expect.stringMatching(/^0x[0-9a-f]+$/),
       });
+      expect(lines[1].pc_offset).toBeUndefined();
 
       activeSession = await start();
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("/trace");
       const report = await waitForNewTraceReport(tmpDir);
-      expect(report.one("last_crash")).toMatchObject({
+      const lastCrash = report.one("last_crash");
+      expect(lastCrash).toMatchObject({
         status: "recorded",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
-        pc_offset: lines[1].pc_offset,
       });
+      expect(lastCrash.pc_offset).toBeUndefined();
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);
       await activeSession.kill();
