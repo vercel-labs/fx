@@ -87,7 +87,7 @@ VARIABLES
 \* The joiner rules are AcpJoin's, for the one reader connection. Its turns,
 \* joiner, and running copy are the TUI holder's.
 J == INSTANCE AcpJoin WITH Joiners <- {Reader}, MaxTurns <- MaxTurns,
-                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TRUE
+                          MaxSends <- MaxSends, Limit <- Limit, Rules <- TRUE, JoinPlanted <- "none"
 
 leaderVars == <<started, alive, listening, failed, locked, holder, record, leads, killed, folder>>
 readerVars == <<fstep, ftarget, fconn, foundOk, staleOk>>

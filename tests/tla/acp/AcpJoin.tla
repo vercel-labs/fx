@@ -45,7 +45,8 @@ CONSTANTS
     MaxTurns,   \* the turns the model runs, one after another
     MaxSends,   \* the updates a turn sends before it ends
     Limit,      \* the running copy's capacity, in updates
-    Rules       \* TRUE: fx joins; FALSE: before the join, a load is refused
+    Rules,      \* TRUE: fx joins; FALSE: before the join, a load is refused
+    JoinPlanted \* the planted bug, or "none"
 
 \* The join's answer and the notice are messages of no turn (t = 0), so every
 \* message in a joiner's sequence is a record of two integers.
@@ -241,6 +242,25 @@ FollowerChange(j) ==
     /\ changed' = changed
     /\ UNCHANGED <<turn, phase, sent, runItems, copy, dropped, log, owner, joiner, got, mark, skip, closedLen, early>>
 
+\* Planted (JoinPlanted = "early-answer"): a live update reaches a joiner before
+\* its answer. The update is sent inside the join's one step, so the joiner gets
+\* the replay, the update, and then the answer.
+EarlyAnswer(j) ==
+    /\ JoinPlanted = "early-answer"
+    /\ Rules /\ joiner[j] = "out" /\ phase = "running" /\ sent < MaxSends
+    /\ sent' = sent + 1
+    /\ runItems' = Append(runItems, SendItem)
+    /\ owner' = Append(owner, SendItem)
+    /\ copy' = IF Keeps THEN Append(copy, SendItem) ELSE copy
+    /\ dropped' = (dropped \/ ~Keeps)
+    /\ joiner' = [joiner EXCEPT ![j] = "loaded"]
+    /\ got' = [k \in Joiners |->
+                 IF k = j THEN log \o copy \o (IF dropped THEN <<Note>> ELSE <<>>) \o <<SendItem>> \o <<Ans>>
+                 ELSE IF Audience(k) THEN Append(got[k], SendItem) ELSE got[k]]
+    /\ mark' = [mark EXCEPT ![j] = Len(owner)]
+    /\ skip' = [skip EXCEPT ![j] = SkipAtJoin]
+    /\ UNCHANGED <<turn, phase, log, closedLen, early, changed>>
+
 Next ==
     \/ Start
     \/ Send
@@ -250,6 +270,7 @@ Next ==
     \/ \E j \in Joiners :
         \/ Load(j)
         \/ Resume(j)
+        \/ EarlyAnswer(j)
         \/ Close(j)
         \/ FollowerChange(j)
 

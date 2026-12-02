@@ -149,7 +149,7 @@ const SPEC_FILES = ["AcpJoin.tla", "MCAcpJoin.tla", "MCAcpJoin.cfg", "AcpJoinTod
 
 /// The constants every config here uses: two joiners, two turns of two updates,
 /// a copy of one update, and fx's join.
-const MC_CONSTANTS = ["    Joiners = {j1, j2}", "    MaxTurns = 2", "    MaxSends = 2", "    Limit = 1", "    Rules = TRUE"];
+const MC_CONSTANTS = ["    Joiners = {j1, j2}", "    MaxTurns = 2", "    MaxSends = 2", "    Limit = 1", "    Rules = TRUE", "    JoinPlanted = \"none\""];
 
 /// The config that checks one planted bug: its named invariant, alone.
 function targetCfg(target: string): string {

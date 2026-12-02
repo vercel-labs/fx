@@ -72,6 +72,7 @@ const TRACE_CFG = [
   "    MaxSends <- TMaxSends",
   "    Limit <- TLimit",
   "    Rules <- TRules",
+  "    JoinPlanted = \"none\"",
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotDone",

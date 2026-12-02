@@ -337,6 +337,7 @@ MCAcpCompactionAudience AcpCompactionAudience-simulate-ideal simulate -simulate 
 MCAcpCompactionAudience AcpCompactionAudience-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 MCAcpJoin MCAcpJoin -
 MCAcpJoin AcpJoinToday temporal
+MCAcpJoin AcpJoin-early-answer AnswerFirst
 MCAcpSessionReaders MCAcpSessionReaders -
 MCAcpSessionReaders AcpSessionReadersToday AtMostOneWorker
 MCAcpSharedInput MCAcpSharedInput -
