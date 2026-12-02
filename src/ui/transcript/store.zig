@@ -28,7 +28,6 @@ const command_output_content = @import("../../core/tooling/command_output_conten
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
-const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const source_preparation = @import("source_preparation.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");

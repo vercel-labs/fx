@@ -2,7 +2,6 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");

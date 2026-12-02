@@ -1,6 +1,5 @@
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
 const action_executor = @import("action_executor.zig");
 const client = @import("client.zig");
 const contracts = @import("contracts.zig");

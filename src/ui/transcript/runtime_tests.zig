@@ -12,7 +12,6 @@ const command_output_runtime = @import("command_output_runtime.zig");
 const transcript_painter = @import("painter.zig");
 const transcript_runtime = @import("runtime.zig");
 const transcript_store = @import("store.zig");
-const transcript_writer = @import("writer.zig");
 const ui_render = @import("../render.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
