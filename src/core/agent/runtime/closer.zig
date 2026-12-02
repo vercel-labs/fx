@@ -4,17 +4,22 @@
 //! (`tests/tla/recovery/HeadlessClose.tla`, `tests/tla/recovery/Resume.tla`
 //! Close).
 //!
-//! The signal handler only wakes the closer thread. Outside signal context,
-//! that thread saves every request in flight marked clean
-//! (`RequestRecovery.closeActive`), so the next launch resumes each without
-//! counting a crash, and from then on every turn holds before its next send
-//! or tool start. It then stops fx's process groups and calls the host's
-//! `Finish`, which ends fx by the signal.
+//! The signal handler only takes the signal and wakes the closer thread.
+//! Outside signal context, that thread saves every request in flight marked
+//! clean (`RequestRecovery.closeActive`), so the next launch resumes each
+//! without counting a crash, and from then on every turn holds before its
+//! next send or tool start. It then stops fx's process groups and calls the
+//! host's `Finish`, which ends fx by the signal.
+//!
+//! One decision ends fx: the first close signal, or the host's own exit
+//! (`claimExit`), whichever comes first. The other never ends it.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const request_recovery = @import("request_recovery.zig");
 const process_group = @import("../../shared/process_group.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const io_mod = @import("../../shared/io.zig");
 
 /// The host's last step: it ends fx by `sig`, as a death by that signal
 /// would, and does not return. It runs on the closer thread, after the save,
@@ -22,23 +27,64 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 /// it directly.
 pub const Finish = std.posix.Sigaction.handler_fn;
 
-var wake_pipe: [2]std.posix.fd_t = .{ -1, -1 };
-var close_signal: std.atomic.Value(i32) = .init(0);
-var finish: ?Finish = null;
+/// Who ends fx: `open` until one claims it, then the close signal the
+/// handler took, or `exit_claimed` once the host's own exit came first.
+var end_claim: std.atomic.Value(i32) = .init(open);
+const open: i32 = 0;
+const exit_claimed: i32 = -1;
+
+/// The handler reads these two, so `start` stores them before it returns,
+/// and so before any host installs `handler`. They are atomic because a
+/// signal can run the handler on a thread that never synchronized with the
+/// start. The closer thread gets its own copies when it spawns.
+var wake_write: std.atomic.Value(std.posix.fd_t) = .init(-1);
+var host_finish: std.atomic.Value(?Finish) = .init(null);
+
+/// Set by `start` on the host's main thread, and read only there.
+var started = false;
+
+const hold_poll_ms: u64 = 50;
 
 /// The handler to install for each close signal, once `start` returned
-/// true. Must remain async-signal-safe: one atomic exchange and one
-/// `write(2)`.
+/// true. Must remain async-signal-safe: atomic loads and exchanges, one
+/// `write(2)`, and the host's `Finish`.
 pub fn handler(sig: std.posix.SIG) callconv(.c) void {
-    if (close_signal.cmpxchgStrong(0, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) != null) return;
-    const byte = [1]u8{1};
-    _ = std.c.write(wake_pipe[1], &byte, 1);
+    const claimed = end_claim.cmpxchgStrong(open, @intCast(@backingInt(sig)), .seq_cst, .seq_cst) orelse {
+        const byte = [1]u8{1};
+        _ = std.c.write(wake_write.load(.acquire), &byte, 1);
+        return;
+    };
+    // The host's exit came first, and it gives the signals back next. The
+    // signal ends fx now, as it would once they are back.
+    if (claimed == exit_claimed) {
+        if (host_finish.load(.acquire)) |finish| finish(sig);
+    }
+    // Otherwise a close already runs, and its signal ends fx.
 }
 
-/// Holds the calling thread once a close began, so only the closer ends fx,
-/// by its signal: a host's run that ends during the close does not exit
-/// first with a status of its own.
-pub const holdWhileClosing = request_recovery.RequestRecovery.holdWhileClosing;
+/// A host calls this when its run ended, before it gives the close signals
+/// back, and ends fx itself only once it returns. It claims the end of fx
+/// for the host's exit. When a close signal came first, even one whose save
+/// has not begun yet, it never returns: the closer ends fx by that signal
+/// (`tests/tla/recovery/HeadlessClose.tla` OneEnd).
+pub fn claimExit() void {
+    claimOrHold(exit_claimed);
+}
+
+/// Claims the end of fx for a close that fx starts on the calling thread,
+/// as a terminal that hangs up does, before that close saves and ends fx by
+/// `sig`. When a close signal came first, it never returns, as `claimExit`.
+pub fn claimClose(sig: std.posix.SIG) void {
+    claimOrHold(@intCast(@backingInt(sig)));
+}
+
+fn claimOrHold(claim: i32) void {
+    const claimed = end_claim.cmpxchgStrong(open, claim, .seq_cst, .seq_cst) orelse return;
+    if (claimed == exit_claimed) return;
+    // Outside tests nothing gives the claim back, so this lasts until the
+    // closer ends fx.
+    while (end_claim.load(.seq_cst) > open) io_mod.sleep(hold_poll_ms * std.time.ns_per_ms);
+}
 
 /// Saves every request in flight marked clean, then stops fx's process
 /// groups. Returns how many records it saved. A terminal that hangs up
@@ -52,34 +98,146 @@ pub fn saveAndStop() usize {
 }
 
 /// Starts the closer thread once per process, with the first host's
-/// `Finish`. Returns false when the thread cannot run; the host then ends
+/// `Finish`. Call it on the host's main thread, before the host installs
+/// `handler`. Returns false when the thread cannot run; the host then ends
 /// by the signal without the save.
-pub fn start(host_finish: Finish) bool {
-    if (finish != null) return true;
+pub fn start(finish: Finish) bool {
+    if (started) return true;
     // Close-on-exec, so the commands and servers fx starts do not inherit it.
-    wake_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
-    const thread = std.Thread.spawn(.{}, closerMain, .{}) catch |err| {
+    const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return false;
+    const thread = std.Thread.spawn(.{}, closerMain, .{ wake[0], finish }) catch |err| {
         debug_trace.logf("app", "closer unavailable err={s}", .{@errorName(err)});
-        _ = std.c.close(wake_pipe[0]);
-        _ = std.c.close(wake_pipe[1]);
-        wake_pipe = .{ -1, -1 };
+        _ = std.c.close(wake[0]);
+        _ = std.c.close(wake[1]);
         return false;
     };
     thread.detach();
-    finish = host_finish;
+    host_finish.store(finish, .release);
+    wake_write.store(wake[1], .release);
+    started = true;
     return true;
 }
 
-fn closerMain() void {
+/// Owns the read end of the wake pipe.
+fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
+    defer _ = std.c.close(wake_read);
     var byte: [1]u8 = undefined;
     while (true) {
-        const read = std.c.read(wake_pipe[0], &byte, 1);
+        const read = std.c.read(wake_read, &byte, 1);
         if (read == 1) break;
         if (read < 0 and std.posix.errno(read) == .INTR) continue;
+        // Only a test's reset closes the write end.
         return;
     }
-    const sig: std.posix.SIG = @fromBackingInt(@intCast(close_signal.load(.seq_cst)));
+    const sig_number = end_claim.load(.seq_cst);
+    const sig: std.posix.SIG = @fromBackingInt(@intCast(sig_number));
     const saved = saveAndStop();
-    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ close_signal.load(.seq_cst), saved });
-    finish.?(sig);
+    debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ sig_number, saved });
+    finish(sig);
+    // `finish` does not return outside tests. If it ever did, fx would still
+    // run with every turn held, so it ends here with the status the signal
+    // gives.
+    if (!builtin.is_test) std.c._exit(128 + sig_number);
+}
+
+/// Test-only: ends the closer thread, forgets the host's `Finish`, and gives
+/// back any claim on the end of fx, so the next `start` begins again.
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
+    const write_end = wake_write.swap(-1, .seq_cst);
+    if (write_end >= 0) _ = std.c.close(write_end);
+    host_finish.store(null, .seq_cst);
+    started = false;
+    end_claim.store(open, .seq_cst);
+}
+
+// Tests.
+
+/// A `Finish` that records its signal and returns, so the test binary goes
+/// on.
+const TestFinish = struct {
+    var signal: std.atomic.Value(i32) = .init(0);
+    var calls: std.atomic.Value(u32) = .init(0);
+
+    fn finish(sig: std.posix.SIG) callconv(.c) void {
+        signal.store(@intCast(@backingInt(sig)), .seq_cst);
+        _ = calls.fetchAdd(1, .seq_cst);
+    }
+
+    fn waitForSignal() i32 {
+        while (signal.load(.seq_cst) == 0) std.Thread.yield() catch {};
+        return signal.load(.seq_cst);
+    }
+};
+
+fn resetAll() void {
+    resetForTest();
+    request_recovery.RequestRecovery.resetClosingForTest();
+    process_group.resetStopForTest();
+    TestFinish.signal.store(0, .seq_cst);
+    TestFinish.calls.store(0, .seq_cst);
+}
+
+// Run it under the thread sanitizer too
+// (`zig build test -Dsanitize-thread=true`): a host's state that reaches the
+// closer thread or the handler unordered is a race it reports.
+test "a close signal on a thread that never synchronized with the start reaches the host's finish" {
+    resetAll();
+    defer resetAll();
+    // A signal can land on a thread that started before the closer and has
+    // not synchronized with the host since. This thread only waits, with no
+    // order, until the start published the wake pipe.
+    const Signaller = struct {
+        fn run() void {
+            while (wake_write.load(.monotonic) < 0) std.atomic.spinLoopHint();
+            handler(.TERM);
+        }
+    };
+    const signaller = try std.Thread.spawn(.{}, Signaller.run, .{});
+    try std.testing.expect(start(TestFinish.finish));
+    signaller.join();
+    try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.TERM)), TestFinish.waitForSignal());
+}
+
+/// Runs `claimExit`, or `claimClose` for `close`, on its own thread and
+/// reports when it returned.
+const Claimer = struct {
+    close: ?std.posix.SIG,
+    returned: std.atomic.Value(bool) = .init(false),
+
+    fn run(self: *Claimer) void {
+        if (self.close) |sig| claimClose(sig) else claimExit();
+        self.returned.store(true, .seq_cst);
+    }
+};
+
+test "claimExit and claimClose hold once a close signal was taken, before the closer's save began" {
+    for ([_]?std.posix.SIG{ null, .HUP }) |close| {
+        resetAll();
+        defer resetAll();
+        // No closer thread runs, so the save never begins: only the signal
+        // is taken, as in the moment after the handler and before the
+        // closer thread runs.
+        handler(.HUP);
+        var claimer = Claimer{ .close = close };
+        const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
+        io_mod.sleep(3 * hold_poll_ms * std.time.ns_per_ms);
+        const returned_during_close = claimer.returned.load(.seq_cst);
+        resetForTest();
+        thread.join();
+        try std.testing.expect(!returned_during_close);
+    }
+}
+
+test "a close signal after the host claimed its exit ends fx by that signal, and the closer never runs" {
+    resetAll();
+    defer resetAll();
+    try std.testing.expect(start(TestFinish.finish));
+    claimExit();
+    handler(.TERM);
+    // The handler ended fx itself, at once.
+    try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.TERM)), TestFinish.signal.load(.seq_cst));
+    // The closer thread never woke: it would save and call the finish again.
+    io_mod.sleep(3 * hold_poll_ms * std.time.ns_per_ms);
+    try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }
