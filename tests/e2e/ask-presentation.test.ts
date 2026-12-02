@@ -258,6 +258,97 @@ function withoutWhitespace(text: string): string {
 }
 
 describe("fx ask presentation", () => {
+  // Every gateway override points at the fake gateway or at a closed port, so no test request leaves the machine,
+  // even when the base URL is refused and fx falls back to the default gateway.
+  function envWithBaseUrl(
+    home: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    base: string | undefined,
+  ): Record<string, string | undefined> {
+    return {
+      ...gatewayEnv(home, gateway),
+      FX_GATEWAY_BASE_URL: base,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    };
+  }
+
+  test("a refused FX_GATEWAY_BASE_URL warns once on stderr and the ask still answers", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "https://example.com/v1"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toEqual([
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+    ]);
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  test("a FX_GATEWAY_BASE_URL whose password holds a slash shows no part of the credentials", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "http://user:pa/ss@127.0.0.1:8080"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("[redacted]@");
+    const shown = warnings[0]!.slice(
+      warnings[0]!.indexOf("FX_GATEWAY_BASE_URL=") + "FX_GATEWAY_BASE_URL=".length,
+      warnings[0]!.indexOf(" is ignored:"),
+    );
+    expect(shown).toBe("http://[redacted]@127.0.0.1:8080");
+    expect(result.stderr).not.toContain("user:pa");
+    expect(result.stderr).not.toContain("pa/ss");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
+  async function askWithBaseUrl(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Quiet.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, base(gateway)),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("FX_GATEWAY_BASE_URL=");
+    expect(JSON.parse(result.stdout).output).toBe("Quiet.\n");
+  }
+
+  test("a loopback FX_GATEWAY_BASE_URL shows no gateway warning", async () => {
+    await askWithBaseUrl((gateway) => gateway.baseUrl);
+  }, TIMEOUT);
+
+  test("an unset FX_GATEWAY_BASE_URL shows no gateway warning", async () => {
+    await askWithBaseUrl(() => undefined);
+  }, TIMEOUT);
+
   test("redirected command output separates the next tool header", async () => {
     const root = createRoot();
     const gateway = startFakeGateway([
