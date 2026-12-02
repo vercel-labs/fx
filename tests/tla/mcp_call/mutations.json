@@ -240,36 +240,36 @@
     {
       "id": "C5",
       "breaks": "An admission does not advance the next id, so ids repeat.",
-      "find": "out.state.next = state.next + 1;",
-      "replace": "out.state.next = state.next;",
+      "find": "state.next += 1;",
+      "replace": "state.next = state.next;",
       "expect": "FreshIds"
     },
     {
       "id": "C6",
       "breaks": "A late allow for a withdrawn prompt still runs the call.",
-      "find": "        .abandoned_auth => out.state.slots[index] = null,\n",
-      "replace": "        .abandoned_auth => {\n            out.state.slots[index] = null;\n            if (decision == .allow) out.push(.{ .call = .{ .id = id, .owner = state.slots[index].?.owner } });\n        },\n",
+      "find": "        .abandoned_auth => state.slots[index] = null,\n",
+      "replace": "        .abandoned_auth => {\n            const owner = state.slots[index].?.owner;\n            state.slots[index] = null;\n            if (decision == .allow) out.push(.{ .call = .{ .id = id, .owner = owner } });\n        },\n",
       "expect": "CallOnlyWhenAllowed"
     },
     {
       "id": "C7",
       "breaks": "A duplicated allow runs the call again.",
-      "find": "        .queued, .calling, .replying, .answering, .abandoned_call => return logged(state, id, .stale),\n",
-      "replace": "        .calling => out.push(.{ .call = .{ .id = id, .owner = state.slots[index].?.owner } }),\n        .queued, .replying, .answering, .abandoned_call => return logged(state, id, .stale),\n",
+      "find": "        .queued, .calling, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
+      "replace": "        .calling => out.push(.{ .call = .{ .id = id, .owner = state.slots[index].?.owner } }),\n        .queued, .replying, .answering, .abandoned_call => return logged(id, .stale),\n",
       "expect": "StaleIsQuiet"
     },
     {
       "id": "C8",
       "breaks": "Stopping the session leaves prompts and calls running.",
-      "find": "    abandonWhere(&out, null);\n",
-      "replace": "",
+      "find": "    abandonWhere(state, &out, null);\n",
+      "replace": "    _ = &out;\n",
       "expect": "LiveWorkHasOwner"
     },
     {
       "id": "C9",
       "breaks": "Stopping the session keeps its tokens.",
-      "find": "    out.state.owners = @splat(null);\n",
-      "replace": "",
+      "find": "    state.open = false;\n    state.owners = @splat(null);\n",
+      "replace": "    state.open = false;\n",
       "expect": "ClosedIsQuiet"
     },
     {
@@ -296,22 +296,22 @@
     {
       "id": "C13",
       "breaks": "A duplicated call end writes a second reply.",
-      "find": "        .authorizing, .queued, .replying, .answering, .abandoned_auth => return logged(state, id, .stale),\n",
-      "replace": "        .replying => out.push(.{ .reply = .{ .id = id, .outcome = .ok } }),\n        .authorizing, .queued, .answering, .abandoned_auth => return logged(state, id, .stale),\n",
+      "find": "        .authorizing, .queued, .replying, .answering, .abandoned_auth => return logged(id, .stale),\n",
+      "replace": "        .replying => out.push(.{ .reply = .{ .id = id, .outcome = .ok } }),\n        .authorizing, .queued, .answering, .abandoned_auth => return logged(id, .stale),\n",
       "expect": "OneReplyPerRequest"
     },
     {
       "id": "C14",
       "breaks": "A disconnect frees the slot while the prompt or call it started still runs.",
-      "find": "        else => letGo(&out, index),\n",
-      "replace": "        else => {\n            letGo(&out, index);\n            out.state.slots[index] = null;\n        },\n",
+      "find": "        else => letGo(state, &out, index),\n",
+      "replace": "        else => {\n            letGo(state, &out, index);\n            state.slots[index] = null;\n        },\n",
       "expect": "StagesOnlyAdvance"
     },
     {
       "id": "C15",
       "breaks": "A subagent's end leaves its prompts and calls running.",
-      "find": "    abandonWhere(&out, owner);\n",
-      "replace": "",
+      "find": "    abandonWhere(state, &out, owner);\n",
+      "replace": "    _ = &out;\n",
       "expect": "LiveWorkHasOwner"
     },
     {
@@ -345,15 +345,15 @@
     {
       "id": "C20",
       "breaks": "Unfollow removes the owner instead of keeping it.",
-      "find": "    out.state.owners[index].?.followed = false;\n    if (cancel) abandonWhere(&out, owner);\n",
-      "replace": "    out.state.owners[index] = null;\n    if (cancel) abandonWhere(&out, owner);\n",
+      "find": "    state.owners[index].?.followed = false;\n    if (cancel) abandonWhere(state, &out, owner);\n",
+      "replace": "    state.owners[index] = null;\n    if (cancel) abandonWhere(state, &out, owner);\n",
       "expect": "UnfollowKeepsOwner"
     },
     {
       "id": "C21",
       "breaks": "Unfollow with cancel leaves the owner's work running.",
-      "find": "    if (cancel) abandonWhere(&out, owner);\n",
-      "replace": "    _ = cancel;\n",
+      "find": "    if (cancel) abandonWhere(state, &out, owner);\n",
+      "replace": "    _ = cancel;\n    _ = &out;\n",
       "expect": "CancelLetsGo"
     },
     {
@@ -366,7 +366,7 @@
     {
       "id": "C23",
       "breaks": "A reply that ends does not start the next waiting call.",
-      "find": "    if (delivery == .lost) out.push(.{ .log = .{ .id = id, .drop = .reply_lost } });\n    promote(&out);\n",
+      "find": "    if (delivery == .lost) out.push(.{ .log = .{ .id = id, .drop = .reply_lost } });\n    promote(state, &out);\n",
       "replace": "    if (delivery == .lost) out.push(.{ .log = .{ .id = id, .drop = .reply_lost } });\n",
       "expect": "WorkConserving"
     },
@@ -380,8 +380,8 @@
     {
       "id": "C25",
       "breaks": "A client that leaves while it waits keeps its place, so its call runs for nobody.",
-      "find": "        .queued => out.state.slots[index] = null,\n        else => letGo(&out, index),\n",
-      "replace": "        .queued => {},\n        else => letGo(&out, index),\n",
+      "find": "        .queued => state.slots[index] = null,\n        else => letGo(state, &out, index),\n",
+      "replace": "        .queued => {},\n        else => letGo(state, &out, index),\n",
       "expect": "GoneLetsGo"
     },
     {

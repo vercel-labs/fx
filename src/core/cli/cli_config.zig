@@ -334,7 +334,7 @@ fn shortcutChange(options: Options, entry: []const u8, problem: *WriteProblem) e
         const patch: settings_store.ShortcutPatch = .{ .chord = chord, .action_json = raw, .check = checkShortcutMap };
         return .{ .patch = .{ .shortcut = patch }, .value = .{ .string = raw } };
     }
-    _ = shortcut_rules.parseAction(.{ .string = raw }, builtin_commands.shortcutMayBind) catch |err| switch (err) {
+    shortcut_rules.validateAction(.{ .string = raw }, builtin_commands.shortcutMayBind) catch |err| switch (err) {
         error.RefusedCommand => {
             problem.* = .{ .refused = "this command is not available from shortcuts; type it yourself if you intend to run it" };
             return error.RefusedConfigSetting;
@@ -374,13 +374,13 @@ fn validatePresetText(raw: []const u8, problem: *WriteProblem) error{InvalidConf
     var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
     const value = std.json.parseFromSliceLeaky(std.json.Value, fixed.allocator(), raw, .{}) catch
         return invalid(problem, shortcut_value_expected);
-    _ = shortcut_rules.parseAction(value, builtin_commands.shortcutMayBind) catch return invalid(problem, shortcut_value_expected);
+    shortcut_rules.validateAction(value, builtin_commands.shortcutMayBind) catch return invalid(problem, shortcut_value_expected);
 }
 
 /// The check the settings store runs on the whole `shortcuts` object after a
-/// write: the same grammar `parseJsonObject` applies at load time.
+/// write: the same grammar `parseJsonObjectInto` applies at load time.
 fn checkShortcutMap(shortcuts: std.json.Value) bool {
-    _ = shortcut_rules.parseJsonObject(shortcuts, builtin_commands.shortcutMayBind) catch return false;
+    shortcut_rules.validateJsonObject(shortcuts, builtin_commands.shortcutMayBind) catch return false;
     return true;
 }
 
@@ -699,7 +699,7 @@ pub fn effectiveValue(
         // The file's lines show only for a chord a run uses; an entry fx ignores
         // shows nothing, and `fx doctor` names it.
         const split = splitShortcutEntry(entry) orelse return .none;
-        return if (state.personal_shortcuts.find(split.chord) != null) .unresolved else .none;
+        return if (state.personal_shortcuts) |map| (if (map.find(split.chord) != null) .unresolved else .none) else .none;
     }
     return .unresolved;
 }
