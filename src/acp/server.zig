@@ -375,6 +375,12 @@ pub const ServerState = struct {
     credential_refresh_after_ms: ?i64 = null,
     account_id: ?[]u8 = null,
     gateway_team: ?[]u8 = null,
+    /// The provider that chose the credential above. Its source cannot say:
+    /// every configured connection's is `.configured`, and every
+    /// host-managed route's is `.host_managed`. Null until `initialize`
+    /// chooses one. Written with `subagent_authority_mutex` held, or while no
+    /// prompt or subagent runs.
+    credential_provider: ?model_provider.ProviderId = null,
     selected_model: []u8 = &.{},
     provider: model_provider.ProviderId = .gateway,
     configured_model: []u8 = &.{},
@@ -630,6 +636,7 @@ pub fn selectCredentialForProvider(
         state.credential_refresh_after_ms = null;
         state.account_id = null;
         state.gateway_team = null;
+        state.credential_provider = provider;
         if (state.active_session) |*active| {
             active.credential_source = .host_managed;
             active.credential_refresh_after_ms = null;
@@ -643,12 +650,38 @@ pub fn selectCredentialForProvider(
         return err;
     };
     defer if (prepared) |*credential| credential.deinit(state.alloc);
-    if (prepared) |*credential| {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        adoptServerCredential(state, credential);
-    }
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    if (prepared) |*credential| adoptServerCredential(state, credential);
+    state.credential_provider = provider;
     return true;
+}
+
+/// Leaves the server and the active session with no credential, for a
+/// session whose provider has none that can be read; its first prompt
+/// reports that. Call it as `adoptServerCredential` is called: with
+/// `subagent_authority_mutex` held, or once no subagent borrows the
+/// credential.
+pub fn clearServerCredential(state: *ServerState) void {
+    const previous_key = state.api_key;
+    const previous_team = state.gateway_team;
+    const previous_account = state.account_id;
+    state.api_key = &.{};
+    state.credential_source = null;
+    state.credential_refresh_after_ms = null;
+    state.account_id = null;
+    state.gateway_team = null;
+    if (state.active_session) |*active| {
+        active.api_key = &.{};
+        active.credential_source = null;
+        active.credential_refresh_after_ms = null;
+        active.account_id = null;
+    }
+    // The web search runtime borrows the key and the team, so it lets go of them first.
+    pointWebSearchAtSession(state);
+    if (previous_key.len > 0) secret.zeroAndFree(state.alloc, previous_key);
+    if (previous_team) |team| state.alloc.free(team);
+    if (previous_account) |account_id| state.alloc.free(account_id);
 }
 
 /// True when requests on the provider's route carry no credential from this
@@ -709,6 +742,51 @@ pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provide
                 null,
         )) orelse return error.ProviderCredentialUnavailable;
     };
+}
+
+/// The credential a new session on the server's provider starts with.
+pub const NewSessionCredential = union(enum) {
+    /// The server holds its provider's own credential, and the session keeps it.
+    already_matching,
+    /// The provider's credential, read again because another provider's chat
+    /// or switch replaced the server's. Owned by the holder.
+    prepared: credentials.Credential,
+    /// The provider's credential cannot be read. The session starts with no
+    /// credential, and its first prompt reports the missing one.
+    unavailable,
+
+    pub fn deinit(self: *NewSessionCredential, alloc: Allocator) void {
+        if (self.* == .prepared) self.prepared.deinit(alloc);
+        self.* = .already_matching;
+    }
+};
+
+/// The credential a new session on the server's provider takes. It is
+/// staged: the session adopts it once it starts, so a `session/new` that
+/// fails leaves the active session's credential as it was. A server that
+/// holds its provider's own credential reads nothing again.
+pub fn newSessionCredential(state: *ServerState) Allocator.Error!NewSessionCredential {
+    if (state.cfg.auth_mode == .host_managed) return .already_matching;
+    {
+        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        if (holdsOwnCredential(state)) return .already_matching;
+    }
+    const prepared = prepareCredentialForProvider(state, state.provider) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        debug_trace.logf("acp", "event=new_session_credential_unavailable provider={t} err={s}", .{ state.provider, @errorName(err) });
+        return .unavailable;
+    };
+    return if (prepared) |credential| .{ .prepared = credential } else .already_matching;
+}
+
+/// True when the server's credential was chosen for its own provider. The
+/// source alone cannot tell: two configured connections share `.configured`,
+/// and `.host_managed` authorizes every provider. Call with
+/// `subagent_authority_mutex` held.
+fn holdsOwnCredential(state: *const ServerState) bool {
+    const holder = state.credential_provider orelse return false;
+    return holder.eql(state.provider) and credentialMatchesProvider(state.credential_source, state.provider);
 }
 
 test "a second initialize keeps the sandbox policy the first one loaded" {
@@ -788,6 +866,167 @@ test "ACP provider routes are host-managed only when configured and never leak i
     try std.testing.expect(!hostManagesRoute(state.cfg, .grok));
     try std.testing.expect(!hostManagesRoute(state.cfg, configured));
     try std.testing.expect(!hostManagesRoute(state.cfg, .gateway));
+}
+
+/// A server for `newSessionCredential` whose profile is an empty temporary
+/// home, so a credential read finds only what the test writes there.
+const NewSessionCredentialFixture = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    env: std.process.Environ.Map,
+    state: ServerState,
+
+    fn init(self: *NewSessionCredentialFixture, alloc: Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        errdefer self.tmp.cleanup();
+        self.home = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "");
+        errdefer alloc.free(self.home);
+        self.env = std.process.Environ.Map.init(alloc);
+        errdefer self.env.deinit();
+        try self.env.put("HOME", self.home);
+        try self.env.put("FX_DISABLE_KEYCHAIN", "1");
+        io_mod.setEnvironMap(&self.env);
+
+        self.state = undefined;
+        self.state.alloc = alloc;
+        self.state.subagent_authority_mutex = .init;
+        self.state.cfg.auth_mode = .local;
+        self.state.cfg.provider_auth_mode = .local;
+        self.state.cfg.credential_override = null;
+        self.state.cfg.gateway_provider.oauth_transport = @import("../core/auth/oauth_transport.zig").unavailable_provider;
+        self.state.cfg.secret_store = @import("../core/hosts/host.zig").unavailable_secret_store;
+        self.state.active_session = null;
+        self.state.api_key = &.{};
+        self.state.credential_source = null;
+        self.state.credential_refresh_after_ms = null;
+        self.state.account_id = null;
+        self.state.gateway_team = null;
+        self.state.gateway_source_preference = null;
+        self.state.credential_provider = null;
+        self.state.provider = .gateway;
+    }
+
+    fn deinit(self: *NewSessionCredentialFixture, alloc: Allocator) void {
+        io_mod.resetEnvironForTest();
+        if (self.state.api_key.len > 0) secret.zeroAndFree(alloc, self.state.api_key);
+        self.env.deinit();
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    /// The server holds `token`, chosen for `provider`, as a chat on it leaves it.
+    fn hold(self: *NewSessionCredentialFixture, provider: model_provider.ProviderId, source: types.CredentialSource, token: []const u8) !void {
+        var credential: credentials.Credential = .{ .token = try self.state.alloc.dupe(u8, token), .source = source };
+        defer credential.deinit(self.state.alloc);
+        adoptServerCredential(&self.state, &credential);
+        self.state.credential_provider = provider;
+    }
+
+    fn writeSettings(self: *NewSessionCredentialFixture, json: []const u8) !void {
+        try self.tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+        try self.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = json });
+    }
+};
+
+const two_remote_connections_settings =
+    \\{"providers":{
+    \\"remote":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"bearer","env":"ACP_TEST_REMOTE_KEY"}},
+    \\"other":{"protocol":"openai-chat-completions","base_url":"http://127.0.0.1:9/v1","auth":{"type":"bearer","env":"ACP_TEST_OTHER_KEY"}}
+    \\}}
+;
+
+test "newSessionCredential reads nothing when the server holds its provider's own credential" {
+    const alloc = std.testing.allocator;
+    var fixture: NewSessionCredentialFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // The profile names no connection, so a read of `remote` would fail.
+    const remote = model_provider.parse("remote").?;
+    fixture.state.provider = remote;
+    try fixture.hold(remote, .configured, "remote-secret");
+
+    var result = try newSessionCredential(&fixture.state);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .already_matching);
+    try std.testing.expectEqualStrings("remote-secret", fixture.state.api_key);
+}
+
+test "newSessionCredential stages the server provider's credential after another provider's chat" {
+    const alloc = std.testing.allocator;
+    var fixture: NewSessionCredentialFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    fixture.state.cfg.credential_override = "gateway-key";
+    try fixture.hold(.codex, .chatgpt_subscription, "codex-token");
+
+    var result = try newSessionCredential(&fixture.state);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .prepared);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, result.prepared.source);
+    try std.testing.expectEqualStrings("gateway-key", result.prepared.token);
+    // Staged: the server keeps the chat's credential until the session starts.
+    try std.testing.expectEqualStrings("codex-token", fixture.state.api_key);
+}
+
+test "newSessionCredential replaces the host-managed credential another route left on a Gateway server" {
+    const alloc = std.testing.allocator;
+    var fixture: NewSessionCredentialFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // A libfx host manages every provider route but Gateway's.
+    fixture.state.cfg.provider_auth_mode = .host_managed;
+    fixture.state.cfg.credential_override = "gateway-key";
+    try fixture.hold(.gateway, .ai_gateway_api_key, "gateway-key");
+
+    for ([_]model_provider.ProviderId{ .codex, .grok, model_provider.parse("local").? }) |other| {
+        try std.testing.expect(try selectCredentialForProvider(&fixture.state, other));
+        try std.testing.expectEqual(types.CredentialSource.host_managed, fixture.state.credential_source.?);
+
+        var result = try newSessionCredential(&fixture.state);
+        defer result.deinit(alloc);
+        try std.testing.expect(result == .prepared);
+        try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, result.prepared.source);
+        try std.testing.expectEqualStrings("gateway-key", result.prepared.token);
+    }
+}
+
+test "newSessionCredential reads a configured provider's own key after another connection's chat" {
+    const alloc = std.testing.allocator;
+    var fixture: NewSessionCredentialFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    try fixture.writeSettings(two_remote_connections_settings);
+    try fixture.env.put("ACP_TEST_REMOTE_KEY", "remote-secret");
+    try fixture.env.put("ACP_TEST_OTHER_KEY", "other-secret");
+    fixture.state.provider = model_provider.parse("remote").?;
+    // Both connections' keys have the `.configured` source.
+    try std.testing.expect(try selectCredentialForProvider(&fixture.state, model_provider.parse("other").?));
+    try std.testing.expectEqualStrings("other-secret", fixture.state.api_key);
+
+    var result = try newSessionCredential(&fixture.state);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .prepared);
+    try std.testing.expectEqual(types.CredentialSource.configured, result.prepared.source);
+    try std.testing.expectEqualStrings("remote-secret", result.prepared.token);
+    try std.testing.expectEqualStrings("other-secret", fixture.state.api_key);
+}
+
+test "newSessionCredential reports a provider credential it cannot read as unavailable" {
+    const alloc = std.testing.allocator;
+    var fixture: NewSessionCredentialFixture = undefined;
+    try fixture.init(alloc);
+    defer fixture.deinit(alloc);
+    // The empty profile holds no Gateway credential.
+    try fixture.hold(.google, .gemini_api_key, "gemini-secret");
+
+    var result = try newSessionCredential(&fixture.state);
+    defer result.deinit(alloc);
+    try std.testing.expect(result == .unavailable);
+    try std.testing.expectEqualStrings("gemini-secret", fixture.state.api_key);
+
+    clearServerCredential(&fixture.state);
+    try std.testing.expectEqual(@as(usize, 0), fixture.state.api_key.len);
+    try std.testing.expect(fixture.state.credential_source == null);
 }
 
 pub fn streamProviderFor(
@@ -3363,11 +3602,12 @@ fn takeTokenPassAnswer(state: *ServerState) void {
 /// waits for the answer when nothing chose the model. Called once the
 /// request is checked, so a request that fails never waits, and once the
 /// session it replaces has ended its prompt. A catalog with Token Pass marks
-/// answers for the team, so the catalog comes first.
-pub fn awaitTokenPassForNewSession(state: *ServerState) model_capabilities.ResolveError!void {
+/// answers for the team, so the catalog comes first. `credential` is the one
+/// the new session takes (`newSessionCredential`).
+pub fn awaitTokenPassForNewSession(state: *ServerState, credential: *const NewSessionCredential) model_capabilities.ResolveError!void {
     if (comptime host_target.is_wasm) return;
     std.debug.assert(state.active_prompt == null);
-    try awaitFirstCatalogLoad(state);
+    try awaitFirstCatalogLoad(state, credential);
     settleTokenPassAnswer(state, if (state.token_pass_start != null) .wait else .take);
 }
 
@@ -3556,7 +3796,7 @@ test "ACP's reader waits for an unanswered Token Pass check only in a new sessio
     // A model that the profile or a flag chose does not wait on the answer.
     const start = state.token_pass_start;
     state.token_pass_start = null;
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, &@as(NewSessionCredential, .already_matching));
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     state.token_pass_start = start;
 }
@@ -3572,7 +3812,7 @@ test "ACP session/new waits for an unanswered Token Pass check until the wait fr
     // The client lists its sessions first; on the fake clock this sleep
     // only moves the time on.
     io_mod.sleep(500 * std.time.ns_per_ms);
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, &@as(NewSessionCredential, .already_matching));
 
     try std.testing.expectEqual(token_pass_check.first_prompt_wait_ms, FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -3593,7 +3833,7 @@ test "ACP session/new takes a Token Pass answer that arrived after initialize an
     startTokenPassCheck(state, state.alloc, .compiled_default);
 
     fixture.answer();
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, &@as(NewSessionCredential, .already_matching));
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -3616,7 +3856,7 @@ test "ACP session/new takes the catalog's Token Pass marks without waiting for t
         .{ .id = @constCast(token_pass.default_model), .model_type = @constCast("language"), .token_pass = true },
     };
     @import("../core/gateway/token_pass_team.zig").publishCatalog(&entries);
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, &@as(NewSessionCredential, .already_matching));
 
     try std.testing.expectEqual(@as(i64, 0), FakeAwakeClock.elapsedMs());
     try std.testing.expect(fixture.check().lookup.task != null);
@@ -3740,7 +3980,7 @@ test "ACP session/new wakes as soon as the Token Pass answer arrives, not at its
 
     // The credits reply comes 3 ms into the new session's wait.
     FakeAwakeClock.deliverAt(3, &fixture.credits.released, fixture.lookupDone());
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, &@as(NewSessionCredential, .already_matching));
 
     try std.testing.expectEqual(@as(i64, 3), FakeAwakeClock.elapsedMs());
     try std.testing.expectEqualStrings(token_pass.default_model, state.selected_model);
@@ -3773,7 +4013,7 @@ test "ACP session/new wakes on the Token Pass answer with the real clock" {
 
     const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fixture.credits, fixture.lookupSleepers(), 2 * token_pass_check.first_prompt_wait_ms });
     const started_ms = io_mod.awakeMilliTimestamp();
-    try awaitTokenPassForNewSession(state);
+    try awaitTokenPassForNewSession(state, &@as(NewSessionCredential, .already_matching));
     const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
     releaser.join();
 
@@ -3941,6 +4181,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         state.credential_refresh_after_ms = null;
         state.account_id = null;
         state.gateway_team = null;
+        state.credential_provider = state.provider;
     } else {
         var startup_credential = startup.takeCredential();
         defer if (startup_credential) |*credential| credential.deinit(alloc);
@@ -3996,6 +4237,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             });
         }
         adoptServerCredential(state, credential);
+        state.credential_provider = state.provider;
     }
 
     state.permission_mode = startup.permission_mode;
@@ -4098,29 +4340,37 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
 }
 
 /// The selected model's capabilities from `provider`'s catalog, loading it
-/// first if needed. A first load whose request cannot connect gives up after
-/// `gateway_provider.catalog_connect_wait_ms`, as `fx ask`'s does, so a
-/// dead network doesn't hold up the reply for the 20 to 30 seconds its DNS
-/// lookup or connect takes to fail (`CapabilityResolver.resolveWithin`).
+/// first if needed: when nothing loaded, or what loaded was for another
+/// provider or credential, such as the catalog an earlier `initialize` that
+/// failed loaded with another credential. A load whose request cannot
+/// connect gives up after `gateway_provider.catalog_connect_wait_ms`, as
+/// `fx ask`'s does, so a dead network doesn't hold up the reply for the 20
+/// to 30 seconds its DNS lookup or connect takes to fail
+/// (`CapabilityResolver.refreshWithin`).
 fn resolveSelectedModelCapabilities(
     state: *ServerState,
     provider: model_catalog.Provider,
 ) model_capabilities.ResolveError!model_capabilities.Capabilities {
     var cancel_flag = std.atomic.Value(bool).init(false);
-    return state.capability_resolver.resolveWithin(
+    const input = serverCatalogInput(state, &cancel_flag);
+    if (!state.capability_resolver.holdsCatalogFor(provider, input.access)) {
+        try state.capability_resolver.refreshWithin(state.alloc, provider, input, gateway_provider.catalog_connect_wait_ms);
+    }
+    return state.capability_resolver.resolve(
         state.alloc,
         provider,
-        serverCatalogInput(state, &cancel_flag),
+        input,
         state.selected_model,
         state.cfg.provider_set.select(state.provider).fallbackModelCapabilities(state.selected_model),
-        gateway_provider.catalog_connect_wait_ms,
     );
 }
 
 /// Whether `initialize`'s `--effort`, `--fast` or `ultrafast_mode` check
-/// reads the catalog: each does only for a value other than its default.
+/// reads the catalog: each does only for a value other than its default, and
+/// `ultrafast_mode` only on AI Gateway, since any other provider rejects it
+/// at once (`applyUltrafastOverride`).
 fn startupChecksReadCatalog(state: *const ServerState) bool {
-    if (state.ultrafast_mode or (state.cfg.fast_override orelse false)) return true;
+    if ((state.ultrafast_mode and state.provider == .gateway) or (state.cfg.fast_override orelse false)) return true;
     const raw = state.cfg.effort_override orelse return false;
     const effort = types.ReasoningEffort.parse(raw) orelse return false;
     return !effort.isDefault();
@@ -4148,11 +4398,23 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
 /// did before it stopped waiting. Bounded as
 /// `resolveSelectedModelCapabilities` says. Replies that list models wait on
 /// the same load through `refreshModelCatalogForOptions`. A libfx core loads
-/// no catalog at start.
-fn awaitFirstCatalogLoad(state: *ServerState) model_capabilities.ResolveError!void {
+/// no catalog at start. A credential the new session reads again asks in
+/// place of the server's, and one it cannot read asks for the public catalog,
+/// so no other provider's credential reaches this provider.
+fn awaitFirstCatalogLoad(state: *ServerState, credential: *const NewSessionCredential) model_capabilities.ResolveError!void {
     if (!state.initialized or state.cfg.minimalKernel()) return;
     const provider = catalogProviderFor(state, state.provider) orelse return;
-    const input = serverCatalogInput(state, null);
+    var input = serverCatalogInput(state, null);
+    switch (credential.*) {
+        .already_matching => {},
+        .prepared => |*own| input.access = credentials.catalogAccessForCredentialAndAccount(
+            own.source,
+            own.token,
+            own.gatewayTeam(),
+            own.accountId(),
+        ),
+        .unavailable => input.access = .{ .public_only = .no_credential },
+    }
     // A catalog loaded for another provider or access, such as a saved
     // chat's, does not answer for the server's own.
     if (state.capability_resolver.holdsCatalogFor(provider, input.access)) return;
@@ -4168,18 +4430,12 @@ fn applyEffortOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Mess
     state.effort = effort;
     if (effort.isDefault()) return true;
 
-    const bundle = state.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.capability_resolver.state == .idle) {
-        // `initialize` does not wait for the catalog's first load, and a
-        // libfx core starts none; explicit effort and fast overrides are the
-        // creation-time consumers that need it.
-        const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.capability_resolver.available(state.selected_model, fallback);
-    }
+    // A libfx core starts no catalog load, and a catalog an earlier
+    // `initialize` loaded can be another provider's or credential's; explicit
+    // effort and fast overrides are the creation-time consumers that need
+    // this one.
+    const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     // A failed catalog lookup cannot name the supported set; the turn-time
     // capability check remains the backstop.
     if (state.capability_resolver.state == .failed) return true;
@@ -4275,17 +4531,10 @@ fn applyFastOverride(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messag
     state.fast_mode = fast;
     if (!fast) return true;
 
-    const bundle = state.cfg.provider_set.select(state.provider);
-    const fallback = bundle.fallbackModelCapabilities(state.selected_model);
-    var capabilities: model_capabilities.Capabilities = undefined;
-    if (state.capability_resolver.state == .idle) {
-        // Shares the effort override's one-shot catalog resolve: creation is
-        // the only point that can reject before any turn runs.
-        const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
-        capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
-    } else {
-        capabilities = state.capability_resolver.available(state.selected_model, fallback);
-    }
+    // Shares the effort override's catalog resolve: creation is the only
+    // point that can reject before any turn runs.
+    const catalog_provider = catalogProviderFor(state, state.provider) orelse return true;
+    const capabilities = try resolveSelectedModelCapabilities(state, catalog_provider);
     // A failed catalog lookup cannot confirm a fast path; the turn-time
     // capability gate remains the backstop.
     if (state.capability_resolver.state == .failed) return true;
@@ -4875,6 +5124,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 session.api_key = &.{};
                 session.account_id = null;
             }
+            state.credential_provider = target;
             pointWebSearchAtSession(state);
             if (!try dropUnsupportedSpeeds(state, alloc, msg, session)) return;
         }
