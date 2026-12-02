@@ -45,6 +45,7 @@
     {"name": "session_optional_fields", "module": "fx", "test": "durable session optional fields handle fuzzed ownership paths", "iterations": 3000000},
     {"name": "session_work_provenance", "module": "fx", "test": "per-turn work provenance parser handles fuzzed ownership paths", "iterations": 2100000},
     {"name": "diff_rows", "module": "fx", "test": "diff rows stay terminal-safe and saveable on fuzzed file text", "iterations": 200000},
+    {"name": "terminal_preview", "module": "fx", "test": "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid", "iterations": 2000000},
     {"name": "session_conversation_frame", "module": "fx", "test": "conversation frame decoder stays bounded under fuzzed bytes", "iterations": 3000000},
     {"name": "session_conversation_piece", "module": "fx", "test": "v2 conversation pieces stay bounded under fuzzed bytes", "iterations": 300000},
     {"name": "session_settings", "module": "fx", "test": "v2 session settings and compaction lines stay bounded under fuzzed bytes", "iterations": 300000},
