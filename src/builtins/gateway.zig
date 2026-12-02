@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 pub const permission_reviewer = @import("gateway/permission_reviewer.zig");
@@ -43,7 +44,7 @@ const Request = web_search_contract.ProviderRequest;
 const Response = web_search_contract.ProviderResponse;
 const ProgressFn = web_search_contract.ProgressFn;
 
-pub const default_model = "spacexai/grok-4.7";
+pub const default_model = "google/gemini-4-neon";
 pub const title_model = "openai/gpt-5.6-luna";
 pub const default_chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model";
 pub const models_path = "/coding-agent/v1/models";
@@ -359,11 +360,11 @@ fn writeDynamicFunctionTool(
     tool: agent_stream_provider_contract.DynamicFunctionTool,
 ) !void {
     try writer.writeAll("{\"type\":\"function\",\"name\":");
-    try std.json.Stringify.value(tool.name, .{}, writer);
+    try text_utils.writeJsonCompact(tool.name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(tool.description, .{}, writer);
+    try text_utils.writeJsonCompact(tool.description, writer);
     try writer.writeAll(",\"inputSchema\":");
-    try std.json.Stringify.value(tool.input_schema, .{}, writer);
+    try text_utils.writeJsonCompact(tool.input_schema, writer);
     try writer.writeByte('}');
 }
 
@@ -1714,9 +1715,9 @@ fn writePerplexityDomains(alloc: Allocator, writer: *std.Io.Writer, domains: []c
         if (blocked) {
             const prefixed = try alloc.print("-{s}", .{domain});
             defer alloc.free(prefixed);
-            try std.json.Stringify.value(prefixed, .{}, writer);
+            try text_utils.writeJsonCompact(prefixed, writer);
         } else {
-            try std.json.Stringify.value(domain, .{}, writer);
+            try text_utils.writeJsonCompact(domain, writer);
         }
     }
     try writer.writeByte(']');
@@ -1726,7 +1727,7 @@ fn writeExaDomains(writer: *std.Io.Writer, name: []const u8, domains: []const []
     try writer.print(",\"{s}\":[", .{name});
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(domain, .{}, writer);
+        try text_utils.writeJsonCompact(domain, writer);
     }
     try writer.writeByte(']');
 }
@@ -1735,7 +1736,7 @@ fn writeParallelDomains(writer: *std.Io.Writer, name: []const u8, domains: []con
     try writer.print(",\"sourcePolicy\":{{\"{s}\":[", .{name});
     for (domains, 0..) |domain, index| {
         if (index > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(domain, .{}, writer);
+        try text_utils.writeJsonCompact(domain, writer);
     }
     try writer.writeAll("]}");
 }
@@ -2279,7 +2280,7 @@ test "a web search that fails after sending returns its error" {
 }
 
 test "built-in gateway defaults preserve active provider policy" {
-    try std.testing.expectEqualStrings("spacexai/grok-4.7", default_model);
+    try std.testing.expectEqualStrings("google/gemini-4-neon", default_model);
     try std.testing.expectEqualStrings("https://ai-gateway.vercel.sh/v4/ai/language-model", default_chat_url);
     try std.testing.expectEqualStrings("/coding-agent/v1/models", models_path);
     try std.testing.expectEqual(@as(usize, 3), retry_count);
@@ -3545,7 +3546,7 @@ fn parseWebSearchPrice(alloc: std.mem.Allocator, pricing: ?std.json.Value) !?[]u
         .integer, .float => blk: {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
-            try std.json.Stringify.value(price, .{}, &out.writer);
+            try text_utils.writeJsonCompact(price, &out.writer);
             break :blk try out.toOwnedSlice();
         },
         else => null,

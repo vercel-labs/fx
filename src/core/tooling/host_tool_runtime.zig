@@ -109,7 +109,7 @@ pub const Runtime = struct {
             const description = try alloc.dupe(u8, description_value.string);
             var schema_out: std.Io.Writer.Allocating = .init(alloc);
             defer schema_out.deinit();
-            std.json.Stringify.value(schema_value, .{}, &schema_out.writer) catch
+            text_utils.writeJsonCompact(schema_value, &schema_out.writer) catch
                 return error.OutOfMemory;
             if (schema_out.written().len > max_schema_bytes) {
                 return error.HostToolSchemaTooLarge;
@@ -120,7 +120,10 @@ pub const Runtime = struct {
                 alloc,
                 schema_json,
                 .{},
-            ) catch return error.InvalidHostTool;
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidHostTool,
+            };
 
             order[index] = name;
             dynamic_tools[dynamic_index] = .{
@@ -436,4 +439,18 @@ test "a host tool's decode parses its arguments in the scratch allocator and lea
     // The turn keeps the raw arguments. Their parse, with a decoded copy of
     // the note, went back when decode returned.
     try std.testing.expect(turn.requested_bytes < input.json.len + 4096);
+}
+
+fn initRuntimeFromTools(alloc: Allocator, tools: std.json.Value) !void {
+    var runtime = try Runtime.init(alloc, tools);
+    runtime.deinit();
+}
+
+test "FXC-2206: a host tool's schema parse returns OutOfMemory at every allocation" {
+    const json =
+        \\[{"name":"lookup","description":"find a row","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}}]
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, initRuntimeFromTools, .{parsed.value});
 }

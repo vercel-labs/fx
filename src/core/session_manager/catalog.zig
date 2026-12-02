@@ -838,11 +838,9 @@ fn copySummary(arena: std.mem.Allocator, s: Summary) error{OutOfMemory}!Summary 
 pub fn summaryFrom(arena: std.mem.Allocator, summary: *const session_mod.Summary) error{OutOfMemory}!Summary {
     const identity = &summary.identity;
     const state = &summary.state;
+    // A saved workspace that is not text leaves line 1's in effect.
     const workspace = if (state.workspace) |raw|
-        std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => identity.workspace,
-        }
+        (try schema.jsonText(arena, raw)) orelse identity.workspace
     else
         identity.workspace;
     return .{

@@ -11,10 +11,6 @@ pub const RawEnviron = [*:null]const ?[*:0]const u8;
 // Process globals are installed before threads start and remain read-only.
 var real_io: ?std.Io = null;
 
-// Fallback used by non-test code only when setIo was not called. The real
-// application installs `real_io` from main before spawning threads.
-var fallback_threaded: std.Io.Threaded = .init_single_threaded;
-
 // The fallback is built once, by the first thread that needs it, because
 // building it installs process storage: the Darwin process adapter,
 // `net_connect.wrap`, and `os_errors.wrap` each write one vtable there before
@@ -99,7 +95,7 @@ noinline fn fallbackIo() std.Io {
 
 fn buildFallbackIo() std.Io {
     if (comptime builtin.is_test) return processIo(std.testing.io);
-    return processIo(fallback_threaded.io());
+    return processIo(std.Io.Threaded.global_single_threaded.io());
 }
 
 /// Opens an absolute directory path without following any path component.
@@ -422,7 +418,7 @@ fn openExistingRegularFileWithPolicy(
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(dir.handle, sub_path, flags, 0) catch |err| switch (err) {
+    const fd = openat(dir.handle, sub_path, flags, 0) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir => return error.DurablePathUnsafe,
         else => return err,
     };
@@ -489,6 +485,70 @@ fn makeFileBlocking(file: *std.Io.File) !void {
     file.flags.nonblocking = false;
 }
 
+/// The open system call on `path`, with EINTR retried. `std.posix.openat` has
+/// no case for EROFS, and macOS reports a Unix socket as errno 102, which
+/// `std.c.E` does not name: both reached `unexpectedErrno` and came back as
+/// `error.Unexpected`, so this maps the errno itself (see `openErrno`). A path
+/// with a NUL byte is `error.BadPathName`, where `toPosixPath` would trap.
+/// Errno 102 is EOPNOTSUPP on macOS, which `open` also returns for `O_SHLOCK`
+/// or `O_EXLOCK` on a file system without locks; no caller passes those flags,
+/// and one that does must read `NoDevice` as that too.
+pub fn openat(dir_fd: std.posix.fd_t, path: []const u8, flags: std.posix.O, mode: std.posix.mode_t) std.posix.OpenError!std.posix.fd_t {
+    if (std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
+    const path_z = try std.posix.toPosixPath(path);
+    while (true) {
+        if (comptime builtin.target.os.tag == .linux) {
+            const rc = std.os.linux.openat(dir_fd, &path_z, flags, mode);
+            switch (std.os.linux.errno(rc)) {
+                .SUCCESS => return @intCast(rc),
+                .INTR => continue,
+                else => |err| return openErrno(err),
+            }
+        } else if (comptime builtin.target.os.tag == .macos) {
+            const rc = std.c.openat(dir_fd, &path_z, flags, @as(c_uint, mode));
+            if (rc != -1) return rc;
+            const err = std.c.errno(rc);
+            if (err == .INTR) continue;
+            return openErrno(err);
+        } else {
+            return std.posix.openatZ(dir_fd, &path_z, flags, mode);
+        }
+    }
+}
+
+/// The error for a failed open, named as `std.posix.openatZ` names it, with
+/// two additions. A macOS socket (errno 102) is `NoDevice`, as Linux reports a
+/// socket (ENXIO), because a socket is not a regular file. EROFS keeps its
+/// cause, and EFAULT is a typed error, not `unreachable`.
+fn openErrno(err: anytype) std.posix.OpenError {
+    if (comptime builtin.target.os.tag == .macos) {
+        if (@backingInt(err) == 102) return error.NoDevice;
+    }
+    return switch (err) {
+        .ROFS => error.ReadOnlyFileSystem,
+        .FAULT, .INVAL, .ILSEQ => error.BadPathName,
+        .ACCES => error.AccessDenied,
+        .FBIG, .OVERFLOW => error.FileTooBig,
+        .ISDIR => error.IsDir,
+        .LOOP => error.SymLinkLoop,
+        .MFILE => error.ProcessFdQuotaExceeded,
+        .NAMETOOLONG => error.NameTooLong,
+        .NFILE => error.SystemFdQuotaExceeded,
+        .NODEV, .NXIO => error.NoDevice,
+        .NOENT, .SRCH => error.FileNotFound,
+        .NOMEM => error.SystemResources,
+        .NOSPC => error.NoSpaceLeft,
+        .NOTDIR => error.NotDir,
+        .PERM => error.PermissionDenied,
+        .EXIST => error.PathAlreadyExists,
+        .BUSY => error.DeviceBusy,
+        .OPNOTSUPP => error.FileLocksUnsupported,
+        .AGAIN => error.WouldBlock,
+        .TXTBSY => error.FileBusy,
+        else => |e| std.posix.unexpectedErrno(e),
+    };
+}
+
 /// Owner-only: a trace log can carry request details.
 const append_file_mode = 0o600;
 
@@ -537,7 +597,7 @@ fn openRegularFileForAppend(
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(dir.handle, sub_path, flags, append_file_mode) catch |err| switch (err) {
+    const fd = openat(dir.handle, sub_path, flags, append_file_mode) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir, error.IsDir => return error.DurablePathUnsafe,
         else => return err,
     };
@@ -808,6 +868,52 @@ test "opened file path evidence rejects a deleted handle" {
     defer file.close(getIo());
     try tmp.dir.deleteFile(getIo(), "target");
     try std.testing.expectError(error.HandlePathUnavailable, openedFilePathAlloc(alloc, file));
+}
+
+test "a failed open names EROFS, a device, a loop, a directory and a fault, and keeps the rest as std gives them" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const E = if (builtin.target.os.tag == .linux) std.os.linux.E else std.c.E;
+    try std.testing.expectEqual(error.ReadOnlyFileSystem, openErrno(E.ROFS));
+    try std.testing.expectEqual(error.NoDevice, openErrno(E.NXIO));
+    try std.testing.expectEqual(error.NoDevice, openErrno(E.NODEV));
+    try std.testing.expectEqual(error.SymLinkLoop, openErrno(E.LOOP));
+    try std.testing.expectEqual(error.NotDir, openErrno(E.NOTDIR));
+    try std.testing.expectEqual(error.IsDir, openErrno(E.ISDIR));
+    try std.testing.expectEqual(error.AccessDenied, openErrno(E.ACCES));
+    try std.testing.expectEqual(error.BadPathName, openErrno(E.FAULT));
+    try std.testing.expectEqual(error.FileNotFound, openErrno(E.NOENT));
+    try std.testing.expectEqual(error.PathAlreadyExists, openErrno(E.EXIST));
+    if (comptime builtin.target.os.tag == .macos) {
+        try std.testing.expectEqual(error.NoDevice, openErrno(@as(E, @fromBackingInt(@intCast(102)))));
+    }
+}
+
+test "a Unix socket at a durable path is DurablePathUnsafe for read-only, read-write, and append opens" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const sys = std.posix.system;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // The path is relative to the working folder, so it fits macOS's 104-byte socket name.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/sock", .{&tmp.sub_path});
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+    try std.testing.expectError(error.DurablePathUnsafe, openExistingRegularFile(tmp.dir, "sock", .read_only));
+    try std.testing.expectError(error.DurablePathUnsafe, openExistingRegularFile(tmp.dir, "sock", .read_write));
+    try std.testing.expectError(error.DurablePathUnsafe, openAppendNoFollow(tmp.dir, "sock"));
+}
+
+test "openat refuses a path with a NUL byte as BadPathName instead of trapping" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try std.testing.expectError(
+        error.BadPathName,
+        openat(tmp.dir.handle, "a\x00b", .{ .ACCMODE = .RDONLY }, 0),
+    );
 }
 
 pub fn setEnvironMap(m: *const std.process.Environ.Map) void {

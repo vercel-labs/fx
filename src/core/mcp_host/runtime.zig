@@ -315,6 +315,9 @@ pub const Error = Allocator.Error || error{
     TerminalHungUp,
     /// The engine refused the request; the trace says why.
     Failed,
+    /// The server already runs as many calls as its engine takes at once, so
+    /// the call was not sent and can go again once one ends.
+    ServerFull,
     /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
     /// sign-in or sign-out changes nothing.
     CredentialStoreUnreadable,
@@ -1434,7 +1437,11 @@ pub const Runtime = struct {
                 }
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
-                    r.finish(req, .{ .failed = if (err == error.OutOfMemory) error.OutOfMemory else error.Failed });
+                    r.finish(req, .{ .failed = switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.TooManyCalls => error.ServerFull,
+                        else => error.Failed,
+                    } });
                 };
             }
             if (stopping or !after_reload) return stopping;
@@ -3832,9 +3839,9 @@ fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?Com
         else => return null,
     };
     var counted: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counted.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &counted.writer) catch return error.OutOfMemory;
     var held: std.Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &held) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &held) catch |err| switch (err) {
         error.WriteFailed => {}, // `buffer` is full: the rest is only counted
     };
     return .{ .head = held.buffered(), .len = @intCast(counted.fullCount()) };
@@ -4673,6 +4680,50 @@ test "a call in flight keeps an idle server up" {
     cancel.store(true, .release);
     caller.join();
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
+}
+
+test "a call past the most calls its server's engine takes fails at once as ServerFull" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The fake never answers a call that mentions "slow", so a call holds its
+    // place until it is cancelled.
+    const Full = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        first: std.Io.Event = .unset,
+    };
+    const Caller = struct {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *Full) void {
+            var ca: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer ca.deinit();
+            _ = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
+                if (err != error.ServerFull) return;
+                _ = full.count.fetchAdd(1, .acq_rel);
+                full.first.set(testing.io);
+            };
+        }
+    };
+    // One more call than the engine takes for one server.
+    const calls = mcp.core.engine.max_calls + 1;
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var full: Full = .{};
+    var callers: [calls]std.Thread = undefined;
+    for (&callers) |*caller| caller.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &full });
+    defer {
+        cancel.store(true, .release);
+        for (callers) |caller| caller.join();
+    }
+
+    try full.first.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    // Only the one past the limit ends; the others still hold their places.
+    // A fixed window is the point: no event announces a refusal that never comes.
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
 }
 
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {

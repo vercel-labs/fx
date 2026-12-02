@@ -244,9 +244,9 @@ pub const FailureSnapshot = struct {
 
     pub fn writeJson(self: FailureSnapshot, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"source\":");
-        try std.json.Stringify.value(credentials.sourceLabel(self.source), .{}, writer);
+        try text_utils.writeJsonCompact(credentials.sourceLabel(self.source), writer);
         try writer.writeAll(",\"reason\":");
-        try std.json.Stringify.value(@tagName(self.reason), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(self.reason), writer);
         if (self.http_status) |status| {
             try writer.print(",\"http_status\":{d}", .{@backingInt(status)});
         }
@@ -464,6 +464,9 @@ pub const CredentialPreparationError = Allocator.Error || error{
     CredentialAuthorityChanged,
     GoogleSignInRequired,
     GoogleSessionDamaged,
+    /// A cancel stopped the credential load. It is not a failure, so callers
+    /// end their work as a cancel and show no credential notice.
+    Cancelled,
     /// A saved session's custom connection no longer has the protocol,
     /// base_url, or auth it was saved with (`model_provider.ProviderId.bind`).
     /// Its history may go only to that connection, so nothing is sent
@@ -494,6 +497,7 @@ pub fn prepareCredential(
         preferred,
     ) catch |err| failure: {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Cancelled) return error.Cancelled;
         if (err == error.ConfiguredProviderChanged or err == error.ConfiguredProviderRemoved) {
             debug_trace.logf("auth", "credential preparation stopped provider={t} err={s}: the session's connection changed or was removed in settings", .{ provider, @errorName(err) });
             return if (err == error.ConfiguredProviderChanged) error.ConfiguredProviderChanged else error.ConfiguredProviderRemoved;
@@ -528,6 +532,7 @@ fn prepareResolvedCredential(
 ) CredentialPreparationError!?credentials.Credential {
     var credential = resolution.credential orelse {
         if (resolution.failure) |failure| {
+            if (failure.err == error.Cancelled) return error.Cancelled;
             if (failure.err == error.GoogleSignInRequired) return error.GoogleSignInRequired;
             if (failure.source == .google_subscription and isGoogleSessionDamagedError(failure.err)) {
                 return error.GoogleSessionDamaged;
@@ -740,6 +745,41 @@ test "credential preparation preserves failure categories across providers" {
         credentials.google_session_damaged_message,
         preparationFailureNotice(error.GoogleSessionDamaged).?,
     );
+}
+
+/// Every request ends as a cancel, as after a Ctrl-C that stopped the refresh.
+const CancelledCredentialTransport = struct {
+    fn execute(_: ?*anyopaque, _: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+test "a cancel during an expired Codex login refresh stays a cancel through prepareCredential" {
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+
+    try std.testing.expectError(error.Cancelled, prepareCredential(
+        alloc,
+        CancelledCredentialTransport.provider,
+        host.unavailable_secret_store,
+        .codex,
+        null,
+    ));
+}
+
+test "a cancelled credential load is never a failure in prepareResolvedCredential" {
+    var resolution: credentials.Resolution = .{ .failure = .{ .source = .chatgpt_subscription, .err = error.Cancelled } };
+    try std.testing.expectError(error.Cancelled, prepareResolvedCredential(std.testing.allocator, .codex, 100, &resolution));
 }
 
 pub const ApiKeyTarget = enum {

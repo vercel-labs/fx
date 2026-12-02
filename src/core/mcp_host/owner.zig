@@ -14,6 +14,8 @@
 //! and the `stop` flag end it the same way, and the engine's deinit stops
 //! every server it still runs.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
@@ -189,7 +191,7 @@ const Owner = struct {
     /// Readers add one from their own threads, so `configs_mutex` guards
     /// every look and change; the owner loop reads under it too, since a put
     /// may rehash and move the entries.
-    configs: std.array_hash_map.String(OwnedConfig) = .empty,
+    configs: collections.StringArrayMap(OwnedConfig) = .empty,
     configs_mutex: std.Io.Mutex = .init,
     /// The engine's configs, in slot order: one entry per key the owner runs,
     /// each with its own arena. A key's entry goes when its last client
@@ -935,7 +937,8 @@ fn stepShellEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engin
     // The route table applied this client's leave: its id can be used again
     // once its tasks have ended too.
     if (event == .gone) owner.markLeft(event.gone);
-    var output: core.Output = .{};
+    var output: core.Output = undefined;
+    output.reset();
     core.step(state, event, &output);
     // A key the route table took stores its config now, before the engine
     // config is built from it; a refused key stores none.
@@ -975,7 +978,13 @@ fn ownerLoop(owner: *Owner) void {
         return;
     };
     defer engine_value.deinit();
-    var state: core.State = .{};
+    const state = gpa.create(core.State) catch |err| {
+        debug_trace.logf("mcp-owner", "owner route table did not allocate err={s}", .{@errorName(err)});
+        owner.stop.store(true, .release);
+        return;
+    };
+    defer gpa.destroy(state);
+    state.init();
     var taken: std.ArrayList(ShellEvent) = .empty;
     defer taken.deinit(gpa);
     // Events waiting for a server this owner dropped to finish stopping. They
@@ -994,7 +1003,7 @@ fn ownerLoop(owner: *Owner) void {
         var retry = held;
         held = .empty;
         for (retry.items) |*shell_event| {
-            if (stepShellEvent(owner, &state, &engine_value, &scratch, shell_event)) {
+            if (stepShellEvent(owner, state, &engine_value, &scratch, shell_event)) {
                 shell_event.deinit(gpa);
                 continue;
             }
@@ -1008,7 +1017,7 @@ fn ownerLoop(owner: *Owner) void {
             owner.takeEvents(&taken);
             if (taken.items.len == 0) break;
             for (taken.items) |*shell_event| {
-                if (stepShellEvent(owner, &state, &engine_value, &scratch, shell_event)) {
+                if (stepShellEvent(owner, state, &engine_value, &scratch, shell_event)) {
                     shell_event.deinit(gpa);
                     continue;
                 }
@@ -1018,7 +1027,7 @@ fn ownerLoop(owner: *Owner) void {
         const loop_poll_ms: u32 = if (comptime builtin.is_test) owner_test_controls.poll_ms_override orelse poll_ms else poll_ms;
         if (engine_value.next(loop_poll_ms)) |maybe| {
             if (maybe) |event| {
-                stepEngineEvent(owner, &state, &engine_value, &scratch, event);
+                stepEngineEvent(owner, state, &engine_value, &scratch, event);
             }
         } else |err| {
             debug_trace.logf("mcp-owner", "owner engine step failed err={s}", .{@errorName(err)});
@@ -1299,7 +1308,8 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
     // listing frame ends a session's waiting request, and that session builds
     // its failure text from this status, so the status must be there before
     // the frame that reads it.
-    var status_output: core.Output = .{};
+    var status_output: core.Output = undefined;
+    status_output.reset();
     core.step(state, .{ .engine_status = .{ .key = key } }, &status_output);
     apply(owner, state, engine_value, scratch, status_output.effects());
     var core_event: ?core.Event = null;
@@ -1375,9 +1385,9 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
         .stopped_idle => core_event = .{ .engine_stopped_idle = .{ .key = key } },
     }
     if (core_event) |e| {
-        var output: core.Output = .{};
-        core.step(state, e, &output);
-        apply(owner, state, engine_value, scratch, output.effects());
+        status_output.reset();
+        core.step(state, e, &status_output);
+        apply(owner, state, engine_value, scratch, status_output.effects());
     }
 }
 
@@ -1397,7 +1407,7 @@ fn requestsJson(a: Allocator, requests: []const mcp.mrtr.Request) []const u8 {
     // The whole request, so the session reads back what the server wrote: its
     // key, kind, params, and request object.
     var out: std.Io.Writer.Allocating = .init(a);
-    std.json.Stringify.value(requests, .{}, &out.writer) catch return "[]";
+    text_utils.writeJsonCompact(requests, &out.writer) catch return "[]";
     return out.written();
 }
 

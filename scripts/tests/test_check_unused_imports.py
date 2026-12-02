@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import io
+import os
 import pathlib
+import subprocess
 import tempfile
+import time
 import unittest
+from contextlib import redirect_stderr
 
 from scripts import check_unused_imports
 
@@ -103,8 +108,168 @@ class CheckUnusedImportsTests(unittest.TestCase):
             (root / "src").mkdir()
             (root / "src" / "a.zig").write_text('const io = @import("io.zig");\n', encoding="utf-8")
             (root / "src" / "b.zig").write_text('const io = @import("io.zig");\nconst r = io.read;\n', encoding="utf-8")
-            found = check_unused_imports.unused_imports(root, ["src/a.zig", "src/b.zig"])
+            found, unreadable = check_unused_imports.unused_imports(root, ["src/a.zig", "src/b.zig"])
         self.assertEqual([(item.path, item.name) for item in found], [("src/a.zig", "io")])
+        self.assertEqual(unreadable, [])
+
+    def test_a_name_inside_a_sentinel_length_or_slice_end_is_a_use(self) -> None:
+        self.assertEqual(unused('const max_len = @import("l.zig").max_len;\nvar buf: [1 + max_len:0]u8 = @splat(0);\n'), [])
+        self.assertEqual(unused('const max_len = @import("l.zig").max_len;\nfn f(arr: [:0]const u8) void {\n    _ = arr[0 .. 1 + max_len : 0];\n}\n'), [])
+
+    def test_a_comptime_value_before_a_colon_is_a_use(self) -> None:
+        source = 'const max_len = @import("l.zig").max_len;\nfn f(arr: [:0]const u8) void {\n    _ = arr[0..comptime max_len :0];\n}\n'
+        self.assertEqual(unused(source), [])
+
+    def test_an_asm_template_name_is_a_use(self) -> None:
+        self.assertEqual(unused('const tpl = @import("t.zig").tpl;\nfn f() void {\n    asm volatile (tpl ::: .{ .memory = true });\n}\n'), [])
+
+    def test_a_zig_fmt_multiline_import_with_a_trailing_comma_is_checked(self) -> None:
+        self.assertEqual(unused('const store = @import(\n    "store.zig",\n);\n'), ["store"])
+        self.assertEqual(unused('const store = @import(\n    "store.zig",\n);\nconst s = store.open;\n'), [])
+
+    def test_every_label_form_is_no_use(self) -> None:
+        for head in ("while (true)", "for (0..1) |_|", "inline for (.{1}) |_|", "switch (1)"):
+            body = "{ else => break :step, }" if head.startswith("switch") else "{ break :step; }"
+            source = 'const step = @import("step.zig");\nfn f() void {\n    step: ' + head + " " + body + "\n}\n"
+            self.assertEqual(unused(source), ["step"], head)
+
+    def test_every_label_form_after_an_expression_start_is_no_use(self) -> None:
+        # After `return`, only the label rule can tell the name is not a use.
+        for labeled in (
+            "step: { break :step 1; }",
+            "step: while (true) { break :step 1; }",
+            "step: for (0..1) |_| { break :step 1; } else 0",
+            "step: inline for (.{1}) |_| { break :step 1; } else 0",
+            "step: switch (1) { else => break :step 1, }",
+        ):
+            source = 'const step = @import("step.zig");\nfn f() u8 {\n    return ' + labeled + ";\n}\n"
+            self.assertEqual(unused(source), ["step"], labeled)
+
+    def test_a_field_after_a_comma_is_no_use(self) -> None:
+        self.assertEqual(unused('const name = @import("name.zig");\nconst S = struct { a: u8, name: u8 };\n'), ["name"])
+        self.assertEqual(unused('const name = @import("name.zig");\nconst S = struct { a: u8, comptime name: u8 = 1 };\n'), ["name"])
+
+    def test_another_builtin_call_is_not_an_import(self) -> None:
+        self.assertEqual(unused('const data = @embedFile("a.txt");\n'), [])
+
+    def test_every_field_form_is_no_use(self) -> None:
+        source = (
+            'const name = @import("name.zig");\n'
+            "const S = struct {\n"
+            "    const other = 1;\n"
+            "    name: u8 = 0,\n"
+            "};\n"
+            "const U = struct {\n"
+            "    comptime name: u8 = 2,\n"
+            "};\n"
+            "const T = struct {\n"
+            "    fn g() void {}\n"
+            "    name: u8,\n"
+            "    comptime name: u8 = 1,\n"
+            "};\n"
+        )
+        self.assertEqual(unused(source), ["name"])
+
+    def test_a_tag_that_shares_the_name_counts_as_a_use(self) -> None:
+        # Never a false positive: a tag of the same name hides an unused import.
+        self.assertEqual(unused('const limits = @import("limits.zig");\nconst E = enum { limits, other };\n'), [])
+
+    def test_reading_is_linear_on_unclosed_quotes(self) -> None:
+        # One line of 20,000 unclosed quote pairs. A closed-only string or char
+        # pattern retries from every quote, which is quadratic: seconds here.
+        cases = {
+            "double": '"\\' * 20_000,
+            "single then double": "'\"\\" * 20_000,
+            "quoted names": '@"\\' * 20_000,
+            # A closed-only char pattern backtracks over each way to pair these.
+            "backslashes in a char": "'" + "\\" * 40,
+            "backslashes in a string": '"' + "\\" * 40,
+        }
+        for label, line in cases.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                check_unused_imports.tokens(line + "\n")
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
+
+    def test_checking_is_linear_in_the_number_of_imports(self) -> None:
+        # Each import used once, and one unused. A scan of every token for each
+        # import is quadratic: many seconds at this size.
+        lines = [f'const m{i} = @import("m{i}.zig");' for i in range(20_000)]
+        lines += [f"const u{i} = m{i}.x;" for i in range(1, 20_000)]
+        start = time.perf_counter()
+        found = check_unused_imports.unused_in("a.zig", "\n".join(lines) + "\n")
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual([("a.zig", 1, "m0")], [(item.path, item.line, item.name) for item in found])
+
+    def test_an_unclosed_string_ends_at_its_line(self) -> None:
+        source = 'const a = @import("a.zig");\nconst s = "x\\\nconst b = a.f;\n'
+        self.assertEqual(unused(source), [])
+        self.assertEqual(unused('const a = @import("a.zig");\nconst s = "a.f\nconst t = 1;\n'), ["a"])
+        # A char literal ends at its line too.
+        self.assertEqual(unused('const a = @import("a.zig");\nconst c = \'x\nconst t = a.f;\n'), [])
+        self.assertEqual(unused('const a = @import("a.zig");\nconst c = \'a.f\nconst t = 1;\n'), ["a"])
+        # An unclosed quoted name names nothing, so it hides no unused import.
+        self.assertEqual(unused('const ab = @import("x.zig");\nconst s = @"abc\n'), ["ab"])
+
+    def test_an_unclosed_quoted_name_or_import_path_names_nothing(self) -> None:
+        # An escaped quote at the line's end does not close the name or path.
+        for text in ('@"abc\\"', '@"\\"', '@"\\\\\\"'):
+            with self.subTest(text):
+                self.assertEqual([], [(t.kind, t.text) for t in check_unused_imports.tokens(text + "\n")])
+        self.assertEqual(unused('const @"foo\\"\n= @import("x.zig");\n'), [])
+        self.assertEqual(unused('const a = @import("x.zig\n);\n'), [])
+        self.assertEqual(unused('const a = @import("x.zig\\"\n);\n'), [])
+
+    def test_a_closed_quoted_name_is_a_name(self) -> None:
+        self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
+        self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])
+
+    def test_an_unclosed_literal_ends_at_a_crlf_line_end(self) -> None:
+        self.assertEqual(unused('const a = @import("a.zig");\r\nconst s = "x\\\r\nconst b = a.f;\r\n'), [])
+        self.assertEqual(unused("const a = @import(\"a.zig\");\r\nconst c = 'x\\\r\nconst b = a.f;\r\n"), [])
+
+    def test_an_empty_file_has_no_imports(self) -> None:
+        self.assertEqual(unused(""), [])
+        self.assertEqual(unused("const"), [])
+
+
+class MainTests(unittest.TestCase):
+    def run_main(self, files: dict[str, bytes], delete: tuple[str, ...] = ()) -> tuple[int, str]:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            for path, data in files.items():
+                (root / path).parent.mkdir(parents=True, exist_ok=True)
+                (root / path).write_bytes(data)
+            subprocess.run(["git", "add", "-A"], cwd=root, check=True)
+            for path in delete:
+                (root / path).unlink()
+            stderr = io.StringIO()
+            cwd = os.getcwd()
+            os.chdir(root)
+            try:
+                with redirect_stderr(stderr):
+                    code = check_unused_imports.main([])
+            finally:
+                os.chdir(cwd)
+            return code, stderr.getvalue()
+
+    def test_a_clean_tree_passes_quietly(self) -> None:
+        self.assertEqual(self.run_main({"src/a.zig": b'const io = @import("io.zig");\nconst r = io.read;\n'}), (0, ""))
+
+    def test_an_unused_import_fails_and_names_its_line(self) -> None:
+        code, err = self.run_main({"src/a.zig": b'const io = @import("io.zig");\n'})
+        self.assertEqual(code, 1)
+        self.assertIn("src/a.zig:1: io", err)
+
+    def test_a_file_that_cannot_be_read_fails_with_its_path_and_reason(self) -> None:
+        code, err = self.run_main({"src/bad.zig": b"\xff\xfe", "src/gone.zig": b"const x = 1;\n"}, delete=("src/gone.zig",))
+        self.assertEqual(code, 1)
+        self.assertIn("src/bad.zig: not UTF-8", err)
+        self.assertIn("src/gone.zig: cannot read", err)
+        self.assertNotIn("Traceback", err)
 
 
 if __name__ == "__main__":

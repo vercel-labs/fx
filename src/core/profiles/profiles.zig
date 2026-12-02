@@ -508,6 +508,7 @@ fn hasProfileSettings(arena: Allocator, dir_path: []const u8, name: []const u8) 
 }
 
 fn traceModPinProblems(op: []const u8, problems: []const []u8) void {
+    if (!debug_trace.isScopeEnabled("profile")) return;
     for (problems) |problem| {
         debug_trace.logf("profile", "mod_pin_skipped op={s} problem={s}", .{ op, problem });
     }

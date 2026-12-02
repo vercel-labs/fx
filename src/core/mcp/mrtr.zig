@@ -6,6 +6,7 @@
 //! came.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const elicitation = @import("elicitation.zig");
 const json_decode = @import("../shared/json_decode.zig");
@@ -157,7 +158,7 @@ const BoundsFrame = struct {
     object: bool,
     members: usize = 0,
     expect_key: bool = true,
-    names: std.StringHashMapUnmanaged(void) = .empty,
+    names: collections.StringArrayMap(void) = .empty,
 };
 
 /// Whether the JSON text of one request goes past a bound of `validateJsonBounds`, read as the tree
@@ -392,7 +393,7 @@ fn stringifyBounded(
 ) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(value, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(value, &out.writer) catch
         return error.OutOfMemory;
     if (out.written().len > max_bytes) return error.MetadataLimitExceeded;
     return try out.toOwnedSlice();

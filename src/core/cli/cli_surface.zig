@@ -4063,9 +4063,9 @@ fn writeWorkspaceCommandError(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":");
-    try std.json.Stringify.value(@errorName(err), .{}, &out.writer);
+    try text_utils.writeJsonCompact(@errorName(err), &out.writer);
     try out.writer.writeByte('}');
     try writeJsonLine(deps, out.writer.buffered());
 }
@@ -4091,7 +4091,7 @@ fn writeWorkspaceIndeterminateError(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":\"SettingsCommitIndeterminate\"}");
     try writeJsonLine(deps, out.writer.buffered());
 }
@@ -9405,7 +9405,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
             var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
             errdefer model_catalog.freeModelCatalog(a, &entries);
             try entries.append(a, .{
-                .id = try a.dupe(u8, "spacexai/grok-4.7"),
+                .id = try a.dupe(u8, "google/gemini-4-neon"),
                 .model_type = try a.dupe(u8, "language"),
             });
             return .{ .catalog = entries };
@@ -9432,7 +9432,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
         &notice1,
     ));
     try std.testing.expectEqualStrings(
-        "New chats now use Vercel AI Gateway with spacexai/grok-4.7. To go back, run fx provider google.",
+        "New chats now use Vercel AI Gateway with google/gemini-4-neon. To go back, run fx provider google.",
         notice1.line.?,
     );
 

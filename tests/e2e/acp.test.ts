@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import {
@@ -2306,7 +2306,7 @@ describe("acp: model-independent", () => {
           const result = await runPrompt(client, "Which model answers?", TIMEOUT);
           expect(result.promptResult.result.stopReason).toBe("end_turn");
           expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
-            .toEqual([hasPass ? "deepseek/deepseek-v4.1-flash" : "spacexai/grok-4.7"]);
+            .toEqual([hasPass ? "deepseek/deepseek-v4.1-flash" : "google/gemini-4-neon"]);
           expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id")))
             .toEqual([hasPass ? "zai/glm-5.3-flash" : "openai/gpt-5.6-luna"]);
           // The answer is saved for the next run, and the model is not.
@@ -2699,7 +2699,7 @@ describe("acp: model-independent", () => {
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_TOKEN_PASS_CHECKS_OK"), {
         models: [
           {
-            id: "spacexai/grok-4.7",
+            id: "google/gemini-4-neon",
             type: "language",
             tags: ["tool-use"],
             pricing: { fast: { input: "0.1", output: "0.2" } },
@@ -7579,6 +7579,58 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    `ACP refuses to load a session whose saved client system prompt is a list of bytes`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-system-prompt-bytes-");
+      const gateway = startFakeGateway([finalText("I am the browser assistant.")]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", {
+          cwd: root.workspace,
+          mcpServers: [],
+          systemPrompt: [{ type: "text", text: "You run inside Mini." }],
+          systemPromptMode: "append",
+        }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        const first = await runPrompt(client, "Who are you?", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+
+        // Bytes that are not UTF-8, and a terminal's escape sequence.
+        for (const bytes of [[255], [27, 91, 50, 74]]) {
+          rebuildLog(root.home, sessionId, (line) =>
+            line.kind === "set" && line.key === "client_prompt" ? { ...line, value: bytes } : line);
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 10);
+          const loaded = await client.request("session/load", {
+            sessionId,
+            cwd: root.workspace,
+            mcpServers: [],
+          }, 11) as any;
+          expect(loaded.error.message).toBe("Session client system prompt could not be restored");
+          expect(client.stderr).toBe("");
+          await client.close();
+        }
+        expect(gateway.requests).toHaveLength(1);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     `ACP session/new cwd selects the session workspace`,
     async () => {
       const root = createIsolatedRoot("fx-acp-session-cwd-");
@@ -10388,15 +10440,20 @@ describe("acp: model-independent", () => {
   // An editor's answer in a `format: "uri"` field is held to the rule for an MCP server's URL: `std.Uri` alone took a
   // bracketed host that is no IPv6 literal, and fx sent it to the server as the answer.
   for (const row of [
-    { name: "takes", input: "http://[::1]:8080/x", refused: false },
-    { name: "refuses", input: "https://[]/x", refused: true },
-    { name: "refuses", input: "http://[::1]evil.test:8080/x", refused: true },
+    { format: "uri", input: "http://[::1]:8080/x", refused: false },
+    { format: "uri", input: "https://[]/x", refused: true },
+    { format: "uri", input: "http://[::1]evil.test:8080/x", refused: true },
     // `std.Uri` also keeps a space or a control character.
-    { name: "refuses", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
-    { name: "refuses", input: "https://example.test/my path", refused: true },
+    { format: "uri", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
+    { format: "uri", input: "https://example.test/my path", refused: true },
+    // A `format: "email"` answer refuses a space and every control byte, as a uri answer does.
+    { format: "email", input: "user@example.test", refused: false },
+    { format: "email", input: "us er@example.test", refused: true },
+    { format: "email", input: "user@example.test\r\nX-Injected: 1", refused: true },
+    { format: "email", input: "user@exa\x7fmple.test", refused: true },
   ]) {
     test(
-      `an editor's answer ${JSON.stringify(row.input)} in a uri field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,
+      `an editor's answer ${JSON.stringify(row.input).replaceAll("\x7f", "\\u007f")} in ${row.format === "email" ? "an" : "a"} ${row.format} field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,
       async () => {
         const root = createIsolatedRoot("fx-acp-mcp-uri-field-");
         const pidPath = join(root.root, "mcp-uri-field.pid");
@@ -10417,7 +10474,7 @@ describe("acp: model-independent", () => {
               mcpServers: [acpStdioServer("unused", pidPath, "mrtr_input_required", {
                 FX_MCP_WIRE_LOG: wirePath,
                 FX_MCP_EXPECT_ELICITATION: "form",
-                FX_MCP_COMPACT_FIELD: JSON.stringify({ type: "string", format: "uri" }),
+                FX_MCP_COMPACT_FIELD: JSON.stringify({ type: "string", format: row.format }),
               })],
             },
             2,

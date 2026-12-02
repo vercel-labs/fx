@@ -704,7 +704,7 @@ fn writeRedactedJsonValue(
     redact_value: bool,
 ) !void {
     if (redact_value) {
-        try std.json.Stringify.value("[REDACTED]", .{}, writer);
+        try text_utils.writeJsonCompact("[REDACTED]", writer);
         return;
     }
 
@@ -716,7 +716,7 @@ fn writeRedactedJsonValue(
             while (iter.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 if (policy.web_fetch and
                     std.mem.eql(u8, entry.key_ptr.*, "url") and
@@ -749,7 +749,7 @@ fn writeRedactedJsonValue(
             try writer.writeByte(']');
         },
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
-        else => try std.json.Stringify.value(value, .{}, writer),
+        else => try text_utils.writeJsonCompact(value, writer),
     }
 }
 
@@ -760,7 +760,7 @@ fn writeMaskedJsonString(
 ) !void {
     const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 fn shouldRedactArgumentValue(key: []const u8) bool {
