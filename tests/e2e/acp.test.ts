@@ -5699,6 +5699,42 @@ describe("acp: model-independent", () => {
     TIMEOUT * 4,
   );
 
+  // Two deaths with a send on the wire reach the recovery module's crash question
+  // (`tests/tla/recovery/Recovery.tla` CrashLoopAsks). fx acp sets no continue flag, so nothing
+  // answers it: the client gets the question as a status, no send goes out, and the prompt waits
+  // until the client stops it with session/cancel.
+  test(
+    "ACP: after two kills while a request is on the wire, continueRecovery shows the crash question, sends nothing, and waits for session/cancel",
+    async () => {
+      const run = await stopWhileSending("SIGKILL", 2);
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({ cwd: run.root.workspace, env: fakeGatewayEnv(run.root, run.gateway) });
+        run.setSession(await startAutoSession(client));
+        sendPrompt(client, 40, "ACP request killed twice");
+        for (let kill = 1; kill <= 2; kill += 1) {
+          if (kill > 1) client = await run.resume(12);
+          expect((await run.sendOrQuestion(client, kill)).sent).toBe(true);
+          await run.stop(client);
+        }
+        client = await run.resume(12);
+        const asked = await run.sendOrQuestion(client, 3);
+        expect(asked.sent).toBe(false);
+        expect(asked.recovery).toMatchObject({ message: "This request crashed fx twice · Enter to retry, Esc to cancel" });
+        expect(run.gateway.requests).toHaveLength(2);
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+        const cancelled = await readResponse(client, 12, TIMEOUT);
+        expect(cancelled.result.stopReason).toBe("cancelled");
+        expect(run.gateway.requests).toHaveLength(2);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
   test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
