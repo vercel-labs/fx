@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# fx's continuation module in src/core/continuation decides how a turn that fx
+# fx's continuation module in src/libfx/continuation decides how a turn that fx
 # stopped goes on: the answer for each tool call the stop left running, and
 # whether the model reads a resume notice. It never acts: its callers carry out
 # its answers. Code outside imports only the front door, continuation.zig.
@@ -15,7 +15,7 @@ cd "$repo_root"
 # shellcheck source=scripts/zig-imports.sh
 source scripts/zig-imports.sh
 
-folder="src/core/continuation"
+folder="src/libfx/continuation"
 
 outside_imports="$(zig_imports --untracked -- src ":(exclude)$folder")"
 reaching_in="$({

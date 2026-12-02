@@ -18,7 +18,7 @@ pub const Stop = enum {
     /// host's hard cut-off, or a closed window (SIGHUP, SIGTERM).
     interrupted,
     /// The host stopped the turn between steps to continue it later
-    /// (`src/core/quiesce/`, libfx `yieldAt`, Ctrl+G).
+    /// (`src/libfx/quiesce/`, libfx `yieldAt`, Ctrl+G).
     yielded,
 };
 

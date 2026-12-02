@@ -53,10 +53,10 @@ NOT_READ = (f"src/{IMPORTS_FILE}",)
 DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",
     "src/core/compactor": "src/core/compactor/compactor.zig",
-    "src/core/continuation": "src/core/continuation/continuation.zig",
+    "src/libfx/continuation": "src/libfx/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
-    "src/core/quiesce": "src/core/quiesce/quiesce.zig",
-    "src/core/recovery": "src/core/recovery/recovery.zig",
+    "src/libfx/quiesce": "src/libfx/quiesce/quiesce.zig",
+    "src/libfx/recovery": "src/libfx/recovery/recovery.zig",
     "src/core/session_manager": "src/core/session_manager/api.zig",
     "src/libfx": "src/libfx/lib.zig",
 }

@@ -12,7 +12,7 @@ const context_limits = @import("../config/context_limits.zig");
 const credential_authority = @import("../auth/credential_authority.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const json_decode = @import("../shared/json_decode.zig");
-const continuation = @import("../continuation/continuation.zig");
+const continuation = @import("../../libfx/continuation/continuation.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;

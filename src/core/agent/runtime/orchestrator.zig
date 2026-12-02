@@ -31,7 +31,7 @@ const mem_utils = @import("../../shared/mem_utils.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const io_mod = @import("../../shared/io.zig");
-const quiesce = @import("../../quiesce/quiesce.zig");
+const quiesce = @import("../../../libfx/quiesce/quiesce.zig");
 const host_target = @import("../../hosts/target.zig");
 const runtime_profile = @import("../../hosts/runtime_profile.zig");
 const secret = @import("../../auth/secret.zig");
@@ -9511,7 +9511,7 @@ fn processQueuedPromptLoop(
         null;
     var response_language_correction_attempted = false;
     // How the next resend is phrased, from the tool evidence of the attempt
-    // that failed. `src/core/recovery/` decides when to resend.
+    // that failed. `src/libfx/recovery/` decides when to resend.
     var recovery_strategy: ?resend_strategy.Strategy = if (job.recovery_checkpoint) |checkpoint|
         restoredRecoveryStrategy(checkpoint)
     else
@@ -9534,7 +9534,7 @@ fn processQueuedPromptLoop(
     else
         null;
     // Whether this prompt has sent a request yet, for a host that stops the
-    // turn between steps (`src/core/quiesce/`).
+    // turn between steps (`src/libfx/quiesce/`).
     var turn_quiesce: quiesce.State = .{};
     var yield_skip_traced = false;
     // The session sends one runtime context ahead of the history; a change
@@ -9755,7 +9755,7 @@ fn processQueuedPromptLoop(
                 settle_deferred_tool_starts(deps, &stream_ctx, arena, turn_id, config.cancel_flag);
             }
         }
-        // This step's model request, recovered by `src/core/recovery/`: it
+        // This step's model request, recovered by `src/libfx/recovery/`: it
         // decides when to resend after a transient failure, and the status
         // line says so. Prefill, language, image-size, and overflow retries
         // stay fx's own and resend inside the same module send.

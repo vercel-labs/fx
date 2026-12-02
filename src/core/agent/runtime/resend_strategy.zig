@@ -1,6 +1,6 @@
 //! How fx resends a model request after a transient failure.
 //!
-//! `src/core/recovery/` decides when to resend. This file decides what the
+//! `src/libfx/recovery/` decides when to resend. This file decides what the
 //! resent request says, from what the failed attempt already delivered: a
 //! request that never left, or an answer that broke off before any tool call,
 //! resends unchanged, with no word to the model that it was interrupted, and

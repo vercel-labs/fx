@@ -1,4 +1,4 @@
-//! Drives the request-recovery module (`src/core/recovery/`) for the TLA+
+//! Drives the request-recovery module (`src/libfx/recovery/`) for the TLA+
 //! driver in this folder. It reads one JSON operation per line from the file
 //! named by its first argument and writes one JSON result per operation to
 //! the file named by its second.

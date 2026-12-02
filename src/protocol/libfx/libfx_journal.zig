@@ -91,7 +91,7 @@ pub const Journal = struct {
     open_turn_id: TurnId = .{},
     last_turn_id: TurnId = .{},
     /// When the running turn stops: the host's time, if it gave one, and
-    /// whether the prompt has sent a model request yet (`src/core/quiesce/`).
+    /// whether the prompt has sent a model request yet (`src/libfx/quiesce/`).
     quiesce: quiesce.State = .{},
     /// The host stores every input before it hands it in, so a progress that
     /// places one, or a turn's first, need not wait for the host.

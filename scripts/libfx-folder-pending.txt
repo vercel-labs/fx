@@ -58,9 +58,6 @@ src/core/permissions/
 !src/core/permissions/auto_classifier
 !src/core/permissions/approval_prompt.zig
 
-src/core/quiesce/
-src/core/recovery/
-src/core/continuation/
 src/core/hooks/
 src/core/modes/
 
