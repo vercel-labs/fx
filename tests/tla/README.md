@@ -199,7 +199,7 @@ bun tests/tla/drivers/agents_menu/row-order.ts --runs 3        # the built fx's 
 bun tests/tla/drivers/gateway_open/driver.ts --self-check   # open_job.zig along OpenCancel.tla, and four planted bugs
 tests/tla/compaction_progress/check.sh                  # the compaction row's number and its planted bugs
 tests/tla/import_rules/check.sh                         # the import rules, the real tree along them, and their planted bugs
-bun tests/tla/drivers/import_rules/driver.ts --base <commit>   # one pull request's import graph, checked by TLC; --self-check plants changes
+bun tests/tla/drivers/import_rules/driver.ts --base <commit>   # one pull request's import graph, checked by TLC; --self-check plants changes; on a stacked branch, pass its base
 bun tests/tla/drivers/compaction_progress/driver.ts --self-check   # compaction_progress.zig along CompactionProgress.tla, and nine planted code bugs
 tests/tla/grok_oauth/check.sh                           # which account a Grok sign-in saves, and its planted bugs
 bun tests/tla/drivers/grok_oauth/driver.ts --self-check # fx login grok and fx ask along GrokIdentity.tla
