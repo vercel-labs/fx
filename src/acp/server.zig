@@ -2681,7 +2681,10 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// close stops all work, as every last close does (LastCloseEndsQueuedWork).
 fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
     const membership = state.memberships.items[index];
-    if (!lastHolderOfEmpty(membership.session)) return removeMembershipAt(state, index);
+    if (!lastHolderOfEmpty(membership.session)) {
+        prompt_test_controls.noteHolderLetsGo();
+        return removeMembershipAt(state, index);
+    }
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
         const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
@@ -11184,6 +11187,76 @@ test "a follower that leaves after the owner left while it read its standing clo
     test_host.shared.mutex.lockUncancelable(io_mod.getIo());
     defer test_host.shared.mutex.unlock(io_mod.getIo());
     try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.memberships.items.len);
+    try std.testing.expectEqual(@as(usize, 0), follower.memberships.items.len);
+}
+
+/// Waits up to `timeout_ms` for `host` to list no session, as `waitForSessionsToEnd` waits before
+/// `fx acp` exits, and returns whether it got there. A session that nobody closes stays listed, so
+/// the test fails at the timeout instead of hanging.
+fn sessionsEndWithin(host: *Host, timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (true) : (waited += 1) {
+        {
+            host.shared.mutex.lockUncancelable(io_mod.getIo());
+            defer host.shared.mutex.unlock(io_mod.getIo());
+            if (host.shared.sessions.items.len == 0) return true;
+        }
+        if (waited >= timeout_ms) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+}
+
+// X112. Both clients end at once. The owner leaves while the follower is still a member, so it is not
+// the last holder, and it lets go. Before it lowers the holder count, the follower leaves as the last
+// member and reads that count, which still names the owner's hold, so it lets go too. Then nobody
+// closes the session, and `fx acp` never exits (`tests/tla/acp/AcpSessionStaysOpen.tla` LastHolderCloses,
+// mutant-b-stale-holders).
+test "two holders that let go of a session at once leave one of them to close it" {
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var follower_wire = AnswerWire{ .alloc = alloc };
+    defer follower_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openAnswerSession(alloc, &state, &follower);
+
+    var holder_gate = prompt_test_controls.Gate{};
+    prompt_test_controls.holder_gate = &holder_gate;
+    defer prompt_test_controls.holder_gate = null;
+    // The owner's input ends while the follower is a member, and its let-go parks on its own thread.
+    try std.testing.expect(leaveMember(&state, session, .left));
+    const Release = struct {
+        fn run(owner: *ServerState, released: *ActiveSessionState) void {
+            releaseMembershipForSession(owner, released, .left);
+        }
+    };
+    const owner_thread = try std.Thread.spawn(.{}, Release.run, .{ &state, session });
+    holder_gate.awaitReached();
+    // The follower's input ends while the owner's let-go is parked.
+    detachFollower(&follower, "session_answers", .left);
+    holder_gate.release();
+    owner_thread.join();
+
+    try std.testing.expect(sessionsEndWithin(&test_host, lock_cycle_timeout_ms));
     try std.testing.expectEqual(@as(usize, 0), state.memberships.items.len);
     try std.testing.expectEqual(@as(usize, 0), follower.memberships.items.len);
 }

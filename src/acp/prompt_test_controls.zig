@@ -147,6 +147,17 @@ pub fn noteMemberRemoved() void {
     }
 }
 
+/// Set by a unit test. The first holder that lets go of a session because it is not the last
+/// holder parks after that decision and before it lets go (`releaseMembershipAt`), and every
+/// later one passes (`parkFirst`). Null outside a test.
+pub var holder_gate: ?*Gate = null;
+
+pub fn noteHolderLetsGo() void {
+    if (comptime builtin.is_test) {
+        if (holder_gate) |gate| gate.parkFirst();
+    }
+}
+
 /// Set by a unit test. A session request parks after its first target decision, before it checks
 /// what its connection follows (`requireParsedSessionTarget`). A leave in that window can make the
 /// connection the main, and then the decision is read again. Null outside a test.
