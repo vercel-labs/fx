@@ -168,6 +168,7 @@ pub fn queryParts(alloc: Allocator, cwd: []const u8, budget_ms: u32) Allocator.E
 /// Names each part `/trace` leaves out of its git record because git did not
 /// finish it.
 fn logUnfinished(parts: Parts, budget_ms: u32) void {
+    if (!debug_trace.isScopeEnabled("core")) return;
     var buffer: [160]u8 = undefined;
     var dropped: std.Io.Writer = .fixed(&buffer);
     for (std.enums.values(Part)) |part| {
