@@ -80,7 +80,11 @@
 # with no member left closes it (LastHolderCloses): mutant-b-holder-keeps-open is
 # fx before that close, where a leaver that read the session with another member
 # only let go of it, and mutant-b-stale-close closes on a stale read while a
-# member remains (StaysOpenWhileMember).
+# member remains (StaysOpenWhileMember). The last leave stops the running turn,
+# whoever started it, on a close, and on an input end unless the leaver or the
+# turn's sender kept (LastLeaveStopsUnkeptTurn): mutant-b-left-turn-runs is the
+# model before that rule, which let a turn that an earlier leaver left running go
+# on, and mutant-b-left-turn-runs-others shows that it breaks no other rule.
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -321,6 +325,8 @@ AcpSessionStaysOpen mutant-mode-any MainChangesModeOnly
 AcpSessionStaysOpen mutant-last-no-cancel LastLeaverRule
 AcpSessionStaysOpen mutant-b-holder-keeps-open LastHolderCloses
 AcpSessionStaysOpen mutant-b-stale-close StaysOpenWhileMember
+AcpSessionStaysOpen mutant-b-left-turn-runs LastLeaveStopsUnkeptTurn
+AcpSessionStaysOpen mutant-b-left-turn-runs-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1
