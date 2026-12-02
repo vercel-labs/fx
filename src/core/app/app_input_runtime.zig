@@ -682,7 +682,7 @@ pub fn Runtime(comptime App: type) type {
             // A paste with nowhere to go, such as one over a device sign-in,
             // gets the notice it gets when it ends: pasting again won't help.
             const takes_text = paste_rt.captureTakesText(app, app.input_runtime.paste.owner);
-            app.input_runtime.paste.resetSecretWithTrace(.stalled);
+            app.input_runtime.paste.resetWithTrace(.stalled);
             app.terminal_input_runtime.resetEscapeDecoder();
             shell_runtime.resumeResizeCursorProbeAfterPaste(&app.terminal_input_runtime.terminal_cursor_probe, now);
             app.shell.render_requests.request(.footer);
@@ -13233,6 +13233,41 @@ test "app_input_runtime a card that shows mid-paste over the key field or a devi
     }
 }
 
+test "app_input_runtime a composer paste that never ends stops after a stall, keeps the draft, and gives typed keys back" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "composer-stall.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "keep");
+    // The end marker never comes, so the paste stalls and ends. Its text is
+    // dropped whole, and the draft stays as the person left it.
+    try feedRoutingBytes(&app, "\x1b[200~hello");
+    try std.testing.expect(app.input_runtime.paste.active());
+    try passStalledPaste(&app);
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("keep", app.input_runtime.edit_state.input.items);
+    try std.testing.expectEqualStrings("The paste stopped before it finished, so fx dropped it. Paste again.", app.notice_body.items);
+
+    // The keys after the stall are the person's own again.
+    try feedRoutingBytes(&app, "x");
+    try std.testing.expectEqualStrings("keepx", app.input_runtime.edit_state.input.items);
+    debug_trace.shutdown();
+
+    const trace = try readTraceFileForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=5 reason=stalled"));
+}
+
 test "app_input_runtime a picker paste that never ends stops after a stall, so typed keys close the field and answer a later card" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);
@@ -13241,7 +13276,7 @@ test "app_input_runtime a picker paste that never ends stops after a stall, so t
     // The end marker never comes, so the paste stalls and ends, and the
     // person's Ctrl+C then closes the key field.
     try feedRoutingBytes(&app, "\x1b[200~ab");
-    try passStalledSignInPaste(&app);
+    try passStalledPaste(&app);
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expectEqualStrings("The paste stopped before it finished, so fx dropped it. Paste again.", app.notice_body.items);
     try std.testing.expectEqual(@as(usize, 0), app.auth.pickerView().api_key_mask_count);
@@ -13260,7 +13295,7 @@ test "app_input_runtime a picker paste that never ends does not follow the perso
     defer app.deinit();
     app.auth.openApiKeyPicker(alloc);
     try feedRoutingBytes(&app, "\x1b[200~ab");
-    try passStalledSignInPaste(&app);
+    try passStalledPaste(&app);
     try feedRoutingBytes(&app, "\x03");
     try std.testing.expect(!app.input_runtime.paste.active());
 
@@ -13304,10 +13339,10 @@ fn testSignInPickerOpen(app: *RoutingFakeApp, picker: TestSignInPicker) bool {
     };
 }
 
-/// Runs the input clock past the point where a sign-in paste with no new
-/// bytes has stalled: the event loop's next pass sees the paste's last
+/// Runs the input clock past the point where a paste with no new bytes has
+/// stalled: the event loop's next pass sees the paste's last
 /// bytes, and a later pass finds none.
-fn passStalledSignInPaste(app: *RoutingFakeApp) !void {
+fn passStalledPaste(app: *RoutingFakeApp) !void {
     const now = io_mod.milliTimestamp();
     try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), now);
     try Runtime(RoutingFakeApp).expireTerminalInputGestures(app, app.agent(), now + 5_000);
@@ -13326,7 +13361,7 @@ test "app_input_runtime an Esc in a sign-in paste that never ends closes no pick
             app.agent().wait_card_prompt.active = true;
 
             // The end marker never comes, so the paste stalls and ends.
-            try passStalledSignInPaste(&app);
+            try passStalledPaste(&app);
             try feedRoutingBytes(&app, "\r");
 
             try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
@@ -13347,7 +13382,7 @@ test "app_input_runtime a sign-in that closes by itself during a paste that neve
     try std.testing.expect(!app.auth.signInEntryActive());
     app.agent().wait_card_prompt.active = true;
 
-    try passStalledSignInPaste(&app);
+    try passStalledPaste(&app);
     try feedRoutingBytes(&app, "\r");
 
     try std.testing.expectEqual(@as(usize, 1), app.wait_card_answers);
@@ -13443,7 +13478,7 @@ test "app_input_runtime a stalled paste over a device sign-in gets the notice th
     defer app.deinit();
     try enterPendingTestSignIn(&app, alloc, false);
     try feedRoutingBytes(&app, "\x1b[200~ab");
-    try passStalledSignInPaste(&app);
+    try passStalledPaste(&app);
 
     try std.testing.expect(!app.input_runtime.paste.active());
     try std.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
@@ -13501,7 +13536,7 @@ test "app_input_runtime a sign-in paste dropped whole traces every byte it broug
                 const typed: [auth_runtime.max_api_key_entry_bytes]u8 = @splat('t');
                 try feedRoutingBytes(&app, &typed);
                 try feedRoutingBytes(&app, "\x1b[200~abcde");
-                try passStalledSignInPaste(&app);
+                try passStalledPaste(&app);
                 break :expected "sign-in paste dropped bytes=5 reason=stalled";
             },
             .control_bytes_over_device_sign_in => expected: {
