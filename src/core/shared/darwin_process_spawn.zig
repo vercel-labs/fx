@@ -472,6 +472,13 @@ test "Darwin spawn keeps the named errno for a result code in the errno range" {
     try std.testing.expectError(error.SystemResources, check_spawn_call(@as(c_int, @backingInt(std.posix.E.NOMEM))));
 }
 
+test "FXC-2431: errno_from_code names a code in the errno range and returns null outside it" {
+    try std.testing.expectEqual(@as(?std.posix.E, .SRCH), errno_from_code(@backingInt(std.posix.E.SRCH)));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(-1));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.minInt(c_int)));
+    try std.testing.expectEqual(@as(?std.posix.E, null), errno_from_code(std.math.maxInt(c_int)));
+}
+
 test "Darwin spawn resolves argv through parent PATH and replaces the child environment" {
     const io = try darwin_io();
     const alloc = std.testing.allocator;
@@ -781,17 +788,19 @@ test "parallel Darwin spawns isolate descriptors and each output reaches EOF" {
         .{ .io = io, .start = &start, .token = "seven" },
     };
     var threads: [workers.len]std.Thread = undefined;
-    var started: usize = 0;
-    errdefer {
-        for (0..started) |_| start.post(io);
-        for (threads[0..started]) |thread| thread.join();
+    {
+        // The started threads go together once every spawn is done, and each
+        // is joined once, on every way out of this block.
+        var started: usize = 0;
+        defer {
+            for (0..started) |_| start.post(io);
+            for (threads[0..started]) |thread| thread.join();
+        }
+        for (&threads, &workers) |*thread, *worker| {
+            thread.* = try std.Thread.spawn(.{}, ParallelSpawn.run, .{worker});
+            started += 1;
+        }
     }
-    for (&threads, &workers) |*thread, *worker| {
-        thread.* = try std.Thread.spawn(.{}, ParallelSpawn.run, .{worker});
-        started += 1;
-    }
-    for (threads) |_| start.post(io);
-    for (threads) |thread| thread.join();
     for (workers) |worker| try std.testing.expect(worker.passed);
 }
 

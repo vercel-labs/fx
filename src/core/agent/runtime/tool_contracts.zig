@@ -94,6 +94,7 @@ pub const ToolFailureKind = enum(u8) {
 pub const ToolExecutionResult = struct {
     model_content_kind: tool_dispatch.ModelContentKind = .ordinary,
     model_output: []const u8,
+    display_output: ?[]const u8 = null,
     status: ToolExecutionStatus = .success,
     cancelled: bool = false,
     status_detail: ?[]const u8 = null,
@@ -206,4 +207,9 @@ pub const ToolCallValidationResult = union(enum) {
     not_registered,
     valid: ToolCallValidationWitness,
     failure: []const u8,
+};
+
+pub const ToolCallValidationTexts = struct {
+    result: ToolCallValidationResult,
+    display_output: ?[]const u8 = null,
 };

@@ -4,6 +4,7 @@
 //! `--tool-placement` flag set it. fx resolves it once at startup, so a
 //! conversation's tools never change while it runs.
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const toolbox = @import("../tooling/toolbox.zig");
 
 pub const Placement = enum {
@@ -31,6 +32,7 @@ pub const Tool = enum {
     web_fetch,
     web_search,
     shell,
+    monitor,
     install_skill,
     subagent,
     ask_user_question,
@@ -252,9 +254,9 @@ fn fuzzParse(_: void, smith: *std.testing.Smith) anyerror!void {
             const value = fuzz_values[bytes[index + 2] % fuzz_values.len];
             if (index == 0) try flag.writer.print("{s}{s}{s}", .{ name, fuzz_separators[bytes[index + 1] % fuzz_separators.len], value });
             if (index > 0) try object.writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, &object.writer);
+            try text_utils.writeJsonCompact(name, &object.writer);
             try object.writer.writeByte(':');
-            if (bytes[index + 1] % 2 == 0) try std.json.Stringify.value(value, .{}, &object.writer) else try object.writer.writeAll(value);
+            if (bytes[index + 1] % 2 == 0) try text_utils.writeJsonCompact(value, &object.writer) else try object.writer.writeAll(value);
         }
         try object.writer.writeByte('}');
     }
@@ -287,4 +289,8 @@ test "tool placement parsing reads a placement or an error from any text" {
             "\xff{\"shell\":\"toolbox\",\"shell\":\"direct\"}",
         }) ++ @import("fuzz_corpus").tool_placement_parse.*),
     });
+}
+
+test "every saved input of the tool_placement_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_placement_parse);
 }

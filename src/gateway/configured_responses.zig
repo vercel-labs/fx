@@ -4,6 +4,7 @@
 //! streamed reply. The wire format is `responses_protocol.zig`'s, which the
 //! ChatGPT and Grok adapters share; `configured_transport.zig` sends it.
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const responses_protocol = @import("responses_protocol.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const types = @import("../core/shared/types.zig");
@@ -87,7 +88,7 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     defer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"model\":");
-    try std.json.Stringify.value(request.model, .{}, writer);
+    try text_utils.writeJsonCompact(request.model, writer);
     // fx keeps the conversation itself, so the server stores nothing.
     try writer.writeAll(",\"stream\":true,\"store\":false");
     try writer.writeAll(",\"input\":[");
@@ -96,7 +97,7 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     var system_end: usize = 0;
     if (has_system) {
         try writer.writeAll("{\"role\":\"system\",\"content\":[{\"type\":\"input_text\",\"text\":");
-        try std.json.Stringify.value(instructions.written(), .{}, writer);
+        try text_utils.writeJsonCompact(instructions.written(), writer);
         try writer.writeAll("}]}");
         system_end = out.written().len;
         try writer.writeByte(',');
@@ -118,11 +119,11 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
         if (options.tool_choice_mode == .send) {
             const choice: types.ToolChoice = if (request.vision_mode == .required) .required else request.tool_choice;
             try writer.writeAll(",\"tool_choice\":");
-            try std.json.Stringify.value(@tagName(choice), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(choice), writer);
         }
         if (provider_options.parallel_tool_calls) |parallel| {
             try writer.writeAll(",\"parallel_tool_calls\":");
-            try std.json.Stringify.value(parallel, .{}, writer);
+            try text_utils.writeJsonCompact(parallel, writer);
         }
     }
     // With nothing stored, a reasoning model's reasoning travels back
@@ -130,13 +131,13 @@ pub fn build_request(alloc: Allocator, request: stream_provider.RequestData, opt
     if (options.include_reasoning) try writer.writeAll(",\"include\":[\"reasoning.encrypted_content\"]");
     if (request.response_format) |format| {
         try writer.writeAll(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":");
-        try std.json.Stringify.value(format.name, .{}, writer);
+        try text_utils.writeJsonCompact(format.name, writer);
         if (format.description.len != 0) {
             try writer.writeAll(",\"description\":");
-            try std.json.Stringify.value(format.description, .{}, writer);
+            try text_utils.writeJsonCompact(format.description, writer);
         }
         try writer.writeAll(",\"schema\":");
-        try std.json.Stringify.value(format.schema, .{}, writer);
+        try text_utils.writeJsonCompact(format.schema, writer);
         try writer.writeAll(",\"strict\":true}}");
     }
     if (request.max_output_tokens) |limit| try writer.print(",\"max_output_tokens\":{d}", .{limit});
@@ -180,6 +181,7 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
     var events = request.events;
     var reducer = try responses_protocol.Reducer.init(alloc, .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages });
     defer reducer.deinit(alloc);
+    reducer.requested_model = request.model;
     var lines: sse.Reader = .{ .max_event_bytes = max_event_bytes, .max_total_bytes = max_stream_bytes, .progress = progress };
     defer lines.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{

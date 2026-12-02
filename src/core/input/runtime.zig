@@ -37,6 +37,18 @@ const vertical_navigation = @import("vertical_navigation.zig");
 const Allocator = std.mem.Allocator;
 const ImageBlocks = kill_ring.ImageBlocks;
 
+/// A model picker that borrows the composer as its query box: Ctrl+P, whose
+/// flow runs through the catalog and its inline effort and fast stages, or
+/// the `/model` picker opened for one agent's model, from a card's "Change
+/// model" or that agent's worker (`model_choice_target`).
+pub const ModelPicker = enum { ctrl_p, agent_choice };
+
+/// The person's draft a model picker set aside, and that picker.
+pub const ModelPickerDraft = struct {
+    picker: ModelPicker,
+    draft: composer_stash.State,
+};
+
 pub const Runtime = struct {
     edit_state: editor_state.State = .{},
     slash_menu_categories: bool = true,
@@ -57,14 +69,11 @@ pub const Runtime = struct {
     kill_ring: kill_ring.State = .{},
     edit_history: edit_history.State = .{},
     vertical_navigation: vertical_navigation.State = .{},
-    /// Set while the Ctrl+P model picker borrows the composer: first as the
-    /// catalog's query box, then for its inline effort and fast stages. Holds
-    /// the draft the composer is restored to when that flow ends.
-    model_picker_draft: ?composer_stash.State = null,
-    /// Set while a card's "Change model" opens the model picker for a
-    /// subagent, which borrows the composer as its query box. Holds the
-    /// person's draft until the pick or the picker's close gives it back.
-    card_model_picker_draft: ?composer_stash.State = null,
+    /// Set while a model picker borrows the composer as its query box: the
+    /// person's draft, set aside once when the picker opened, and the picker
+    /// that set it aside. Every close gives it back once
+    /// (`giveBackModelPickerDraft`).
+    model_picker_draft: ?ModelPickerDraft = null,
     /// Set while `/usage` opens over an existing composer draft (e.g. via a
     /// personal shortcut) and borrows the composer as its search box.
     usage_draft: ?composer_stash.State = null,
@@ -72,6 +81,9 @@ pub const Runtime = struct {
     /// borrows the composer as its query box and gives the draft back when
     /// it closes, as the model picker shortcut does.
     effort_menu_draft: ?composer_stash.State = null,
+    /// Set while the help menu opens over a draft (e.g. via a personal
+    /// shortcut) and borrows the composer as its query box.
+    help_menu_draft: ?composer_stash.State = null,
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -94,10 +106,42 @@ pub const Runtime = struct {
         self.entities.deinit(alloc);
         self.kill_ring.deinit(alloc);
         self.edit_history.deinit(alloc);
-        if (self.model_picker_draft) |*draft| draft.deinit(alloc);
-        if (self.card_model_picker_draft) |*draft| draft.deinit(alloc);
+        if (self.model_picker_draft) |*set_aside| set_aside.draft.deinit(alloc);
         if (self.usage_draft) |*draft| draft.deinit(alloc);
         if (self.effort_menu_draft) |*draft| draft.deinit(alloc);
+        if (self.help_menu_draft) |*draft| draft.deinit(alloc);
+    }
+
+    /// Opens the help menu and sets a draft aside, so the menu's query starts
+    /// empty and the draft comes back when it closes. A typed `/help` opens
+    /// over an empty composer and sets nothing aside.
+    pub fn openHelpMenu(self: *Runtime) void {
+        if (!self.help_menu.active and self.help_menu_draft == null and self.composerHoldsInput()) {
+            self.help_menu_draft = composer_stash.State.capture(self.composerStashView());
+        }
+        self.help_menu.open();
+    }
+
+    /// Closes the help menu and clears its query, so the query is never kept
+    /// as the draft, and gives back a draft the menu set aside. False when
+    /// the menu was not open.
+    pub fn closeHelpMenu(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
+        if (!self.help_menu.active) return false;
+        self.help_menu.close();
+        debug_trace.logf("input", "menu closed and its query cleared reason={s} menu=help query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+            reason,
+            self.edit_state.input.items.len,
+            self.entities.pasted_blocks.items.len,
+            self.entities.image_tokens.items.len,
+            self.help_menu_draft != null,
+        });
+        self.inputResetState().clearCurrent(alloc);
+        pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
+        if (self.help_menu_draft) |*draft| {
+            draft.restore(alloc, self.composerStashView());
+            self.help_menu_draft = null;
+        }
+        return true;
     }
 
     /// Opens the `/effort` menu and sets the composer's draft aside, so the
@@ -139,32 +183,36 @@ pub const Runtime = struct {
         return true;
     }
 
-    /// Gives back the draft a Ctrl+P model picker flow set aside, dropping
-    /// the flow's query and stage. False when no flow holds a draft.
-    pub fn restoreShortcutModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
-        if (self.model_picker_draft) |*draft| {
-            self.inputResetState().clearCurrent(alloc);
-            draft.restore(alloc, self.composerStashView());
-            self.model_picker_draft = null;
-            return true;
-        }
-        return false;
+    /// Sets the person's draft aside so `picker` can use the composer as its
+    /// query box. A draft already set aside stays: it is the person's, and
+    /// what the composer holds now is a picker's query.
+    pub fn setDraftAsideForModelPicker(self: *Runtime, picker: ModelPicker) void {
+        if (self.model_picker_draft != null) return;
+        self.model_picker_draft = .{ .picker = picker, .draft = composer_stash.State.capture(self.composerStashView()) };
     }
 
-    /// Sets the person's draft aside so the model picker a card's "Change
-    /// model" opens can use the composer as its query box.
-    pub fn stashModelPickerDraft(self: *Runtime) void {
-        if (self.card_model_picker_draft != null) return;
-        self.card_model_picker_draft = composer_stash.State.capture(self.composerStashView());
+    /// The model picker whose draft is set aside, if one is.
+    pub fn modelPickerHoldingDraft(self: *const Runtime) ?ModelPicker {
+        const set_aside = self.model_picker_draft orelse return null;
+        return set_aside.picker;
     }
 
-    /// Gives the draft set aside above back verbatim, text, cursor and
-    /// selection, and drops whatever the picker left in the composer. False
-    /// when no draft waits.
-    pub fn restoreModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
-        var draft = self.card_model_picker_draft orelse return false;
-        self.card_model_picker_draft = null;
-        draft.restore(alloc, self.composerStashView());
+    /// As `giveBackModelPickerDraft`, only when `picker` set the draft aside:
+    /// the end of one picker's choice never gives back a draft a newer
+    /// picker set aside, which would land in that picker's query box.
+    pub fn giveBackModelPickerDraftOf(self: *Runtime, alloc: Allocator, picker: ModelPicker) bool {
+        if (self.modelPickerHoldingDraft() != picker) return false;
+        return self.giveBackModelPickerDraft(alloc);
+    }
+
+    /// Gives the set-aside draft back verbatim, text, cursor and selection,
+    /// and drops whatever the picker left in the composer. False when no
+    /// draft waits.
+    pub fn giveBackModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
+        var set_aside = self.model_picker_draft orelse return false;
+        self.model_picker_draft = null;
+        self.inputResetState().clearCurrent(alloc);
+        set_aside.draft.restore(alloc, self.composerStashView());
         return true;
     }
 
@@ -211,16 +259,16 @@ pub const Runtime = struct {
     }
 
     pub fn hasStashedDraft(self: *const Runtime) bool {
-        if (self.model_picker_draft) |*draft| {
-            if (draft.holdsInput()) return true;
-        }
-        if (self.card_model_picker_draft) |*draft| {
-            if (draft.holdsInput()) return true;
+        if (self.model_picker_draft) |*set_aside| {
+            if (set_aside.draft.holdsInput()) return true;
         }
         if (self.usage_draft) |*draft| {
             if (draft.holdsInput()) return true;
         }
         if (self.effort_menu_draft) |*draft| {
+            if (draft.holdsInput()) return true;
+        }
+        if (self.help_menu_draft) |*draft| {
             if (draft.holdsInput()) return true;
         }
         return false;

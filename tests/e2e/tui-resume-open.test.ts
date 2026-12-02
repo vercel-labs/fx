@@ -3,18 +3,29 @@
 // nothing extra, Esc drops the open and keeps the picker, and other keys
 // stay responsive (`tests/tla/session_picker/SessionOpen.tla`). The open
 // is held with FX_TEST_SESSION_OPEN_HELD and FX_TEST_SESSION_OPEN_RELEASE
-// (`src/core/app/session_open_test_controls.zig`), once the session is open
+// (`src/core/session/session_open_test_controls.zig`), once the session is open
 // and its writer lock is taken, and its finalize with
 // FX_TEST_SESSION_FINALIZE_HELD and FX_TEST_SESSION_FINALIZE_RELEASE.
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { startFakeIssuer, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { stdoutFrames } from "./render-lab/tape";
 import { copyV1Fixture, rootSessionIds } from "./saved-sessions";
-import { FAKE_GATEWAY_MODEL, hasEmptyComposer, startFakeGateway, TmuxSession, tmuxAvailable, tmuxRawPasteFlags } from "./tmux-helpers";
+import {
+  FAKE_GATEWAY_MODEL,
+  fakeGatewayFinalText,
+  fakeGatewaySse,
+  hasEmptyComposer,
+  startDynamicFakeGateway,
+  startFakeGateway,
+  TmuxSession,
+  tmuxAvailable,
+  tmuxRawPasteFlags,
+} from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
 // `tests/fixtures/v1-sessions` "plain": the second is the newer, so it lists
@@ -62,7 +73,8 @@ function turnTerminalLight(session: TmuxSession): void {
 }
 
 function setup() {
-  const root = mkdtempSync(join(tmpdir(), "fx-resume-open-"));
+  // macOS temp folders are links (/var to /private/var); fx keys sessions by the resolved workspace.
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-resume-open-")));
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(workspace, { recursive: true });
@@ -472,6 +484,172 @@ test.skipIf(!tmuxAvailable())(
       fixture.gateway.stop();
       if (passed) rmSync(fixture.root, { recursive: true, force: true });
       else console.error(`retained resume-open artifacts at ${fixture.root}`);
+    }
+  },
+  TIMEOUT * 3,
+);
+
+/// The gateway refuses a request, as it does a team without a gateway tool:
+/// the subagent waits on a card the person answers.
+function refused(): Response {
+  return new Response(
+    JSON.stringify({
+      error: { type: "invalid_request_error", message: "Gateway-executed tool(s) are not available for this team: gateway.exa_search." },
+    }),
+    { status: 400, headers: { "content-type": "application/json" } },
+  );
+}
+
+/// The digit of the card's choice named `label`.
+function cardDigit(pane: string, label: string): string {
+  const row = stripAnsi(pane).split("\n").find((line) => line.includes(label));
+  const digit = row ? /([1-9])/.exec(row) : null;
+  if (!digit) throw new Error(`no choice "${label}" in:\n${pane}`);
+  return digit[1]!;
+}
+
+type WaitCardRun = {
+  active: TmuxSession;
+  fixture: ReturnType<typeof setup>;
+  finalizeRelease: string;
+};
+
+/// Main starts subagent "payer", whose first request waits until a row of
+/// `/resume` opens on main and its finalize is held. The answer `childAnswer`
+/// gives makes payer wait for the person: its card is lent to main's screen,
+/// over the picker. `choice` names the card's choice to press, if any, and
+/// `answer` checks what follows.
+async function withWaitCardOverOpeningRow(
+  childAnswer: () => Response,
+  choice: string | null,
+  answer: (run: WaitCardRun) => Promise<void>,
+  prepare: (home: string) => Record<string, string | undefined> = () => ({}),
+  query = "",
+): Promise<void> {
+  const fixture = setup();
+  fixture.gateway.stop();
+  let releaseChild!: () => void;
+  const childWaits = new Promise<void>((resolve) => {
+    releaseChild = resolve;
+  });
+  let childRequests = 0;
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (!body.includes("WAIT_CARD_MAIN")) {
+      childRequests += 1;
+      if (childRequests > 1) return fakeGatewayFinalText("WAIT_CARD_CHILD_DONE");
+      await childWaits;
+      return childAnswer();
+    }
+    if (body.includes('"call_wait_card"')) return fakeGatewayFinalText("WAIT_CARD_MAIN_DONE");
+    return fakeGatewaySse([
+      {
+        type: "tool-call",
+        toolCallId: "call_wait_card",
+        toolName: "subagent",
+        input: { request: { action: "message", agent: "payer", message: "WAIT_CARD_CHILD" } },
+      },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  });
+  let active: TmuxSession | null = null;
+  let passed = false;
+  try {
+    writeFileSync(fixture.release, "");
+    const finalizeHeld = join(fixture.root, "finalize-held");
+    const finalizeRelease = join(fixture.root, "finalize-release");
+    Object.assign(fixture.env, {
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_SESSION_FINALIZE_HELD: finalizeHeld,
+      FX_TEST_SESSION_FINALIZE_RELEASE: finalizeRelease,
+      FX_TRACE_SCOPES: "frame_commit,session,theme,host,input",
+      ...prepare(fixture.home),
+    });
+    active = await TmuxSession.create({
+      cmd: FX_BIN,
+      cwd: fixture.workspace,
+      env: fixture.env,
+      stderrPath: fixture.stderrPath,
+      width: 110,
+      height: 32,
+    });
+    await active.waitForComposer(TIMEOUT);
+    await active.sendText("WAIT_CARD_MAIN");
+    await active.waitForText("WAIT_CARD_MAIN_DONE", TIMEOUT);
+    await active.sendText("/resume");
+    await active.waitForPane((pane) => pane.includes(NEWER) && pane.includes(OLDER), TIMEOUT);
+    if (query) {
+      await active.sendLiteral(query);
+      await active.waitForPane((pane) => pane.includes(NEWER) && !pane.includes(OLDER), TIMEOUT);
+    }
+    await active.sendKeys("Enter");
+    await waitForFile(`${finalizeHeld}.1`);
+    // The search box holds the query too, so look for the row itself.
+    await active.waitForPane((pane) => stripAnsi(pane).split("\n").some((line) => line.includes(NEWER) && line.includes(OPENING)), TIMEOUT);
+
+    releaseChild();
+    await waitForTrace(fixture.tracePath, "wait_card_lent");
+    if (choice !== null) {
+      const card = await active.waitForPane((pane) => stripAnsi(pane).includes(choice), TIMEOUT);
+      await active.sendKeys(cardDigit(card, choice));
+    }
+    await answer({ active, fixture, finalizeRelease });
+    expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    passed = true;
+  } finally {
+    if (active) await active.kill();
+    gateway.stop();
+    if (passed) rmSync(fixture.root, { recursive: true, force: true });
+    else console.error(`retained resume-open artifacts at ${fixture.root}`);
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "opening a subagent's screen from its wait card while a row opens closes the picker, so a theme change applies",
+  async () => {
+    await withWaitCardOverOpeningRow(refused, "Open payer's screen", async ({ active, fixture, finalizeRelease }) => {
+      await waitForTrace(fixture.tracePath, "agent_switched");
+      // Leaving main closes its picker and drops the open, as Ctrl+X does,
+      // and the search typed in it never becomes main's draft (R3.8).
+      await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+      await waitForTrace(fixture.tracePath, `menu closed and its query cleared reason=agent_switched menu=sessions query_bytes=${NEWER.length}`);
+
+      writeFileSync(finalizeRelease, "");
+      turnTerminalLight(active);
+      const settled = await waitForTrace(fixture.tracePath, "theme_update_settled light=true");
+      // No poll of hidden main freed the open first.
+      expect(settled).not.toContain("event=picker_open_dropped");
+    }, undefined, NEWER);
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a subagent's sign-in wait while a row opens closes the picker its sign-in opens over",
+  async () => {
+    const issuer = startFakeIssuer({ refresh: () => Response.json({ error: "invalid_grant" }, { status: 400 }) });
+    try {
+      // The wait opens the sign-in on the instance on screen by itself, as
+      // the card's Sign in does.
+      await withWaitCardOverOpeningRow(
+        unauthorized,
+        null,
+        async ({ active, fixture }) => {
+          await waitForTrace(fixture.tracePath, "event=picker_open_cancelled reason=picker_closed stage=finalize");
+          await active.waitForPane((pane) => !stripAnsi(pane).includes("enter resume"), TIMEOUT);
+        },
+        (home) => {
+          writeFxLogin(home, issuer.issuerUrl, "seeded-token");
+          return {
+            AI_GATEWAY_API_KEY: undefined,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_NO_OPEN_BROWSER: "1",
+            FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+          };
+        },
+      );
+    } finally {
+      issuer.stop();
     }
   },
   TIMEOUT * 3,

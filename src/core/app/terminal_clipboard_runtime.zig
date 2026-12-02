@@ -12,7 +12,6 @@ const clipboard_protocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const image_commands = @import("../images/image_commands.zig");
-const input_action = @import("../input/input_action.zig");
 const input_limit_feedback = @import("input_limit_feedback.zig");
 const input_paste_runtime = @import("input_paste_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -64,10 +63,17 @@ pub fn Runtime(comptime App: type) type {
             if (app.terminal_input_runtime.terminal_theme_monitor.takeDroppedClipboardStart()) {
                 reader.dropReplyStart(app.alloc, now_ms);
             }
-            reader.poll(app.alloc, now_ms);
+            // A reply whose rest waits unread was only read late, so a due
+            // deadline waits while terminal bytes wait.
+            if (!(reader.due(now_ms) and terminalInputWaiting(app))) reader.poll(app.alloc, now_ms);
             try handleImageOutcome(app);
             try handleTextOutcome(app);
             try handlePasteEventOutcome(app, now_ms);
+        }
+
+        fn terminalInputWaiting(app: *App) bool {
+            if (comptime !@hasDecl(App, "terminalInputWaiting")) return false;
+            return app.terminalInputWaiting();
         }
 
         fn handleImageOutcome(app: *App) !void {
@@ -168,12 +174,12 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn reportTextTooLarge(app: *App, kept: @FieldType(@TypeOf(app.terminal_input_runtime.pending_clipboard_read), "paste_event_text")) !void {
-            if (kept.owner == .auth_code) {
+            if (kept.owner == .auth_code or kept.owner == .auth_picker) {
                 app.shell.render_requests.request(.footer);
                 try app.writeDomainNotice(.{
                     .topic = "auth",
                     .tone = .@"error",
-                    .body = "The authorization code is too long.",
+                    .body = input_paste_runtime.secretTooLongNotice(kept.owner),
                 }, true);
                 return;
             }
@@ -181,7 +187,7 @@ pub fn Runtime(comptime App: type) type {
                 .composer => .composer,
                 .question_freeform => .question_freeform,
                 .approval_amendment => .approval_amendment,
-                .none, .decision_prompt, .auth_code => {
+                .none, .decision_prompt, .auth_code, .auth_picker => {
                     debug_trace.logf(
                         "clipboard",
                         "clipboard text dropped bytes={d} owner={s} reason=unsupported_too_large_owner",
@@ -228,28 +234,24 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 _ = app_agents_runtime.Runtime(App).closeMenu(app);
             }
-            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
-                if (app_auth_runtime.Runtime(App).routeAuthPickerEscapeAction(app, .paste_start)) {
-                    try dropPasteEvent(app, "auth_screen");
-                    return;
-                }
-            }
-
+            const input_rt = app_input_runtime.Runtime(App);
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             const agent = agents.screenAgentOf(app);
+            // As with a bracketed paste, a sign-in that takes a code opens its
+            // code entry for the paste, unless a prompt hides it.
+            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInEntryActive")) {
+                if (!input_rt.modalPromptShows(app, agent)) app_auth_runtime.Runtime(App).openCodeEntryForPaste(app);
+            }
             const limits = inputLimitsForApp(App);
             const capture = paste_rt.pasteCaptureTarget(app, agent, limits.composer_bytes);
-            if (capture.owner == .decision_prompt) {
-                try dropPasteEvent(app, "decision_prompt");
+            if (!paste_rt.captureTakesText(app, capture.owner)) {
+                try dropPasteEvent(app, @tagName(capture.owner));
                 return;
             }
-            // The sign-in code belongs to the open sign-in entry, so its paste
-            // keeps the entry open, as a bracketed paste does.
-            var sign_in_code_entry = false;
-            if (comptime @hasField(App, "auth") and @hasDecl(@TypeOf(app.auth), "signInCodeEntryActive")) {
-                sign_in_code_entry = app.auth.signInCodeEntryActive();
-            }
-            if (!sign_in_code_entry) app_input_runtime.Runtime(App).dismissActiveMenusThenRedraw(app, agent);
+            // Only a paste into the composer closes the menus over it. A
+            // sign-in's paste keeps its entry open, and a prompt takes a
+            // paste as its own input, as with a bracketed paste.
+            if (capture.owner == .composer) input_rt.dismissActiveMenusThenRedraw(app, agent);
 
             const image_allowed = capture.owner == .composer and !paste_rt.composerBorrowedAsQuery(app);
             const mime = clipboard_protocol.pickPasteMime(event.mimes.items, image_allowed) orelse {
@@ -315,7 +317,7 @@ pub fn Runtime(comptime App: type) type {
             try app.writeDomainNotice(.{
                 .topic = "input",
                 .tone = .neutral,
-                .body = "this prompt doesn't take pasted text",
+                .body = input_paste_runtime.no_text_notice,
             }, true);
         }
 
@@ -355,9 +357,9 @@ const TestApprovalPrompt = @import("../permissions/approval_prompt.zig");
 const TestSessionAdapter = @import("../session/session_adapter.zig");
 const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");
-const TestClipboardProtocol = @import("../../ui/terminal/clipboard_protocol.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
 const TestQuestionPrompt = @import("../agent/question_prompt.zig");
+const TestWaitCard = @import("../agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");
@@ -377,6 +379,7 @@ const ClipboardTestFakeApp = struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
         question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
+        wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
     } = .{},
     next_image_id_counter: usize = 1,
@@ -385,6 +388,11 @@ const ClipboardTestFakeApp = struct {
     notice_tone: ?TestTypes.NoticeTone = null,
     write_buf: [1024]u8 = undefined,
     write_sink: TestStd.Io.Writer = undefined,
+    terminal_input_waiting: bool = false,
+
+    pub fn terminalInputWaiting(self: *ClipboardTestFakeApp) bool {
+        return self.terminal_input_waiting;
+    }
 
     fn attachWriteSink(self: *ClipboardTestFakeApp) void {
         self.write_sink = .fixed(&self.write_buf);
@@ -463,6 +471,23 @@ fn deliverTestDataChunk(app: *ClipboardTestFakeApp, mime_b64: []const u8, bytes:
     const data_body = try TestStd.fmt.allocPrint(app.alloc, "type=read:status=DATA:mime={s};{s}", .{ mime_b64, b64 });
     defer app.alloc.free(data_body);
     deliverTestClipboardPacket(app, data_body);
+}
+
+test "terminal clipboard keeps an open packet whose rest waits unread" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    const reader = &app.terminal_input_runtime.terminal_clipboard_reader;
+    reader.beginPacket(app.alloc, 10);
+    for ("type=read:status=") |byte| _ = reader.feedOwnedByte(app.alloc, byte, 10);
+
+    app.terminal_input_waiting = true;
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(reader.owner == .packet);
+
+    app.terminal_input_waiting = false;
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expect(reader.owner != .packet);
 }
 
 test "terminal clipboard listing with text writes exact request and pastes reply into composer" {
@@ -557,6 +582,144 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+}
+
+/// A device sign-in waiting on its browser step. With `accepts_manual_code`,
+/// the person may also paste the code, as a Codex or Google sign-in takes it.
+fn enterTestSignIn(app: *ClipboardTestFakeApp, accepts_manual_code: bool) !void {
+    const login_flow = @import("../auth/login_flow.zig");
+    const oauth_transport = @import("../auth/oauth_transport.zig");
+    const oauth = @import("../auth/oauth.zig");
+    const hooks = struct {
+        fn poll(
+            _: ?*anyopaque,
+            _: TestStd.mem.Allocator,
+            _: oauth_transport.Provider,
+            _: oauth.Metadata,
+            _: []const u8,
+            _: []const u8,
+            _: *TestStd.atomic.Value(bool),
+            _: TestStd.Io.Clock.Timestamp,
+        ) !oauth.PollResult {
+            return .pending;
+        }
+        fn accept(_: ?*anyopaque, _: TestStd.mem.Allocator, _: []const u8) !void {}
+    };
+    const alloc = app.alloc;
+    const prepared: login_flow.PreparedLogin = .{
+        .metadata = .{
+            .issuer = try alloc.dupe(u8, "https://issuer.test"),
+            .device_authorization_endpoint = try alloc.dupe(u8, "https://issuer.test/authorize"),
+            .token_endpoint = try alloc.dupe(u8, "https://issuer.test/token"),
+        },
+        .device = .{
+            .device_code = try alloc.dupe(u8, "device-code"),
+            .user_code = try alloc.dupe(u8, ""),
+            .verification_uri = try alloc.dupe(u8, "https://issuer.test/authorize"),
+            .expires_in = 300,
+            .interval = 1,
+        },
+        .client_id = try alloc.dupe(u8, "client-id"),
+    };
+    try TestStd.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, prepared, .{
+        .poll = .{ .poll_device_token = hooks.poll },
+        .submit_manual_code = if (accepts_manual_code) hooks.accept else null,
+    }));
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .sign_in;
+    app.auth.sign_in_source = .grok_subscription;
+}
+
+test "terminal clipboard paste event over a wait card never opens the sign-in code entry it hides" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    try enterTestSignIn(&app, true);
+    app.main_agent.wait_card_prompt.active = true;
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    // The card drops the paste, as it drops a bracketed one, so no read
+    // goes out and the code entry behind it stays closed.
+    try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
+    try TestStd.testing.expectEqualStrings("", app.writtenBytes());
+    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+}
+
+const TestPromptOverPicker = enum { freeform_question, amending_approval };
+
+fn showTestPromptThatTakesText(app: *ClipboardTestFakeApp, prompt: TestPromptOverPicker) !void {
+    switch (prompt) {
+        .freeform_question => {
+            const opts = [_]TestTypes.QuestionOption{
+                .{ .label = "Yes", .description = null },
+            };
+            const entries = [_]TestTypes.QuestionBatchEntry{
+                .{ .question = "Choose", .options = &opts },
+            };
+            try app.main_agent.question_prompt.syncFrom(app.alloc, &entries);
+            app.main_agent.question_prompt.moveChoice(-1);
+            try TestStd.testing.expect(app.main_agent.question_prompt.isFreeformSelected());
+        },
+        .amending_approval => {
+            try TestStd.testing.expect(try app.main_agent.approval_prompt.syncRequest(app.alloc, .{ .label = "shell.run npm test" }));
+            _ = try app.main_agent.approval_prompt.decision.apply(app.alloc, .tab, true, null);
+            try TestStd.testing.expect(app.main_agent.approval_prompt.isAmending());
+        },
+    }
+}
+
+test "terminal clipboard paste event reaches a prompt that takes text over a hidden sign-in or key field" {
+    const alloc = TestStd.testing.allocator;
+    const Hidden = enum { device_sign_in, code_sign_in, api_key_entry };
+    for ([_]TestPromptOverPicker{ .freeform_question, .amending_approval }) |prompt| {
+        for ([_]Hidden{ .device_sign_in, .code_sign_in, .api_key_entry }) |hidden| {
+            var app = ClipboardTestFakeApp{ .alloc = alloc };
+            defer app.deinit();
+            app.attachWriteSink();
+            switch (hidden) {
+                .device_sign_in => try enterTestSignIn(&app, false),
+                .code_sign_in => try enterTestSignIn(&app, true),
+                .api_key_entry => {
+                    app.auth.picker_active = true;
+                    app.auth.picker_stage = .api_key;
+                },
+            }
+            try showTestPromptThatTakesText(&app, prompt);
+
+            try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+            try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+            // The read goes out for the visible prompt, as a bracketed paste
+            // reaches it, and the hidden picker is left as it was.
+            try TestStd.testing.expectEqualStrings(
+                "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+                app.writtenBytes(),
+            );
+            try TestStd.testing.expectEqual(@as(usize, 0), app.notice_count);
+            try TestStd.testing.expect(app.auth.signInEntryActive() or app.auth.apiKeyEntryActive());
+            try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
+        }
+    }
+}
+
+test "terminal clipboard paste event into a prompt that takes text leaves an open /fork list open" {
+    const alloc = TestStd.testing.allocator;
+    for ([_]TestPromptOverPicker{ .freeform_question, .amending_approval }) |prompt| {
+        var app = ClipboardTestFakeApp{ .alloc = alloc };
+        defer app.deinit();
+        app.attachWriteSink();
+        try openTestForkMenu(&app);
+        try showTestPromptThatTakesText(&app, prompt);
+
+        try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+        try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+        try TestStd.testing.expect(app.writtenBytes().len > 0);
+        try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
+    }
 }
 
 test "terminal clipboard listing with image/png in composer requests image/png without DECRQM" {
@@ -679,10 +842,69 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
 }
 
-test "terminal clipboard listing while API key or non-code sign-in is open drops with notice" {
+test "terminal clipboard paste event into the key field answers no card that shows while the terminal reads it" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    try TestStd.testing.expectEqualStrings(
+        "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+        app.writtenBytes(),
+    );
+
+    // A card shows after fx asked for the text and before the text came.
+    app.main_agent.wait_card_prompt.active = true;
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    // The paste was the key field's from its start, so its text goes there
+    // and its Enter submits nothing; the card is still waiting.
+    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.auth.apiKeyEntryActive());
+    try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
+    try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+}
+
+test "terminal clipboard paste event into the key field is refused whole when keys typed during the read leave too little room" {
+    const alloc = TestStd.testing.allocator;
+    var app = ClipboardTestFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    app.attachWriteSink();
+    app.auth.picker_active = true;
+    app.auth.picker_stage = .api_key;
+
+    // The field is empty when fx asks for the text.
+    try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+    // The person types a key while the terminal reads the clipboard, so
+    // the field has room for 2 more bytes when the 8-byte text comes.
+    for (0..TestAuthRuntime.max_api_key_entry_bytes - 2) |_| {
+        try TestStd.testing.expect(try app.auth.appendApiKeyByte(alloc, 't'));
+    }
+    deliverTestClipboardPacket(&app, "type=read:status=OK");
+    try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-12345");
+    deliverTestClipboardPacket(&app, "type=read:status=DONE");
+    try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+    try TestStd.testing.expect(app.auth.apiKeyEntryActive());
+    try TestStd.testing.expectEqual(TestAuthRuntime.max_api_key_entry_bytes - 2, app.auth.api_key_input.items.len);
+    try TestStd.testing.expect(TestStd.mem.allEqual(u8, app.auth.api_key_input.items, 't'));
+    try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
+    try TestStd.testing.expectEqualStrings("The pasted key is too long.", app.notice_body.items);
+}
+
+test "terminal clipboard paste event fills an open API key field, and a non-code sign-in drops it with notice" {
     const alloc = TestStd.testing.allocator;
 
-    // API key entry active.
+    // API key entry active: the key goes into the field, as a bracketed
+    // paste's does, and the field stays open.
     {
         var app = ClipboardTestFakeApp{ .alloc = alloc };
         defer app.deinit();
@@ -692,11 +914,20 @@ test "terminal clipboard listing while API key or non-code sign-in is open drops
 
         try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
         try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+        try TestStd.testing.expectEqualStrings(
+            "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\",
+            app.writtenBytes(),
+        );
 
-        try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-        try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
-        try TestStd.testing.expectEqual(TestTypes.NoticeTone.neutral, app.notice_tone.?);
-        try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+        deliverTestClipboardPacket(&app, "type=read:status=OK");
+        try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-test-key");
+        deliverTestClipboardPacket(&app, "type=read:status=DONE");
+        try Runtime(ClipboardTestFakeApp).collectFacts(&app);
+
+        try TestStd.testing.expect(app.auth.apiKeyEntryActive());
+        try TestStd.testing.expectEqualStrings("sk-test-key", app.auth.api_key_input.items);
+        try TestStd.testing.expectEqual(@as(usize, 0), app.notice_count);
+        try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
     }
 
     // Sign-in screen without manual code entry support.
@@ -719,51 +950,10 @@ test "terminal clipboard listing while API key or non-code sign-in is open drops
 
 test "terminal clipboard listing on sign-in toggles code entry and syncs catalog menus after paste" {
     const alloc = TestStd.testing.allocator;
-    const login_flow = @import("../auth/login_flow.zig");
-    const oauth_transport = @import("../auth/oauth_transport.zig");
-    const oauth = @import("../auth/oauth.zig");
-    const hooks = struct {
-        fn poll(
-            _: ?*anyopaque,
-            _: TestStd.mem.Allocator,
-            _: oauth_transport.Provider,
-            _: oauth.Metadata,
-            _: []const u8,
-            _: []const u8,
-            _: *TestStd.atomic.Value(bool),
-            _: TestStd.Io.Clock.Timestamp,
-        ) !oauth.PollResult {
-            return .pending;
-        }
-        fn accept(_: ?*anyopaque, _: TestStd.mem.Allocator, _: []const u8) !void {}
-    };
-
     var app = ClipboardTestFakeApp{ .alloc = alloc };
     defer app.deinit();
     app.attachWriteSink();
-
-    const prepared: login_flow.PreparedLogin = .{
-        .metadata = .{
-            .issuer = try alloc.dupe(u8, "https://issuer.test"),
-            .device_authorization_endpoint = try alloc.dupe(u8, "https://issuer.test/authorize"),
-            .token_endpoint = try alloc.dupe(u8, "https://issuer.test/token"),
-        },
-        .device = .{
-            .device_code = try alloc.dupe(u8, "device-code"),
-            .user_code = try alloc.dupe(u8, ""),
-            .verification_uri = try alloc.dupe(u8, "https://issuer.test/authorize"),
-            .expires_in = 300,
-            .interval = 1,
-        },
-        .client_id = try alloc.dupe(u8, "client-id"),
-    };
-    try TestStd.testing.expect(try app.auth.sign_in_flow.startPrepared(alloc, prepared, .{
-        .poll = .{ .poll_device_token = hooks.poll },
-        .submit_manual_code = hooks.accept,
-    }));
-    app.auth.picker_active = true;
-    app.auth.picker_stage = .sign_in;
-    app.auth.sign_in_source = .grok_subscription;
+    try enterTestSignIn(&app, true);
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);

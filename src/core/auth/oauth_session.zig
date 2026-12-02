@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -705,7 +706,9 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
+    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
+    if (url_authority.hasSpaceOrControl(url)) return false;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -1116,15 +1119,15 @@ fn stringifyKeptTeam(alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const
     const writer = &out.writer;
     try writer.writeAll("{");
     if (id) |value| {
-        try std.json.Stringify.value("team_id", .{}, writer);
+        try text_utils.writeJsonCompact("team_id", writer);
         try writer.writeAll(":");
-        try std.json.Stringify.value(value, .{}, writer);
+        try text_utils.writeJsonCompact(value, writer);
     }
     if (slug) |value| {
         if (id != null) try writer.writeAll(",");
-        try std.json.Stringify.value("team_slug", .{}, writer);
+        try text_utils.writeJsonCompact("team_slug", writer);
         try writer.writeAll(":");
-        try std.json.Stringify.value(value, .{}, writer);
+        try text_utils.writeJsonCompact(value, writer);
     }
     try writer.writeAll("}\n");
     return try out.toOwnedSlice();
@@ -1164,6 +1167,10 @@ test "a kept team file reads as valid team names or is refused on fuzzed bytes" 
     });
 }
 
+test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_team_file);
+}
+
 pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
     var wiping: secret.Wiping = .init(alloc);
     var out: std.Io.Writer.Allocating = .init(wiping.allocator());
@@ -1185,9 +1192,9 @@ pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
 
 fn writeField(writer: *std.Io.Writer, name: []const u8, value: []const u8) !void {
     try writer.writeAll(",");
-    try std.json.Stringify.value(name, .{}, writer);
+    try text_utils.writeJsonCompact(name, writer);
     try writer.writeAll(":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) ![]u8 {
@@ -1998,6 +2005,24 @@ test "oauth E2E issuer override refuses a bracketed host with text after it" {
         error.InvalidE2EOAuthEndpoint,
         validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]evil.test:43123/oauth/token"),
     );
+}
+
+test "oauth E2E endpoint refuses a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/oauth/token\r\nX-Injected: 1",
+        "http://127.0.0.1:43123/oauth/to\nken",
+        "http://127.0.0.1:43123/oauth/to ken",
+        "http://localhost:43123/oauth/to\tken",
+        "http://[::1]:43123/oauth/to\x7fken",
+    }) |endpoint| {
+        validateE2EEndpoint("http://127.0.0.1:43123", endpoint) catch |err| {
+            try std.testing.expectEqual(error.InvalidE2EOAuthEndpoint, err);
+            continue;
+        };
+        std.debug.print("endpoint {f}\n", .{std.zig.fmtString(endpoint)});
+        return error.TestUnexpectedResult;
+    }
+    try validateE2EEndpoint("http://127.0.0.1:43123", "http://127.0.0.1:43123/oauth/to%20ken");
 }
 
 test "saving and loading an auth session gives back no block that still holds its tokens" {

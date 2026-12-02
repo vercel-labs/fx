@@ -1,13 +1,13 @@
 // GeminiDpopRefresh: real fx processes (`fx ask --provider google` and
 // `fx logout google` from zig-out/bin/fx, or FX_BIN) share one saved Google
-// AI Pro or Ultra plan login (`google-auth.json` under `google-auth.lock`) against a
+// AI Ultra plan login (`google-auth.json` under `google-auth.lock`) against a
 // fake Google OAuth + Gemini server. Each scenario's ordered log of token
 // requests (with DPoP nonce), issuer answers, disk saves/clears, sign-outs, and
 // kills is checked by TLC through tests/tla/gemini_auth/GeminiDpopRefreshTrace.tla,
 // Design A of tests/tla/gemini_auth/GeminiDpopRefresh.tla. Every real run must
 // be ACCEPTED.
 import { expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, watch, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { artifacts, binary } from "../lib/context";
@@ -20,7 +20,6 @@ import {
   spawnGoogleAsk,
   spawnGoogleLogout,
   startFakeGoogleWorld,
-  waitUntil,
   type FakeGoogleWorld,
   type SeedLoginOptions,
   type SpawnedFx,
@@ -30,28 +29,47 @@ import { checkTrace, type GeminiAuthEvent, type TraceConfig, type Verdict } from
 
 const TIMEOUT = 60_000;
 
-function waitForProcessBlockedOrDone(
-  pid: number,
-  earlyStop: () => boolean,
+async function waitForProcessBlockedOrDone(
+  proc: SpawnedFx,
+  earlyEvent?: Promise<void>,
   timeoutMs = 15_000,
 ): Promise<void> {
-  // On Linux, leased_lock.acquire polls in 10 ms io_mod.sleep() intervals
-  // (hrtimer_nanosleep / do_nanosleep / clock_nanosleep in /proc/<pid>/wchan).
-  const deadline = Date.now() + timeoutMs;
-  return (async () => {
-    while (Date.now() < deadline) {
-      if (earlyStop()) return;
-      if (process.platform === "linux") {
-        try {
-          const wchan = readFileSync(`/proc/${pid}/wchan`, "utf8").trim();
-          if (/nanosleep|futex|flock/.test(wchan)) return;
-        } catch {
-          return;
-        }
-      }
-      await Bun.sleep(10);
+  const traceHasWait = () => {
+    try {
+      return readFileSync(proc.tracePath, "utf8").includes("Google login lock waiting");
+    } catch {
+      return false;
     }
-  })();
+  };
+  if (traceHasWait()) return;
+
+  const done = deferred<void>();
+  let settled = false;
+  const finish = () => {
+    if (settled) return;
+    settled = true;
+    done.resolve();
+  };
+
+  void proc.done.then(finish);
+  if (earlyEvent) void earlyEvent.then(finish);
+
+  // Deadline guard: fail the wait if neither the trace line nor process exit arrives in time.
+  const timer = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    done.reject(new Error(`timed out waiting for ${proc.label} (pid=${proc.pid}) to wait on lock or exit`));
+  }, timeoutMs);
+  const watcher = watch(proc.tracePath, () => {
+    if (traceHasWait()) finish();
+  });
+  try {
+    if (traceHasWait()) finish();
+    await done.promise;
+  } finally {
+    clearTimeout(timer);
+    watcher.close();
+  }
 }
 
 type RunResult = {
@@ -108,9 +126,9 @@ test(
   async () => {
     const nowS = Math.floor(Date.now() / 1000);
     const firstHold = deferred<void>();
-    let p2Spawned: SpawnedFx | null = null;
-    let p1Ref: SpawnedFx | null = null;
-    let activeWorld: FakeGoogleWorld | null = null;
+    const p1TokenArrived = deferred<void>();
+    const p2Spawned = deferred<SpawnedFx>();
+    const extraTokenArrived = deferred<void>();
     let r1!: Awaited<SpawnedFx["done"]>;
     let r2!: Awaited<SpawnedFx["done"]>;
 
@@ -121,24 +139,24 @@ test(
         rotatesRefresh: true,
         onTokenRequest: async (ctx) => {
           if (ctx.index === 0) {
-            await waitUntil("p2 spawned", () => p2Spawned !== null);
-            await waitForProcessBlockedOrDone(
-              p2Spawned!.pid,
-              () => (activeWorld?.tokenRequests.length ?? 0) > 1,
-            );
+            p1TokenArrived.resolve();
+            const p2 = await p2Spawned.promise;
+            await waitForProcessBlockedOrDone(p2, extraTokenArrived.promise);
             await firstHold.promise;
+          } else {
+            extraTokenArrived.resolve();
           }
           return { kind: "auto" };
         },
       },
       { procs: ["p1", "p2"] },
       async (w) => {
-        activeWorld = w;
-        p1Ref = spawnGoogleAsk(w, "p1", binary);
-        await waitUntil("p1 token request", () => w.tokenRequests.length >= 1);
-        p2Spawned = spawnGoogleAsk(w, "p2", binary);
+        const p1 = spawnGoogleAsk(w, "p1", binary);
+        await p1TokenArrived.promise;
+        const p2 = spawnGoogleAsk(w, "p2", binary);
+        p2Spawned.resolve(p2);
         firstHold.resolve();
-        [r1, r2] = await Promise.all([p1Ref.done, p2Spawned.done]);
+        [r1, r2] = await Promise.all([p1.done, p2.done]);
       },
     );
 
@@ -377,6 +395,7 @@ test(
   async () => {
     const nowS = Math.floor(Date.now() / 1000);
     const tokenHold = deferred<void>();
+    const p1TokenArrived = deferred<void>();
     let logoutProc: SpawnedFx | null = null;
     let r1!: Awaited<SpawnedFx["done"]>;
     let rLogout!: Awaited<SpawnedFx["done"]>;
@@ -388,6 +407,7 @@ test(
         rotatesRefresh: true,
         onTokenRequest: async (ctx) => {
           if (ctx.index === 0) {
+            p1TokenArrived.resolve();
             await tokenHold.promise;
           }
           return { kind: "auto" };
@@ -396,12 +416,9 @@ test(
       { procs: ["p1"] },
       async (w) => {
         const p1 = spawnGoogleAsk(w, "p1", binary);
-        await waitUntil("p1 token request", () => w.tokenRequests.length >= 1);
+        await p1TokenArrived.promise;
         logoutProc = spawnGoogleLogout(w, binary);
-        await waitForProcessBlockedOrDone(
-          logoutProc.pid,
-          () => !existsSync(googleAuthPath(w.home)),
-        );
+        await waitForProcessBlockedOrDone(logoutProc);
         tokenHold.resolve();
         [r1, rLogout] = await Promise.all([p1.done, logoutProc.done]);
       },
@@ -409,7 +426,7 @@ test(
 
     expect(verdict.verdict, JSON.stringify(verdict, null, 2)).toBe("ACCEPTED");
     expect(rLogout.code, `logout stderr: ${rLogout.stderr}\nlogout stdout: ${rLogout.stdout}`).toBe(0);
-    expect(rLogout.stdout).toContain("Signed out of Google AI Pro or Ultra plan on this device.");
+    expect(rLogout.stdout).toContain("Signed out of Google AI Ultra plan on this device.");
     expect(authExistsAtEnd).toBe(false);
     expect([0, 1]).toContain(r1.code ?? 1);
   },

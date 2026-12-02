@@ -17,10 +17,10 @@ const session_permission_state = @import("../permissions/session_permission_stat
 const image_attachments = @import("../images/image_attachments.zig");
 const compactor = @import("../compactor/compactor.zig");
 const model_provider = @import("../config/model_provider.zig");
+const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
-const command_contract = @import("../execution/command_contract.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -1614,6 +1614,30 @@ pub const SessionRuntime = struct {
             0
         else
             self.agent.history.items.len;
+        try self.claimSavedServedModelNotices(alloc, history);
+    }
+
+    /// Marks the served-model notices that the restored turns' model calls
+    /// already showed, so a resumed session does not show them again in any
+    /// host (`config/served_model.zig`).
+    fn claimSavedServedModelNotices(self: *SessionRuntime, alloc: Allocator, history: []const HistoryTurn) !void {
+        for (history) |turn| switch (turn) {
+            .assistant => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .interrupted => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .compacted_summary => {},
+        };
+    }
+
+    fn claimServedModelNotices(self: *SessionRuntime, alloc: Allocator, execution: core_types.ExecutionMemory, saved: ?core_types.ExecutionMemory) !void {
+        for (execution.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+        if (saved) |whole| for (whole.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+    }
+
+    fn claimServedModelNotice(self: *SessionRuntime, alloc: Allocator, call: core_types.ModelCallRecord) !void {
+        const served = call.served_model orelse return;
+        const text = try served_model.notice(alloc, call.model, served);
+        defer alloc.free(text);
+        _ = try self.claimContextNotice(alloc, text);
     }
 
     pub fn restoreWithPermissionState(
@@ -1778,6 +1802,14 @@ pub const SessionRuntime = struct {
         if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
+    /// Puts back a turn `takeNewestTurn` took, once turns may have been added
+    /// or the history replaced since, as a compaction replaces it: the
+    /// history may need to grow. On failure the caller still owns the turn.
+    pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
+        try self.agent.history.append(alloc, taken.turn);
+        if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
+    }
+
     pub fn historyLen(self: *const SessionRuntime) usize {
         return self.agent.history.items.len;
     }
@@ -1919,18 +1951,22 @@ pub const SessionRuntime = struct {
         return mutable.conversation_language;
     }
 
-    pub fn lastAssistantReply(self: *const SessionRuntime) ?[]const u8 {
+    /// Returns up to `buffer.len` nonempty replies, newest first. The slice uses
+    /// buffer; its text borrows from history until that history changes.
+    pub fn copyReplies(self: *const SessionRuntime, buffer: [][]const u8) []const []const u8 {
+        var count: usize = 0;
         var i = self.agent.history.items.len;
-        while (i > 0) {
+        while (i > 0 and count < buffer.len) {
             i -= 1;
             switch (self.agent.history.items[i]) {
-                .assistant => |entry| {
-                    if (entry.assistant.len > 0) return entry.assistant;
+                .assistant => |entry| if (entry.assistant.len > 0) {
+                    buffer[count] = entry.assistant;
+                    count += 1;
                 },
                 else => {},
             }
         }
-        return null;
+        return buffer[0..count];
     }
 
     pub fn lastSummary(self: *const SessionRuntime) ?[]const u8 {
@@ -2896,6 +2932,7 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .terminal_action_presentation = result.terminal_action_presentation,
         .subagent_started = result.subagent_started,
         .opened_record = result.opened_record,
+        .display_output = result.display_output,
     };
 }
 
@@ -4224,6 +4261,38 @@ test "SessionRuntime deduplicates context notices until facts change or the sess
     try std.testing.expect(try runtime.claimContextNotice(alloc, "observed=20 effective=10"));
 }
 
+test "SessionRuntime.restore marks the served-model notices its saved model calls showed" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    var answered = [_]core_types.ModelCallRecord{.{ .at_ms = 1, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "llama3" }};
+    var interrupted = [_]core_types.ModelCallRecord{.{ .at_ms = 2, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "qwen3" }};
+    var cut_out = [_]core_types.ModelCallRecord{.{ .at_ms = 3, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "mistral" }};
+    const history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("first") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = &answered },
+            .saved_execution = .{ .model_calls = &cut_out },
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("second") },
+            .execution = .{ .model_calls = &interrupted },
+        } },
+    };
+    try runtime.restore(alloc, ConversationLanguage.default(), &history);
+
+    for ([_][]const u8{ "llama3", "qwen3", "mistral" }) |served| {
+        const shown = try served_model.notice(alloc, "gpt-4o", served);
+        defer alloc.free(shown);
+        try std.testing.expect(!try runtime.claimContextNotice(alloc, shown));
+    }
+    const other = try served_model.notice(alloc, "gpt-4o", "phi4");
+    defer alloc.free(other);
+    try std.testing.expect(try runtime.claimContextNotice(alloc, other));
+}
+
 test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
@@ -4237,7 +4306,10 @@ test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable
 
     try runtime.appendAssistantHistoryTurn(alloc, "third", "three");
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expectEqualStrings("three", runtime.lastAssistantReply().?);
+    var buffer: [3][]const u8 = undefined;
+    const replies = runtime.copyReplies(&buffer);
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    try std.testing.expectEqualStrings("three", replies[0]);
 }
 
 test "SessionRuntime appends every canonical history turn without compaction" {
@@ -4302,7 +4374,8 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqual(@as(usize, 5), runtime.historyLen());
     try std.testing.expectEqualStrings("one", runtime.agent.history.items[0].assistant.user.text);
     try std.testing.expectEqualStrings("five", runtime.agent.history.items[4].assistant.user.text);
-    try std.testing.expectEqualStrings("reply five", runtime.lastAssistantReply().?);
+    var buffer: [3][]const u8 = undefined;
+    try std.testing.expectEqualStrings("reply five", runtime.copyReplies(&buffer)[0]);
 
     const context = try runtime.snapshotContextHistory(alloc);
     defer freeHistoryTurnSlice(alloc, context);
@@ -5164,12 +5237,40 @@ test "SessionRuntime.languageSnapshot reads restored language through mutex path
     try std.testing.expectEqual(ConversationLanguage.literal("und-Grek"), runtime.languageSnapshot());
 }
 
-test "SessionRuntime.lastAssistantReply and lastSummary return borrowed stored slices" {
+test "SessionRuntime.copyReplies borrows the latest three nonempty replies" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 0 };
     defer runtime.deinit(alloc);
+    var buffer: [3][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), runtime.copyReplies(&buffer).len);
 
-    try std.testing.expect(runtime.lastAssistantReply() == null);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("summary"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    } });
+    try runtime.appendAssistantHistoryTurn(alloc, "third", "three");
+    try runtime.appendAssistantHistoryTurn(alloc, "empty", "");
+    try runtime.appendAssistantHistoryTurn(alloc, "fourth", "four");
+    try runtime.appendAssistantHistoryTurn(alloc, "empty", "");
+
+    const replies = runtime.copyReplies(&buffer);
+    try std.testing.expectEqual(@as(usize, 3), replies.len);
+    for (replies, [_][]const u8{ "four", "three", "two" }, [_]usize{ 5, 3, 1 }) |reply, expected, index| {
+        try std.testing.expectEqualStrings(expected, reply);
+        try std.testing.expect(reply.ptr == runtime.agent.history.items[index].assistant.assistant.ptr);
+    }
+}
+
+test "SessionRuntime.copyReplies and lastSummary return borrowed stored slices" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 0 };
+    defer runtime.deinit(alloc);
+    var buffer: [3][]const u8 = undefined;
+
+    try std.testing.expectEqual(@as(usize, 0), runtime.copyReplies(&buffer).len);
     try std.testing.expect(runtime.lastSummary() == null);
 
     try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
@@ -5186,7 +5287,7 @@ test "SessionRuntime.lastAssistantReply and lastSummary return borrowed stored s
     try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
     try runtime.appendAssistantHistoryTurn(alloc, "execution only", "");
 
-    const reply = runtime.lastAssistantReply().?;
+    const reply = runtime.copyReplies(&buffer)[0];
     const summary = runtime.lastSummary().?;
     try std.testing.expectEqualStrings("two", reply);
     try std.testing.expectEqualStrings("second summary", summary);
@@ -5436,4 +5537,26 @@ test "the newest turn can be taken out and given back" {
     const first = runtime.takeNewestTurn().?;
     freeHistoryTurn(alloc, first.turn);
     try std.testing.expect(runtime.takeNewestTurn() == null);
+}
+
+test "a taken turn goes back after a compaction replaced the history with no room left" {
+    const alloc = std.testing.allocator;
+    var runtime = SessionRuntime.init(8);
+    defer runtime.deinit(alloc);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "stopped", "two");
+    runtime.unversioned_history_len = 2;
+    const taken = runtime.takeNewestTurn().?;
+
+    // A compaction during the continued turn: its history holds exactly the summary.
+    const compacted = try alloc.alloc(HistoryTurn, 1);
+    compacted[0] = .{ .compacted_summary = .{ .summary = try alloc.dupe(u8, "summary"), .removed_turn_count = 1, .compaction_count = 1 } };
+    runtime.commitCompactedHistory(alloc, compacted);
+    try std.testing.expectEqual(runtime.agent.history.items.len, runtime.agent.history.capacity);
+
+    try runtime.restoreTakenTurn(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 2), runtime.historyLen());
+    try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
+    try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
+    try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
 }

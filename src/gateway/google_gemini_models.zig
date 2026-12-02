@@ -6,6 +6,7 @@
 //! of the models fx knows.
 const std = @import("std");
 const collections = @import("../core/shared/collections.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
@@ -43,7 +44,7 @@ const max_output_tokens: u32 = 65_536;
 const max_list_bytes: usize = 1024 * 1024;
 const max_list_pages: usize = 4;
 const max_listed_models: usize = 512;
-const max_model_id_bytes: usize = 128;
+const max_model_id_bytes: usize = durable_model.max_bytes;
 const max_display_name_bytes: usize = 128;
 /// A chat request waits for the first list of its session or `fx ask`, so a
 /// slow list gives way to the fixed table well before the 30 s catalog
@@ -736,6 +737,34 @@ test "a listed name fx cannot send back or draw is refused or replaced" {
     try std.testing.expectEqual(std.math.maxInt(u32), catalog.items[0].context_window);
 }
 
+fn listedIdBody(alloc: Allocator, id_len: usize) ![]u8 {
+    const id = try alloc.alloc(u8, id_len);
+    defer alloc.free(id);
+    @memset(id, 'a');
+    return alloc.print(
+        "{{\"models\":[{{\"name\":\"models/{s}\",\"supportedGenerationMethods\":[\"generateContent\"]}}]}}",
+        .{id},
+    );
+}
+
+test "gemini model list keeps a model id of 300 and 1024 bytes" {
+    const alloc = std.testing.allocator;
+    inline for (.{ 300, 1024 }) |len| {
+        const body = try listedIdBody(alloc, len);
+        defer alloc.free(body);
+        var catalog = try catalogFromBody(alloc, body);
+        defer model_catalog.freeModelCatalog(alloc, &catalog);
+        try std.testing.expectEqual(@as(usize, len), catalog.items[0].id.len);
+    }
+}
+
+test "gemini model list drops a model id of 1025 bytes" {
+    const alloc = std.testing.allocator;
+    const body = try listedIdBody(alloc, 1025);
+    defer alloc.free(body);
+    try std.testing.expectError(error.GoogleModelListEmpty, catalogFromBody(alloc, body));
+}
+
 test "a live list with no text chat model is refused" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(error.GoogleModelListEmpty, catalogFromBody(alloc,
@@ -771,6 +800,10 @@ test "google model list parses or refuses fuzzed list bytes cleanly" {
     try std.testing.fuzz({}, fuzzLiveList, .{
         .corpus = &(@import("fuzz_corpus").google_model_list.*),
     });
+}
+
+test "every saved input of the google_model_list fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_model_list);
 }
 
 /// Serves one raw HTTP answer for each request, in order, and keeps the head

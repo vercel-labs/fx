@@ -6,14 +6,13 @@ const activity_status = @import("../output/activity_status.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
-const token_pass_check = @import("token_pass_check.zig");
+const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -28,7 +27,6 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
-const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -136,20 +134,27 @@ fn recordRouteRecoveryNotice(app: anytype, status: types.RouteRecoveryStatus) !v
 }
 
 /// One settled model call as the full-only notice Ctrl+O shows where it
-/// happened; a failed call shows as an error.
+/// happened (`full_transcript_metadata.modelCallTone`). `of_stopped_turn`
+/// says that the call is of the turn the person stopped, whose `Cancelled`
+/// line fx already wrote (`types.SemanticNotice.of_stopped_turn`).
 pub fn writeModelCallNotice(
     ctx: *anyopaque,
     write: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     record: types.ModelCallRecord,
+    of_stopped_turn: bool,
 ) !void {
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
     try write(ctx, .{
         .topic = full_transcript_metadata.model_call_topic,
-        .tone = if (record.outcome == .failed) .@"error" else .neutral,
+        .tone = full_transcript_metadata.modelCallTone(record),
         .body = body.written(),
         .visibility = .full_only,
+        // The line can show well after the call settled, once fx knows
+        // what came of it; it keeps the call's time, as a resume shows it.
+        .at_ms = record.at_ms,
+        .of_stopped_turn = of_stopped_turn,
     });
 }
 
@@ -389,7 +394,8 @@ fn scanSegment(state: HeadSegmentScan, events: []const WorkerEvent) HeadSegmentS
 fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan {
     if (state == .settled) return state;
     return switch (event) {
-        .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => |id| .{ .turn = id },
+        .begin_presented_prompt => |id| .{ .turn = id },
+        .begin_resumed_prompt, .begin_continued_prompt => |started| .{ .turn = started.turn_id },
         .turn_phase_update => |phase| .{ .turn = phase.turn_id },
         .tool_lifecycle => |lifecycle| switch (lifecycle) {
             .turn_finished => |finished| .{ .settled = finished.outcome == .interrupted },
@@ -1294,15 +1300,17 @@ pub fn Runtime(comptime App: type) type {
                             return error.PresentedPromptUnsupported;
                         }
                     },
-                    .begin_resumed_prompt, .begin_continued_prompt => {
+                    .begin_resumed_prompt, .begin_continued_prompt => |started| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
                         resetStream(app, agent, true);
-                        // A resumed or continued request is the user's own, sent again after a restart.
-                        noteTurnStarted(app, agent, .user);
+                        // The turn keeps the author of the message that opened
+                        // it, so one a subagent's report opened is never the
+                        // user's, after a restart as before it (R4.4).
+                        noteTurnStarted(app, agent, started.author);
                         agent.stream.active = true;
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
                         app.shell.render_requests.request(.footer);
@@ -1461,7 +1469,7 @@ pub fn Runtime(comptime App: type) type {
                     .model_call => |record| {
                         if (comptime @hasField(App, "model_cache")) {
                             if (record.outcome == .completed) {
-                                if (record.served_by) |served_by| token_pass_check.Runtime(App).observeServedBy(app, served_by);
+                                if (record.served_by) |served_by| token_pass_runtime.Runtime(App).observeServedBy(app, served_by);
                             }
                         }
                         // After the text the call wrote. The line shows only
@@ -1469,7 +1477,9 @@ pub fn Runtime(comptime App: type) type {
                         // out instead of showing that text early, as in
                         // front of an approval.
                         if (!try handlers.hold_model_call(handlers.ctx, record)) {
-                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record);
+                            // A call of a turn the person stopped can settle
+                            // after fx wrote the turn's Cancelled line.
+                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record, interrupted_segment);
                         }
                     },
                     .route_recovery_status => |status| {
@@ -1650,7 +1660,7 @@ pub fn Runtime(comptime App: type) type {
             // hidden agent's prompt goes back to the draft that agent keeps
             // until it is on screen again.
             if (offScreen(app, agent)) return restoreHiddenFailedPrompt(app, agent, prompt);
-            if (giveBackBorrowedComposer(app)) app.shell.render_requests.request(.footer);
+            if (giveBackBorrowedComposer(app, "failed_prompt_restored")) app.shell.render_requests.request(.footer);
             if (app.input_runtime.composerHoldsInput()) {
                 debug_trace.logf("worker", "event=restore_failed_prompt_skipped reason=composer_occupied prompt_bytes={d}", .{prompt.len});
                 return;
@@ -1677,75 +1687,25 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Closes every menu that holds the composer as its query, as Esc
-        /// would, and gives back the draft that `/effort` or the model picker
-        /// set aside, so a failed prompt meets the person's real draft and
-        /// never lands in a menu's query. True when one closed.
-        pub fn giveBackBorrowedComposer(app: *App) bool {
+        /// would, and gives back the draft that `/effort`, help, or the model
+        /// picker set aside, so a failed or restored prompt meets the person's
+        /// real draft and never lands in a menu's query. `reason` names the
+        /// prompt in the trace. True when one closed.
+        pub fn giveBackBorrowedComposer(app: *App, reason: []const u8) bool {
             if (comptime !@hasDecl(@TypeOf(app.input_runtime), "cancelEffortMenu")) return false;
-            var closed = app.input_runtime.cancelEffortMenu(app.alloc, "failed_prompt_restored");
+            var closed = app.input_runtime.cancelEffortMenu(app.alloc, reason);
             if (comptime @hasField(@TypeOf(app.input_runtime), "usage_menu")) {
                 if (app.input_runtime.usage_menu.active) closed = true;
-                app_commands.Handlers(App).closeUsageMenu(app, "failed_prompt_restored");
+                app_commands.Handlers(App).closeUsageMenu(app, reason);
             }
-            var query_menu: ?[]const u8 = null;
-            if (app.input_runtime.help_menu.active) {
-                app.input_runtime.help_menu.close();
-                query_menu = "help";
-            }
-            if (app.input_runtime.settings_menu.active) {
-                app.input_runtime.settings_menu.close();
-                query_menu = "settings";
-            }
-            if (comptime @hasField(App, "model_cache")) {
-                if (app.model_cache.menu.active) {
-                    app.model_cache.closeMenu();
-                    query_menu = "model";
-                }
-            }
-            if (comptime @hasField(App, "mcp") and
-                @hasDecl(@TypeOf(app.mcp), "hostMenuActive") and
-                @hasDecl(@TypeOf(app.mcp), "closeHostMenu"))
-            {
-                if (app.mcp.hostMenuActive()) {
-                    app.mcp.closeHostMenu();
-                    query_menu = "mcp";
-                }
-            }
-            if (comptime @hasField(App, "skills")) {
-                if (app.skills.menu.active and !app.skills.menu.origin.isMention()) {
-                    app.skills.closeMenu();
-                    query_menu = "skills";
-                }
-            }
-            if (comptime agents.hasAgentField(App, "session_persistence")) {
-                const agent = agents.screenAgentOf(app);
-                if (agent.session_persistence.session_picker.active) {
-                    app_session_runtime.Runtime(App).cancelSessionPickerToComposer(app, agent);
-                    query_menu = "sessions";
-                }
-            }
-            if (query_menu) |menu| {
-                debug_trace.logf("input", "menu closed and its query cleared reason=failed_prompt_restored menu={s} query_bytes={d}", .{ menu, app.input_runtime.edit_state.input.items.len });
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                closed = true;
-            }
+            // Help clears its own query and gives back the draft it set aside.
+            if (app.input_runtime.closeHelpMenu(app.alloc, reason)) closed = true;
+            const agent = if (comptime agents.hasAgentField(App, "session_persistence")) agents.screenAgentOf(app) else {};
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, reason)) closed = true;
             // The agent list gives its draft back as it closes.
             if (comptime @hasDecl(App, "openAgentsMenu")) {
                 if (app_agents_runtime.Runtime(App).closeMenu(app)) closed = true;
             }
-            if (app.input_runtime.card_model_picker_draft != null) {
-                debug_trace.logf("input", "card model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
-                if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
-                app.input_runtime.inputResetState().clearCurrent(app.alloc);
-                pasted_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
-                _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
-                closed = true;
-            }
-            if (app.input_runtime.model_picker_draft != null) {
-                debug_trace.logf("input", "model picker closed and its query cleared reason=failed_prompt_restored query_bytes={d}", .{app.input_runtime.edit_state.input.items.len});
-            }
-            if (app.input_runtime.restoreShortcutModelPickerDraft(app.alloc)) closed = true;
             return closed;
         }
 
@@ -1870,7 +1830,7 @@ pub fn Runtime(comptime App: type) type {
         fn observeTokenPassDenial(app: *App, notice: types.SemanticNotice) void {
             if (comptime !@hasField(App, "model_cache")) return;
             if (notice.tone != .warning and notice.tone != .@"error") return;
-            token_pass_check.Runtime(App).observeErrorText(app, notice.body);
+            token_pass_runtime.Runtime(App).observeErrorText(app, notice.body);
         }
 
         fn resetStream(app: *App, agent: *AppAgent, clear_route_recovery: bool) void {
@@ -3223,14 +3183,14 @@ test "core.app_worker_runtime a failed prompt over a card's model picker gives t
         var app = FakeApp.init(alloc);
         defer app.deinit();
         try app.input_runtime.textReplacementState().replace(alloc, draft);
-        app.input_runtime.stashModelPickerDraft();
+        app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
         try app.input_runtime.textReplacementState().replace(alloc, "/model ");
         app.shell.render_requests = .{};
         try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .restore_failed_prompt = @constCast("failed prompt") });
 
         try tickNoop(&app);
 
-        try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
         const expected = if (draft.len == 0) "failed prompt" else draft;
         try std.testing.expectEqualStrings(expected, app.input_runtime.edit_state.input.items);
         try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -3587,7 +3547,7 @@ test "core.app_worker_runtime a recovery leaves no status and no recovered summa
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(2) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .finish_prompt = .{ .turn = .{ .compacted_summary = .{
@@ -3686,6 +3646,61 @@ test "core.app_worker_runtime writes a model call as a full-only notice without 
     );
 }
 
+test "a failed call fx sends again shows as a warning in Ctrl+O, and only a final failure as an error" {
+    const Capture = struct {
+        var tones: [2]types.NoticeTone = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            tones[count] = notice.tone;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var ctx: u8 = 0;
+    const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
+    var retried = failed;
+    retried.next_try = 2;
+    try writeModelCallNotice(&ctx, Capture.write, retried, false);
+    try writeModelCallNotice(&ctx, Capture.write, failed, false);
+    try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
+    try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
+}
+
+test "a call line of the turn the person stopped is marked for its place above that turn's end, and a later turn's is not" {
+    const Capture = struct {
+        var marks: [2]bool = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            marks[count] = notice.of_stopped_turn;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var handlers = NoopBridge.handlers(&app);
+    handlers.semantic_notice = Capture.write;
+    const call: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" };
+
+    // Esc stopped turn 1; its failed call settles as the turn ends.
+    app.agent().worker.processing = true;
+    app.agent().worker.active_turn_id = 1;
+    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try queueTurnFinished(&app, 1, .interrupted);
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+
+    // The next turn's call, with nothing stopped.
+    app.agent().worker.worker_cancel_requested.store(false, .seq_cst);
+    app.agent().worker.active_turn_id = 2;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+
+    try std.testing.expectEqual(@as(usize, 2), Capture.count);
+    try std.testing.expect(Capture.marks[0]);
+    try std.testing.expect(!Capture.marks[1]);
+}
+
 const test_held_call: types.ModelCallRecord = .{
     .at_ms = 1_000,
     .elapsed_ms = 900,
@@ -3754,7 +3769,7 @@ test "core.app_worker_runtime keeps recovery module statuses out of the transcri
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = testWaitingStatus(1) });
     try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = .{
         .kind = .recovered,
-        .text = testRecoveryText("Connection lost · retrying · attempt 2 · 5s"),
+        .text = testRecoveryText("Connection lost · retrying (try 2) · 5s"),
         .attempt = 2,
     } });
     try tickNoop(&app);
@@ -6050,7 +6065,7 @@ test "a segment scan resumed at any split point decides like one full scan" {
         .clear_route_recovery_status,
         .{ .begin_prompt = .{ .text = &prompt_text } },
         .{ .begin_presented_prompt = 5 },
-        .{ .begin_resumed_prompt = 6 },
+        .{ .begin_resumed_prompt = .{ .turn_id = 6, .author = .user } },
         finished.phase(5),
         finished.phase(6),
         finished.event(5, .interrupted),
@@ -6537,6 +6552,7 @@ const FlushApp = struct {
 
     fn queuedRequest(gpa: std.mem.Allocator, prompt: []const u8) !worker_runtime.QueuedPrompt {
         return .{
+            .author = .user,
             .prompt = try gpa.dupe(u8, prompt),
             .images = &.{},
             .model = try gpa.dupe(u8, "test-model"),

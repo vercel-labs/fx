@@ -30,7 +30,8 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         return .{ .failure = try ctx.allocator.dupe(u8, "web_search arguments must be an object") };
     }
     if (unknownField(parsed.value.object)) |field| {
-        return .{ .failure = try ctx.allocator.print("web_search field \"{f}\" is not supported", .{model_context_encoding.scalar(field)}) };
+        const failure = try tool_dispatch.failureWithScalar(ctx, "web_search field \"{f}\" is not supported", .{model_context_encoding.scalar(field)});
+        return .{ .failure = failure.failure };
     }
 
     const query_value = parsed.value.object.get("query") orelse {

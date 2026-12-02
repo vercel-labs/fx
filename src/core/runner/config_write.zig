@@ -9,6 +9,7 @@ const std = @import("std");
 const config = @import("config.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const local_time = @import("../shared/local_time.zig");
 const remote_slot = @import("remote_slot.zig");
 const setup = @import("setup.zig");
 
@@ -252,6 +253,7 @@ pub fn removeStaleTemps(dir: *io_mod.VerifiedDir, prefix: []const u8, now_s: i64
 // The other copy is `formatIso8601` in src/acp/sessions.zig; core cannot import acp.
 /// `now_s` as an ISO 8601 UTC time in whole seconds, as the driver writes it.
 pub fn isoTime(arena: std.mem.Allocator, now_s: i64) ![]const u8 {
+    if (now_s > @divFloor(local_time.max_timestamp_ms, 1000)) return error.InvalidClock;
     const secs = std.math.cast(u64, now_s) orelse return error.InvalidClock;
     const epoch = std.time.epoch.EpochSeconds{ .secs = secs };
     const day = epoch.getDaySeconds();
@@ -369,6 +371,16 @@ const CancelWait = struct {
         self.result = writeWithLockLimit(self.alloc, self.paths, self.loaded, null, self.destination, &self.cancel, test_now_s, 5000);
     }
 };
+
+test "isoTime keeps a normal time and refuses a clock past 9999-12-31T23:59:59" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("2024-02-29T12:00:00Z", try isoTime(arena, 1_709_208_000));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", try isoTime(arena, 253_402_300_799));
+    try std.testing.expectError(error.InvalidClock, isoTime(arena, 253_402_300_800));
+    try std.testing.expectError(error.InvalidClock, isoTime(arena, std.math.maxInt(i64)));
+}
 
 test "a first write into an fx home with no sandbox folder creates it, and the write succeeds" {
     var tmp = testing.tmpDir(.{});

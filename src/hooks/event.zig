@@ -200,6 +200,9 @@ pub const Event = struct {
     match_value: ?[]const u8 = null,
     /// Event-specific data, such as tool_input; borrowed for one run.
     fields: []const Field = &.{},
+    /// The deepest `updatedInput` a PreToolUse answer may give for this call. A call that
+    /// another tool carries, such as `toolbox`, wraps the input one level deeper, so its caller passes one less.
+    updated_input_max_depth: usize = 256,
 };
 
 test "every user event round-trips through its file name" {

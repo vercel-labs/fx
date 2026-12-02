@@ -493,9 +493,10 @@ test "cancel stops a running helper" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller reads `cancel` on this stack, so it is joined on every exit, also when `run` fails.
+    defer thread.join();
     const started_ms = io_mod.milliTimestamp();
     var result = try run(std.testing.allocator, &.{ "/bin/sh", "-c", "exec sleep 5" }, null, &cancel, test_timeout_ms);
-    thread.join();
     defer result.deinit(std.testing.allocator);
     _ = try expectFailure(&result, .cancelled);
     try std.testing.expect(io_mod.milliTimestamp() - started_ms < 2_000);
@@ -539,8 +540,9 @@ test "cancel stops what a running helper started" {
     var cancel = std.atomic.Value(bool).init(false);
     var canceller = Canceller{ .flag = &cancel, .tmp = &tmp };
     const thread = try std.Thread.spawn(.{}, Canceller.run, .{&canceller});
+    // The canceller reads `cancel` and `tmp` on this stack, so it is joined on every exit, also when `run` fails.
+    defer thread.join();
     var result = try run(alloc, &.{ "/bin/sh", "-c", script }, null, &cancel, test_timeout_ms);
-    thread.join();
     defer result.deinit(alloc);
     _ = try expectFailure(&result, .cancelled);
     try expectBackgroundChildGone(alloc, &tmp);
@@ -551,7 +553,7 @@ test "cancel stops what a running helper started" {
 fn backgroundChildScript(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir) ![]u8 {
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(dir);
-    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid.part' && mv '{s}/bg.pid.part' '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
+    return alloc.print("sleep 61 & echo $! > '{s}/bg.pid'.$$.part && mv '{s}/bg.pid'.$$.part '{s}/bg.pid'; exec sleep 60", .{ dir, dir, dir });
 }
 
 /// Fails unless the helper's background child is gone within 2 seconds. A
@@ -588,6 +590,10 @@ test "command helper output decodes or is refused on fuzzed bytes" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").command_auth_output.*),
     });
+}
+
+test "every saved input of the command_auth_output fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_auth_output);
 }
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {

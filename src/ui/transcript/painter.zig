@@ -13,7 +13,6 @@
 //   compactAfterCollapsedResize, footerTopRowForExtra
 
 const std = @import("std");
-const builtin = @import("builtin");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
@@ -22,7 +21,6 @@ const command_output_content = @import("../../core/tooling/command_output_conten
 const render_engine = @import("../render_engine.zig");
 const source_preparation = @import("source_preparation.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
-const transcript_writer = @import("writer.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
@@ -3167,11 +3165,55 @@ pub fn prepareResetReplayDocument(
     transcript_ends_with_newline: bool,
     padding_rows: u16,
 ) ![]u8 {
+    const document = try prepareResetReplayDocumentWithSkip(self, alloc, transcript_bytes, visible_lines, line_visual_rows, transcript_ends_with_newline, padding_rows, null);
+    return document.bytes;
+}
+
+/// A reset replay document and its `DocumentSkip`. `bytes` owns the
+/// document, `bytes[0..document_len]`, followed by the skip's resume bytes.
+pub const ResetReplayDocument = struct {
+    bytes: []u8 = &.{},
+    document_len: usize = 0,
+    skip: ?render_engine.frame_scroll_plan.DocumentSkip = null,
+
+    pub fn document(self: ResetReplayDocument) []const u8 {
+        return self.bytes[0..self.document_len];
+    }
+};
+
+/// The reset replay document, and with `screen_rows`, the rows at its start
+/// that the rest of it scrolls off a screen that tall (`DocumentSkip`), so
+/// the grids that check a reset frame need not feed them
+/// (`src/ui/render_engine/terminal_diff.zig` `feedWithSkip`).
+pub fn prepareResetReplayDocumentWithSkip(
+    self: anytype,
+    alloc: Allocator,
+    transcript_bytes: []const u8,
+    visible_lines: []const VisibleTranscriptLine,
+    line_visual_rows: []const u16,
+    transcript_ends_with_newline: bool,
+    padding_rows: u16,
+    screen_rows: ?u16,
+) !ResetReplayDocument {
     if (visible_lines.len != line_visual_rows.len) {
         return error.InvalidTranscriptTransition;
     }
     const visual_rows = totalVisualRows(line_visual_rows);
-    if (visual_rows == 0) return &.{};
+    if (visual_rows == 0) return .{};
+    // The skip ends at the last line end that leaves at least a screen of
+    // rows, with `reset_skip_spare_rows` to spare, after it.
+    const skip_limit: ?u32 = if (screen_rows) |rows| blk: {
+        const total = @as(u64, visual_rows) + padding_rows;
+        break :blk if (total > @as(u64, rows) + reset_skip_spare_rows)
+            @intCast(@min(total - rows - reset_skip_spare_rows, std.math.maxInt(u16)))
+        else
+            null;
+    } else null;
+    var advances: u32 = 0;
+    var skip_len: ?usize = null;
+    var skip_rows: u32 = 0;
+    var skip_resume: std.Io.Writer.Allocating = .init(alloc);
+    defer skip_resume.deinit();
 
     const batch = VisibleTranscriptBatch{
         .transcript = .{ .bytes = transcript_bytes },
@@ -3214,7 +3256,7 @@ pub fn prepareResetReplayDocument(
         const final_render = rendered_visual_rows == remaining_visual_rows;
         for (rendered.rows.items, 0..) |row, row_index| {
             try output.writer.writeAll(row.bytes);
-            try presentation.feed(row.bytes);
+            try feedCountingAdvances(&presentation, row.bytes, &advances);
 
             const line_rows = line_visual_rows[row.line_index];
             const line_complete = row.partial_skip_rows + row.rows_painted == line_rows;
@@ -3227,7 +3269,14 @@ pub fn prepareResetReplayDocument(
                     std.meta.activeTag(visible_lines[row.line_index]) == .folded_line);
             if (terminate_line) {
                 try output.writer.writeAll("\r\n");
-                try presentation.feed("\r\n");
+                try feedCountingAdvances(&presentation, "\r\n", &advances);
+                const next_rows: u32 = if (row.line_index + 1 < line_visual_rows.len) line_visual_rows[row.line_index + 1] else 0;
+                if (endsResetSkip(presentation, skip_limit, advances, next_rows)) {
+                    skip_len = output.written().len;
+                    skip_rows = advances;
+                    skip_resume.clearRetainingCapacity();
+                    try presentation.writePresentationResume(&skip_resume.writer);
+                }
             }
         }
 
@@ -3243,11 +3292,51 @@ pub fn prepareResetReplayDocument(
     var padding_row: u16 = 0;
     while (padding_row < padding_rows) : (padding_row += 1) {
         try output.writer.writeAll("\r\n");
-        try presentation.feed("\r\n");
+        try feedCountingAdvances(&presentation, "\r\n", &advances);
     }
 
     try presentation.writePresentationSteady(&output.writer);
-    return output.toOwnedSlice();
+    const document_len = output.written().len;
+    const keep_skip = if (skip_len) |len|
+        skip_rows > 0 and skip_rows <= std.math.maxInt(u16) and
+            advances - skip_rows >= screen_rows.? and
+            std.mem.find(u8, output.written()[0..len], "\x1b]8;") == null
+    else
+        false;
+    if (keep_skip) try output.writer.writeAll(skip_resume.written());
+    const bytes = try output.toOwnedSlice();
+    return .{
+        .bytes = bytes,
+        .document_len = document_len,
+        .skip = if (keep_skip) .{
+            .len = skip_len.?,
+            .rows = @intCast(skip_rows),
+            .rows_after = advances - skip_rows,
+            .cols = self.layout.cols,
+            .resume_bytes = bytes[document_len..],
+        } else null,
+    };
+}
+
+/// Rows a reset replay skip leaves after it beyond a screen. The last line
+/// may end without a row advance, and `keep_skip` checks the exact count.
+const reset_skip_spare_rows: u64 = 2;
+
+/// Whether a reset replay skip may end at this line end: the last one
+/// within `skip_limit` advances, where only the presentation that
+/// `writePresentationResume` writes carries over to the rows after it.
+fn endsResetSkip(presentation: vt_emulator.Grid, skip_limit: ?u32, advances: u32, next_rows: u32) bool {
+    const limit = skip_limit orelse return false;
+    return advances <= limit and (next_rows == 0 or advances + next_rows > limit) and
+        presentation.appliesNextByteAtOnce() and presentation.autowrap;
+}
+
+/// Feeds `bytes` into the 1-row `presentation` grid, where every row
+/// advance scrolls, and adds the advances to `advances`.
+fn feedCountingAdvances(presentation: *vt_emulator.Grid, bytes: []const u8, advances: *u32) !void {
+    var stats: vt_emulator.FeedStats = .{};
+    try presentation.feedWithStats(bytes, &stats);
+    advances.* += stats.scroll_rows;
 }
 
 fn advanceResetReplayDocumentCursor(
@@ -3272,6 +3361,15 @@ fn advanceResetReplayDocumentCursor(
         start_line.* += 1;
         partial_skip_rows.* = 0;
     }
+}
+
+test "a control boundary inside a character split across reads is refused" {
+    const alloc = std.testing.allocator;
+    // The engine holds the two bytes of an unfinished character, which a
+    // boundary's resume bytes, column, and wrap state cannot carry: resumed
+    // from there, `cd` would land one column left of where a full feed puts it.
+    const bytes = "ab\xe7\x95cd\n";
+    try std.testing.expectError(error.InvalidTranscriptTransition, controlBoundaryAt(alloc, bytes, 20, 4, null));
 }
 
 test "reset replay document preserves folded rows without filler" {
@@ -3303,6 +3401,57 @@ test "reset replay document preserves folded rows without filler" {
     var stats: vt_emulator.FeedStats = .{};
     try terminal.feedWithStats(replay, &stats);
     try std.testing.expectEqual(@as(u16, 1), stats.scroll_rows);
+}
+
+test "a reset replay skip leaves the same screen as feeding the whole document" {
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    // Colors and backgrounds that span lines, wide runes, a line exactly as
+    // wide as the terminal, empty lines, and lines that wrap.
+    for (0..40) |index| switch (index % 5) {
+        0 => try text.print(alloc, "\x1b[1;38;5;81;48;5;236mbold {d}\n", .{index}),
+        1 => try text.print(alloc, "still blue\x1b[0m \xe7\x95\x8c\xe7\x95\x8c {d}\n", .{index}),
+        2 => try text.appendSlice(alloc, "0123456789\n"),
+        3 => try text.appendSlice(alloc, "\n"),
+        else => try text.print(alloc, "\x1b[7;44mwrapped across rows and rows {d}\x1b[27;49m\n", .{index}),
+    };
+    try text.appendSlice(alloc, "tail");
+    var batch = try transcriptTestBatch(alloc, text.items, 10);
+    defer batch.deinit(alloc);
+    var host = TestTranscriptPainterHost.init(alloc, testLayout(10, 8, 4));
+    defer host.deinit();
+
+    const replay = try prepareResetReplayDocumentWithSkip(&host, alloc, batch.transcript_bytes, batch.lines, batch.line_visual_rows, false, 2, 8);
+    defer if (replay.bytes.len > 0) alloc.free(replay.bytes);
+    const skip = replay.skip orelse return error.TestExpectedSkip;
+    try std.testing.expect(skip.rows > 0);
+    try std.testing.expect(skip.rows_after >= 8);
+
+    var whole = try vt_emulator.Grid.init(alloc, 10, 8);
+    defer whole.deinit();
+    var whole_stats: vt_emulator.FeedStats = .{};
+    try whole.feedWithStats(replay.document(), &whole_stats);
+    var skipped = try vt_emulator.Grid.init(alloc, 10, 8);
+    defer skipped.deinit();
+    var skipped_stats: vt_emulator.FeedStats = .{};
+    skipped.skipRowAdvances(skip.rows, &skipped_stats);
+    try skipped.feedWithStats(skip.resume_bytes, &skipped_stats);
+    try skipped.feedWithStats(replay.document()[skip.len..], &skipped_stats);
+    try std.testing.expect(skipped.sameVisibleState(whole));
+    try std.testing.expectEqual(whole_stats.scroll_rows, skipped_stats.scroll_rows);
+
+    // A hyperlink in the rows a skip would cover keeps the whole document,
+    // because a grid numbers its hyperlinks in the order it meets them.
+    var linked: std.ArrayList(u8) = .empty;
+    defer linked.deinit(alloc);
+    try linked.appendSlice(alloc, "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\n");
+    try linked.appendSlice(alloc, text.items);
+    var linked_batch = try transcriptTestBatch(alloc, linked.items, 10);
+    defer linked_batch.deinit(alloc);
+    const linked_replay = try prepareResetReplayDocumentWithSkip(&host, alloc, linked_batch.transcript_bytes, linked_batch.lines, linked_batch.line_visual_rows, false, 2, 8);
+    defer if (linked_replay.bytes.len > 0) alloc.free(linked_replay.bytes);
+    try std.testing.expect(linked_replay.skip == null);
 }
 
 test "reset replay document fills an unused terminal tail without scrolling blanks" {

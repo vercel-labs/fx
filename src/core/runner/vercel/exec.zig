@@ -645,6 +645,10 @@ test "a command stream line parses or is refused, and a parsed line has a known 
     });
 }
 
+test "every saved input of the vercel_exec_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_exec_line);
+}
+
 /// The wait answer (V7 to V8) read as the bytes of the whole answer: its exit code, or none while it runs.
 fn fuzzWaitAnswer(_: void, smith: *std.testing.Smith) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -667,6 +671,10 @@ test "a wait answer parses or is refused, and a parsed exit code holds when it i
     try testing.fuzz({}, fuzzWaitAnswer, .{
         .corpus = &@import("fuzz_corpus").vercel_wait_answer.*,
     });
+}
+
+test "every saved input of the vercel_wait_answer fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_wait_answer);
 }
 
 test "the wrapper's refusal line on stderr makes a 125 a refusal, and a command's own 125 stays its exit (L6)" {

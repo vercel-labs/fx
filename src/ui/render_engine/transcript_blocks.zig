@@ -18,6 +18,7 @@ const assistant_presentation = @import("../../core/agent/assistant_presentation.
 const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
+const table_layout = @import("table_layout.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -1068,9 +1069,9 @@ fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool
     return styled;
 }
 
-/// Renders a table as a boxed grid whose cells wrap onto extra lines when the
-/// natural layout is wider than `cols`. Stacked `header: value` fields are
-/// used only when even the narrowest legible grid cannot fit.
+/// Renders a table in the first layout that keeps every word whole within
+/// `cols`: a boxed grid, then a borderless grid, then cards
+/// (`table_layout.choose`). Caller owns the result.
 pub fn renderTableForTranscript(
     alloc: Allocator,
     table: assistant_presentation.TablePayload,
@@ -1078,262 +1079,33 @@ pub fn renderTableForTranscript(
 ) ![]u8 {
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(alloc);
+    if (table.column_count == 0 or table.rows.len == 0) return rendered.toOwnedSlice(alloc);
     if (cols <= 2) {
         try renderUnboxedTable(alloc, table, cols, &rendered);
-    } else {
-        const measures = try alloc.alloc(TableColumnMeasure, table.column_count);
-        defer alloc.free(measures);
-        const widths = try alloc.alloc(usize, table.column_count);
-        defer alloc.free(widths);
-        measureTableColumns(table, measures);
-        if (table.column_count > 0 and fitTableColumnWidths(measures, cols, widths)) {
-            try renderBoxedGrid(alloc, table, widths, &rendered);
-        } else {
-            try renderBoxedVertical(alloc, table, cols, &rendered);
-        }
+        return rendered.toOwnedSlice(alloc);
+    }
+    const columns = try alloc.alloc(table_layout.Column, table.column_count);
+    defer alloc.free(columns);
+    const widths = try alloc.alloc(usize, table.column_count);
+    defer alloc.free(widths);
+    measureTableColumns(table, columns);
+    switch (table_layout.choose(columns, cols, widths)) {
+        .boxed => try renderBoxedGrid(alloc, table, widths, &rendered),
+        .borderless => try renderBorderlessGrid(alloc, table, widths, &rendered),
+        .cards => try renderCards(alloc, table, cols, &rendered),
     }
     return rendered.toOwnedSlice(alloc);
 }
 
-/// A wrapped column keeps at least this many cells, or its natural width when
-/// narrower, so its text stays legible and every two-cell rune still fits.
-pub const table_min_column_width: usize = 3;
-/// A token at least this many cells wide reads as a path, URL, or hash.
-const table_long_token_width: usize = 20;
-/// Token-heavy columns shrink to this many cells before other columns give
-/// up room, and no column's kept word is capped below it.
-const table_soft_floor_width: usize = 16;
+/// `text_utils.min_secret_cell_piece_bytes` is checked against it.
+pub const table_min_column_width = table_layout.min_column_cells;
 
-const TableColumnMeasure = struct {
-    /// Width of the widest cell laid out on one line.
-    natural: usize = 0,
-    /// Width of the widest run between spaces.
-    word: usize = 0,
-    /// Words in body cells, and how many of them are at least `table_long_token_width` wide.
-    body_words: usize = 0,
-    long_words: usize = 0,
-
-    /// Paths, URLs, and hashes make up at least half of the body words.
-    fn tokenHeavy(measure: TableColumnMeasure) bool {
-        return measure.long_words > 0 and measure.long_words * 2 >= measure.body_words;
-    }
-};
-
-fn measureTableColumns(table: assistant_presentation.TablePayload, measures: []TableColumnMeasure) void {
-    @memset(measures, .{});
+fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column) void {
+    @memset(columns, .{});
     for (table.rows, 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
-        const words = tableCellWords(cell);
-        measures[col].natural = @max(measures[col].natural, display_width.visibleWidthIgnoringAnsi(cell));
-        measures[col].word = @max(measures[col].word, words.longest);
-        if (row_index > 0) {
-            measures[col].body_words += words.count;
-            measures[col].long_words += words.long;
-        }
+        if (col >= columns.len) break;
+        columns[col].addCell(cell, row_index > 0);
     };
-}
-
-const TableCellWords = struct {
-    longest: usize = 0,
-    count: usize = 0,
-    long: usize = 0,
-
-    fn add(words: *TableCellWords, width: usize) void {
-        if (width == 0) return;
-        words.longest = @max(words.longest, width);
-        words.count += 1;
-        words.long += @intFromBool(width >= table_long_token_width);
-    }
-};
-
-fn tableCellWords(text: []const u8) TableCellWords {
-    var words: TableCellWords = .{};
-    var current: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = display_width.ansiSequenceEnd(text, index);
-            continue;
-        }
-        if (text[index] == ' ' or text[index] == '\t') {
-            words.add(current);
-            current = 0;
-            index += 1;
-            continue;
-        }
-        const unit = display_width.displayUnitAt(text, index);
-        current += unit.cell_width;
-        index += unit.byte_len;
-    }
-    words.add(current);
-    return words;
-}
-
-/// Marks a column whose wrapped width is still being chosen.
-const table_column_open = std.math.maxInt(usize);
-
-/// Fractional bits of the shared scale applied to natural widths.
-const table_scale_bits = 16;
-
-/// Chooses content widths so the boxed grid fits within `cols`. Token-heavy
-/// columns give up room first, down to their soft floor. Columns that fit
-/// within an even share keep their natural width. The remaining columns grow by
-/// one shared factor of their natural width. A longest word stays whole up to an
-/// even share of the open width, never below the soft floor. Returns false when
-/// the minimum legible widths do not fit.
-fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, widths: []usize) bool {
-    std.debug.assert(measures.len == widths.len);
-    const border_width = measures.len * 3 + 1;
-    if (cols <= border_width) return false;
-    const available = cols - border_width;
-
-    var natural_total: usize = 0;
-    var floor_total: usize = 0;
-    for (measures, widths) |measure, *width| {
-        width.* = measure.natural;
-        natural_total += measure.natural;
-        floor_total += @min(measure.natural, table_min_column_width);
-    }
-    if (natural_total <= available) return true;
-    // This is the only reason to stack. Columns settle only while the remaining
-    // minimum widths still fit, so the open floors always fit.
-    if (floor_total > available) return false;
-
-    @memset(widths, table_column_open);
-    var settled_total: usize = 0;
-    var open_count = measures.len;
-    const heavy_settled = settleTokenHeavyColumns(measures, available, widths, &settled_total, &open_count);
-    settleColumnsWithinShare(measures, available, widths, &settled_total, &open_count);
-    // A column keeps its longest word whole only up to an even share of the open
-    // width, and never less than the soft floor.
-    const word_cap = @max(table_soft_floor_width, (available - settled_total) / @max(open_count, 1));
-
-    var word_total = settled_total;
-    for (measures, widths) |measure, width| {
-        if (width == table_column_open) word_total += wrappedColumnSpan(measure, false, word_cap).base;
-    }
-    const break_words = word_total > available;
-
-    // Find the largest shared scale that fits. At `high` every open column
-    // reaches its target, which overflows `available`, so the answer is lower.
-    var low: u64 = 0;
-    var high: u64 = (@as(u64, available) + 1) << table_scale_bits;
-    while (high - low > 1) {
-        const middle = low + (high - low) / 2;
-        if (settled_total + openColumnsWidth(measures, widths, break_words, middle, word_cap) <= available) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    var assigned = settled_total;
-    for (measures, widths) |measure, *width| {
-        if (width.* != table_column_open) continue;
-        width.* = scaledColumnWidth(measure, break_words, low, word_cap);
-        assigned += width.*;
-    }
-    // Settled columns sit at their natural width or their soft floor, and the open
-    // targets sum above `available`, so every pass finds room.
-    while (assigned < available) {
-        for (measures, widths) |measure, *width| {
-            if (assigned == available) break;
-            if (heavy_settled and measure.tokenHeavy()) continue;
-            if (width.* >= wrappedColumnSpan(measure, break_words, word_cap).target) continue;
-            width.* += 1;
-            assigned += 1;
-        }
-    }
-    return true;
-}
-
-/// Token-heavy columns give up room before the others. When every other column
-/// fits on one line beside token-heavy columns at their soft floor, the others
-/// settle at their natural width; otherwise token-heavy columns settle at their
-/// soft floor while the others' minimums still fit. Returns whether the
-/// token-heavy columns were settled at their soft floor.
-fn settleTokenHeavyColumns(
-    measures: []const TableColumnMeasure,
-    available: usize,
-    widths: []usize,
-    settled_total: *usize,
-    open_count: *usize,
-) bool {
-    var heavy_count: usize = 0;
-    var heavy_floor_total: usize = 0;
-    var other_natural_total: usize = 0;
-    var other_floor_total: usize = 0;
-    for (measures) |measure| {
-        if (measure.tokenHeavy()) {
-            heavy_count += 1;
-            heavy_floor_total += @min(measure.natural, table_soft_floor_width);
-        } else {
-            other_natural_total += measure.natural;
-            other_floor_total += @min(measure.natural, table_min_column_width);
-        }
-    }
-    if (heavy_count == 0 or heavy_count == measures.len) return false;
-    const settle_heavy = heavy_floor_total + other_natural_total > available;
-    if (settle_heavy and heavy_floor_total + other_floor_total > available) return false;
-    for (measures, widths) |measure, *width| {
-        if (measure.tokenHeavy() != settle_heavy) continue;
-        width.* = if (settle_heavy) @min(measure.natural, table_soft_floor_width) else measure.natural;
-        settled_total.* += width.*;
-        open_count.* -= 1;
-    }
-    return settle_heavy;
-}
-
-/// Settles every column that fits on one line within an even share of what
-/// remains. A settled column takes no more than that share, so the share only
-/// grows for the columns still open.
-fn settleColumnsWithinShare(
-    measures: []const TableColumnMeasure,
-    available: usize,
-    widths: []usize,
-    settled_total: *usize,
-    open_count: *usize,
-) void {
-    var settled_any = true;
-    while (settled_any and open_count.* > 0) {
-        settled_any = false;
-        const share = (available - settled_total.*) / open_count.*;
-        for (measures, widths) |measure, *width| {
-            if (width.* != table_column_open or measure.natural > share) continue;
-            width.* = measure.natural;
-            settled_total.* += measure.natural;
-            open_count.* -= 1;
-            settled_any = true;
-        }
-    }
-}
-
-fn openColumnsWidth(measures: []const TableColumnMeasure, widths: []const usize, break_words: bool, scale: u64, word_cap: usize) usize {
-    var total: usize = 0;
-    for (measures, widths) |measure, width| {
-        if (width == table_column_open) total += scaledColumnWidth(measure, break_words, scale, word_cap);
-    }
-    return total;
-}
-
-fn scaledColumnWidth(measure: TableColumnMeasure, break_words: bool, scale: u64, word_cap: usize) usize {
-    const span = wrappedColumnSpan(measure, break_words, word_cap);
-    const scaled = (@as(u128, measure.natural) * scale) >> table_scale_bits;
-    if (scaled >= span.target) return span.target;
-    return @max(span.base, @as(usize, @intCast(scaled)));
-}
-
-const TableColumnSpan = struct { base: usize, target: usize };
-
-/// The width a wrapped column starts from and the width it grows toward.
-/// Columns first keep their longest word, up to `word_cap`, and grow toward
-/// one line; when words must break, they start at the legible minimum and grow
-/// toward it.
-fn wrappedColumnSpan(measure: TableColumnMeasure, break_words: bool, word_cap: usize) TableColumnSpan {
-    const floor = @min(measure.natural, table_min_column_width);
-    const word = @max(floor, @min(measure.word, measure.natural));
-    return if (break_words)
-        .{ .base = floor, .target = word }
-    else
-        .{ .base = @min(word, word_cap), .target = measure.natural };
 }
 
 pub fn renderCodeBlockForTranscript(
@@ -1635,40 +1407,17 @@ fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8
 }
 
 fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
-    const cell_lines = try alloc.alloc(std.ArrayList(TableCellLine), widths.len);
-    @memset(cell_lines, .empty);
-    defer {
-        for (cell_lines) |*lines| lines.deinit(alloc);
-        alloc.free(cell_lines);
-    }
+    const cell_lines = try allocCellLines(alloc, widths.len);
+    defer freeCellLines(alloc, cell_lines);
 
     try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
     for (table.rows, 0..) |row, row_index| {
-        var row_height: usize = 1;
-        for (widths, cell_lines, 0..) |width, *lines, col| {
-            const cell: []const u8 = if (col < row.cells.len) row.cells[col] else "";
-            try wrapTableCell(alloc, cell, width, lines);
-            row_height = @max(row_height, lines.items.len);
-        }
+        const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
         for (0..row_height) |line_index| {
             try out.appendSlice(alloc, "│");
             for (widths, cell_lines, 0..) |width, lines, col| {
                 try out.append(alloc, ' ');
-                if (line_index < lines.items.len) {
-                    const line = lines.items[line_index];
-                    const pad = width -| line.width;
-                    const alignment: assistant_presentation.TableColumnAlign = if (row_index == 0) .left else table.alignments[col];
-                    const left_pad = switch (alignment) {
-                        .left => 0,
-                        .right => pad,
-                        .center => pad / 2,
-                    };
-                    try out.appendNTimes(alloc, ' ', left_pad);
-                    try appendTableCellLine(alloc, out, line, row_index == 0);
-                    try out.appendNTimes(alloc, ' ', pad - left_pad);
-                } else {
-                    try out.appendNTimes(alloc, ' ', width);
-                }
+                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded);
                 try out.appendSlice(alloc, " │");
             }
             try out.append(alloc, '\n');
@@ -1677,6 +1426,108 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
         if (row_index > 0 and row_index + 1 < table.rows.len) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
     }
     try appendTableBorder(alloc, out, "└", "┴", "┘", widths);
+}
+
+/// Cells between two borderless columns.
+const borderless_gap = "  ";
+
+/// A grid without a frame: columns two cells apart and a dim rule under the
+/// header. Body rows are a blank line apart when any of them wraps, so the
+/// lines of one row stay together.
+fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
+    const cell_lines = try allocCellLines(alloc, widths.len);
+    defer freeCellLines(alloc, cell_lines);
+
+    var body_wraps = false;
+    for (table.rows[1..]) |row| {
+        if (try wrapTableRow(alloc, row, widths, cell_lines) > 1) body_wraps = true;
+    }
+    for (table.rows, 0..) |row, row_index| {
+        if (row_index > 1 and body_wraps) try out.append(alloc, '\n');
+        const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
+        for (0..row_height) |line_index| {
+            for (widths, cell_lines, 0..) |width, lines, col| {
+                if (col > 0) try out.appendSlice(alloc, borderless_gap);
+                const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
+                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding);
+            }
+            try out.append(alloc, '\n');
+        }
+        if (row_index == 0) try appendBorderlessRule(alloc, out, widths);
+    }
+}
+
+fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    for (widths, 0..) |width, col| {
+        if (col > 0) try out.appendSlice(alloc, borderless_gap);
+        for (0..width) |_| try out.appendSlice(alloc, "─");
+    }
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+fn allocCellLines(alloc: Allocator, count: usize) ![]std.ArrayList(TableCellLine) {
+    const cell_lines = try alloc.alloc(std.ArrayList(TableCellLine), count);
+    @memset(cell_lines, .empty);
+    return cell_lines;
+}
+
+fn freeCellLines(alloc: Allocator, cell_lines: []std.ArrayList(TableCellLine)) void {
+    for (cell_lines) |*lines| lines.deinit(alloc);
+    alloc.free(cell_lines);
+}
+
+/// Wraps each cell of `row` into `cell_lines` and returns the row's height.
+fn wrapTableRow(alloc: Allocator, row: assistant_presentation.TableRow, widths: []const usize, cell_lines: []std.ArrayList(TableCellLine)) !usize {
+    var row_height: usize = 1;
+    for (widths, cell_lines, 0..) |width, *lines, col| {
+        try wrapTableCell(alloc, cellAt(row, col), width, lines);
+        row_height = @max(row_height, lines.items.len);
+    }
+    return row_height;
+}
+
+fn cellAt(row: assistant_presentation.TableRow, col: usize) []const u8 {
+    return if (col < row.cells.len) row.cells[col] else "";
+}
+
+/// Header cells sit at the left; body cells follow their column.
+fn cellAlignment(table: assistant_presentation.TablePayload, row_index: usize, col: usize) assistant_presentation.TableColumnAlign {
+    return if (row_index == 0) .left else table.alignments[col];
+}
+
+const CellPadding = enum {
+    padded,
+    /// The last column of a borderless grid ends with its text.
+    unpadded_right,
+};
+
+/// Writes line `line_index` of a wrapped cell, padded to `width`; a cell with
+/// fewer lines writes blank space.
+fn appendGridCellLine(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    lines: []const TableCellLine,
+    line_index: usize,
+    width: usize,
+    alignment: assistant_presentation.TableColumnAlign,
+    header: bool,
+    padding: CellPadding,
+) !void {
+    if (line_index >= lines.len) {
+        if (padding == .padded) try out.appendNTimes(alloc, ' ', width);
+        return;
+    }
+    const line = lines[line_index];
+    const pad = width -| line.width;
+    const left_pad = switch (alignment) {
+        .left => 0,
+        .right => pad,
+        .center => pad / 2,
+    };
+    try out.appendNTimes(alloc, ' ', left_pad);
+    try appendTableCellLine(alloc, out, line, header);
+    if (padding == .padded) try out.appendNTimes(alloc, ' ', pad - left_pad);
 }
 
 /// One physical line of a wrapped cell. `text` borrows the cell bytes; the
@@ -1693,7 +1544,8 @@ const TableCellLine = struct {
 };
 
 /// Splits a rendered cell into lines no wider than `width`, breaking at
-/// spaces where possible and inside a word only when it cannot fit. Callers
+/// spaces where possible, then after a path mark, and inside a word only when
+/// no mark fits. Callers
 /// choose widths no narrower than the cell's widest display unit.
 fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.ArrayList(TableCellLine)) !void {
     lines.clearRetainingCapacity();
@@ -1741,11 +1593,82 @@ fn hasTableCellText(text: []const u8) bool {
 }
 
 /// Cuts at the last space that fits, or at the width itself when the text
-/// continues with a space there.
+/// continues with a space there. A word wider than the line breaks after its
+/// last path mark that fits (`tableTokenCut`).
 fn tableCellCut(text: []const u8, width: usize) []const u8 {
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
-    if (prefix.len < text.len and (text[prefix.len] == ' ' or text[prefix.len] == '\t')) return prefix;
-    return display_width.wrapCutIgnoringAnsi(text, width);
+    if (prefix.len == text.len) return prefix;
+    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
+    const at_space = display_width.wrapCutIgnoringAnsi(text, width);
+    if (at_space.len < prefix.len) return at_space;
+    return tableTokenCut(text, prefix);
+}
+
+/// Cuts `prefix`, the part of a word that fits, after its last path mark, or
+/// inside the word when it has none. When that cut would leave only closing
+/// punctuation for the next line, it cuts before the word's last other unit
+/// instead, at a mark when one comes before it, so the punctuation goes with it.
+fn tableTokenCut(text: []const u8, prefix: []const u8) []const u8 {
+    var after_mark: ?usize = null;
+    // The last unit that is not closing punctuation and comes after another
+    // such unit, so a cut before it keeps a letter on this line, and the last
+    // mark cut at or before it.
+    var word_end_start: ?usize = null;
+    var mark_before_word_end: ?usize = null;
+    var seen_word_unit = false;
+    var unit_count: usize = 0;
+    var index: usize = 0;
+    while (index < prefix.len) {
+        if (prefix[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(prefix, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        const unit = display_width.displayUnitAt(prefix, index);
+        const ascii = unit.byte_len == 1;
+        if (unit.cell_width > 0) {
+            unit_count += 1;
+            const closing = ascii and std.mem.findScalar(u8, table_layout.closing_punctuation, prefix[index]) != null;
+            if (!closing) {
+                if (seen_word_unit) {
+                    word_end_start = index;
+                    mark_before_word_end = after_mark;
+                }
+                seen_word_unit = true;
+            }
+        }
+        const is_mark = ascii and std.mem.findScalar(u8, table_layout.token_break_marks, prefix[index]) != null;
+        index += unit.byte_len;
+        // A mark that starts the word, as in `/usr` or `-v`, is not a break.
+        if (is_mark and unit_count > 1) after_mark = index;
+    }
+    const cut = after_mark orelse prefix.len;
+    if (!onlyClosingPunctuation(text[cut..])) return text[0..cut];
+    if (word_end_start) |start| return text[0 .. mark_before_word_end orelse start];
+    return text[0..cut];
+}
+
+/// Whether the rest of the word, up to the next space, is only closing
+/// punctuation, ignoring escapes.
+fn onlyClosingPunctuation(rest: []const u8) bool {
+    var seen = false;
+    var index: usize = 0;
+    while (index < rest.len) {
+        if (rest[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(rest, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        if (rest[index] == ' ' or rest[index] == '\t') break;
+        if (std.mem.findScalar(u8, table_layout.closing_punctuation, rest[index]) == null) return false;
+        seen = true;
+        index += 1;
+    }
+    return seen;
 }
 
 /// Drops the spaces at a break. Escapes among them only update the carried
@@ -1796,59 +1719,82 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
     if (line.close_hyperlink) try out.appendSlice(alloc, notice_osc8_close);
 }
 
-fn appendVerticalLine(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, inner_width: usize) !void {
-    var remaining = content;
-    if (remaining.len == 0) {
-        try out.appendSlice(alloc, "│");
-        try out.appendNTimes(alloc, ' ', inner_width);
-        try out.appendSlice(alloc, "│\n");
+/// Cells a card's value lines sit in from its label.
+const card_value_indent = 2;
+
+/// Each body row as fields, rows apart by a dim rule. A field is
+/// `Label: value` when that fits on one line; otherwise the label takes its
+/// own lines and the value wraps under it, indented.
+fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
+    const width: usize = cols;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    const header = table.rows[0];
+    if (table.rows.len == 1) {
+        // A table with no body rows still shows its labels.
+        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines);
         return;
     }
-    while (remaining.len > 0) {
-        var prefix = display_width.prefixByWidthIgnoringAnsi(remaining, inner_width);
-        var consumed = prefix.len;
-        if (prefix.len == 0) {
-            const unit = display_width.displayUnitAt(remaining, 0);
-            prefix = "?";
-            consumed = unit.byte_len;
+    for (table.rows[1..], 0..) |row, row_index| {
+        if (row_index > 0) try appendCardRule(alloc, out, width);
+        for (0..table.column_count) |col| {
+            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines);
         }
-        const visible = display_width.visibleWidthIgnoringAnsi(prefix);
-        try out.appendSlice(alloc, "│");
-        try out.appendSlice(alloc, prefix);
-        try out.appendNTimes(alloc, ' ', inner_width -| visible);
-        try out.appendSlice(alloc, "│\n");
-        remaining = remaining[consumed..];
     }
 }
 
-fn renderBoxedVertical(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
-    const inner_width: usize = cols - 2;
-    try out.appendSlice(alloc, "┌");
-    var edge: usize = 0;
-    while (edge < inner_width) : (edge += 1) try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "┐\n");
-    for (table.rows[1..], 0..) |row, row_index| {
-        for (table.alignments, 0..) |_, col| {
-            var field: std.ArrayList(u8) = .empty;
-            defer field.deinit(alloc);
-            const header: []const u8 = if (col < table.rows[0].cells.len) table.rows[0].cells[col] else "";
-            const value: []const u8 = if (col < row.cells.len) row.cells[col] else "";
-            try field.appendSlice(alloc, header);
-            try field.appendSlice(alloc, ": ");
-            try field.appendSlice(alloc, value);
-            try appendVerticalLine(alloc, out, field.items, inner_width);
+fn appendCardField(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    label: []const u8,
+    value: []const u8,
+    width: usize,
+    lines: *std.ArrayList(TableCellLine),
+) !void {
+    const label_width = display_width.visibleWidthIgnoringAnsi(label);
+    const value_width = display_width.visibleWidthIgnoringAnsi(value);
+    const separator = ": ";
+    if (label_width + separator.len + value_width <= width) inline_field: {
+        try wrapTableCell(alloc, value, @max(value_width, 1), lines);
+        if (lines.items.len != 1) break :inline_field;
+        try assistant_presentation.writeTableHeaderCell(alloc, out, label);
+        try out.append(alloc, ':');
+        if (value_width > 0) {
+            try out.append(alloc, ' ');
+            try appendTableCellLine(alloc, out, lines.items[0], false);
         }
-        if (row_index + 1 < table.rows.len - 1) {
-            try out.appendSlice(alloc, "├");
-            edge = 0;
-            while (edge < inner_width) : (edge += 1) try out.appendSlice(alloc, "─");
-            try out.appendSlice(alloc, "┤\n");
-        }
+        try out.append(alloc, '\n');
+        return;
     }
-    try out.appendSlice(alloc, "└");
-    edge = 0;
-    while (edge < inner_width) : (edge += 1) try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "┘\n");
+    try appendWrappedLines(alloc, out, label, width, 0, true, lines);
+    if (value_width == 0) return;
+    // A screen too narrow for the indent and a legible value drops the indent.
+    const indent: usize = if (width >= card_value_indent + table_layout.min_column_cells) card_value_indent else 0;
+    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines);
+}
+
+/// Writes `text` wrapped at `width`, each line after `indent` spaces.
+fn appendWrappedLines(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+    width: usize,
+    indent: usize,
+    header: bool,
+    lines: *std.ArrayList(TableCellLine),
+) !void {
+    try wrapTableCell(alloc, text, width, lines);
+    for (lines.items) |line| {
+        try out.appendNTimes(alloc, ' ', indent);
+        try appendTableCellLine(alloc, out, line, header);
+        try out.append(alloc, '\n');
+    }
+}
+
+fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    for (0..width) |_| try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "\x1b[22m\n");
 }
 
 fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
@@ -5915,6 +5861,111 @@ test "wrapTableCell advances past zero-width units at a break" {
     };
 }
 
+fn expectTableCellLines(cell: []const u8, width: usize, expected: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    try wrapTableCell(alloc, cell, width, &lines);
+    try std.testing.expectEqual(expected.len, lines.items.len);
+    for (expected, lines.items) |text, line| {
+        try std.testing.expectEqualStrings(text, line.text);
+        try std.testing.expect(line.width <= width);
+    }
+}
+
+test "wrapTableCell breaks a path after a path mark instead of inside a name" {
+    try expectTableCellLines("src/board-agent/app/agent/lib/github-writes.ts", 16, &.{ "src/board-agent/", "app/agent/lib/", "github-writes.ts" });
+    try expectTableCellLines("not_planned_or_risky_actions", 12, &.{ "not_planned_", "or_risky_", "actions" });
+    try expectTableCellLines("native-const-prim-arrays,native-cow-clone", 20, &.{ "native-const-prim-", "arrays,native-cow-", "clone" });
+    // A mark that starts the word is not a break, and a part wider than the
+    // column still breaks inside it.
+    try expectTableCellLines("/usr/local/share/applications", 10, &.{ "/usr/", "local/", "share/", "applicatio", "ns" });
+
+    const alloc = std.testing.allocator;
+    const open = shared_theme.current().inline_code_open;
+    const styled = try alloc.print("{s}src/board-agent/github-writes.ts\x1b[39m", .{open});
+    defer alloc.free(styled);
+    const first = try alloc.print("{s}src/board-agent/", .{open});
+    defer alloc.free(first);
+    try expectTableCellLines(styled, 16, &.{ first, "github-writes.ts\x1b[39m" });
+}
+
+test "wrapTableCell keeps closing punctuation with its word" {
+    try expectTableCellLines("src/board-agent/github-writes.ts,", 16, &.{ "src/board-agent/", "github-", "writes.ts," });
+    try expectTableCellLines("abcdefghijklmnop,", 16, &.{ "abcdefghijklmno", "p," });
+    try expectTableCellLines("abcdefghijklmnop).", 16, &.{ "abcdefghijklmno", "p)." });
+    try expectTableCellLines("abcdefghijklmnop, next", 16, &.{ "abcdefghijklmno", "p, next" });
+    // The last mark ends the line, so the cut moves to the mark before it.
+    try expectTableCellLines("src/board-agent/app/agent/tools/,", 32, &.{ "src/board-agent/app/agent/", "tools/," });
+    try expectTableCellLines("ls/,", 3, &.{ "ls", "/," });
+    // A cut between two closing marks moves before the word's last letter.
+    try expectTableCellLines("xxZ;]", 4, &.{ "xx", "Z;]" });
+    try expectTableCellLines("a-,)", 3, &.{ "a", "-,)" });
+    try expectTableCellLines("abcdefghijklmno),", 16, &.{ "abcdefghijklmn", "o)," });
+}
+
+const path_column_table_source =
+    "| Gap | Why it's needed | Where in the repository |\n" ++
+    "|---|---|---|\n" ++
+    "| 1. Close and label issues | The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile that can write issues. | src/board-agent/github-writes.ts, src/board-agent/app/agent/tools/, src/board-agent/app/agent/lib/github-writes.ts |\n" ++
+    "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" ++
+    "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
+
+const path_column_table_at_241 =
+    "┌─────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m                                     │ \x1b[1mWhy it's needed\x1b[22m                                                                                                                                   │ \x1b[1mWhere in the repository\x1b[22m                         │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 1. Close and label issues               │ The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile │ src/board-agent/github-writes.ts,               │\n" ++
+    "│                                         │ that can write issues.                                                                                                                            │ src/board-agent/app/agent/tools/,               │\n" ++
+    "│                                         │                                                                                                                                                   │ src/board-agent/app/agent/lib/github-writes.ts  │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 2. Approval policy for scheduled writes │ Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified │ src/board-agent/app/agent/lib/github-writes.ts, │\n" ++
+    "│                                         │ completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions.                                    │ src/board-agent/convention-approval.ts (pattern │\n" ++
+    "│                                         │                                                                                                                                                   │ for Slack cards)                                │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 3. Fix review friction                  │ Reviewers must respect replies and dismissals.                                                                                                    │ src/review/github/                              │\n" ++
+    "└─────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────┘\n";
+
+const path_column_table_at_100 =
+    "┌───────────┬─────────────────────────────────────────────────────┬────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m       │ \x1b[1mWhy it's needed\x1b[22m                                     │ \x1b[1mWhere in the repository\x1b[22m        │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 1. Close  │ The agent cannot close issues (completed /          │ src/board-agent/github-        │\n" ++
+    "│ and label │ not_planned / duplicate) or add and remove labels   │ writes.ts,                     │\n" ++
+    "│ issues    │ to track triage state. It also needs a token        │ src/board-agent/app/agent/     │\n" ++
+    "│           │ profile that can write issues.                      │ tools/,                        │\n" ++
+    "│           │                                                     │ src/board-agent/app/agent/lib/ │\n" ++
+    "│           │                                                     │ github-writes.ts               │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 2.        │ Scheduled runs block every write except comments    │ src/board-agent/app/agent/lib/ │\n" ++
+    "│ Approval  │ and reviews. Closing issues on a schedule needs a   │ github-writes.ts,              │\n" ++
+    "│ policy    │ channel-approved policy (for example, verified      │ src/board-agent/convention-    │\n" ++
+    "│ for       │ completed or duplicate issues up to a daily cap)    │ approval.ts (pattern for Slack │\n" ++
+    "│ scheduled │ plus Approve and Deny cards for not_planned or      │ cards)                         │\n" ++
+    "│ writes    │ risky actions.                                      │                                │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 3. Fix    │ Reviewers must respect replies and dismissals.      │ src/review/github/             │\n" ++
+    "│ review    │                                                     │                                │\n" ++
+    "│ friction  │                                                     │                                │\n" ++
+    "└───────────┴─────────────────────────────────────────────────────┴────────────────────────────────┘\n";
+
+test "renderTableForTranscript keeps a path column's longest path whole beside wrapping prose" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, path_column_table_source);
+    defer table.deinit(alloc);
+
+    // The path column keeps its 47-cell longest path, and the prose wraps at spaces.
+    const wide = try renderTableForTranscript(alloc, table, 241);
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings(path_column_table_at_241, wide);
+
+    // An even share is 30 cells, so paths break after a slash or a dash and
+    // each comma stays with its path.
+    const narrow = try renderTableForTranscript(alloc, table, 100);
+    defer alloc.free(narrow);
+    try std.testing.expectEqualStrings(path_column_table_at_100, narrow);
+}
+
 test "wrapTableCell resets a style it cannot restore before the padding" {
     const alloc = std.testing.allocator;
     var lines: std.ArrayList(TableCellLine) = .empty;
@@ -5926,56 +5977,24 @@ test "wrapTableCell resets a style it cannot restore before the padding" {
     try std.testing.expect(lines.items[0].close_style);
 }
 
-test "fitTableColumnWidths keeps short columns whole and gives longer text more room" {
-    const measures = [_]TableColumnMeasure{
-        .{ .natural = 1, .word = 1 },
-        .{ .natural = 90, .word = 24 },
-        .{ .natural = 170, .word = 14 },
-    };
-    var widths: [3]usize = undefined;
-
-    const wide = [_]TableColumnMeasure{ .{ .natural = 1, .word = 1 }, .{ .natural = 20, .word = 8 }, .{ .natural = 30, .word = 9 } };
-    try std.testing.expect(fitTableColumnWidths(&wide, 70, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 20, 30 }, &widths);
-
-    // Proportional shares are 31 and 58 of the 89 open cells.
-    try std.testing.expect(fitTableColumnWidths(&measures, 100, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 31, 58 }, &widths);
-
-    // The proportional share of the second column is below its longest word.
-    try std.testing.expect(fitTableColumnWidths(&measures, 60, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 24, 25 }, &widths);
-
-    // Whole words no longer fit, so both wrapped columns break words.
-    try std.testing.expect(fitTableColumnWidths(&measures, 30, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 6, 13 }, &widths);
-
-    try std.testing.expect(fitTableColumnWidths(&measures, 17, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 3, 3 }, &widths);
-    try std.testing.expect(!fitTableColumnWidths(&measures, 16, &widths));
-}
-
-test "renderTableForTranscript keeps a grid at every width that fits minimum columns" {
+test "renderTableForTranscript keeps every line within the width at 3 to 120 columns" {
     const alloc = std.testing.allocator;
     var table = try assistant_presentation.parseTablePayload(alloc, decision_table_source);
     defer table.deinit(alloc);
 
-    // Borders take ten cells; "#" needs one and each wrapped column three.
     for (3..121) |width| {
         const cols: u16 = @intCast(width);
         const out = try renderTableForTranscript(alloc, table, cols);
         defer alloc.free(out);
-        const grid = std.mem.find(u8, out, "┬") != null;
-        try std.testing.expectEqual(width >= 17, grid);
-        if (grid) {
-            _ = try expectGridLines(out, cols);
-        } else {
-            var lines = std.mem.splitScalar(u8, out, '\n');
-            while (lines.next()) |line| {
-                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
-            }
-        }
+        try expectLinesWithin(out, cols);
+        // Borders take ten cells; "#" needs one cell, Choice 16, and the consequences 14.
+        try std.testing.expectEqual(width >= 41, std.mem.find(u8, out, "┬") != null);
     }
+}
+
+fn expectLinesWithin(out: []const u8, cols: usize) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
 }
 
 const token_breaks_table_source =
@@ -5986,91 +6005,7 @@ const token_breaks_table_source =
     "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" ++
     "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
 
-test "fitTableColumnWidths breaks a long token instead of widening its column" {
-    const alloc = std.testing.allocator;
-    var table = try assistant_presentation.parseTablePayload(alloc, token_breaks_table_source);
-    defer table.deinit(alloc);
-
-    var measures: [3]TableColumnMeasure = undefined;
-    measureTableColumns(table, &measures);
-    var widths: [3]usize = undefined;
-    try std.testing.expect(fitTableColumnWidths(&measures, 160, &widths));
-
-    // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
-    try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
-
-    const out = try renderTableForTranscript(alloc, table, 160);
-    defer alloc.free(out);
-    _ = try expectGridLines(out, 160);
-    try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
-}
-
-const token_heavy_table_source =
-    "| Path | Why |\n" ++
-    "|---|---|\n" ++
-    "| src/ui/render_engine/transcript_blocks.zig | Lays out assistant tables and wraps each cell inside the grid so long text stays readable |\n" ++
-    "| src/core/shared/display_width.zig | Measures display width while skipping escape sequences and keeps every grapheme whole |\n";
-
-test "fitTableColumnWidths shrinks token-heavy columns before prose" {
-    const alloc = std.testing.allocator;
-    var table = try assistant_presentation.parseTablePayload(alloc, token_heavy_table_source);
-    defer table.deinit(alloc);
-
-    var measures: [2]TableColumnMeasure = undefined;
-    measureTableColumns(table, &measures);
-    var widths: [2]usize = undefined;
-
-    // Path drops to its 16-cell soft floor, and Why takes the rest.
-    try std.testing.expect(fitTableColumnWidths(&measures, 60, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 16, 37 }, &widths);
-
-    // Why cannot fit on one line beside Path, so Path stays at its soft floor.
-    try std.testing.expect(fitTableColumnWidths(&measures, 100, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 16, 77 }, &widths);
-
-    // Why fits on one line, so it keeps its natural width and Path takes the rest.
-    try std.testing.expect(fitTableColumnWidths(&measures, 120, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 24, 89 }, &widths);
-}
-
-test "fitTableColumnWidths keeps leftover cells off a token-heavy column at its soft floor" {
-    // The rounding leftover goes to the open prose column, not to the settled token-heavy column.
-    const measures = [_]TableColumnMeasure{
-        .{ .natural = 102, .word = 44, .body_words = 2, .long_words = 2 },
-        .{ .natural = 60, .word = 57 },
-        .{ .natural = 24, .word = 22 },
-    };
-    var widths: [3]usize = undefined;
-    try std.testing.expect(fitTableColumnWidths(&measures, 39, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 16, 10, 3 }, &widths);
-}
-
-test "tableCellWords counts long tokens by display width" {
-    const nineteen = tableCellWords("aaaaaaaaaaaaaaaaaaa");
-    try std.testing.expectEqual(@as(usize, 19), nineteen.longest);
-    try std.testing.expectEqual(@as(usize, 0), nineteen.long);
-
-    const twenty = tableCellWords("aaaaaaaaaaaaaaaaaaaa");
-    try std.testing.expectEqual(@as(usize, 20), twenty.longest);
-    try std.testing.expectEqual(@as(usize, 1), twenty.count);
-    try std.testing.expectEqual(@as(usize, 1), twenty.long);
-
-    const wide = tableCellWords("表表表表表表表表表表");
-    try std.testing.expectEqual(@as(usize, 20), wide.longest);
-    try std.testing.expectEqual(@as(usize, 1), wide.long);
-
-    const zero_width = tableCellWords("a \u{200B} b");
-    try std.testing.expectEqual(@as(usize, 2), zero_width.count);
-    try std.testing.expectEqual(@as(usize, 1), zero_width.longest);
-
-    try std.testing.expectEqual(@as(usize, 2), tableCellWords("  a  b  ").count);
-
-    const styled = tableCellWords("\x1b[1m" ++ "aaaaaaaaaaaaaaaaaaaa" ++ "\x1b[0m");
-    try std.testing.expectEqual(@as(usize, 20), styled.longest);
-    try std.testing.expectEqual(@as(usize, 1), styled.long);
-}
-
-test "Unicode display units remain atomic in three-column vertical tables" {
+test "Unicode display units stay whole when a table stacks at three columns" {
     const alloc = std.testing.allocator;
     const sequences = [_][]const u8{
         "\u{2600}\u{FE0F}",
@@ -6091,14 +6026,269 @@ test "Unicode display units remain atomic in three-column vertical tables" {
         const out = try renderTableForTranscript(alloc, table, 3);
         defer alloc.free(out);
         try std.testing.expect(std.unicode.utf8ValidateSlice(out));
-        try std.testing.expect(std.mem.find(u8, out, sequence) == null);
-        try std.testing.expect(std.mem.find(u8, out, "?") != null);
+        try std.testing.expect(std.mem.find(u8, out, sequence) != null);
+        try expectLinesWithin(out, 3);
+    }
+}
 
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        while (lines.next()) |line| {
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 3);
+/// `out` without escape sequences, as the screen shows it. Caller owns the result.
+fn plainTableText(alloc: Allocator, out: []const u8) ![]u8 {
+    var plain: std.ArrayList(u8) = .empty;
+    errdefer plain.deinit(alloc);
+    var index: usize = 0;
+    while (index < out.len) {
+        if (out[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(out, index), index + 1);
+            continue;
+        }
+        try plain.append(alloc, out[index]);
+        index += 1;
+    }
+    return plain.toOwnedSlice(alloc);
+}
+
+fn expectPlainTable(source: []const u8, cols: u16, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, source);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, cols);
+    defer alloc.free(out);
+    const plain = try plainTableText(alloc, out);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(expected, plain);
+}
+
+const risk_table_source =
+    "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" ++
+    "|---:|---|---|---|---|\n" ++
+    "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" ++
+    "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+
+test "renderTableForTranscript shows a five-column table on a phone as cards with whole words" {
+    try expectPlainTable(risk_table_source, 42,
+        \\Rank: 1
+        \\Sev: P0
+        \\Failure Mode (Source-Verified on 48785e1)
+        \\  GET /v1/pg Describe can execute
+        \\  mutations
+        \\Exact Gap in vpg Today
+        \\  crates/pg-gateway/src/http/pg.rs:290
+        \\  calls live query during Describe for
+        \\  row-returning SQL, including
+        \\  INSERT/UPDATE/DELETE ... RETURNING,
+        \\  before Execute or wire Sync
+        \\Prior Art Parallel
+        \\  PG extended-protocol contract / Supabase
+        \\  PostgREST dry-run
+        \\──────────────────────────────────────────
+        \\Rank: 2
+        \\Sev: P0
+        \\Failure Mode (Source-Verified on 48785e1)
+        \\  Snapshot pin leaks across pooled
+        \\  sessions
+        \\Exact Gap in vpg Today
+        \\  crates/vpage/src/snapshot.rs:118 keeps
+        \\  the pinned version in a thread-local
+        \\  that survives connection reuse
+        \\Prior Art Parallel
+        \\  Neon compute pinning / PgBouncer
+        \\  transaction mode
+        \\
+    );
+}
+
+test "renderTableForTranscript keeps the five-column table a boxed grid when its words fit" {
+    try expectPlainTable(risk_table_source, 78,
+        \\┌──────┬─────┬──────────────────┬────────────────────────┬───────────────────┐
+        \\│ Rank │ Sev │ Failure Mode     │ Exact Gap in vpg Today │ Prior Art         │
+        \\│      │     │ (Source-Verified │                        │ Parallel          │
+        \\│      │     │ on 48785e1)      │                        │                   │
+        \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
+        \\│    1 │ P0  │ GET /v1/pg       │ crates/pg-gateway/src/ │ PG                │
+        \\│      │     │ Describe can     │ http/pg.rs:290 calls   │ extended-protocol │
+        \\│      │     │ execute          │ live query during      │ contract /        │
+        \\│      │     │ mutations        │ Describe for           │ Supabase          │
+        \\│      │     │                  │ row-returning SQL,     │ PostgREST dry-run │
+        \\│      │     │                  │ including              │                   │
+        \\│      │     │                  │ INSERT/UPDATE/DELETE   │                   │
+        \\│      │     │                  │ ... RETURNING, before  │                   │
+        \\│      │     │                  │ Execute or wire Sync   │                   │
+        \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
+        \\│    2 │ P0  │ Snapshot pin     │ crates/vpage/src/      │ Neon compute      │
+        \\│      │     │ leaks across     │ snapshot.rs:118 keeps  │ pinning /         │
+        \\│      │     │ pooled sessions  │ the pinned version in  │ PgBouncer         │
+        \\│      │     │                  │ a thread-local that    │ transaction mode  │
+        \\│      │     │                  │ survives connection    │                   │
+        \\│      │     │                  │ reuse                  │                   │
+        \\└──────┴─────┴──────────────────┴────────────────────────┴───────────────────┘
+        \\
+    );
+}
+
+const short_columns_table_source =
+    "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" ++
+    "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" ++
+    "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" ++
+    "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
+
+test "renderTableForTranscript drops the frame when only the frame keeps many short columns from fitting" {
+    try expectPlainTable(short_columns_table_source, 70,
+        \\Model     In     Out   p50   p95   Err   Cost   Cache  Tools
+        \\────────  ─────  ────  ────  ────  ────  ─────  ─────  ───────
+        \\deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes
+        \\quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial
+        \\
+    );
+}
+
+test "renderTableForTranscript keeps an eleven-column numeric table a boxed grid on a wide screen" {
+    const alloc = std.testing.allocator;
+    const source =
+        "| Model | Params | Context | MMLU | GPQA | HumanEval | SWE-bench | p50 latency | p95 latency | Input price | Output price |\n" ++
+        "|---|---|---|---|---|---|---|---|---|---|---|\n" ++
+        "| Atlas-XL | 405B | 128K | 88.6% | 51.1% | 89.0% | 41.2% | 820 ms | 2.4 s | $3.00 / 1M | $15.00 / 1M |\n" ++
+        "| Corvid-Pro | 230B (MoE, 22B active) | 256K | 86.9% | 49.3% | 87.2% | 38.8% | 520 ms | 1.6 s | $1.20 / 1M | $4.80 / 1M |\n";
+    var table = try assistant_presentation.parseTablePayload(alloc, source);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, 118);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "┌"));
+    try std.testing.expectEqual(@as(usize, 10), try expectGridLines(out, 118));
+}
+
+test "renderTableForTranscript shows the labels of a table with no rows when it stacks" {
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 5, "Alpha\nBeta\n");
+}
+
+/// The runs of `word` that may not break: it splits after a path mark that
+/// is not its first character and has more than closing punctuation after it.
+fn expectPiecesWhole(word: []const u8, shown: []const u8) !void {
+    var start: usize = 0;
+    for (word, 0..) |byte, index| {
+        if (index == 0 or std.mem.findScalar(u8, "/-_,", byte) == null) continue;
+        if (std.mem.trim(u8, word[index + 1 ..], ",.;:)]}!?").len == 0) continue;
+        try expectShownWhole(word[start .. index + 1], shown);
+        start = index + 1;
+    }
+    try expectShownWhole(word[start..], shown);
+}
+
+fn expectShownWhole(piece: []const u8, shown: []const u8) !void {
+    if (display_width.visibleWidth(piece) > table_layout.whole_word_cells) return;
+    var lines = std.mem.splitScalar(u8, shown, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, piece) != null) return;
+    }
+    return error.PieceSplit;
+}
+
+test "renderTableForTranscript breaks a long token instead of widening its column" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, token_breaks_table_source);
+    defer table.deinit(alloc);
+
+    var columns: [3]table_layout.Column = undefined;
+    measureTableColumns(table, &columns);
+    var widths: [3]usize = undefined;
+    try std.testing.expectEqual(table_layout.Layout.boxed, table_layout.choose(&columns, 160, &widths));
+    // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
+    try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
+
+    const out = try renderTableForTranscript(alloc, table, 160);
+    defer alloc.free(out);
+    _ = try expectGridLines(out, 160);
+    try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
+}
+
+test "renderTableForTranscript never splits a word piece of up to 16 cells at 24 columns or wider" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{
+        risk_table_source,
+        path_column_table_source,
+        decision_table_source,
+        token_breaks_table_source,
+        short_columns_table_source,
+        "| English | Japanese | Usage note |\n|---|---|---|\n| Thank you | ありがとうございます | Polite form, safe with strangers and staff |\n| Excuse me | すみません | Useful for getting attention in crowds |\n",
+    };
+    for (sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (24..241) |width| {
+            const cols: u16 = @intCast(width);
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesWithin(out, cols);
+            const shown = try plainTableText(alloc, out);
+            defer alloc.free(shown);
+            for (table.rows) |row| for (row.cells) |cell| {
+                const text = try plainTableText(alloc, cell);
+                defer alloc.free(text);
+                var words = std.mem.tokenizeAny(u8, text, " \t");
+                while (words.next()) |word| try expectPiecesWhole(word, shown);
+            };
         }
     }
+}
+
+const StreamedTables = struct {
+    alloc: Allocator,
+    events: *std.ArrayList(assistant_presentation.Event),
+    sink: assistant_presentation.TableCompletion = undefined,
+
+    fn completions(self: *StreamedTables) assistant_presentation.MarkdownCompletions {
+        self.sink = .{ .ctx = self, .deliver = deliver };
+        return .{ .table = &self.sink };
+    }
+
+    fn deliver(raw: *anyopaque, table: assistant_presentation.TablePayload, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *StreamedTables = @ptrCast(@alignCast(raw));
+        out.clearRetainingCapacity();
+        try self.events.append(self.alloc, .{ .table = table });
+    }
+};
+
+fn lastTableEvent(events: []const assistant_presentation.Event) ?assistant_presentation.TablePayload {
+    var found: ?assistant_presentation.TablePayload = null;
+    for (events) |event| switch (event) {
+        .table => |table| found = table,
+        else => {},
+    };
+    return found;
+}
+
+test "a streaming table never changes back to a wider layout" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{ risk_table_source, path_column_table_source, decision_table_source, token_breaks_table_source, short_columns_table_source };
+    const chunk_bytes = 3;
+    for (sources) |source| for ([_]u16{ 42, 58, 78, 118 }) |cols| {
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &committed);
+        var collector = StreamedTables{ .alloc = alloc, .events = &committed };
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        var widest: u8 = 0;
+        var start: usize = 0;
+        while (start < source.len) : (start += chunk_bytes) {
+            const end = @min(start + chunk_bytes, source.len);
+            try processor.pushWithCompletions(alloc, source[start..end], &text, collector.completions());
+            text.clearRetainingCapacity();
+            var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+            defer assistant_presentation.deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisional(alloc, &tail);
+            const shown = lastTableEvent(tail.items) orelse lastTableEvent(committed.items) orelse continue;
+            if (shown.column_count == 0) continue;
+            const columns = try alloc.alloc(table_layout.Column, shown.column_count);
+            defer alloc.free(columns);
+            const widths = try alloc.alloc(usize, shown.column_count);
+            defer alloc.free(widths);
+            measureTableColumns(shown, columns);
+            const layout: u8 = @backingInt(table_layout.choose(columns, cols, widths));
+            try std.testing.expect(layout >= widest);
+            widest = layout;
+        }
+    };
 }
 
 test "renderEntriesToBytes keeps semantic code as its own assistant entry" {
@@ -6248,6 +6438,30 @@ test "current compact rendering reflows user prompts without card background" {
     try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
     try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
+}
+
+test "current compact rendering reflows user prompts with the fill after the rail when the message background is on" {
+    const alloc = std.testing.allocator;
+    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    user_message_card.setFillEnabled(true);
+    defer {
+        user_message_card.setFillEnabled(false);
+        user_message_card.setStyle(false, null);
+    }
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
+
+    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    defer alloc.free(out);
+
+    // The fill is the terminal background tinted toward white.
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        out,
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
+    ));
 }
 
 test "a preparation resumed after any prefix equals the full preparation" {

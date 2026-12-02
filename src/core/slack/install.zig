@@ -1,9 +1,12 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const oauth = @import("../auth/oauth.zig");
 const io = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const browser = @import("../auth/browser_callback.zig");
+const login_flow = @import("../auth/login_flow.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const transport_mod = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
 const output = @import("../output/output_contracts.zig");
@@ -68,6 +71,8 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         if (!std.mem.eql(u8, value.bridge_origin, origin)) return error.SlackInstallationOriginMismatch;
     }
     if (action == .refresh and previous == null) return error.SlackInstallationMissing;
+    // Checked before the config request, so a hung-up terminal ends the install with no request.
+    if (action == .install) try failIfTerminalsHungUp();
     const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
     const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
     try validate_config(config);
@@ -89,20 +94,22 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var entropy: [32]u8 = undefined;
         try io.getIo().randomSecure(&entropy);
         var verifier_buf: [43]u8 = undefined;
-        const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &entropy);
+        const verifier = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&verifier_buf, &entropy);
         defer std.crypto.secureZero(u8, @volatileCast(verifier_buf[0..]));
         defer std.crypto.secureZero(u8, @volatileCast(entropy[0..]));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
         var challenge_buf: [43]u8 = undefined;
-        const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
+        const challenge = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&challenge_buf, &digest);
         try io.getIo().randomSecure(&entropy);
         var state_buf: [43]u8 = undefined;
-        const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
+        const state = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
-        try std.Io.File.stderr().writeStreamingAll(io.getIo(), "Authorize the workspace installation in your browser. Keep fx running.\n");
+        // Checked before the message, so a hung-up terminal ends quietly with no output and no browser.
+        try failIfTerminalsHungUp();
+        try writeProgress("Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {
-            try std.Io.File.stderr().writeStreamingAll(io.getIo(), try alloc.print("Open on this computer: {s}\n", .{start_url}));
+            try writeProgress(try alloc.print("Open on this computer: {s}\n", .{start_url}));
         }
         var context = oauth.FormCallbackContext{
             .expected_state = state,
@@ -113,6 +120,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var cancelled: std.atomic.Value(bool) = .init(false);
         while (accepted == null) {
             if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
+            try failIfTerminalsHungUp();
             accepted = try browser.await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, &cancelled, null, origin);
         }
         if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
@@ -135,10 +143,29 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     const identity = try request(alloc, transport, .post_form, identity_url, "", authorization);
     try validate_identity(alloc, identity, &record, if (action == .refresh) previous else null);
     var serialized: std.Io.Writer.Allocating = .init(alloc);
-    try std.json.Stringify.value(record, .{}, &serialized.writer);
+    try text_utils.writeJsonCompact(record, &serialized.writer);
     try io.durableReplaceVerified(alloc, &dir, "installation.json", serialized.written());
     saved = true;
     return snapshot(action, record);
+}
+
+/// Writes a prompt to stderr, which carries it because `--json` owns stdout. A
+/// terminal that hung up ends the run, and so does a closed reader, as the
+/// `login` writes do (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn writeProgress(text: []const u8) !void {
+    std.Io.File.stderr().writeStreamingAll(io.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
+}
+
+/// Ends the browser wait when stdin, stdout, or stderr is a terminal that hung
+/// up. stdin and stdout are checked as `login` checks them; stderr is checked
+/// too, because the prompt goes there.
+fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;
 }
 
 fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool) !void {
@@ -156,7 +183,9 @@ fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool
 
 fn test_origin(value: []const u8) bool {
     if (!std.mem.startsWith(u8, value, "http://127.0.0.1:")) return false;
-    const port = std.fmt.parseInt(u16, value[17..], 10) catch return false;
+    const digits = value[17..];
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return false;
     return port >= 1024;
 }
 

@@ -24,6 +24,10 @@ test "a hook file parses into owned hooks and diagnostics for fuzzed bytes" {
     });
 }
 
+test "every saved input of the hook_file_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_file_parse);
+}
+
 fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
     var buffer: [8192]u8 = undefined;
@@ -46,6 +50,10 @@ test "a hook matcher compiles or is refused, and a compiled matcher answers any 
     try testing.fuzz({}, fuzzCompile, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_matcher_compile.*),
     });
+}
+
+test "every saved input of the hook_matcher_compile fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_matcher_compile);
 }
 
 fn fuzzCompile(_: void, smith: *testing.Smith) !void {
@@ -84,6 +92,10 @@ test "a hook's stdout and exit code read as one answer or failure, borrowing fro
     });
 }
 
+test "every saved input of the hook_output_read fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_output_read);
+}
+
 fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     var stdout_buffer: [4096]u8 = undefined;
     var stderr_buffer: [1024]u8 = undefined;
@@ -93,10 +105,13 @@ fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
     const name = names[smith.value(u8) % names.len];
     const on_failure: answer.OnFailure = if ((smith.value(u8) & 1) == 0) .proceed else .block;
     const code = smith.value(u8);
+    // The caller's limit: the engine's default, one level less, or a larger one that the engine must clamp.
+    const depth_limits = [_]usize{ 255, 256, 300 };
+    const updated_input_max_depth = depth_limits[smith.value(u8) % depth_limits.len];
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, .{
+    const result = try protocol.readOutput(arena_state.allocator(), name, on_failure, updated_input_max_depth, .{
         .code = code,
         .stdout = stdout,
         .stderr = stderr,
@@ -131,6 +146,10 @@ test "a trust file loads into digests and disabled hooks, or is refused, for fuz
     try testing.fuzz({}, fuzzTrustLoad, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
+}
+
+test "every saved input of the hook_trust_load fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_trust_load);
 }
 
 fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
@@ -194,6 +213,10 @@ test "a run-log line is read as one run, or skipped, for fuzzed bytes" {
     try testing.fuzz({}, fuzzHookLogLine, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_log_line.*),
     });
+}
+
+test "every saved input of the hook_log_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_log_line);
 }
 
 fn fuzzHookLogLine(_: void, smith: *testing.Smith) !void {

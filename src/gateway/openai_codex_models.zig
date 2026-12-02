@@ -4,6 +4,7 @@ const credentials = @import("../core/auth/credentials.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
@@ -12,7 +13,7 @@ const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
 
 const max_catalog_models: usize = 128;
-const max_model_id_bytes: usize = 1024;
+const max_model_id_bytes: usize = durable_model.max_bytes;
 pub const max_catalog_bytes: usize = 4 * 1024 * 1024;
 const fetch_timeout_ms: i64 = 30_000;
 const default_models_endpoint = "https://chatgpt.com/backend-api/codex/models";

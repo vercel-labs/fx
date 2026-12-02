@@ -10,6 +10,16 @@
 // when that variable is set.
 import { appendFileSync, readFileSync } from "node:fs";
 import { basename } from "node:path";
+import {
+  ELF_SECTION_TYPE_SYMTAB,
+  ELF_SYMBOL_TYPE_FUNC,
+  isElf,
+  readSections,
+  readString,
+  requireElf64,
+  requireSectionInFile,
+  symbols,
+} from "./elf64.mjs";
 
 const TOP_GROUP_COUNT = 30;
 const NEVER_RUN_NAMESPACES = [
@@ -33,6 +43,8 @@ const PERCENT = 100;
 const TABLE_HEADER = "| Namespace | Bytes | Share | Functions |";
 const TABLE_RULE = "| --- | ---: | ---: | ---: |";
 
+// The longest LEB128 number WASM encodes: a u64, such as a memory64 limit.
+const WASM_MAX_LEB128_BYTES = 10;
 const WASM_MAGIC = [0x00, 0x61, 0x73, 0x6d];
 const WASM_VERSION = 1;
 const WASM_HEADER_BYTES = 8;
@@ -51,21 +63,6 @@ const WASM_REFTYPE_BYTES = 1;
 const WASM_GLOBAL_TYPE_BYTES = 2;
 const WASM_TAG_ATTRIBUTE_BYTES = 1;
 
-const ELF_MAGIC = [0x7f, 0x45, 0x4c, 0x46];
-const ELF64_HEADER_BYTES = 64;
-const ELF64_SECTION_HEADER_BYTES = 64;
-const ELF_CLASS_OFFSET = 4;
-const ELF_CLASS_64 = 2;
-const ELF_DATA_OFFSET = 5;
-const ELF_DATA_LITTLE_ENDIAN = 1;
-const ELF_SECTION_TABLE_OFFSET_AT = 0x28;
-const ELF_SECTION_ENTRY_BYTES_AT = 0x3a;
-const ELF_SECTION_COUNT_AT = 0x3c;
-const ELF_SECTION_TYPE_SYMTAB = 2;
-const ELF64_SYMBOL_BYTES = 24;
-const ELF_SYMBOL_TYPE_FUNC = 2;
-const ELF_SYMBOL_TYPE_MASK = 0x0f;
-
 class ByteCursor {
   constructor(bytes, offset, end) {
     this.bytes = bytes;
@@ -78,6 +75,9 @@ class ByteCursor {
   }
 
   requireBytes(count) {
+    if (!Number.isSafeInteger(count) || count < 0) {
+      throw new Error(`a byte count of ${count} at byte ${this.offset} is not a whole number of bytes`);
+    }
     if (this.offset + count > this.end) {
       throw new Error(`unexpected end of data at byte ${this.offset}`);
     }
@@ -96,15 +96,33 @@ class ByteCursor {
   }
 
   readUleb128() {
+    const start = this.offset;
     let value = 0;
     let scale = 1;
-    let byte;
-    do {
-      byte = this.readByte();
+    for (let read = 1; ; read++) {
+      const byte = this.readByte();
       value += (byte & 0x7f) * scale;
+      if (!(byte & 0x80)) break;
+      if (read === WASM_MAX_LEB128_BYTES) {
+        throw new Error(`a LEB128 number at byte ${start} runs past ${WASM_MAX_LEB128_BYTES} bytes`);
+      }
       scale *= 128;
-    } while (byte & 0x80);
+    }
+    if (!Number.isSafeInteger(value)) {
+      throw new Error(`a LEB128 number at byte ${start} is larger than ${Number.MAX_SAFE_INTEGER}`);
+    }
     return value;
+  }
+
+  // Skips a LEB128 number the report does not use, such as a table64 or
+  // memory64 limit, which may be larger than a safe integer.
+  skipUleb128() {
+    const start = this.offset;
+    for (let read = 1; this.readByte() & 0x80; read++) {
+      if (read === WASM_MAX_LEB128_BYTES) {
+        throw new Error(`a LEB128 number at byte ${start} runs past ${WASM_MAX_LEB128_BYTES} bytes`);
+      }
+    }
   }
 
   readName() {
@@ -133,11 +151,8 @@ function hasMagic(bytes, magic) {
 
 function detectFormat(bytes) {
   if (hasMagic(bytes, WASM_MAGIC)) return "wasm";
-  if (!hasMagic(bytes, ELF_MAGIC)) throw new Error("is neither a wasm module nor an ELF file");
-  if (bytes.length < ELF64_HEADER_BYTES) throw new Error("is too short for an ELF64 header");
-  if (bytes[ELF_CLASS_OFFSET] !== ELF_CLASS_64 || bytes[ELF_DATA_OFFSET] !== ELF_DATA_LITTLE_ENDIAN) {
-    throw new Error("is not an ELF64 little-endian file");
-  }
+  if (!isElf(bytes)) throw new Error("is neither a wasm module nor an ELF file");
+  requireElf64(bytes);
   return "elf";
 }
 
@@ -161,8 +176,8 @@ function readWasmSections(bytes) {
 
 function skipLimits(cursor) {
   const flags = cursor.readByte();
-  cursor.readUleb128();
-  if (flags & WASM_LIMITS_HAS_MAX) cursor.readUleb128();
+  cursor.skipUleb128();
+  if (flags & WASM_LIMITS_HAS_MAX) cursor.skipUleb128();
 }
 
 function skipImportDescriptor(cursor, kind) {
@@ -257,68 +272,16 @@ function parseWasmFunctions(bytes) {
   }));
 }
 
-function readElfSection(bytes, at) {
-  return {
-    type: bytes.readUInt32LE(at + 4),
-    offset: Number(bytes.readBigUInt64LE(at + 24)),
-    size: Number(bytes.readBigUInt64LE(at + 32)),
-    link: bytes.readUInt32LE(at + 40),
-  };
-}
-
-function readElfSections(bytes) {
-  const tableOffset = Number(bytes.readBigUInt64LE(ELF_SECTION_TABLE_OFFSET_AT));
-  const entryBytes = bytes.readUInt16LE(ELF_SECTION_ENTRY_BYTES_AT);
-  if (entryBytes < ELF64_SECTION_HEADER_BYTES) {
-    throw new Error("an ELF section header is smaller than 64 bytes");
-  }
-  const count = bytes.readUInt16LE(ELF_SECTION_COUNT_AT);
-  if (tableOffset + count * entryBytes > bytes.length) {
-    throw new Error("the section header table runs past the end of the file");
-  }
-  const sections = [];
-  for (let index = 0; index < count; index++) {
-    sections.push(readElfSection(bytes, tableOffset + index * entryBytes));
-  }
-  return sections;
-}
-
-function requireSectionInFile(bytes, section, label) {
-  if (section.offset + section.size > bytes.length) {
-    throw new Error(`${label} runs past the end of the file`);
-  }
-}
-
-function readElfSymbol(bytes, at) {
-  return {
-    nameOffset: bytes.readUInt32LE(at),
-    type: bytes[at + 4] & ELF_SYMBOL_TYPE_MASK,
-    address: bytes.readBigUInt64LE(at + 8),
-    size: Number(bytes.readBigUInt64LE(at + 16)),
-  };
-}
-
-function readStringTableName(bytes, strtab, nameOffset) {
-  const start = strtab.offset + nameOffset;
-  const end = bytes.indexOf(0, start);
-  if (nameOffset >= strtab.size || end === -1 || end >= strtab.offset + strtab.size) {
-    throw new Error("a symbol name runs past its string table");
-  }
-  return bytes.toString("utf8", start, end);
-}
-
 function readSizedFunctionSymbols(bytes, symtab, strtab) {
   const functions = [];
   const seenAddressSizes = new Set();
-  const symbolCount = Math.floor(symtab.size / ELF64_SYMBOL_BYTES);
-  for (let index = 0; index < symbolCount; index++) {
-    const symbol = readElfSymbol(bytes, symtab.offset + index * ELF64_SYMBOL_BYTES);
+  for (const symbol of symbols(bytes, symtab)) {
     if (symbol.type !== ELF_SYMBOL_TYPE_FUNC || symbol.size === 0) continue;
     const addressSize = `${symbol.address}:${symbol.size}`;
     if (seenAddressSizes.has(addressSize)) continue;
     seenAddressSizes.add(addressSize);
     functions.push({
-      name: readStringTableName(bytes, strtab, symbol.nameOffset) || null,
+      name: readString(bytes, strtab, symbol.nameOffset, "a symbol name") || null,
       bytes: symbol.size,
     });
   }
@@ -326,7 +289,7 @@ function readSizedFunctionSymbols(bytes, symtab, strtab) {
 }
 
 function parseElfFunctions(bytes) {
-  const sections = readElfSections(bytes);
+  const sections = readSections(bytes);
   const symtab = sections.find((section) => section.type === ELF_SECTION_TYPE_SYMTAB);
   if (!symtab) throw new Error("has no .symtab section (build with -Dlibfx-symbols=true)");
   const strtab = sections[symtab.link];

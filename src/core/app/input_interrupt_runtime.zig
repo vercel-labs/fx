@@ -54,8 +54,9 @@ pub fn InterruptRuntime(comptime App: type) type {
                 }
             }
             // A setting change that waits for its hooks is active work too (R2.4).
+            // A finished check waits only for the tick, so Esc and Ctrl-C keep their normal meaning then.
             if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.isPending()) return true;
+                if (app.hook_gate.cancelable()) return true;
             }
             // A `/hook test` counts as active work, so Esc and Ctrl-C reach it. Other `/hook` verbs do not.
             if (comptime @hasField(App, "hook_job")) {
@@ -232,6 +233,35 @@ test "idle compaction feedback dismissal is scoped and never cancels active work
     try std.testing.expect(!InterruptRuntime(FakeApp).dismissCompactionFeedback(&app, (&app).agent()));
 }
 
+test "a hook check that finished is not active work while it waits for the tick" {
+    // A change whose check is done but not yet taken: it still waits, and Esc can no longer stop it.
+    const FinishedGate = struct {
+        pub fn isPending(_: *const @This()) bool {
+            return true;
+        }
+        pub fn cancelable(_: *const @This()) bool {
+            return false;
+        }
+        pub fn cancel(_: *@This()) bool {
+            return false;
+        }
+    };
+    const FakeApp = struct {
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false } = .{},
+        } = .{},
+        hook_gate: FinishedGate = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    try std.testing.expect(!InterruptRuntime(FakeApp).hasActiveOperation(&app, (&app).agent()));
+}
+
 test "a steer's interrupt of the model leaves the user's cancel to stop the turn" {
     const alloc = std.testing.allocator;
     const FakeApp = struct {
@@ -249,6 +279,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
     try std.testing.expect(worker.beginDirectProcessing(41));
     defer worker.finishProcessing();
     try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "follow-up"),
         .images = &.{},
         .model = try alloc.dupe(u8, "model"),
@@ -318,6 +349,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     agent.worker.direct_steering_closed = true;
     try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     try agent.worker.postMail(alloc, .{
+        .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),

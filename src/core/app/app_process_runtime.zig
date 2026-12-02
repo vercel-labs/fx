@@ -267,6 +267,7 @@ test "compaction activity error routing requires exact operation and turn proven
     stale.turn_id = 8;
     try std.testing.expect(!compactionErrorHandled(task, stale, provenance.err));
     const prompt: worker_runtime.WorkItem = .{ .prompt = .{
+        .author = .user,
         .turn_id = 7,
         .prompt = @constCast("next"),
         .images = &.{},
@@ -446,6 +447,7 @@ const TestWorkerApp = struct {
 
 fn makeQueuedPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),

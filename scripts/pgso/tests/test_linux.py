@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shlex
 import tempfile
 import types
 import unittest
@@ -37,7 +38,10 @@ CONTROL_SECTIONS = "  [ 1] .rodata PROGBITS\n  [ 2] .text PROGBITS\n"
 
 class LinuxPlatformTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-")
+        # Zig's --verbose-link prints link paths without quotes, so a link input
+        # under a path with whitespace cannot be read back; keep the root free of it.
+        parent = "/tmp" if any(c.isspace() for c in tempfile.gettempdir()) else None
+        self.temporary_directory = tempfile.TemporaryDirectory(prefix="fx-pgso-linux-", dir=parent)
         self.root = pathlib.Path(self.temporary_directory.name)
         self.paths = PipelinePaths.create(self.root / "run")
 
@@ -78,16 +82,16 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual("Linux x86_64", linux.X86_64.DISPLAY_NAME)
 
     def test_each_platform_has_its_own_size_ceiling(self) -> None:
-        self.assertEqual(7.500, macos.SIZE_CEILING_MIB)
-        self.assertEqual(8.250, linux.ARM64.SIZE_CEILING_MIB)
-        self.assertEqual(10.500, linux.X86_64.SIZE_CEILING_MIB)
+        self.assertEqual(8.750, macos.SIZE_CEILING_MIB)
+        self.assertEqual(9.000, linux.ARM64.SIZE_CEILING_MIB)
+        self.assertEqual(11.500, linux.X86_64.SIZE_CEILING_MIB)
 
     def test_each_ceiling_leaves_the_preferred_headroom_over_main_s_measured_candidate(self) -> None:
-        # main's candidates: Linux at e5f7156367, macOS at 0edd97b3e4.
+        # main's candidates at d3f305044d, from the validate-only release run 46585558237.
         for name, size_bytes, ceiling_mib in (
-            ("macOS arm64", 7_380_704, macos.SIZE_CEILING_MIB),
-            ("Linux arm64", 7_617_584, linux.ARM64.SIZE_CEILING_MIB),
-            ("Linux x86_64", 9_787_872, linux.X86_64.SIZE_CEILING_MIB),
+            ("macOS arm64", 8_677_904, macos.SIZE_CEILING_MIB),
+            ("Linux arm64", 8_984_864, linux.ARM64.SIZE_CEILING_MIB),
+            ("Linux x86_64", 11_545_272, linux.X86_64.SIZE_CEILING_MIB),
         ):
             with self.subTest(platform=name):
                 evidence = size_gate(size_bytes, ceiling_mib)
@@ -297,10 +301,26 @@ class LinuxPlatformTests(unittest.TestCase):
         self.assertEqual({"main": 0x10FE670, "fx.foo bar": 0x10FE680}, found)
 
         self.assertEqual(["dead"], linux.check_applied_order(["main", "dead", "fx.foo bar"], found, removed))
+        folded = {**found, "fx.folded": 0x10FE670}
+        self.assertEqual(
+            ["dead"],
+            linux.check_applied_order(["main", "dead", "fx.foo bar", "fx.folded"], folded, removed),
+        )
+        with self.assertRaisesRegex(PgsoError, "did not apply the profile function order"):
+            linux.check_applied_order(["fx.foo bar", "main", "fx.folded"], folded, removed)
         with self.assertRaisesRegex(PgsoError, "not removed"):
             linux.check_applied_order(["main", "gone"], found, removed)
         with self.assertRaisesRegex(PgsoError, "did not apply the profile function order"):
             linux.check_applied_order(["fx.foo bar", "main"], found, removed)
+
+    def test_candidate_link_stderr_allows_only_crt1_addrsig_warning(self) -> None:
+        linux.check_candidate_link_stderr("")
+        linux.check_candidate_link_stderr(
+            "ld.lld: warning: /cache/crt1.o: --icf=safe conservatively ignores "
+            "SHT_LLVM_ADDRSIG [index 6] with sh_link=0 (likely created using objcopy or ld -r)\n"
+        )
+        with self.assertRaisesRegex(PgsoError, "unexpected candidate linker stderr"):
+            linux.check_candidate_link_stderr("ld.lld: warning: other.o: something else\n")
 
     def test_public_api_keeps_every_symbol_the_seed_defines(self) -> None:
         with mock.patch.object(
@@ -373,6 +393,7 @@ class LinuxPlatformTests(unittest.TestCase):
                 elif "--symbols" in argv:
                     stdout = "     1: 0000000000000000    16 FUNC    LOCAL  DEFAULT    3 fx.main\n"
                 else:
+                    self.assertIn("--icf=safe", argv)
                     map_path = next(item for item in argv if item.startswith("-Map="))
                     pathlib.Path(map_path.removeprefix("-Map=")).write_text(link_map)
                     pathlib.Path(argv[argv.index("-o") + 1]).write_bytes(b"candidate")
@@ -388,25 +409,28 @@ class LinuxPlatformTests(unittest.TestCase):
             link(unnamed)
 
     def test_only_fx_objects_get_function_sections(self) -> None:
-        self.assertEqual(("-function-sections",), linux.candidate_object_flags(self.paths))
+        self.assertEqual(("-function-sections", "-data-sections", "--addrsig"), linux.candidate_object_flags(self.paths))
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
         self.assertEqual((), linux.candidate_object_flags(benchmark))
 
     def test_only_x86_64_asks_for_the_cold_code_machine_outliner(self) -> None:
         # AArch64 runs the machine outliner by default; x86_64 has to ask.
         outliner = "-enable-machine-outliner=conservative-pgo"
+        fx_flags = ("-function-sections", "-data-sections", "--addrsig")
         benchmark = PipelinePaths.create(self.root / "bench", selector="ui_activity")
         self.assertEqual(
-            (outliner, "-function-sections"), linux.X86_64.candidate_object_flags(self.paths)
+            (outliner, *fx_flags), linux.X86_64.candidate_object_flags(self.paths)
         )
         self.assertEqual((outliner,), linux.X86_64.candidate_object_flags(benchmark))
-        self.assertEqual(("-function-sections",), linux.ARM64.candidate_object_flags(self.paths))
+        self.assertEqual(fx_flags, linux.ARM64.candidate_object_flags(self.paths))
         self.assertEqual((), linux.ARM64.candidate_object_flags(benchmark))
 
     def test_discover_tools_reads_lld_readelf_and_the_profile_runtime_from_one_root(self) -> None:
-        root = self.root / "llvm" / "bin"
+        # Tool discovery reads clang's own output, so spaces in the LLVM folder must survive.
+        llvm = self.root / "llvm  22 release"
+        root = llvm / "bin"
         root.mkdir(parents=True)
-        resource = self.root / "llvm" / "lib" / "clang" / "22"
+        resource = llvm / "lib" / "clang" / "22"
         runtime = resource / "lib" / linux.ARM64.PROFILE_RUNTIME_TRIPLE / "libclang_rt.profile.a"
         runtime.parent.mkdir(parents=True)
         runtime.write_bytes(b"archive")
@@ -417,7 +441,7 @@ class LinuxPlatformTests(unittest.TestCase):
         (root / "llvm-readelf").write_text("#!/bin/sh\n")
         (root / "llvm-readelf").chmod(0o755)
         clang = root / "clang"
-        clang.write_text(f"#!/bin/sh\necho {resource}\n")
+        clang.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(str(resource))}\n")
         clang.chmod(0o755)
 
         tools, found = linux.ARM64.discover_tools(self.root / "zig", clang)

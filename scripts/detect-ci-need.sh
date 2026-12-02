@@ -3,14 +3,15 @@
 #
 # Usage: detect-ci-need.sh <base-revision> <head-revision>
 #
-# libfx: the durable-session model check in the SDK (Bun + N-API/WASM) job
-# model-checks tests/tla/sdk/ and drives libfx along its state graphs, which
-# takes about 40 minutes. A pull request runs it only when it touches code
-# libfx owns: sdk/, the SDK models in tests/tla/sdk/, their drivers in
-# tests/tla/drivers/*.mjs and tests/tla/drivers/sdk/, the shared driver code
-# in tests/tla/drivers/lib/, the shared TLC code in tests/tla/lib/, the
-# Node-API and WebAssembly core entry points, src/acp/, src/core/hosts/, or
-# src/core/session_manager/.
+# libfx: the SDK durable model check, four parts that run
+# scripts/sdk-model-check.sh side by side, model-checks tests/tla/sdk/ and
+# drives libfx along its state graphs, which takes about 45 minutes in all. A
+# pull request runs it only when it touches code libfx owns: sdk/, the SDK
+# models in tests/tla/sdk/, their drivers in tests/tla/drivers/*.mjs and
+# tests/tla/drivers/sdk/, the shared driver code in tests/tla/drivers/lib/,
+# the shared TLC code in tests/tla/lib/, the Node-API and WebAssembly core
+# entry points, src/acp/, src/core/hosts/, src/core/session_manager/, or
+# scripts/sdk-model-check.sh.
 #
 # mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
 # drivers (three parts of one job: the SignIn model, the other models, and the
@@ -45,8 +46,10 @@
 # tests/tla/transcript_window/ and drives the window's core along the model
 # both ways. A pull request runs it only when it touches
 # src/ui/transcript/transcript_window*, that model, its drivers in
-# tests/tla/drivers/transcript_window/, or the driver code they share:
-# tests/tla/drivers/lib/ and tests/tla/drivers/graph.mjs.
+# tests/tla/drivers/transcript_window/, the driver code they share:
+# tests/tla/drivers/lib/ and tests/tla/drivers/graph.mjs, or the helpers
+# those drivers load: tests/e2e/tmux-helpers.ts, tests/e2e/saved-sessions.ts,
+# and tests/evals/eval-helpers.ts.
 #
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
@@ -76,13 +79,15 @@
 # drives the built fx acp along those models. A pull request runs it only when
 # it touches src/acp/, those models, their drivers in tests/tla/drivers/acp/,
 # the code they share: tests/tla/drivers/lib/ and tests/tla/lib/, or the
-# helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts and
-# tests/evals/eval-helpers.ts.
+# helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts,
+# tests/evals/eval-helpers.ts, and the saved-session helpers in
+# tests/e2e/saved-sessions.ts.
 #
 # All six run when the change touches build.zig, build.zig.zon,
-# .github/workflows/ci.yml, or this script. A change to shared code the checks
-# also run, such as the agent loop, is checked by the run on main. Set
-# CI_NEED_REQUESTED to a reason to force every check.
+# .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
+# the base it diffs against. A change to shared code the checks also run, such
+# as the agent loop, is checked by the run on main. Set CI_NEED_REQUESTED to a
+# reason to force every check.
 #
 # Writes libfx, mcp, transcript_window, subagent, managed_execution, and acp,
 # each true or false, to $GITHUB_OUTPUT and the reasons to $GITHUB_STEP_SUMMARY
@@ -178,8 +183,8 @@ while IFS= read -r -d '' path; do
       require_all "$path: build configuration changed" ;;
     sdk/*)
       require_libfx "$path: libfx SDK changed" ;;
-    tests/tla/sdk/*)
-      require_libfx "$path: libfx model changed" ;;
+    tests/tla/sdk/* | scripts/sdk-model-check.sh)
+      require_libfx "$path: libfx model or its check changed" ;;
     # Before the libfx drivers: in a case pattern * also matches /, so the
     # *.mjs pattern below would take these folders' .mjs files too.
     tests/tla/drivers/mcp/* | tests/tla/drivers/mcp_host/*)
@@ -262,9 +267,16 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/saved-sessions.ts)
-      require_subagent "$path: a file the accepted-input driver loads changed" ;;
+      require_subagent "$path: a file the accepted-input driver loads changed"
+      require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
+  esac
+  # The transcript window drivers load these helpers too. The arms above
+  # match them first, so they are checked here on their own.
+  case "$path" in
+    tests/e2e/tmux-helpers.ts | tests/e2e/saved-sessions.ts | tests/evals/eval-helpers.ts)
+      require_transcript_window "$path: a file the transcript window drivers load changed" ;;
   esac
 done < "$tmp"
 

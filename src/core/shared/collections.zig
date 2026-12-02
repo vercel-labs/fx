@@ -1,8 +1,360 @@
 const std = @import("std");
 
+const Allocator = std.mem.Allocator;
+const Alignment = std.mem.Alignment;
+
 pub fn freeStringList(alloc: std.mem.Allocator, list: *std.ArrayList([]u8)) void {
     for (list.items) |item| alloc.free(item);
     list.deinit(alloc);
+}
+
+noinline fn ensureRawCapacity(
+    ptr: *?[*]u8,
+    cap: *usize,
+    len: usize,
+    elem_size: usize,
+    alignment: Alignment,
+    gpa: Allocator,
+    new_cap: usize,
+) Allocator.Error!void {
+    if (new_cap <= cap.*) return;
+    if (elem_size == 0) {
+        cap.* = new_cap;
+        return;
+    }
+    var better = cap.*;
+    while (better < new_cap) {
+        better = better +| (better / 2 + 8);
+    }
+    const old_bytes = cap.* * elem_size;
+    const new_bytes = better * elem_size;
+    if (ptr.*) |old_ptr| {
+        const old_slice = old_ptr[0..old_bytes];
+        if (gpa.rawRemap(old_slice, alignment, new_bytes, @returnAddress())) |remapped| {
+            ptr.* = remapped;
+            cap.* = better;
+            return;
+        }
+        const fresh = gpa.rawAlloc(new_bytes, alignment, @returnAddress()) orelse return error.OutOfMemory;
+        const used_bytes = len * elem_size;
+        if (used_bytes > 0) @memcpy(fresh[0..used_bytes], old_ptr[0..used_bytes]);
+        gpa.rawFree(old_slice, alignment, @returnAddress());
+        ptr.* = fresh;
+        cap.* = better;
+    } else {
+        const fresh = gpa.rawAlloc(new_bytes, alignment, @returnAddress()) orelse return error.OutOfMemory;
+        ptr.* = fresh;
+        cap.* = better;
+    }
+}
+
+noinline fn freeRawBuf(ptr: *?[*]u8, cap: *usize, elem_size: usize, alignment: Alignment, gpa: Allocator) void {
+    if (ptr.*) |old_ptr| {
+        if (elem_size > 0 and cap.* > 0) {
+            gpa.rawFree(old_ptr[0 .. cap.* * elem_size], alignment, @returnAddress());
+        }
+    }
+    ptr.* = null;
+    cap.* = 0;
+}
+
+/// Drop-in replacement for `std.array_hash_map.String(V)` and
+/// `std.StringHashMapUnmanaged(V)` that shares one string-keyed hash index
+/// (`std.array_hash_map.String(void)`) and one byte-erased value-storage
+/// growth helper across all value types `V`.
+pub fn StringArrayMap(comptime V: type) type {
+    return struct {
+        const Self = @This();
+        const is_zero_sized = @sizeOf(V) == 0;
+        const elem_align: Alignment = if (is_zero_sized) .@"1" else .fromByteUnits(@alignOf(V));
+
+        index: std.array_hash_map.String(void) = .empty,
+        vals_ptr: if (is_zero_sized) void else ?[*]u8 = if (is_zero_sized) {} else null,
+        vals_cap: if (is_zero_sized) void else usize = if (is_zero_sized) {} else 0,
+
+        pub const empty: Self = .{};
+
+        pub const KV = struct {
+            key: []const u8,
+            value: V,
+        };
+
+        pub const Entry = struct {
+            key_ptr: *[]const u8,
+            value_ptr: *V,
+        };
+
+        pub const GetOrPutResult = struct {
+            key_ptr: *[]const u8,
+            value_ptr: *V,
+            found_existing: bool,
+            index: usize,
+        };
+
+        pub const Iterator = struct {
+            keys_slice: [][]const u8,
+            vals_slice: []V,
+            idx: usize = 0,
+
+            pub fn next(it: *Iterator) ?Entry {
+                if (it.idx >= it.keys_slice.len) return null;
+                const i = it.idx;
+                it.idx += 1;
+                return .{
+                    .key_ptr = &it.keys_slice[i],
+                    .value_ptr = if (comptime is_zero_sized) &zero_val else &it.vals_slice[i],
+                };
+            }
+        };
+
+        pub const KeyIterator = struct {
+            keys_slice: [][]const u8,
+            idx: usize = 0,
+
+            pub fn next(it: *KeyIterator) ?*[]const u8 {
+                if (it.idx >= it.keys_slice.len) return null;
+                const i = it.idx;
+                it.idx += 1;
+                return &it.keys_slice[i];
+            }
+        };
+
+        pub const ValueIterator = struct {
+            vals_slice: []V,
+            idx: usize = 0,
+
+            pub fn next(it: *ValueIterator) ?*V {
+                if (it.idx >= it.vals_slice.len) return null;
+                const i = it.idx;
+                it.idx += 1;
+                return if (comptime is_zero_sized) &zero_val else &it.vals_slice[i];
+            }
+        };
+
+        var zero_val: V = undefined;
+
+        fn valsBase(self: Self) [*]V {
+            if (comptime is_zero_sized) return @ptrFromInt(@alignOf(V));
+            const raw = self.vals_ptr orelse return @ptrFromInt(@alignOf(V));
+            return @ptrCast(@alignCast(raw));
+        }
+
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            self.index.deinit(gpa);
+            if (comptime !is_zero_sized) {
+                freeRawBuf(&self.vals_ptr, &self.vals_cap, @sizeOf(V), elem_align, gpa);
+            }
+        }
+
+        pub fn clearRetainingCapacity(self: *Self) void {
+            self.index.clearRetainingCapacity();
+        }
+
+        pub fn clearAndFree(self: *Self, gpa: Allocator) void {
+            self.index.clearAndFree(gpa);
+            if (comptime !is_zero_sized) {
+                freeRawBuf(&self.vals_ptr, &self.vals_cap, @sizeOf(V), elem_align, gpa);
+            }
+        }
+
+        pub fn count(self: Self) usize {
+            return self.index.count();
+        }
+
+        pub fn keys(self: Self) [][]const u8 {
+            return self.index.keys();
+        }
+
+        pub fn values(self: Self) []V {
+            return self.valsBase()[0..self.index.count()];
+        }
+
+        pub fn contains(self: Self, key: []const u8) bool {
+            return self.index.contains(key);
+        }
+
+        pub fn getIndex(self: Self, key: []const u8) ?usize {
+            return self.index.getIndex(key);
+        }
+
+        pub fn get(self: Self, key: []const u8) ?V {
+            const idx = self.index.getIndex(key) orelse return null;
+            if (comptime is_zero_sized) return zeroValue();
+            return self.valsBase()[idx];
+        }
+
+        pub fn getPtr(self: Self, key: []const u8) ?*V {
+            const idx = self.index.getIndex(key) orelse return null;
+            if (comptime is_zero_sized) return &zero_val;
+            return &self.valsBase()[idx];
+        }
+
+        pub fn getKeyPtr(self: Self, key: []const u8) ?*[]const u8 {
+            const idx = self.index.getIndex(key) orelse return null;
+            return &self.index.keys()[idx];
+        }
+
+        pub fn getEntry(self: Self, key: []const u8) ?Entry {
+            const idx = self.index.getIndex(key) orelse return null;
+            return .{
+                .key_ptr = &self.index.keys()[idx],
+                .value_ptr = if (comptime is_zero_sized) &zero_val else &self.valsBase()[idx],
+            };
+        }
+
+        pub fn ensureTotalCapacity(self: *Self, gpa: Allocator, new_capacity: usize) Allocator.Error!void {
+            try self.index.ensureTotalCapacity(gpa, new_capacity);
+            if (comptime !is_zero_sized) {
+                try ensureRawCapacity(&self.vals_ptr, &self.vals_cap, self.index.count(), @sizeOf(V), elem_align, gpa, new_capacity);
+            }
+        }
+
+        pub fn ensureUnusedCapacity(self: *Self, gpa: Allocator, additional_count: usize) Allocator.Error!void {
+            try self.ensureTotalCapacity(gpa, self.index.count() + additional_count);
+        }
+
+        pub fn getOrPut(self: *Self, gpa: Allocator, key: []const u8) Allocator.Error!GetOrPutResult {
+            const old_len = self.index.count();
+            const gop = try self.index.getOrPut(gpa, key);
+            if (!gop.found_existing) {
+                if (comptime !is_zero_sized) {
+                    errdefer _ = self.index.pop();
+                    try ensureRawCapacity(&self.vals_ptr, &self.vals_cap, old_len, @sizeOf(V), elem_align, gpa, old_len + 1);
+                }
+            }
+            return .{
+                .key_ptr = gop.key_ptr,
+                .value_ptr = if (comptime is_zero_sized) &zero_val else &self.valsBase()[gop.index],
+                .found_existing = gop.found_existing,
+                .index = gop.index,
+            };
+        }
+
+        pub fn getOrPutAssumeCapacity(self: *Self, key: []const u8) GetOrPutResult {
+            const gop = self.index.getOrPutAssumeCapacity(key);
+            return .{
+                .key_ptr = gop.key_ptr,
+                .value_ptr = if (comptime is_zero_sized) &zero_val else &self.valsBase()[gop.index],
+                .found_existing = gop.found_existing,
+                .index = gop.index,
+            };
+        }
+
+        pub fn getOrPutValue(self: *Self, gpa: Allocator, key: []const u8, value: V) Allocator.Error!Entry {
+            const gop = try self.getOrPut(gpa, key);
+            if (!gop.found_existing) {
+                if (comptime !is_zero_sized) gop.value_ptr.* = value;
+            }
+            return .{ .key_ptr = gop.key_ptr, .value_ptr = gop.value_ptr };
+        }
+
+        pub fn put(self: *Self, gpa: Allocator, key: []const u8, value: V) Allocator.Error!void {
+            const gop = try self.getOrPut(gpa, key);
+            if (comptime !is_zero_sized) gop.value_ptr.* = value;
+        }
+
+        pub fn putAssumeCapacity(self: *Self, key: []const u8, value: V) void {
+            const gop = self.index.getOrPutAssumeCapacity(key);
+            if (comptime !is_zero_sized) self.valsBase()[gop.index] = value;
+        }
+
+        pub fn putAssumeCapacityNoClobber(self: *Self, key: []const u8, value: V) void {
+            const gop = self.index.getOrPutAssumeCapacity(key);
+            std.debug.assert(!gop.found_existing);
+            if (comptime !is_zero_sized) self.valsBase()[gop.index] = value;
+        }
+
+        pub fn putNoClobber(self: *Self, gpa: Allocator, key: []const u8, value: V) Allocator.Error!void {
+            const gop = try self.getOrPut(gpa, key);
+            std.debug.assert(!gop.found_existing);
+            if (comptime !is_zero_sized) gop.value_ptr.* = value;
+        }
+
+        pub fn swapRemoveAt(self: *Self, idx: usize) void {
+            const last = self.index.count() - 1;
+            self.index.swapRemoveAt(idx);
+            if (comptime !is_zero_sized) {
+                if (idx != last) {
+                    self.valsBase()[idx] = self.valsBase()[last];
+                }
+            }
+        }
+
+        pub fn orderedRemoveAt(self: *Self, idx: usize) void {
+            const len = self.index.count();
+            self.index.orderedRemoveAt(idx);
+            if (comptime !is_zero_sized) {
+                if (idx + 1 < len) {
+                    const base = self.valsBase();
+                    @memmove(base[idx .. len - 1], base[idx + 1 .. len]);
+                }
+            }
+        }
+
+        pub fn swapRemove(self: *Self, key: []const u8) bool {
+            const idx = self.index.getIndex(key) orelse return false;
+            self.swapRemoveAt(idx);
+            return true;
+        }
+
+        pub fn remove(self: *Self, key: []const u8) bool {
+            return self.swapRemove(key);
+        }
+
+        pub fn fetchSwapRemove(self: *Self, key: []const u8) ?KV {
+            const idx = self.index.getIndex(key) orelse return null;
+            const removed_key = self.index.keys()[idx];
+            const removed_val = if (comptime is_zero_sized) zeroValue() else self.valsBase()[idx];
+            self.swapRemoveAt(idx);
+            return .{ .key = removed_key, .value = removed_val };
+        }
+
+        pub fn fetchRemove(self: *Self, key: []const u8) ?KV {
+            return self.fetchSwapRemove(key);
+        }
+
+        pub fn orderedRemove(self: *Self, key: []const u8) bool {
+            return self.fetchOrderedRemove(key) != null;
+        }
+
+        pub fn fetchOrderedRemove(self: *Self, key: []const u8) ?KV {
+            const idx = self.index.getIndex(key) orelse return null;
+            const removed_key = self.index.keys()[idx];
+            const removed_val = if (comptime is_zero_sized) zeroValue() else self.valsBase()[idx];
+            self.orderedRemoveAt(idx);
+            return .{ .key = removed_key, .value = removed_val };
+        }
+
+        pub fn iterator(self: Self) Iterator {
+            return .{
+                .keys_slice = self.keys(),
+                .vals_slice = self.values(),
+            };
+        }
+
+        pub fn keyIterator(self: Self) KeyIterator {
+            return .{ .keys_slice = self.keys() };
+        }
+
+        pub fn valueIterator(self: Self) ValueIterator {
+            return .{ .vals_slice = self.values() };
+        }
+
+        pub fn jsonStringify(self: Self, jws: anytype) !void {
+            try jws.beginObject();
+            var it = self.iterator();
+            while (it.next()) |entry| {
+                try jws.objectField(entry.key_ptr.*);
+                try jws.write(entry.value_ptr.*);
+            }
+            try jws.endObject();
+        }
+
+        fn zeroValue() V {
+            const z: V = undefined;
+            return z;
+        }
+    };
 }
 
 test "freeStringList frees and deinits an owned string list" {
@@ -17,4 +369,121 @@ test "freeStringList frees and deinits an owned string list" {
     try list.append(alloc, try alloc.dupe(u8, "beta"));
 
     freeStringList(alloc, &list);
+}
+
+test "StringArrayMap insert, overwrite, get, remove, and iteration order" {
+    const alloc = std.testing.allocator;
+    var map: StringArrayMap(u32) = .empty;
+    defer map.deinit(alloc);
+
+    try map.put(alloc, "alpha", 10);
+    try map.put(alloc, "beta", 20);
+    try map.put(alloc, "gamma", 30);
+    try std.testing.expectEqual(@as(usize, 3), map.count());
+    try std.testing.expectEqual(@as(?u32, 10), map.get("alpha"));
+    try std.testing.expectEqual(@as(?u32, 20), map.get("beta"));
+    try std.testing.expectEqual(@as(?u32, 30), map.get("gamma"));
+    try std.testing.expectEqual(@as(?u32, null), map.get("missing"));
+
+    // Overwrite preserves insertion order.
+    try map.put(alloc, "beta", 25);
+    try std.testing.expectEqual(@as(usize, 3), map.count());
+    try std.testing.expectEqual(@as(?u32, 25), map.get("beta"));
+    try std.testing.expectEqualStrings("alpha", map.keys()[0]);
+    try std.testing.expectEqualStrings("beta", map.keys()[1]);
+    try std.testing.expectEqualStrings("gamma", map.keys()[2]);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 25, 30 }, map.values());
+
+    // Mutate via getPtr and getOrPut.
+    map.getPtr("gamma").?.* = 35;
+    const gop = try map.getOrPut(alloc, "delta");
+    try std.testing.expect(!gop.found_existing);
+    gop.value_ptr.* = 40;
+    try std.testing.expectEqual(@as(?u32, 35), map.get("gamma"));
+    try std.testing.expectEqual(@as(?u32, 40), map.get("delta"));
+
+    // orderedRemove preserves order of remaining entries.
+    const ordered = map.fetchOrderedRemove("beta").?;
+    try std.testing.expectEqualStrings("beta", ordered.key);
+    try std.testing.expectEqual(@as(u32, 25), ordered.value);
+    try std.testing.expectEqualSlices(u32, &.{ 10, 35, 40 }, map.values());
+    try std.testing.expectEqualStrings("alpha", map.keys()[0]);
+    try std.testing.expectEqualStrings("gamma", map.keys()[1]);
+    try std.testing.expectEqualStrings("delta", map.keys()[2]);
+
+    // swapRemove moves last element into removed slot.
+    const swapped = map.fetchRemove("alpha").?;
+    try std.testing.expectEqualStrings("alpha", swapped.key);
+    try std.testing.expectEqual(@as(u32, 10), swapped.value);
+    try std.testing.expectEqual(@as(usize, 2), map.count());
+    try std.testing.expect(!map.contains("alpha"));
+    try std.testing.expectEqual(@as(?u32, 40), map.get("delta"));
+    try std.testing.expectEqual(@as(?u32, 35), map.get("gamma"));
+
+    var iter_sum: u32 = 0;
+    var it = map.iterator();
+    while (it.next()) |entry| {
+        iter_sum += entry.value_ptr.*;
+        try std.testing.expectEqual(entry.value_ptr.*, map.get(entry.key_ptr.*).?);
+    }
+    try std.testing.expectEqual(@as(u32, 75), iter_sum);
+
+    map.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), map.count());
+    try std.testing.expectEqual(@as(?u32, null), map.get("delta"));
+}
+
+test "StringArrayMap grows cleanly across reallocations and supports void values" {
+    const alloc = std.testing.allocator;
+    var map: StringArrayMap(usize) = .empty;
+    defer {
+        for (map.keys()) |k| alloc.free(k);
+        map.deinit(alloc);
+    }
+
+    const total: usize = 200;
+    for (0..total) |i| {
+        const key = try alloc.print("key-{d}", .{i});
+        errdefer alloc.free(key);
+        try map.put(alloc, key, i * 3);
+    }
+    try std.testing.expectEqual(total, map.count());
+    for (0..total) |i| {
+        var buf: [32]u8 = undefined;
+        const key = try std.mem.print(&buf, "key-{d}", .{i});
+        try std.testing.expectEqual(@as(?usize, i * 3), map.get(key));
+        try std.testing.expectEqualStrings(key, map.keys()[i]);
+    }
+
+    var set: StringArrayMap(void) = .empty;
+    defer set.deinit(alloc);
+    try set.put(alloc, "one", {});
+    try set.put(alloc, "two", {});
+    try std.testing.expect(set.contains("one"));
+    try std.testing.expect(set.remove("one"));
+    try std.testing.expect(!set.contains("one"));
+    try std.testing.expectEqual(@as(usize, 1), set.count());
+}
+
+test "StringArrayMap rolls back key insertion on value-buffer OOM" {
+    const alloc = std.testing.allocator;
+    var map: StringArrayMap(u64) = .empty;
+    defer map.deinit(alloc);
+
+    try map.ensureTotalCapacity(alloc, 1);
+    map.putAssumeCapacity("first", 1);
+
+    // Exhaust every allocation point cleanly with FailingAllocator.
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var probe: StringArrayMap(u64) = .empty;
+        defer probe.deinit(failing.allocator());
+        for (0..20) |i| {
+            var buf: [16]u8 = undefined;
+            const k = std.mem.print(&buf, "k{d}", .{i}) catch unreachable;
+            probe.put(failing.allocator(), k, i) catch break;
+        }
+        try std.testing.expectEqual(probe.keys().len, probe.values().len);
+    }
 }

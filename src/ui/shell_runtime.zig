@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
+const test_pty = @import("../core/shared/test_pty.zig");
 const child_wait = @import("../core/shared/child_wait.zig");
 const poll_once = @import("../core/shared/poll_once.zig");
 const terminal_env = @import("../core/shared/terminal_env.zig");
@@ -13,6 +14,7 @@ const frame_layout = @import("render_engine/frame_layout.zig");
 const cursor_probe = @import("terminal/cursor_probe.zig");
 const resize_runtime = @import("resize_runtime.zig");
 const ui_terminal = @import("terminal/terminal.zig");
+const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
 const wasm_terminal = if (builtin.target.os.tag == .wasi) @import("terminal/wasm_terminal.zig") else struct {};
 
 const Allocator = std.mem.Allocator;
@@ -22,21 +24,6 @@ const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 
 const TmuxHistoryClearRunner = *const fn (Allocator, []const []const u8) anyerror!void;
 var tmux_history_clear_test_runner: if (builtin.is_test) ?TmuxHistoryClearRunner else void = if (builtin.is_test) null else {};
-
-pub const supports_test_pty = switch (builtin.target.os.tag) {
-    .linux,
-    .macos,
-    .freebsd,
-    .netbsd,
-    .openbsd,
-    => true,
-    else => false,
-};
-
-extern "c" fn posix_openpt(flags: c_int) c_int;
-extern "c" fn grantpt(fd: c_int) c_int;
-extern "c" fn unlockpt(fd: c_int) c_int;
-extern "c" fn ptsname(fd: c_int) ?[*:0]u8;
 
 pub const supports_resize_signal = resize_runtime.supports_resize_signal;
 pub const ResizeHandler = if (builtin.target.os.tag == .wasi)
@@ -142,9 +129,9 @@ pub const TerminalState = struct {
 
     pub fn ensureInteractive(self: TerminalState) !void {
         if (comptime builtin.target.os.tag == .wasi) return;
-        if (std.c.isatty(self.stdin_fd) == 0 or std.c.isatty(std.posix.STDOUT_FILENO) == 0) {
-            return error.NotATerminal;
-        }
+        // A terminal that hung up before startup ends the launch quietly
+        // (`tests/tla/terminal_hangup/TerminalHangup.tla` `GoneIsQuiet`).
+        try terminal_hangup.requireTerminals(self.stdin_fd, std.posix.STDOUT_FILENO);
         // The session draws with cursor movement, which TERM=dumb lacks.
         if (terminal_env.dumbTerminal()) return error.DumbTerminal;
     }
@@ -259,13 +246,17 @@ pub const TerminalState = struct {
         var len: usize = 0;
 
         while (len < buf.len) {
+            // Past the deadline, bytes that already wait are still read: a
+            // reply that came in time was only read late. The loop ends when
+            // none wait.
             const now_ms = io_mod.milliTimestamp();
-            if (now_ms >= deadline_ms) break;
-
-            const remaining_ms: i32 = @intCast(deadline_ms - now_ms);
+            const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
             const poll = try self.pollInput(remaining_ms);
             if (poll.closed()) break;
-            if (!poll.readable) continue;
+            if (!poll.readable) {
+                if (remaining_ms == 0) break;
+                continue;
+            }
 
             const n = try self.read(buf[len .. len + 1]);
             if (n == 0) break;
@@ -374,32 +365,32 @@ pub const TerminalState = struct {
             return std.Io.File.stdin().readStreaming(io_mod.getIo(), &.{out});
         }
         return std.posix.read(self.stdin_fd, out) catch |err| {
-            if (ui_terminal.terminalGone(self.stdin_fd, err)) return 0;
+            if (terminal_hangup.terminalGone(self.stdin_fd, err)) return 0;
             return err;
         };
+    }
+
+    /// Whether terminal bytes wait to be read now (`peekInput`).
+    pub fn inputWaiting(self: TerminalState) bool {
+        const state = self.peekInput() catch return false;
+        return state.readable;
+    }
+
+    /// What stdin holds now, without waiting. It polls stdin alone, so a
+    /// look from outside the event loop leaves the resize wake pipe for the
+    /// loop's `pollInput`, and the loop still redraws after a resize.
+    pub fn peekInput(self: TerminalState) !PollResult {
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(0);
+        return self.pollStdin(0);
     }
 
     /// Waits at most `timeout_ms` for input. A signal ends the wait with
     /// nothing to read, so a caller with a deadline, such as the theme
     /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
-        if (comptime builtin.target.os.tag == .wasi) {
-            return switch (wasm_terminal.pollInput(timeout_ms)) {
-                1 => .{ .readable = true },
-                -1 => .{ .hung_up = true },
-                else => .{},
-            };
-        }
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
         const wake_fd = self.resize_wake_pipe[0];
-        if (wake_fd < 0) {
-            var fds = [_]std.posix.pollfd{.{
-                .fd = self.stdin_fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
-            return pollResultFromRevents(fds[0].revents);
-        }
+        if (wake_fd < 0) return self.pollStdin(timeout_ms);
 
         var fds = [_]std.posix.pollfd{
             .{
@@ -419,6 +410,24 @@ pub const TerminalState = struct {
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
         return pollResultFromRevents(fds[0].revents);
+    }
+
+    fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stdin_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        return pollResultFromRevents(fds[0].revents);
+    }
+
+    fn wasmPollResult(timeout_ms: i32) PollResult {
+        return switch (wasm_terminal.pollInput(timeout_ms)) {
+            1 => .{ .readable = true },
+            -1 => .{ .hung_up = true },
+            else => .{},
+        };
     }
 };
 
@@ -751,47 +760,10 @@ test "direct Apple Terminal uses RIS for terminal history resets" {
     try std.testing.expect(!historyResetUsesRisForValues("Ghostty", null));
 }
 
-pub const TestPty = struct {
-    master: std.posix.fd_t,
-    slave: std.posix.fd_t,
-
-    pub fn open() !TestPty {
-        const flags = std.posix.O{
-            .ACCMODE = .RDWR,
-            .NOCTTY = true,
-            .CLOEXEC = true,
-        };
-        const flags_int: c_int = @bitCast(flags);
-        const master_fd = posix_openpt(flags_int);
-        if (master_fd < 0) return error.PtyUnavailable;
-        errdefer closeTestFd(master_fd);
-
-        if (grantpt(master_fd) != 0) return error.PtyUnavailable;
-        if (unlockpt(master_fd) != 0) return error.PtyUnavailable;
-        const slave_name = ptsname(master_fd) orelse return error.PtyUnavailable;
-        const slave_fd = try std.posix.openatZ(std.posix.AT.FDCWD, slave_name, flags, 0);
-        errdefer closeTestFd(slave_fd);
-
-        return .{
-            .master = master_fd,
-            .slave = slave_fd,
-        };
-    }
-
-    fn close(self: TestPty) void {
-        closeTestFd(self.master);
-        closeTestFd(self.slave);
-    }
-};
-
-fn closeTestFd(fd: std.posix.fd_t) void {
-    (std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } }).close(io_mod.getIo());
-}
-
 test "enableRawMode preserves already queued input" {
-    if (!supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer pty.close();
 
     var original = try io_mod.tcgetattr(pty.slave);
@@ -832,9 +804,9 @@ test "enableRawMode preserves already queued input" {
 }
 
 test "enableRawMode preserves carriage return input" {
-    if (!supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
-    const pty = try TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer pty.close();
 
     var original = try io_mod.tcgetattr(pty.slave);
@@ -891,6 +863,99 @@ test "pollInput reports a revoked or closed descriptor as closed" {
     try std.testing.expect(poll_result.closed());
 }
 
+fn testNonblockingPipe() ![2]std.posix.fd_t {
+    return std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+}
+
+fn closeTestPipe(pipe: [2]std.posix.fd_t) void {
+    for (pipe) |fd| _ = std.c.close(fd);
+}
+
+fn writeTestByte(fd: std.posix.fd_t, byte: u8) !void {
+    const bytes = [_]u8{byte};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(fd, &bytes, 1));
+}
+
+fn testByteWaits(fd: std.posix.fd_t) !bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    return try std.posix.poll(&fds, 0) == 1;
+}
+
+test "the startup cursor query reads a reply that waited past its deadline" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    for ("\x1b[12;5R") |byte| try writeTestByte(stdin_pipe[1], byte);
+
+    const position = try terminal.readCursorPositionUntilDeadline(0);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
+}
+
+test "the startup cursor query ends at its deadline when nothing waits" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    const started = io_mod.milliTimestamp();
+    if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+}
+
+test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    try std.testing.expect(!terminal.inputWaiting());
+    const empty = try terminal.peekInput();
+    try std.testing.expect(!empty.readable);
+    try std.testing.expect(!empty.closed());
+
+    try writeTestByte(stdin_pipe[1], 'x');
+    try std.testing.expect(terminal.inputWaiting());
+    try std.testing.expect((try terminal.peekInput()).readable);
+}
+
+test "inputWaiting and peekInput leave the resize wake for pollInput" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const wake_pipe = try testNonblockingPipe();
+    defer closeTestPipe(wake_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe };
+    try writeTestByte(wake_pipe[1], 1);
+
+    try std.testing.expect(!terminal.inputWaiting());
+    try std.testing.expect(!(try terminal.peekInput()).readable);
+    try std.testing.expect(try testByteWaits(wake_pipe[0]));
+
+    _ = try terminal.pollInput(0);
+    try std.testing.expect(!try testByteWaits(wake_pipe[0]));
+}
+
+test "inputWaiting finds nothing to read on a closed descriptor, and peekInput reports it closed" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "closed-peek", .{});
+    defer file.close(std.testing.io);
+
+    const floor: c_int = @intCast(@min((try std.posix.getrlimit(.NOFILE)).cur -| 1, 900));
+    var closed = std.c.fcntl(file.handle, std.posix.F.DUPFD, floor);
+    if (closed < 0) closed = std.c.dup(file.handle);
+    try std.testing.expect(closed >= 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.close(closed));
+
+    const terminal = TerminalState{ .stdin_fd = closed };
+    try std.testing.expect(!terminal.inputWaiting());
+    try std.testing.expect((try terminal.peekInput()).closed());
+}
+
 /// Test support for SIGWINCH. The handler wakes `pollInput` and then counts its
 /// runs, so a peer thread can wait for the handler and for `pollInput` to take
 /// the wake instead of sleeping (RULES.md R7.3).
@@ -944,8 +1009,8 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer closeTestFd(stdin_pipe[0]);
-    defer closeTestFd(stdin_pipe[1]);
+    defer test_pty.closeTestFd(stdin_pipe[0]);
+    defer test_pty.closeTestFd(stdin_pipe[1]);
 
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     terminal.installResizeSignal(test_winch.handler);
@@ -985,8 +1050,8 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
     if (comptime !supports_resize_signal) return error.SkipZigTest;
 
     const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
-    defer closeTestFd(stdin_pipe[0]);
-    defer closeTestFd(stdin_pipe[1]);
+    defer test_pty.closeTestFd(stdin_pipe[0]);
+    defer test_pty.closeTestFd(stdin_pipe[1]);
 
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     terminal.installResizeSignal(test_winch.handler);
@@ -1016,7 +1081,7 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
 }
 
 test "TerminalState.read returns 0 when the terminal hangs up" {
-    if (!supports_test_pty) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
     if (comptime builtin.target.os.tag != .linux and builtin.target.os.tag != .macos) return error.SkipZigTest;
 
     const ioctl_sctty: c_int = switch (builtin.target.os.tag) {
@@ -1024,7 +1089,7 @@ test "TerminalState.read returns 0 when the terminal hangs up" {
         .linux => @intCast(std.os.linux.T.IOCSCTTY),
         else => unreachable,
     };
-    const pty = try TestPty.open();
+    const pty = try test_pty.TestPty.open();
     defer pty.close();
 
     const res_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });

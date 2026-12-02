@@ -8,8 +8,6 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const model_provider = @import("../config/model_provider.zig");
-const credential_authority = @import("../auth/credential_authority.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
 const request_deadlines = @import("../../gateway/request_deadlines.zig");
 
@@ -833,6 +831,10 @@ pub const Provider = struct {
     /// When set, context must remain valid until every in-flight `stream` returns.
     context: ?*anyopaque = null,
     stream_fn: StreamFn,
+    /// The provider's name in `/trace`, such as `google` or a custom
+    /// connection's id. `provider_set.Set.select` sets it; empty for a
+    /// provider no set chose, such as a test fake.
+    trace_name: []const u8 = "",
     /// Optional exact provider serializer used for request-capacity decisions.
     build_request_fn: ?BuildRequestFn = null,
     /// Pure provider-owned slicing when one reply becomes separate history units.

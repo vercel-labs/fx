@@ -4,7 +4,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
-const model_provider = @import("../config/model_provider.zig");
 const session = @import("session.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
@@ -1343,6 +1342,22 @@ pub const ConversationTurnBuilder = struct {
         try self.model_calls.append(self.alloc, owned);
     }
 
+    /// The turn's request went out again as try `try_number`, a send the
+    /// recovery module made on its own: the turn's newest turn call, when it
+    /// failed, shows `retrying (try N)` in Ctrl+O. The send's own record may
+    /// never have settled, as when fx died with it on the wire, so its
+    /// `resent_as_try` cannot say so.
+    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32) void {
+        var index = self.model_calls.items.len;
+        while (index > 0) {
+            index -= 1;
+            const record = &self.model_calls.items[index];
+            if (record.purpose != .turn) continue;
+            if (record.outcome == .failed and record.next_try == null) record.next_try = try_number;
+            return;
+        }
+    }
+
     /// Keeps the record of a call a command made through `fx mcp call` with
     /// the turn, for the row a resume shows in its shell call's group. Like
     /// a model call's, one before the turn's user message is left out.
@@ -1495,6 +1510,14 @@ pub const ConversationTurnBuilder = struct {
         const result = self.findResult(call_id) orelse return false;
         if (!std.mem.eql(u8, result.tool_name, "read_tool_result") or result.opened_record != null) return false;
         result.opened_record = try types.dupeOpenedRecord(self.alloc, record);
+        return true;
+    }
+
+    pub fn attachDisplayOutput(self: *ConversationTurnBuilder, call_id: []const u8, display_output: []const u8) !bool {
+        const result = self.findResult(call_id) orelse return false;
+        if (result.status != .failure or result.display_output != null) return false;
+        if (display_output.len == 0 or std.mem.eql(u8, display_output, result.output)) return false;
+        result.display_output = try self.alloc.dupe(u8, display_output);
         return true;
     }
 
@@ -2109,6 +2132,9 @@ fn dupeConversationToolResult(
         value.output_bytes orelse value.stored_bytes,
     ) orelse return error.ConversationSizeOverflow;
     const opened_record = try types.dupeOpenedRecord(alloc, value.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (value.display_output) |d| try alloc.dupe(u8, d) else null;
+    errdefer if (display_output) |d| alloc.free(d);
     return .{
         .tool_call_id = call_id,
         .tool_name = tool_name,
@@ -2130,6 +2156,7 @@ fn dupeConversationToolResult(
         .terminal_action_presentation = value.terminal_action_presentation,
         .subagent_started = value.subagent_started,
         .opened_record = opened_record,
+        .display_output = display_output,
     };
 }
 
@@ -2153,6 +2180,7 @@ fn freeConversationToolResult(
         types.freeCommandOutputReplay(alloc, replay);
     }
     types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |d| alloc.free(d);
 }
 
 fn latestConversationCheckpointIndex(history: []const session.HistoryTurn) usize {

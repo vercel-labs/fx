@@ -16,15 +16,29 @@ const core_types = @import("../shared/types.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_args = @import("tool_args.zig");
+const build_options = @import("build_options");
 
 const Allocator = std.mem.Allocator;
+
+/// Whether this build has the toolbox tool. libfx builds have none of fx's
+/// own tools.
+pub const built = build_options.builtin_tools;
 
 /// The name of the tool that opens and runs what the menu lists.
 pub const tool_name = "toolbox";
 
+/// Whether a call or tool named `name` is the toolbox tool. Never in a build
+/// without it, where a host's own tool may have the name: there this is false
+/// at compile time, so every toolbox branch after it drops out of the build.
+pub inline fn isCall(name: []const u8) bool {
+    if (comptime !built) return false;
+    return std.mem.eql(u8, name, tool_name);
+}
+
 /// Whether a request's advertised tools include toolbox.
-pub fn isAdvertised(advertised_names: []const []const u8) bool {
-    for (advertised_names) |name| if (std.mem.eql(u8, name, tool_name)) return true;
+pub inline fn isAdvertised(advertised_names: []const []const u8) bool {
+    if (comptime !built) return false;
+    for (advertised_names) |name| if (isCall(name)) return true;
     return false;
 }
 
@@ -53,7 +67,7 @@ pub fn lookupOf(
     servers: []const []const u8,
     registry: tool_dispatch.Registry,
 ) Allocator.Error!?core_types.ToolboxLookup {
-    if (!std.mem.eql(u8, call.name, tool_name)) return null;
+    if (!isCall(call.name)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -137,7 +151,7 @@ const not_run_keys = [_][]const u8{ "open", "search", "resource", "server", "off
 /// for arguments the tool's decode doesn't read as a run, such as a run that
 /// also opens or searches, so that call reaches decode and gets its reason.
 pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u8) Allocator.Error!?Carried {
-    if (!std.mem.eql(u8, name, tool_name)) return null;
+    if (!isCall(name)) return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
@@ -151,7 +165,7 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     if (parsed.object.get("arguments")) |value| {
         const object = (try runArguments(arena, value)) orelse return null;
         from_text = value == .string;
-        std.json.Stringify.value(object, .{}, &arguments.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(object, &arguments.writer) catch return error.OutOfMemory;
     } else arguments.writer.writeAll("{}") catch return error.OutOfMemory;
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
@@ -486,7 +500,7 @@ pub fn render(alloc: Allocator, entries: []const Entry, limits: Limits) Allocato
 /// (`mcp_call_capability.supported`), so the model is never told to use it
 /// there.
 pub const mcp_call_hint = if (mcp_call_capability.supported)
-    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works only while that shell call runs. " ++ mcp_call_capability.short_checks_advice ++ "\n"
+    "When an MCP tool's result would be large or needs filtering, run it from a shell command instead: fx mcp call TOOL_NAME '<JSON arguments>' > FILE. Only what the command prints returns to you. It works until that command ends. If the shell call returns while the command still runs, its fx mcp call commands wait until you check on it with shell interact.\n"
 else
     "";
 
@@ -902,4 +916,8 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
             "\x00\xc3\xa9\xe2\x82\tdesc\n\x00a\t\x00\x00\x00",
         }) ++ @import("fuzz_corpus").toolbox_menu.*),
     });
+}
+
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_menu);
 }

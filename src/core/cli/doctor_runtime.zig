@@ -25,7 +25,7 @@ const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const skill_contract = @import("../skills/skill_contract.zig");
 const skill_runtime = @import("../skills/skill_runtime.zig");
-const app_runtime_setup = @import("../app/app_runtime_setup.zig");
+const skill_loading = @import("../skills/skill_loading.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 
@@ -206,6 +206,11 @@ fn appendConfigDiagnosticChecks(
             try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set the proxy variable to an http:// URL, or unset it");
             continue;
         }
+        if (diagnostic.cause == .refused_gateway_base_url) {
+            const detail = try alloc.dupe(u8, diagnostic.message orelse "FX_GATEWAY_BASE_URL is ignored");
+            try appendCheckOwnedStaticFix(checks, alloc, "env", .warn, detail, "set FX_GATEWAY_BASE_URL to a loopback http:// address with a port, or unset it");
+            continue;
+        }
         const file = switch (diagnostic.layer) {
             .user => profile_paths.displayText("~/.fx/settings.json"),
             .project => ".fx.json",
@@ -352,6 +357,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => return false,
         }
     }
@@ -783,7 +789,7 @@ fn appendEnvChecks(
 
 /// Skill files that skill discovery skips, with their paths.
 fn appendSkillChecks(checks: *std.ArrayList(Check), alloc: Allocator, workspace_root: []const u8, root_policy: skill_contract.RootPolicy) !void {
-    var loaded = try app_runtime_setup.loadSkills(alloc, workspace_root, root_policy);
+    var loaded = try skill_loading.loadSkills(alloc, workspace_root, root_policy);
     defer loaded.deinit(alloc);
     for (loaded.diagnostics) |diagnostic| try appendSkillDiagnosticCheck(checks, alloc, diagnostic);
 }
@@ -1452,6 +1458,20 @@ test "an ignored proxy note names the variable in doctor, not a settings file" {
     try std.testing.expectEqualStrings("env", checks.items[0].name);
     try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
     try std.testing.expectEqualStrings(&note, checks.items[0].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
+}
+
+test "an ignored gateway base URL names the variable in doctor, not a settings file" {
+    const alloc = std.testing.allocator;
+    var checks: std.ArrayList(Check) = .empty;
+    defer releaseChecks(alloc, &checks);
+    var note = "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address.".*;
+    try appendConfigDiagnosticChecks(&checks, alloc, &.{.{ .layer = .user, .cause = .refused_gateway_base_url, .message = &note }});
+    try std.testing.expectEqual(@as(usize, 1), checks.items.len);
+    try std.testing.expectEqualStrings("env", checks.items[0].name);
+    try std.testing.expectEqual(CheckStatus.warn, checks.items[0].status);
+    try std.testing.expectEqualStrings(&note, checks.items[0].detail);
+    try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "FX_GATEWAY_BASE_URL") != null);
     try std.testing.expect(std.mem.find(u8, checks.items[0].fix.?, "settings.json") == null);
 }
 

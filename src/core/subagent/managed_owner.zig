@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const approval_registry = @import("approval_registry.zig");
 const reports = @import("reports.zig");
-const agents = @import("../agents/agents.zig");
 const authority = @import("authority.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
@@ -17,7 +16,6 @@ const publish_test_controls = @import("publish_test_controls.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const session_codec = @import("../session/session_codec.zig");
-const session_store = @import("../session/session_store.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const types = @import("../shared/types.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -186,7 +184,8 @@ pub const WorkEnd = struct {
     /// not start: its report says the message never ran. A static string.
     start_failure: ?[]const u8 = null,
     /// How many of the parent's messages that work carried, for the report of
-    /// one that failed because its slot could not start.
+    /// one that failed because its slot could not start. 0 for a continuation
+    /// of a turn the upgrade restart stopped, which carries none.
     start_messages: usize = 1,
     /// With `start_failure`: the registry still held an earlier work for the
     /// child when the work could not begin, so another message to it may be
@@ -348,10 +347,6 @@ pub const Owner = struct {
         const attached = slot.work_id orelse return .starting;
         if (!std.mem.eql(u8, attached, work_id)) return .waiting;
         const worker = slot.worker orelse return .waiting;
-        if (worker.stopsForRestart()) {
-            debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
-            return .restarting;
-        }
         if (!worker.isProcessing()) return .starting;
         // The limit is this child's unread messages at one moment. A read
         // one stays only for a replay of its call, so it never counts.
@@ -375,7 +370,15 @@ pub const Owner = struct {
             item.receipt.state.store(.not_applied, .seq_cst);
             worker_runtime.freeQueuedPrompt(self.alloc, prompt);
         };
-        accepted = try worker.admitActiveSteering(self.alloc, prompt);
+        // A turn that stops for fx's restart refuses it under its worker's
+        // lock, where Ctrl+G asks (`WorkerRuntime.enqueuePromptLocked`).
+        accepted = worker.admitActiveSteering(self.alloc, prompt) catch |err| switch (err) {
+            error.ReceiverRestarting => {
+                debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
+                return .restarting;
+            },
+            else => |other| return other,
+        };
         if (!accepted) return .waiting;
         // A request that waits for a follow-up the parent may give takes the
         // parent's message as one, as it takes the user's Enter.
@@ -637,7 +640,7 @@ pub const Owner = struct {
 
     /// A work no slot began, ended. `work_id` is owned by the caller, who
     /// frees it with `deinit`.
-    const UnstartedEnd = struct {
+    pub const UnstartedEnd = struct {
         work_id: []u8,
         report_owed: bool,
         end: child_state.EndFacts,

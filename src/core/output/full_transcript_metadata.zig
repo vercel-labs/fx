@@ -76,15 +76,19 @@ fn bareModel(model: []const u8) []const u8 {
 
 /// The text after a call record's time. A finished call is one line:
 /// `claude-opus-4.8 · 2.1 s · in 1,204 · out 188 · gen_01…`, with what the
-/// call was for when it wasn't the turn's own. A failed call is two: what
-/// failed, then where it went and what fx does next.
+/// call was for when it wasn't the turn's own, and the try that worked after
+/// failed ones. A failed call is two: what failed, with the try fx sends the
+/// request again as in the status line's words, then where it went.
 pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord) !void {
     const model = bareModel(record.model);
     if (record.outcome == .failed) {
         try writeFailureLabel(writer, record.failure orelse "request failed");
+        if (record.next_try) |try_number| try writer.print(" · retrying (try {d})", .{try_number});
         try writer.print("\n{s} · {s}", .{ record.provider, model });
         if (record.served_by) |served_by| try writer.print(" via {s}", .{served_by});
-        if (record.retry_after_s) |seconds| try writer.print(" · retrying in {d} s", .{seconds});
+        // The server's wait, in its own words: only the first line says
+        // whether fx sent the request again, and fx waits 30 s at most.
+        if (record.retry_after_s) |seconds| try writer.print(" · server asked to wait {d} s", .{seconds});
         try writer.writeAll(" · ");
         try writer.writeAll(record.generation_id orelse no_generation_id);
         return;
@@ -101,9 +105,18 @@ pub fn writeModelCallText(writer: *std.Io.Writer, record: types.ModelCallRecord)
         try writer.writeAll(" · out ");
         try writeCount(writer, count);
     }
+    if (record.recovered_on_try) |try_number| try writer.print(" · recovered on try {d}", .{try_number});
     try writer.print(" · {s}", .{record.generation_id orelse no_generation_id});
     if (record.outcome == .cancelled) try writer.writeAll(" · cancelled");
     if (record.purpose != .turn) try writer.print(" ({s})", .{purposeLabel(record.purpose)});
+}
+
+/// How Ctrl+O shows a call record live and in a replay. A failed call that
+/// fx sends again on its own is a warning; only a failure it does not send
+/// again is an error.
+pub fn modelCallTone(record: types.ModelCallRecord) types.NoticeTone {
+    if (record.outcome != .failed) return .neutral;
+    return if (record.next_try != null) .warning else .@"error";
 }
 
 fn purposeLabel(purpose: types.ModelCallPurpose) []const u8 {
@@ -120,19 +133,51 @@ pub const StepCalls = struct {
     before: []const types.ModelCallRecord = &.{},
     /// After the step's text: the call that wrote it.
     after: []const types.ModelCallRecord = &.{},
+    /// Every record of the step: `before`, then `after`.
+    all: []const types.ModelCallRecord = &.{},
 };
 
-/// The records of step `step` from a turn's records in step order. The last
-/// one wrote the step's text unless it failed (`tests/tla/full_detail/
-/// FullDetailOrder.tla` ReplayMatchesSaved).
+/// The records of step `step` from a turn's records in step order, split at
+/// the step's text: the call that wrote it and every call after it show
+/// under it, as they did live (`tests/tla/full_detail/FullDetailOrder.tla`
+/// ReplayMatchesSaved).
 pub fn stepModelCalls(records: []const types.ModelCallRecord, step: usize) StepCalls {
     var start: usize = 0;
     while (start < records.len and records[start].after_tool_step_count < step) start += 1;
     var end = start;
     while (end < records.len and records[end].after_tool_step_count == step) end += 1;
     const own = records[start..end];
-    if (own.len == 0 or own[own.len - 1].outcome == .failed) return .{ .before = own };
-    return .{ .before = own[0 .. own.len - 1], .after = own[own.len - 1 ..] };
+    const writer = textWriter(own) orelse return .{ .before = own, .all = own };
+    return .{ .before = own[0..writer], .after = own[writer..], .all = own };
+}
+
+/// The call whose text a step kept: the last one that showed text, since an
+/// attempt's text gives way only to the text of a later one
+/// (`StreamChunkContext.interruption_source_or`). With none, the last call,
+/// unless it failed and so wrote nothing. A failed call that showed text,
+/// such as a blocked reply, shows under its text like any other.
+fn textWriter(own: []const types.ModelCallRecord) ?usize {
+    var index = own.len;
+    while (index > 0) {
+        index -= 1;
+        if (own[index].showed_text) return index;
+    }
+    if (own.len == 0 or own[own.len - 1].outcome == .failed) return null;
+    return own.len - 1;
+}
+
+/// The try a saved failed turn call's request was sent again as: the next
+/// turn call of its step says so when fx made it on its own
+/// (`resent_as_try`). Null when the user sent it again, when nothing did, and
+/// for every other record.
+pub fn savedNextTry(records: []const types.ModelCallRecord, index: usize) ?u32 {
+    const record = records[index];
+    if (record.outcome != .failed or record.purpose != .turn) return null;
+    for (records[index + 1 ..]) |later| {
+        if (later.after_tool_step_count != record.after_tool_step_count) return null;
+        if (later.purpose == .turn) return later.resent_as_try;
+    }
+    return null;
 }
 
 /// A failure kind's name as words: `rate_limited` reads `rate limited`.
@@ -217,9 +262,88 @@ test "full transcript metadata writes a call record's text" {
     try std.testing.expectEqualStrings(
         "claude-opus-4.8 · 2.1 s · in 1,204 · out 188 · gen_01JC7P5XQ2M8VZ|" ++
             "claude-opus-4.8 · 9.7 s · in 141,880 · no gen ID returned (compaction)|" ++
-            "rate limited\ngateway · claude-opus-4.8 · retrying in 12 s · no gen ID returned",
+            "rate limited\ngateway · claude-opus-4.8 · server asked to wait 12 s · no gen ID returned",
         out.written(),
     );
+}
+
+test "a failed call's second line names the server's wait, retried or not, and says retrying nowhere" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    const failed: types.ModelCallRecord = .{
+        .at_ms = 1,
+        .outcome = .failed,
+        .provider = "gateway",
+        .model = "openai/gpt-5.5",
+        .failure = "unavailable",
+        .retry_after_s = 600,
+    };
+    var retried = failed;
+    retried.next_try = 2;
+    try writeModelCallText(&out.writer, retried);
+    try out.writer.writeAll("|");
+    try writeModelCallText(&out.writer, failed);
+    // fx waits at most 30 s whatever the server asks, so only the first
+    // line says what fx did.
+    try std.testing.expectEqualStrings(
+        "unavailable · retrying (try 2)\ngateway · gpt-5.5 · server asked to wait 600 s · no gen ID returned|" ++
+            "unavailable\ngateway · gpt-5.5 · server asked to wait 600 s · no gen ID returned",
+        out.written(),
+    );
+}
+
+test "a failed call fx sends again names the try, and the call that worked says so" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeModelCallText(&out.writer, .{
+        .at_ms = 1,
+        .outcome = .failed,
+        .provider = "gateway",
+        .model = "google/gemini-4-neon",
+        .failure = "ReadFailed",
+        .next_try = 2,
+    });
+    try out.writer.writeAll("|");
+    try writeModelCallText(&out.writer, .{
+        .at_ms = 1,
+        .elapsed_ms = 38_700,
+        .provider = "gateway",
+        .model = "google/gemini-4-neon",
+        .generation_id = "gen_01M8Q9D4BJ47",
+        .input_tokens = 11_396,
+        .output_tokens = 1_650,
+        .recovered_on_try = 3,
+    });
+    try std.testing.expectEqualStrings(
+        "ReadFailed · retrying (try 2)\ngateway · gemini-4-neon · no gen ID returned|" ++
+            "gemini-4-neon · 38.7 s · in 11,396 · out 1,650 · recovered on try 3 · gen_01M8Q9D4BJ47",
+        out.written(),
+    );
+}
+
+test "a saved failed call reads its next try from the call fx resent on its own" {
+    const call = struct {
+        fn at(step: usize, outcome: types.ModelCallOutcome, purpose: types.ModelCallPurpose, resent_as_try: ?u32) types.ModelCallRecord {
+            return .{ .at_ms = 1, .provider = "gateway", .model = "m", .after_tool_step_count = step, .outcome = outcome, .purpose = purpose, .resent_as_try = resent_as_try };
+        }
+    }.at;
+    const records = [_]types.ModelCallRecord{
+        call(0, .failed, .turn, null),
+        call(0, .failed, .turn, 2),
+        call(0, .completed, .turn, 3),
+        call(1, .failed, .turn, null),
+        call(1, .completed, .compaction, null),
+        call(1, .completed, .turn, 2),
+        // The user sent this one again, so its failure stays final.
+        call(2, .failed, .turn, null),
+        call(2, .completed, .turn, null),
+        // The turn's last call failed, and nothing sent it again.
+        call(3, .failed, .turn, null),
+    };
+    const expected = [_]?u32{ 2, 3, null, 2, null, null, null, null, null };
+    for (expected, 0..) |next_try, index| {
+        try std.testing.expectEqual(next_try, savedNextTry(&records, index));
+    }
 }
 
 test "a step's failed attempts show before its text and the call that wrote it after" {
@@ -253,4 +377,25 @@ test "a step's failed attempts show before its text and the call that wrote it a
     // A cancelled call still wrote what text the step has.
     try std.testing.expectEqual(@as(usize, 1), stepModelCalls(&records, 4).after.len);
     try std.testing.expectEqual(@as(usize, 0), stepModelCalls(&records, 9).after.len);
+}
+
+test "a step's text goes above the last call that showed text, even one that failed" {
+    const call = struct {
+        fn at(outcome: types.ModelCallOutcome, showed_text: bool) types.ModelCallRecord {
+            return .{ .at_ms = 1, .provider = "gateway", .model = "m", .outcome = outcome, .showed_text = showed_text };
+        }
+    }.at;
+    // Blocked three times, then a block that kept its text and the user's Esc.
+    const kept = stepModelCalls(&.{ call(.failed, true), call(.failed, true), call(.failed, true), call(.failed, true) }, 0);
+    try std.testing.expectEqual(@as(usize, 3), kept.before.len);
+    try std.testing.expectEqual(@as(usize, 1), kept.after.len);
+    // A reply cut off after some text, then a resend Esc stopped before any:
+    // the step keeps the first reply's text, so both calls go under it.
+    const cut = stepModelCalls(&.{ call(.failed, true), call(.cancelled, false) }, 0);
+    try std.testing.expectEqual(@as(usize, 0), cut.before.len);
+    try std.testing.expectEqual(@as(usize, 2), cut.after.len);
+    // A failure that showed nothing still goes above the answer's text.
+    const answered = stepModelCalls(&.{ call(.failed, false), call(.completed, true) }, 0);
+    try std.testing.expectEqual(@as(usize, 1), answered.before.len);
+    try std.testing.expectEqual(@as(usize, 1), answered.after.len);
 }

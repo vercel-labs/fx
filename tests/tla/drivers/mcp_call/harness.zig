@@ -2,14 +2,16 @@
 //! drivers.
 //!
 //! Built from `src/core/mcp_host/mcp_call.zig` (or a planted-bug copy of it)
-//! as the `mcp_call` module. `--capacity N` sets the requests the bridge holds
-//! at once (the model uses 2). On start it prints the core's zero state. Then
+//! as the `mcp_call` module. `--capacity N` sets the calls in flight at once
+//! and `--entries M` the requests the core holds at once, as MaxInFlight and
+//! MaxEntries do in the model. On start it prints the core's zero state. Then
 //! it reads one event per line and prints one line per event:
 //!
 //!   in:  {"event":"started","token":"t1"}
 //!        {"event":"request","token":"t1","version":1}
 //!        {"event":"authorized","id":0,"allow":true}
 //!        {"event":"call_finished","id":0,"outcome":"ok"}
+//!        {"event":"queue_timeout","id":1}
 //!   out: {"state":{"open":true,"next":1,"registered":[...],"entries":[...]},"out":[...]}
 //!
 //! `state` is `mcp_call.abstract`, and `out` is the effects `step` returned,
@@ -24,6 +26,7 @@ const Input = struct {
     event: []const u8,
     token: ?[]const u8 = null,
     owner: ?[]const u8 = null,
+    cancel: ?bool = null,
     version: ?u32 = null,
     id: ?u64 = null,
     allow: ?bool = null,
@@ -31,7 +34,7 @@ const Input = struct {
     delivered: ?bool = null,
 };
 
-const RegisteredJson = struct { owner: []const u8, token: []const u8 };
+const RegisteredJson = struct { owner: []const u8, token: []const u8, followed: bool };
 const EntryJson = struct { id: u64, owner: []const u8, stage: mcp_call.Stage };
 const StateJson = struct {
     open: bool,
@@ -90,6 +93,11 @@ fn event(input: Input) InputError!mcp_call.Event {
         .owner = try owner(try need([]const u8, input.owner)),
         .token = try token(try need([]const u8, input.token)),
     } };
+    if (std.mem.eql(u8, name, "owner_followed")) return .{ .owner_followed = try owner(try need([]const u8, input.owner)) };
+    if (std.mem.eql(u8, name, "owner_unfollowed")) return .{ .owner_unfollowed = .{
+        .owner = try owner(try need([]const u8, input.owner)),
+        .cancel = try need(bool, input.cancel),
+    } };
     if (std.mem.eql(u8, name, "owner_removed")) return .{ .owner_removed = try owner(try need([]const u8, input.owner)) };
     if (std.mem.eql(u8, name, "request")) return .{ .request = .{
         .token = try token(try need([]const u8, input.token)),
@@ -100,6 +108,7 @@ fn event(input: Input) InputError!mcp_call.Event {
     if (std.mem.eql(u8, name, "call_finished")) return .{ .call_finished = .{ .id = id, .outcome = try need(mcp_call.Outcome, input.outcome) } };
     if (std.mem.eql(u8, name, "reply_done")) return .{ .reply_done = .{ .id = id, .delivery = if (try need(bool, input.delivered)) .delivered else .lost } };
     if (std.mem.eql(u8, name, "client_gone")) return .{ .client_gone = id };
+    if (std.mem.eql(u8, name, "queue_timeout")) return .{ .queue_timeout = id };
     return error.InvalidEvent;
 }
 
@@ -118,8 +127,12 @@ fn effectJson(effect: mcp_call.Effect) EffectJson {
 fn writeLine(writer: *std.Io.Writer, state: *const mcp_call.State, effects: []const mcp_call.Effect) !void {
     const view = mcp_call.abstract(state);
     var registered: [mcp_call.max_owners]RegisteredJson = undefined;
-    for (view.owners(), 0..) |registration, index| registered[index] = .{ .owner = ownerName(registration.id), .token = tokenName(registration.token) };
-    var entries: [mcp_call.max_slots]EntryJson = undefined;
+    for (view.owners(), 0..) |registration, index| registered[index] = .{
+        .owner = ownerName(registration.id),
+        .token = tokenName(registration.token),
+        .followed = registration.followed,
+    };
+    var entries: [mcp_call.max_entries]EntryJson = undefined;
     for (view.entries(), 0..) |entry, index| entries[index] = .{ .id = @backingInt(entry.id), .owner = ownerName(entry.owner), .stage = entry.stage };
     var out: [mcp_call.max_effects]EffectJson = undefined;
     for (effects, 0..) |effect, index| out[index] = effectJson(effect);
@@ -140,22 +153,30 @@ pub fn main(init: std.process.Init) !void {
     defer arena_state.deinit();
     const args = try init.minimal.args.toSlice(arena_state.allocator());
     var capacity: u8 = mcp_call.default_capacity;
-    if (args.len == 3 and std.mem.eql(u8, args[1], "--capacity")) capacity = try std.fmt.parseInt(u8, args[2], 10);
+    var entry_limit: u8 = mcp_call.max_entries;
+    var index: usize = 1;
+    while (index + 1 < args.len) : (index += 2) {
+        const value = try std.fmt.parseInt(u8, args[index + 1], 10);
+        if (std.mem.eql(u8, args[index], "--capacity")) {
+            capacity = value;
+        } else if (std.mem.eql(u8, args[index], "--entries")) {
+            entry_limit = value;
+        } else return error.InvalidArgument;
+    }
 
     var in_buffer: [64 * 1024]u8 = undefined;
     var stdin = std.Io.File.stdin().reader(io, &in_buffer);
     var out_buffer: [64 * 1024]u8 = undefined;
     var stdout = std.Io.File.stdout().writer(io, &out_buffer);
 
-    var state = mcp_call.State.init(capacity);
+    var state = mcp_call.State.init(capacity, entry_limit);
     try writeLine(&stdout.interface, &state, &.{});
     while (try stdin.interface.takeDelimiter('\n')) |raw| {
         const text = std.mem.trim(u8, raw, " \r\t");
         if (text.len == 0) continue;
         const parsed = try std.json.parseFromSlice(Input, alloc, text, .{});
         defer parsed.deinit();
-        const out = mcp_call.step(state, try event(parsed.value));
-        state = out.state;
+        const out = mcp_call.step(&state, try event(parsed.value));
         try writeLine(&stdout.interface, &state, out.effects());
     }
 }

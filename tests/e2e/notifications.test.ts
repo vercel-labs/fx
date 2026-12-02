@@ -19,6 +19,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
@@ -127,7 +128,7 @@ test.skipIf(!tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: notificationEnv(fixture.home, gateway, tracePath),
         stderrPath,
@@ -199,7 +200,7 @@ test.skipIf(!tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: notificationEnv(fixture.home, gateway, tracePath),
         stderrPath,
@@ -278,10 +279,10 @@ test.skipIf(!tmuxAvailable())(
     writeFileSync(paneOutputPath, "");
     let session: TmuxSession | null = null;
     try {
-      const fxCmd = `${FX_BIN} ask --no-save "Try the prepared command."`;
+      const fxCmd = `${shellQuote(FX_BIN)} ask --no-save "Try the prepared command."`;
       const script = `${fxCmd}; code=$?; printf '\\n__FX_EXIT_%s__\\n' "$code"; exit "$code"`;
       session = await TmuxSession.create({
-        cmd: `/bin/sh -c '${script.replace(/'/g, "'\\''")}'`,
+        cmd: `/bin/sh -c ${shellQuote(script)}`,
         cwd: fixture.workspace,
         env: {
           ...notificationEnv(fixture.home, gateway, tracePath),
@@ -338,7 +339,7 @@ test.skipIf(!tmuxAvailable())(
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: fixture.workspace,
         env: notificationEnv(fixture.home, gateway, tracePath),
         stderrPath,

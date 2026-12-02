@@ -11,7 +11,6 @@ const runtime_gateway_step = @import("gateway_step.zig");
 const compactor = @import("../../compactor/compactor.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
-const token_pass = @import("../../gateway/token_pass.zig");
 const token_pass_team = @import("../../gateway/token_pass_team.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const gateway_error_format = @import("../../shared/gateway_error_format.zig");
@@ -90,8 +89,17 @@ fn callPurpose(purpose: observation.ModelPurpose) types.ModelCallPurpose {
     return if (purpose == .compaction) .compaction else .turn;
 }
 
-/// Sends `request` and waits for the whole reply.
+/// Sends `request` and waits for the whole reply. A reply that came back
+/// whole stands even when a cancel came while it ended, since the compactor
+/// keeps a finished summary; anything less under a cancel is cancelled.
 pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
+    const outcome = try sendAndRead(alloc, request);
+    if (outcome == .text or !request.cancel_flag.load(.seq_cst)) return outcome;
+    alloc.free(outcome.failed.detail);
+    return error.Cancelled;
+}
+
+fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
     if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     const instructions = [_]types.ChatMessage{.{ .role = .system, .content = request.system }};
     const user: types.ChatMessage = .{ .role = .user, .content = request.user };
@@ -161,15 +169,14 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         started_ms,
         io_mod.milliTimestamp(),
         &streamed,
-        request.cancel_flag.load(.seq_cst),
+        stoppedBeforeEnd(&streamed, request.cancel_flag, false),
     ));
-    if (request.cancel_flag.load(.seq_cst)) return error.Cancelled;
     const completion = switch (streamed) {
         .failed => |failure| {
             // Provider error bodies are third-party text: mask secrets and
             // neutralize control bytes before the detail reaches /trace.
             const detail = failure.detail orelse "";
-            const masked = text_utils.maskSecrets(alloc, detail) catch return error.OutOfMemory;
+            const masked = try text_utils.maskSecrets(alloc, detail);
             // `maskSecrets` returns `detail` itself when it masks nothing, and
             // `streamed` frees that.
             defer if (masked.ptr != detail.ptr) alloc.free(masked);
@@ -194,6 +201,19 @@ pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
         return failed(alloc, .truncated, "bytes={d}", .{capture.observed_bytes});
     }
     return .{ .text = try alloc.dupe(u8, capture.text.items) };
+}
+
+/// A cancel stopped the reply before the model ended it, so its call is a
+/// cancelled one. A reply the model ended stays whole and is kept; a
+/// provider's block may also end with `other` (`other_ends`).
+fn stoppedBeforeEnd(streamed: *const agent_stream_provider.Result, cancel_flag: *std.atomic.Value(bool), other_ends: bool) bool {
+    if (!cancel_flag.load(.seq_cst)) return false;
+    const completed = switch (streamed.*) {
+        .completed => |completed| completed,
+        .failed => return true,
+    };
+    const finish = completed.completion.finish_reason orelse return true;
+    return !(finish == .stop or (other_ends and finish == .other));
 }
 
 fn providerFailed(alloc: Allocator, reason: compactor.FailureReason, comptime fmt: []const u8, args: anytype) compactor.CallError!compactor.ProviderReply {
@@ -407,7 +427,18 @@ pub const CompactorCaller = struct {
         updates_refused,
     };
 
+    /// A block that came back whole stands even when a cancel came while it
+    /// ended, as `complete` keeps a whole reply; anything less under a cancel
+    /// is cancelled.
     fn providerCompactionAttempt(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
+        const attempt = try self.sendProviderCompaction(alloc, call, conversation);
+        if (attempt == .reply and attempt.reply == .block) return attempt;
+        if (!call.cancel_flag.load(.seq_cst)) return attempt;
+        if (attempt == .reply) alloc.free(attempt.reply.failed.detail);
+        return error.Cancelled;
+    }
+
+    fn sendProviderCompaction(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
         var capture = StreamCapture{ .alloc = alloc, .max_bytes = types.ProviderReplay.max_bytes };
         defer capture.deinit();
         var delivery = runtime_gateway_step.DeliveryCertainty.init();
@@ -458,8 +489,7 @@ pub const CompactorCaller = struct {
             };
         };
         defer streamed.deinit(alloc);
-        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, call.cancel_flag.load(.seq_cst)));
-        if (call.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (self.model_calls) |sink| sink.record(model_call_record.ofSinkResult(sink, self.model, .compaction, started_ms, io_mod.milliTimestamp(), &streamed, stoppedBeforeEnd(&streamed, call.cancel_flag, true)));
         const completion = switch (streamed) {
             .failed => |failure| {
                 if (failure.kind == .unauthorized) return .{ .unauthorized = .{ .renews_credential_on_replay = failure.renews_credential_on_replay } };
@@ -691,6 +721,87 @@ test "a compactor request after the conversation sends it unchanged, then the re
     const other = try caller.vtable.send(caller.context, testing.allocator, call);
     defer testing.allocator.free(other.failed.detail);
     try testing.expect(other.failed.reason == .provider);
+}
+
+test "a compactor reply that came back whole stands after a cancel, and a cut one is cancelled" {
+    const testing = std.testing;
+    const Fake = struct {
+        whole: bool,
+
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            // The person cancels while the reply ends.
+            request.cancel_flag.store(true, .seq_cst);
+            return .{ .completed = .{
+                .completion = .{
+                    .content = try alloc.dupe(u8, "notes"),
+                    .finish_reason = if (self.whole) .stop else null,
+                    .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]"),
+                },
+                .ownership = .owned,
+            } };
+        }
+
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+
+        fn providerCompaction(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+
+        fn holdsBlock(_: Allocator, _: []const u8) bool {
+            return true;
+        }
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "the agent's instructions" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "fix the build" }, .{ .role = .assistant, .content = "Fixed." } };
+    for ([_]bool{ true, false }) |whole| {
+        var fake: Fake = .{ .whole = whole };
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{
+                .context = &fake,
+                .stream_fn = Fake.stream,
+                .provider_compaction_fn = Fake.providerCompaction,
+                .holds_compaction_block_fn = Fake.holdsBlock,
+            },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "fixture-key",
+            .retry_count = 0,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{} },
+        };
+        defer summary_model.deinit();
+        const caller = summary_model.caller();
+
+        var cancel = std.atomic.Value(bool).init(false);
+        const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "write the notes", .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
+        if (whole) {
+            const reply = try caller.vtable.send(caller.context, testing.allocator, call);
+            defer testing.allocator.free(reply.text);
+            try testing.expectEqualStrings("notes", reply.text);
+        } else {
+            try testing.expectError(error.Cancelled, caller.vtable.send(caller.context, testing.allocator, call));
+        }
+
+        cancel.store(false, .seq_cst);
+        const provider_call: compactor.ProviderCall = .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} };
+        if (whole) {
+            const reply = try caller.vtable.compact_with_provider.?(caller.context, testing.allocator, provider_call);
+            const block = reply.block;
+            defer {
+                testing.allocator.free(block.provider);
+                testing.allocator.free(block.text);
+                testing.allocator.free(block.parts_json);
+            }
+            try testing.expectEqualStrings("notes", block.text);
+        } else {
+            try testing.expectError(error.Cancelled, caller.vtable.compact_with_provider.?(caller.context, testing.allocator, provider_call));
+        }
+    }
 }
 
 test "a compactor request carries host-managed authority without secret bytes and the host's pulse" {

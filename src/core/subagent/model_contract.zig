@@ -1,11 +1,12 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const domain = @import("domain.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 const profiles = @import("../profiles/profiles.zig");
 const reports = @import("reports.zig");
 const child_state = @import("child_state.zig");
-const session_commands = @import("../session/session_commands.zig");
+const model_score = @import("model_score.zig");
 const tool_projection = @import("../tooling/tool_projection.zig");
 
 const Allocator = std.mem.Allocator;
@@ -53,7 +54,7 @@ pub fn matchCatalogModel(
     var confident_id: ?[]const u8 = null;
     var weak_best: i32 = 0;
     for (ids) |id| {
-        const score = session_commands.fuzzyModelScore(id, query);
+        const score = model_score.fuzzyModelScore(id, query);
         if (containsIgnoreCase(id, query)) {
             if (confident_id == null or score > confident_best) {
                 confident_best = score;
@@ -101,7 +102,7 @@ fn collectScoredMatches(
     for (ids) |id| {
         if (out.items.len == max_model_match_candidates) break;
         if (require_substring and !containsIgnoreCase(id, query)) continue;
-        if (session_commands.fuzzyModelScore(id, query) != target_score) continue;
+        if (model_score.fuzzyModelScore(id, query) != target_score) continue;
         try out.append(alloc, try alloc.dupe(u8, id));
     }
     return out.toOwnedSlice(alloc);
@@ -112,6 +113,7 @@ pub const Action = enum { message, wait, status, stop, close, approve, deny };
 /// The name a subagent gives its own parent in `message{agent}`. No child
 /// can be named it.
 pub const parent_agent = "parent";
+pub const max_message_bytes = domain.max_message_bytes;
 
 pub const MessageInput = struct {
     agent: []const u8,
@@ -549,7 +551,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
         try writer.writeAll(",\"subagents\":[");
         for (names, 0..) |name, index| {
             if (index > 0) try writer.writeByte(',');
-            try std.json.Stringify.value(name, .{}, writer);
+            try text_utils.writeJsonCompact(name, writer);
         }
         try writer.writeByte(']');
     };
@@ -558,7 +560,7 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
 
 fn writeOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
     if (value) |text| {
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -620,6 +622,22 @@ test "validateRequest frees duplicated batch close names when list append fails"
         error.OutOfMemory,
         validateRequest(failing.allocator(), .{ .close = .{ .agents = &.{"alpha"} } }),
     );
+}
+
+test "a subagent request model of exactly the durable model bound is accepted" {
+    const alloc = std.testing.allocator;
+    const bound_model: [1024]u8 = @splat('m');
+    var request = try validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &bound_model } });
+    defer request.deinit(alloc);
+}
+
+test "a subagent request model up to the durable model bound is accepted and a longer one is refused" {
+    const alloc = std.testing.allocator;
+    const accepted_model: [300]u8 = @splat('m');
+    var request = try validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &accepted_model } });
+    defer request.deinit(alloc);
+    const refused_model: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidModel, validateRequest(alloc, .{ .message = .{ .agent = "a", .message = "t", .model = &refused_model } }));
 }
 
 test "an empty optional string is refused here, so only the decoder treats one as absent" {
