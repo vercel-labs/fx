@@ -220,7 +220,9 @@ fn skipTerminalEscape(text: []const u8, start: usize) usize {
         return text.len;
     }
 
-    return start + 2;
+    // An ESC before a multi-byte character drops only the ESC, so the character's lead byte stays with the rest of it
+    // (the same rule as `display_width.ansiSequenceEnd`).
+    return if (introducer < 0x80) start + 2 else start + 1;
 }
 
 pub fn redactedJsonPreview(alloc: Allocator, text: []const u8) ![]u8 {
@@ -658,6 +660,13 @@ test "terminalPreview strips common terminal controls" {
     var buf: [64]u8 = undefined;
     const result = terminalPreview(buf[0..], "hi \x1b[31mred\x1b[0m \x1b]8;;https://example.com\x07link\x1b]8;;\x07\nnext");
     try std.testing.expectEqualStrings("hi red link", result);
+}
+
+test "terminalPreview drops only the ESC before a multi-byte character, so the line stays valid UTF-8" {
+    var buf: [64]u8 = undefined;
+    const result = terminalPreview(buf[0..], "a\x1b\xd0\xafb \x1b\xe2\x82\xac");
+    try std.testing.expectEqualStrings("a\xd0\xafb \xe2\x82\xac", result);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(result));
 }
 
 test "trace lines encode every non-ASCII and control byte" {
