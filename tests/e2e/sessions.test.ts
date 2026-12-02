@@ -2609,8 +2609,8 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     // only the manager's clean-close line.
     const sourceAfterFork = readFileSync(sourcePath);
     expect(sourceAfterFork.subarray(0, sourceLog.length).equals(sourceLog)).toBe(true);
-    // The app keeps running after the switch, so the source's log may end torn.
-    const added = parseCompleteJsonlLines<any>(sourceAfterFork.subarray(sourceLog.length).toString("utf8"));
+    // The switch closed the source, so its log is complete, though the app keeps running.
+    const added = parseEndedJsonlLines<any>(sourceAfterFork.subarray(sourceLog.length).toString("utf8"));
     expect(added.map((line) => line.kind)).toEqual(["closed"]);
 
     // The next prompt goes on in the fork; the source stays as it was.
