@@ -63,7 +63,8 @@ fn runInArena(a: std.mem.Allocator, rex: Rex, paths: Paths, pid: u32, setting_on
     _ = try std.Io.Dir.cwd().createDirPathStatus(io, paths.state_dir, private_dir_mode);
 
     // A FIFO or another non-regular lock file fails with DurablePathUnsafe at once; run() traces it as skipped.
-    var lock_file = try io_mod.openRegularFileForAppendAbsolute(files.lock_path, .follow);
+    // A link is never followed, so a dangling link cannot create a file at its target.
+    var lock_file = try io_mod.openRegularFileForAppendAbsolute(files.lock_path, .no_follow);
     defer lock_file.close(io);
     const locked = try lock_file.tryLock(io, .exclusive);
     if (!locked) return traced(.skipped, "lock busy");
@@ -1441,6 +1442,27 @@ test "FXC-2736: a dangling symlink at state.json does not stop the run, and crea
     try expectFile(a, init, original_text ++ plan.require_line ++ "\n");
     try testing.expectEqual(@as(usize, 1), rex_state.reload_calls);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}));
+}
+
+test "FXC-2762: a dangling symlink at the lock path skips the run and creates no file at its target" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var fx = try Fixture.create();
+    defer fx.deinit();
+    const a = fx.alloc();
+    const p = fx.paths;
+    const init = try pathIn(a, p.config_dir, init_name);
+    const lock_path = try pathIn(a, p.state_dir, lock_name);
+    const target = try pathIn(a, p.config_dir, "lock-target");
+    try makeDir(p.config_dir);
+    try makeDir(p.state_dir);
+    try writeTestFile(init, original_text);
+    try std.Io.Dir.cwd().symLink(io_mod.getIo(), target, lock_path, .{});
+    var rex_state: FakeRex = .{ .pid = test_pid, .before = .no_rule, .after = .trusted };
+
+    try testing.expectEqual(Outcome.skipped, run(a, rex_state.rex(), p, test_pid, true));
+    try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_mod.getIo(), target, .{}));
+    try expectFile(a, init, original_text);
+    try testing.expectEqual(@as(usize, 0), rex_state.reload_calls);
 }
 
 test "rex apply: a trusted record skips the run" {
