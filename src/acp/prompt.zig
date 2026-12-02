@@ -497,8 +497,9 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// The mode and permission policy the turn started with. They shape the
+    /// offers made at its start (the tool list and the MCP catalog). Permission
+    /// decisions read the session's live mode.
     captured_mode: ?[]const u8 = null,
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
@@ -1234,14 +1235,17 @@ const AcpContext = struct {
                 .gateway_chat_url = self.host.cfg.gateway_chat_url,
             });
         }
-        return self.toolContextWithGrants(grants_copy);
+        // A root turn's tools read the session's mode now, under the lock above, as its
+        // actions do. A subagent turn keeps the mode its admission captured.
+        const permission_mode = if (self.isSubagentTurn()) self.captured_permission_mode orelse session.permission_mode else session.permission_mode;
+        return self.toolContextWithGrants(grants_copy, permission_mode);
     }
 
     /// The tool context a call uses, with a grants slice the caller already
     /// owns: a subagent's turn passes an empty one, which
     /// `subagent_agent_adapter.run` replaces with `admission.grants`. The
     /// sign-in is the turn's own copy (`TurnSettings`).
-    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant) tool_runtime.Context {
+    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant, permission_mode: PermissionMode) tool_runtime.Context {
         const fourth_main_record = server.holdMain(self.session);
         defer fourth_main_record.drop();
         const fifth_main_record = server.holdMain(self.session);
@@ -1279,7 +1283,7 @@ const AcpContext = struct {
             .ultrafast_mode = self.turn.ultrafast_mode,
             .effort = self.turn.effort,
             .first_call_tool_choice = session.first_call_tool_choice,
-            .permission_mode = self.captured_permission_mode orelse session.permission_mode,
+            .permission_mode = permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
@@ -2627,7 +2631,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
         .provider_set = state.host.cfg.provider_set,
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -2642,6 +2646,7 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(active),
         .user_hooks = active.hooksRuntime(),
         .hooks_trust_required = true,
+        .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
 }
 
@@ -3361,6 +3366,14 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
     return session.session_rt.cacheWarmer();
 }
 
+/// The session's permission mode now. `selectSessionMode` writes it under
+/// `subagent_authority_mutex`, so this read takes that lock too and holds nothing else.
+/// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
+fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return server.liveSessionPermissionMode(ctx.host, ctx.session);
+}
+
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     const session = ctx.session;
     session.capture_home = if (!ctx.session.workspace_capture)
@@ -3398,6 +3411,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -3792,12 +3806,13 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = ctx.session;
     try ctx.host.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.session.workspace_root,
         .access_scope = ctx.session.workspace.access.scope(ctx.session.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        // The mode now, as the TUI's note reads it (`src/core/app/app_agent_runtime.zig`), so a
+        // change made during the turn shows in the next request.
+        .permission_mode = acpSnapshotRootPermissionMode(raw_ctx),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -3835,7 +3850,7 @@ fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agen
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const mode = ctx.captured_mode orelse ctx.session.mode;
+    const mode = server.liveSessionModeId(ctx.host, ctx.session);
     if (try ctx.host.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.session), mode, call.name)) |reason| {
         return .{ .result = .{ .failure = reason } };
     }
@@ -8065,7 +8080,7 @@ test "a tool context sends its turn's own copy of the sign-in" {
     // its admission's. Nothing is allocated here, so `std.testing.allocator`
     // would report a leak if this path copied the sign-in into memory nobody
     // frees.
-    const tool_ctx = ctx.toolContextWithGrants(&.{});
+    const tool_ctx = ctx.toolContextWithGrants(&.{}, ctx.session.permission_mode);
     try std.testing.expectEqualStrings(turn_settings.api_key, tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == turn_settings.api_key.ptr);
 }
@@ -8870,18 +8885,48 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("ACP registry context 1", AcpContextRegistryFixture.static_context.?);
     try std.testing.expectEqual(@as(usize, 1), AcpContextRegistryFixture.transient_calls);
     try std.testing.expectEqual(
-        PermissionMode.auto,
+        PermissionMode.ask,
         AcpContextRegistryFixture.transient_permission_mode orelse return error.TestExpectedEqual,
     );
 
     const tool_context = try ctx.toolContext(arena);
-    try std.testing.expectEqual(PermissionMode.auto, tool_context.permission_mode);
+    try std.testing.expectEqual(PermissionMode.ask, tool_context.permission_mode);
     try std.testing.expectEqualStrings("test.acp_context", tool_context.context_registry.defaultProvider().id);
 
     ctx.session.context_enabled = false;
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+}
+
+test "ACP's turn reads the session's live permission mode at each action" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    try refreshProjectContext(state.host, session, alloc);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = session.session_id,
+        .captured_permission_mode = .ask,
+    };
+    const deps = agentRuntimeDeps(&ctx);
+    const live_mode = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+
+    session.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.yolo, live_mode(deps.ctx));
+    session.permission_mode = .auto;
+    try std.testing.expectEqual(PermissionMode.auto, live_mode(deps.ctx));
 }
 
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
