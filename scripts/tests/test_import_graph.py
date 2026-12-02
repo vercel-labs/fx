@@ -27,6 +27,7 @@ FRONT_DOORS = {
     "src/libfx/quiesce": "quiesce.zig",
     "src/libfx/recovery": "recovery.zig",
     "src/libfx/session_manager": "api.zig",
+    "src/core/skills": "skills.zig",
     "src/libfx": "lib.zig",
 }
 

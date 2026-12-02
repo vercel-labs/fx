@@ -58,6 +58,7 @@ DOORS = {
     "src/libfx/quiesce": "src/libfx/quiesce/quiesce.zig",
     "src/libfx/recovery": "src/libfx/recovery/recovery.zig",
     "src/libfx/session_manager": "src/libfx/session_manager/api.zig",
+    "src/core/skills": "src/core/skills/skills.zig",
     "src/libfx": "src/libfx/lib.zig",
 }
 
