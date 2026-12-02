@@ -327,6 +327,8 @@ AcpSessionStaysOpen mutant-b-holder-keeps-open LastHolderCloses
 AcpSessionStaysOpen mutant-b-stale-close StaysOpenWhileMember
 AcpSessionStaysOpen mutant-b-left-turn-runs LastLeaveStopsUnkeptTurn
 AcpSessionStaysOpen mutant-b-left-turn-runs-others -
+AcpSessionStaysOpen mutant-b-last-stops-kept LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-last-stops-kept-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

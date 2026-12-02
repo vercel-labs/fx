@@ -40,6 +40,8 @@ const ROWS: Row[] = [
   { config: "mutant-b-stale-close", expect: "StaysOpenWhileMember" },
   { config: "mutant-b-left-turn-runs", expect: "LastLeaveStopsUnkeptTurn" },
   { config: "mutant-b-left-turn-runs-others", expect: "-" },
+  { config: "mutant-b-last-stops-kept", expect: "LastInputEndKeepsKeptTurn" },
+  { config: "mutant-b-last-stops-kept-others", expect: "-" },
   { config: "simulate-ideal-a", expect: "simulate" },
   { config: "simulate-nonideal-a", expect: "simulate" },
   { config: "simulate-ideal-b", expect: "simulate" },
