@@ -28,6 +28,20 @@ RECOVERY = {
 }
 MOVE = ["src/core/recovery=src/libfx/recovery"]
 
+# A named module rooted at src/core/store/api.zig, beside fx's own module,
+# which is rooted at src/main.zig.
+NAMED_MODULE = {
+    "build.zig": (
+        "// The store's module; see src/core/store/api.zig.\n"
+        'const exe_root = b.path("src/main.zig");\n'
+        'const store = b.createModule(.{ .root_source_file = b.path("src/core/store/api.zig") });\n'
+    ),
+    "src/main.zig": 'const store = @import("store");\n',
+    "src/core/store/api.zig": 'const schema = @import("format/schema.zig");\nconst disk = @import("disk.zig");\n',
+    "src/core/store/disk.zig": 'const std = @import("std");\n',
+    "src/core/store/format/schema.zig": 'const std = @import("std");\n',
+}
+
 
 def git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(["git", *GIT_IDENTITY, *args], cwd=repo, check=True, capture_output=True, text=True).stdout
@@ -245,6 +259,35 @@ class MoveEngineFolderTests(unittest.TestCase):
             self.assertEqual(2, code, move)
             self.assertIn("usage", err.lower())
         self.assertTrue((repo / "src/core/recovery/recovery.zig").is_file())
+
+    def test_a_move_that_takes_part_of_a_modules_root_folder_is_refused(self) -> None:
+        repo = make_repo(self.root, NAMED_MODULE)
+        before = tree(repo)
+        code, _, err = run_tool(repo, "src/core/store/format=src/libfx/format")
+        self.assertEqual(1, code)
+        self.assertIn("src/core/store/ is the root folder of the module build.zig roots at src/core/store/api.zig", err)
+        self.assertEqual(before, tree(repo))
+
+    def test_a_move_that_keeps_files_in_a_modules_root_folder_is_refused(self) -> None:
+        files = {
+            **NAMED_MODULE,
+            "scripts/libfx-folder-pending.txt": "src/core/store/\n!src/core/store/disk.zig\n",
+        }
+        repo = make_repo(self.root, files)
+        before = tree(repo)
+        code, _, err = run_tool(repo, "src/core/store=src/libfx/store")
+        self.assertEqual(1, code)
+        self.assertIn("src/core/store/ is the root folder of the module build.zig roots at src/core/store/api.zig", err)
+        self.assertEqual(before, tree(repo))
+
+    def test_a_move_of_a_modules_whole_root_folder_moves_its_root_in_build_zig(self) -> None:
+        repo = make_repo(self.root, NAMED_MODULE)
+        code, _, err = run_tool(repo, "src/core/store=src/libfx/store")
+        self.assertEqual(0, code, err)
+        build = (repo / "build.zig").read_text(encoding="utf-8")
+        self.assertIn('b.path("src/libfx/store/api.zig")', build)
+        self.assertIn('b.path("src/main.zig")', build)
+        self.assertTrue((repo / "src/libfx/store/format/schema.zig").is_file())
 
 
 if __name__ == "__main__":

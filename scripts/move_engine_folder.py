@@ -6,6 +6,9 @@ a rerun after a merge repairs what the merge brought back.
 
 A move of OLD to NEW, both folders under src/:
 
+0. refuses, and changes nothing, when it would split a named module: a
+   module that build.zig roots at a file imports only files under that
+   file's folder, so a move takes all of the folder or none of it;
 1. reads the import graph of src/ before it changes anything;
 2. moves each file under OLD to the same place under NEW, with git mv for a
    tracked file, except the files that scripts/libfx-folder-pending.txt keeps
@@ -82,6 +85,7 @@ PATH_TEXT_FILES = (
 
 Edge = tuple[str, str]
 IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
+MODULE_ROOT = re.compile(r'"(src/[^"\s]+\.zig)"')
 
 
 @dataclass(frozen=True)
@@ -371,10 +375,47 @@ def names_folder(line: str, item: Move, mapping: Mapping, rewritten: bool, zig: 
     return not zig and short_form(item.old).search(line) is not None
 
 
+def module_roots(repo: pathlib.Path) -> list[str]:
+    """The files under src/ that build.zig names, outside its comments: the
+    roots of its modules, such as src/main.zig."""
+    text = read_text(repo, "build.zig") or ""
+    code = "\n".join(code_of(line) for line in text.split("\n"))
+    return sorted(set(MODULE_ROOT.findall(code)))
+
+
+def inside(path: str, folder: str) -> bool:
+    return path == folder or path.startswith(folder + "/")
+
+
+def module_splits(moves: list[Move], roots: list[str], kept: tuple[str, ...]) -> list[str]:
+    """Why each move splits a module. A module can import only files under
+    its root's folder, so a move takes all of that folder or none of it: it
+    may not take part of the folder out, and it may not move the folder and
+    keep some of its files on the host."""
+    found = []
+    for item in moves:
+        for root in roots:
+            folder = posixpath.dirname(root)
+            takes_part = inside(item.old, folder) and item.old != folder and not inside(item.new, folder)
+            leaves_part = inside(folder, item.old) and any(inside(prefix, folder) for prefix in kept)
+            if takes_part or leaves_part:
+                found.append(
+                    f"{item.old}={item.new}: {folder}/ is the root folder of the module build.zig roots at "
+                    f"{root}, and a move takes all of it or none of it"
+                )
+    return found
+
+
 def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     repo = repo.resolve()
     pending = read_pending(repo)
     mapping = Mapping(moves, kept_prefixes(pending))
+    splits = module_splits(moves, module_roots(repo), mapping.kept)
+    if splits:
+        print("The move would split a named module; nothing changed:", file=sys.stderr)
+        for line in splits:
+            print(f"  {line}", file=sys.stderr)
+        return 1
     before_files = listed_files(repo)
     mapping.after = {mapping.moved(path) for path in before_files}
     before_graph = graph_of(repo, before_files, mapping)
