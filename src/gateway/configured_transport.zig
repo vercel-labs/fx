@@ -235,7 +235,7 @@ fn post(
 ) !streams.Result {
     const url = try definition.request_url(alloc);
     defer alloc.free(url);
-    const authorization = if (token) |value| try alloc.print("Bearer {s}", .{value}) else null;
+    const authorization = if (token) |value| try secret.allocPrint(alloc, "Bearer {s}", .{value}) else null;
     defer if (authorization) |value| secret.zeroAndFree(alloc, value);
     var uri = try std.Uri.parse(url);
     uri.scheme = if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) "https" else if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) "http" else return error.UnsupportedUriScheme;

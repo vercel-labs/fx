@@ -7,6 +7,15 @@ pub noinline fn zeroAndFree(alloc: std.mem.Allocator, value: []u8) void {
     alloc.free(value);
 }
 
+/// `Allocator.print` for text that holds a secret, such as a bearer header.
+/// The text grows as it is written, and each block the growth gives back
+/// holds part of the secret, so it is built through `Wiping`. The caller
+/// frees the result with `zeroAndFree`.
+pub fn allocPrint(alloc: std.mem.Allocator, comptime fmt: []const u8, args: anytype) std.mem.Allocator.Error![]u8 {
+    var wiping: Wiping = .init(alloc);
+    return wiping.allocator().print(fmt, args);
+}
+
 /// An allocator for memory that may hold a secret: a std.json parse of a
 /// token reply or an auth file, the writer of a request body or a saved
 /// session, or a buffer that reads one. Every block it gives back to `child`

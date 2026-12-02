@@ -15,6 +15,7 @@ const request_fragment = @import("../core/config/request_fragment.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const secret_wipe = @import("../core/auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -168,8 +169,10 @@ pub fn redact_error_detail(alloc: Allocator, raw: []const u8, credential: []cons
         return alloc.dupe(u8, "Provider error details exceeded the local limit");
     }
     errdefer alloc.free(detail);
-    const encoded = try std.json.Stringify.valueAlloc(alloc, credential, .{});
-    defer alloc.free(encoded);
+    // Built through Wiping: the growing writer gives back blocks that hold the credential.
+    var wiping: secret_wipe.Wiping = .init(alloc);
+    const encoded = try std.json.Stringify.valueAlloc(wiping.allocator(), credential, .{});
+    defer secret_wipe.zeroAndFree(alloc, encoded);
     text_utils.maskLiteral(detail, encoded[1 .. encoded.len - 1]);
     text_utils.maskLiteral(detail, credential);
     return detail;
@@ -198,6 +201,13 @@ test "chat completions error masking survives JSON and recovery decoding" {
     const bounded = try redact_error_detail(alloc, nested, "alpha");
     defer alloc.free(bounded);
     try std.testing.expectEqualStrings("Provider error details exceeded the nesting limit", bounded);
+}
+
+test "redact_error_detail wipes its JSON-quoted credential copy before it is freed" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const detail = try redact_error_detail(scan.allocator(), "{\"error\":{\"message\":\"bad key\"}}", "SECRET_MARK");
+    scan.allocator().free(detail);
+    try scan.expectWiped();
 }
 
 test "chat completions error masking releases partial allocations" {
