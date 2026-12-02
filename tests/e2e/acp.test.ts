@@ -9497,6 +9497,63 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // A queued prompt's record holds the text its turn's parse gives it, which names each image
+  // `[Image #N]`, so a prompt with an image, or with only an image, is reported after a kill too
+  // (RULES.md R3.4).
+  const onePixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+  for (const queued of [
+    { name: "only an image", blocks: [{ type: "image", data: onePixelPng, mimeType: "image/png" }], text: "[Image #1]" },
+    {
+      name: "text and an image",
+      blocks: [{ type: "text", text: "QUEUED_LOOK_AT_THIS" }, { type: "image", data: onePixelPng, mimeType: "image/png" }],
+      text: "QUEUED_LOOK_AT_THIS\n[Image #1]",
+    },
+  ]) {
+    test(
+      `an ACP prompt with ${queued.name} queued behind a turn is reported after a kill while it waits`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-queued-image-kill-");
+        const tool = heldShellTool(root.root);
+        const gateway = startFakeGateway([tool.response, finalText("SHOULD_NOT_RUN_BEFORE_KILL")]);
+        try {
+          const env = fakeGatewayEnv(root, gateway);
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+          expect(created.error).toBeUndefined();
+          const sessionId = created.result.sessionId as string;
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+          sendPrompt(client, 10, "Start a long task.");
+          await tool.waitUntilRunning();
+          client.send({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "session/prompt",
+            params: { sessionId, prompt: queued.blocks, _meta: { "sh.fx/delivery": "queue" } },
+          });
+          // A rejected prompt proves the reader loop queued the prompt before it.
+          sendPrompt(client, 12, "barrier");
+          expect((await readResponse(client, 12)).error.code).toBe(-32600);
+
+          // The queued prompt waits behind the held turn when fx is killed.
+          const loaded = await killAndLoad(client, root, env, sessionId);
+          client = loaded.client;
+          expect(loaded.replayed).toContain(`1 prompt you sent before fx stopped was not delivered:\n\n${queued.text}`);
+          expect(loaded.replayed.split("[Image #1]")).toHaveLength(2);
+          expect(client.stderr).toBe("");
+        } finally {
+          tool.release();
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
+
   test(
     "ACP skips pending workspace MCP and loads it after explicit trust",
     async () => {
