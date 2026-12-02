@@ -410,6 +410,7 @@ fn makeOwnedProviderPrompt(alloc: Allocator, text: []const u8, model: []const u8
     errdefer alloc.free(grants);
 
     return .{
+        .author = .user,
         .prompt = prompt,
         .images = &.{},
         .model = model_copy,

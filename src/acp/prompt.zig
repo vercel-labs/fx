@@ -2038,15 +2038,11 @@ pub fn handlePromptWithInputId(
     defer types.freeHistoryTurnSlice(alloc, context_history);
     var context_snapshot = try state.context_snapshot.dupe(alloc);
     defer context_snapshot.deinit(alloc);
-    // A continued turn keeps the author of the message that opened it. One a
-    // subagent's report opened trusts the user's last request, never the
-    // report, as the report's own turn did (`runReportTurns`).
+    // The ACP client sends what its person typed. A continued turn keeps the
+    // author of the message that opened it, so one a subagent's report opened
+    // trusts the user's last request when it starts, never the report, as the
+    // report's own turn did (`runReportTurns`).
     const prompt_author: types.MessageAuthor = if (recovery_checkpoint) |checkpoint| checkpoint.user.author else .user;
-    const root_user_intent_context = if (prompt_author == .user)
-        try auto_classifier_context.buildCanonicalRootUserContext(alloc, owned_prompt, session.session_rt.agent.history.items)
-    else
-        try auto_classifier_context.buildAgentTurnRootUserContext(alloc, session.session_rt.agent.history.items);
-    defer alloc.free(root_user_intent_context);
 
     const current_images = if (recovery_checkpoint) |checkpoint| checkpoint.user.images else prompt_input.images;
     const authorized_image_catalog = if (recovery_checkpoint != null)
@@ -2072,7 +2068,6 @@ pub fn handlePromptWithInputId(
         .permission_mode = captured_permission_mode,
         .history = context_history,
         .unversioned_history_count = session.session_rt.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = first_grants,
         .context_snapshot = context_snapshot,
         .attached_files = .{
@@ -4227,8 +4222,8 @@ const AcpUnansweredApprovalCheck = struct {
 /// The prompt ends once its whole tree is quiet: each report
 /// or message a subagent sends runs as the session's next turn, and a report
 /// shows on the subagent call that sent the work. A turn
-/// started this way is the child's, never the user's, so its root context
-/// stays the user's own request. Returns the prompt's outcome when a turn
+/// started this way is the child's, never the user's, so the root context it
+/// builds when it starts holds the user's requests, never the report. Returns the prompt's outcome when a turn
 /// ends it early. Each turn's usage is added to `usage_total` when it ends.
 fn runReportTurns(
     state: *server.ServerState,
@@ -4254,9 +4249,15 @@ fn runReportTurns(
             // Main's turn left subagent approvals unanswered: ask the ACP
             // client directly (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
             .approvals_unanswered => {
+                // Between turns, so the user's requests in the history are
+                // all the check trusts.
+                const history = try session.session_rt.snapshotHistory(alloc);
+                defer types.freeHistoryTurnSlice(alloc, history);
+                const root_user_intent_context = try auto_classifier_context.forTurn(alloc, null, history);
+                defer alloc.free(root_user_intent_context);
                 var check = AcpUnansweredApprovalCheck{
                     .ctx = ctx,
-                    .root_user_intent_context = base.root_user_intent_context,
+                    .root_user_intent_context = root_user_intent_context,
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                 };
                 const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
@@ -8314,6 +8315,7 @@ test "ACP turn sign-in outlives a refreshed credential the server publishes" {
     var first = try TurnSignIn.capture(alloc, &state, &state.active_session.?);
     defer first.deinit(alloc);
     var job: worker_runtime.QueuedPrompt = .{
+        .author = .user,
         .prompt = &.{},
         .images = &.{},
         .model = &.{},
@@ -8559,6 +8561,7 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
 
     const agent_config = buildAgentConfig(&state, &state.active_session.?, .{ .custom_tool_guidance = "" });
     const base: worker_runtime.QueuedPrompt = .{
+        .author = .user,
         .prompt = &.{},
         .images = &.{},
         .model = @constCast("test-model"),
@@ -8798,14 +8801,14 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         config.toolbox_behind = &behind;
                     }
                     const job: worker_runtime.QueuedPrompt = .{
-                        .prompt = @constCast("run"),
+                        .author = .user,
+                        .prompt = @constCast("run the action"),
                         .images = &.{},
                         .model = state.active_session.?.model,
                         .api_key = &.{},
                         .permission_mode = .ask,
                         .history = &.{},
                         .grants = &.{},
-                        .root_user_intent_context = @constCast("run the action"),
                     };
                     _ = try agent_runtime.processAgentPrompt(&state.active_session.?.session_rt.agent, &deps, null, .{
                         .view = state.lifecycle_view,

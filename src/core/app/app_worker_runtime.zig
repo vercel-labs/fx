@@ -391,7 +391,8 @@ fn scanSegment(state: HeadSegmentScan, events: []const WorkerEvent) HeadSegmentS
 fn scanSegmentEvent(state: HeadSegmentScan, event: WorkerEvent) HeadSegmentScan {
     if (state == .settled) return state;
     return switch (event) {
-        .begin_presented_prompt, .begin_resumed_prompt, .begin_continued_prompt => |id| .{ .turn = id },
+        .begin_presented_prompt => |id| .{ .turn = id },
+        .begin_resumed_prompt, .begin_continued_prompt => |started| .{ .turn = started.turn_id },
         .turn_phase_update => |phase| .{ .turn = phase.turn_id },
         .tool_lifecycle => |lifecycle| switch (lifecycle) {
             .turn_finished => |finished| .{ .settled = finished.outcome == .interrupted },
@@ -1296,15 +1297,17 @@ pub fn Runtime(comptime App: type) type {
                             return error.PresentedPromptUnsupported;
                         }
                     },
-                    .begin_resumed_prompt, .begin_continued_prompt => {
+                    .begin_resumed_prompt, .begin_continued_prompt => |started| {
                         if (!try requireAssistantTextDrain(handlers)) {
                             try retainClaimedEventAndSuffix(agent, &batch, "assistant_text_drain_blocked");
                             drain_owns_current = false;
                             break :events;
                         }
                         resetStream(app, agent, true);
-                        // A resumed or continued request is the user's own, sent again after a restart.
-                        noteTurnStarted(app, agent, .user);
+                        // The turn keeps the author of the message that opened
+                        // it, so one a subagent's report opened is never the
+                        // user's, after a restart as before it (R4.4).
+                        noteTurnStarted(app, agent, started.author);
                         agent.stream.active = true;
                         agent.stream.turn_started_ms = io_mod.milliTimestamp();
                         app.shell.render_requests.request(.footer);
@@ -6030,7 +6033,7 @@ test "a segment scan resumed at any split point decides like one full scan" {
         .clear_route_recovery_status,
         .{ .begin_prompt = .{ .text = &prompt_text } },
         .{ .begin_presented_prompt = 5 },
-        .{ .begin_resumed_prompt = 6 },
+        .{ .begin_resumed_prompt = .{ .turn_id = 6, .author = .user } },
         finished.phase(5),
         finished.phase(6),
         finished.event(5, .interrupted),
@@ -6517,6 +6520,7 @@ const FlushApp = struct {
 
     fn queuedRequest(gpa: std.mem.Allocator, prompt: []const u8) !worker_runtime.QueuedPrompt {
         return .{
+            .author = .user,
             .prompt = try gpa.dupe(u8, prompt),
             .images = &.{},
             .model = try gpa.dupe(u8, "test-model"),

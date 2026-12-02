@@ -8722,6 +8722,7 @@ test "a user's message that ends a wait reads as the user's, not as a subagent's
     _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "first" } }, "call-1", &worker);
     try waitForRuns(&fixture, 1);
     try worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "whats going on ?"),
         .images = &.{},
         .model = &.{},

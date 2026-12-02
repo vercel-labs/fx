@@ -1633,6 +1633,24 @@ const App = struct {
     }
 
     pub fn enqueuePromptWithSkillBindings(self: *App, agent: *agents.Agent, prompt: []const u8, skill_tokens: []const registered_entities.SkillTokenSpan) !bool {
+        // The user typed it, on this agent's screen.
+        return self.enqueueAuthoredPrompt(agent, prompt, skill_tokens, .user);
+    }
+
+    /// Queues the message a subagent's parent sent to start its run. The
+    /// parent wrote it, so the turn trusts only the user's words the run
+    /// carries from the parent, never this text (R4.4).
+    pub fn enqueueParentMessage(self: *App, agent: *agents.Agent, message: []const u8) !bool {
+        return self.enqueueAuthoredPrompt(agent, message, &.{}, .parent);
+    }
+
+    fn enqueueAuthoredPrompt(
+        self: *App,
+        agent: *agents.Agent,
+        prompt: []const u8,
+        skill_tokens: []const registered_entities.SkillTokenSpan,
+        author: types.MessageAuthor,
+    ) !bool {
         try AgentAppRuntime.refreshProjectContext(self, agent);
         self.noteModelCatalogActivity();
         agent.session.setConversationLanguageFromUserMessage(prompt);
@@ -1651,6 +1669,7 @@ const App = struct {
             agent,
             prompt,
             skill_tokens,
+            author,
         )) return false;
         WorkerAppRuntime.syncState(
             self,
@@ -1831,13 +1850,11 @@ const App = struct {
         // the prompt before each signed thinking block is unchanged. This runs
         // in a fresh process, whose context snapshot is still empty.
         try AgentAppRuntime.refreshProjectContext(self, agent);
-        var queued = try self.snapshotPrompt(agent, checkpoint.user.text, &.{}, checkpoint, null, 0, false);
-        errdefer releaseUnadmittedPrompt(agent, queued);
         // The turn keeps who opened it. One a subagent's report opened stays
         // the subagent's, so its text never stands as the user's request in
         // auto mode's review (R4.4).
-        queued.author = checkpoint.user.author;
-        if (queued.author != .user) try useAgentTurnRootContext(agent, &queued);
+        var queued = try self.snapshotPrompt(agent, checkpoint.user.text, checkpoint.user.author, &.{}, checkpoint, null, 0, false);
+        errdefer releaseUnadmittedPrompt(agent, queued);
         queued.recovery_resume = resumed;
         queued.continuation = kind;
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
@@ -1940,10 +1957,12 @@ const App = struct {
         agent: *agents.Agent,
         prompt: []const u8,
         skill_tokens: []const registered_entities.SkillTokenSpan,
+        author: types.MessageAuthor,
     ) !bool {
         const queued = try self.snapshotPrompt(
             agent,
             prompt,
+            author,
             skill_tokens,
             null,
             null,
@@ -1965,9 +1984,11 @@ const App = struct {
         turn_id: u64,
         user_prompt_already_presented: bool,
     ) !bool {
+        // The user submitted it: `finalizePendingSubmission` is its only caller.
         const queued = try self.snapshotPrompt(
             agent,
             prompt,
+            .user,
             skill_tokens,
             recovery_checkpoint,
             prompt_images,
@@ -1977,16 +1998,6 @@ const App = struct {
         errdefer releaseUnadmittedPrompt(agent, queued);
         try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         return true;
-    }
-
-    /// Gives a turn an agent's message opened, such as a subagent's report,
-    /// the user's last request as its trusted root context, never the
-    /// message. A subagent's turn keeps its run's root context, main's.
-    fn useAgentTurnRootContext(agent: *agents.Agent, prompt: *worker_runtime.QueuedPrompt) !void {
-        if (agent.child_run != null) return;
-        const context = try auto_classifier_context.buildAgentTurnRootUserContext(std.heap.c_allocator, agent.session.agent.history.items);
-        if (prompt.root_user_intent_context.len > 0) std.heap.c_allocator.free(prompt.root_user_intent_context);
-        prompt.root_user_intent_context = context;
     }
 
     /// Frees a prompt the worker refused, giving back the stale shell handles
@@ -2001,6 +2012,9 @@ const App = struct {
         self: *App,
         agent: *agents.Agent,
         prompt: []const u8,
+        /// Who wrote `prompt`. The turn's trusted context reads it when the
+        /// turn starts (`auto_classifier_context.forTurn`).
+        author: types.MessageAuthor,
         skill_tokens: []const registered_entities.SkillTokenSpan,
         recovery_checkpoint: ?*const session_codec.RecoveryCheckpoint,
         prompt_images: ?[]const types.ImageAttachment,
@@ -2083,15 +2097,6 @@ const App = struct {
 
         const history_copy = try agent.session.snapshotHistory(std.heap.c_allocator);
         errdefer types.freeHistoryTurnSlice(std.heap.c_allocator, history_copy);
-        const root_user_intent_context = if (child_run) |active_run|
-            try std.heap.c_allocator.dupe(u8, active_run.root_user_intent_context)
-        else
-            try auto_classifier_context.buildCanonicalRootUserContext(
-                std.heap.c_allocator,
-                prompt_copy,
-                agent.session.agent.history.items,
-            );
-        errdefer std.heap.c_allocator.free(root_user_intent_context);
 
         const images_copy = try types.dupeImageAttachmentSlice(
             std.heap.c_allocator,
@@ -2130,6 +2135,7 @@ const App = struct {
         return .{
             .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else turn_id,
             .work_id = work_id_copy,
+            .author = author,
             .prompt = prompt_copy,
             .images = images_copy,
             .authorized_image_catalog = authorized_image_catalog,
@@ -2143,7 +2149,6 @@ const App = struct {
             .permission_mode = if (child_run) |active_run| active_run.admission.permission_mode else app_permission_runtime.Runtime(App).viewOf(self, agent).mode,
             .history = history_copy,
             .unversioned_history_count = agent.session.unversionedHistoryEnd(),
-            .root_user_intent_context = root_user_intent_context,
             .grants = grants_copy,
             .skill_bindings = skill_bindings,
             .skill_display_spans = skill_display_spans,
@@ -2506,9 +2511,10 @@ const App = struct {
 
     /// Sends `agent` a message another agent wrote, such as its subagent's
     /// report. It joins a running turn when nothing older waits, or starts
-    /// the agent's next turn, and never interrupts the model. That turn
-    /// trusts the user's last request as root context, never the message,
-    /// and takes none of the images waiting in the composer.
+    /// the agent's next turn, and never interrupts the model. `author` names
+    /// the agent that wrote it, so that turn trusts the user's last request
+    /// as root context when it starts, never the message, and takes none of
+    /// the images waiting in the composer.
     /// `mail` names what it is; a `.message` uses the place
     /// `reserveMessagePlace` held for it.
     pub fn postAgentMessage(self: *App, agent: *agents.Agent, text: []const u8, author: types.MessageAuthor, mail: agent_frame.MailKind) !void {
@@ -2521,12 +2527,10 @@ const App = struct {
         // failed read does not lose the mail: the turn goes out without
         // them, and a notice says so.
         AgentAppRuntime.ensureProjectContextForMail(self, agent);
-        var prompt = try self.snapshotPrompt(agent, text, &.{}, null, &.{}, debug_trace.nextTurnId(), false);
+        var prompt = try self.snapshotPrompt(agent, text, author, &.{}, null, &.{}, debug_trace.nextTurnId(), false);
         var owned = true;
         defer if (owned) worker_runtime.freeQueuedPrompt(std.heap.c_allocator, prompt);
-        prompt.author = author;
         prompt.mail = mail;
-        try useAgentTurnRootContext(agent, &prompt);
         if (mail == .message) {
             place_held = false;
             try agent.worker.postReservedMail(std.heap.c_allocator, prompt);
@@ -6688,6 +6692,7 @@ fn addTestChildAgent(app: *App, id: []const u8) !*app_agents_runtime.ChildAgent 
 fn queueTestPrompt(agent: *agents.Agent, text: []const u8) !void {
     const alloc = std.heap.c_allocator;
     const prompt: worker_runtime.QueuedPrompt = .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -8089,6 +8094,7 @@ test "a hidden agent's finished turn is committed at drain once a scrollback han
     try worker.pushEvent(gpa, .{ .assistant_presentation = .{ .text = @constCast("still showing") } });
     try worker.pushEvent(gpa, .{ .finish_prompt = .{ .turn = turn } });
     try worker.postMail(gpa, .{
+        .author = .child,
         .prompt = try gpa.dupe(u8, "a report"),
         .images = &.{},
         .model = try gpa.dupe(u8, "test-model"),
@@ -11338,7 +11344,7 @@ test "subagents' workers and main's worker add approvals while main's worker and
     try std.testing.expectEqual(@as(usize, 3 * Race.approvals), grantCount(app, &app.main_agent));
 }
 
-test "a subagent's turn is stamped with its run's model, permissions, credential, and root request" {
+test "a subagent's turn is stamped with its run's model, permissions, and credential" {
     const alloc = std.testing.allocator;
     var app = App{ .alloc = alloc };
     defer app.shell.deinit(alloc);
@@ -11355,20 +11361,20 @@ test "a subagent's turn is stamped with its run's model, permissions, credential
 
     const Snapshot = struct {
         fn run(_: void, a: *App, agent: *agents.Agent) anyerror!void {
-            const job = try a.snapshotPrompt(agent, "child prompt", &.{}, null, null, 1, false);
+            const job = try a.snapshotPrompt(agent, "child prompt", .parent, &.{}, null, null, 1, false);
             defer worker_runtime.freeQueuedPrompt(std.heap.c_allocator, job);
             try std.testing.expectEqualStrings("child/model", job.model);
             try std.testing.expectEqualStrings("CHILD_TOKEN", job.api_key);
             try std.testing.expectEqual(types.CredentialSource.stored_key, job.credential_source.?);
             try std.testing.expectEqual(types.PermissionMode.ask, job.permission_mode);
-            try std.testing.expectEqualStrings("ROOT_REQUEST", job.root_user_intent_context);
+            try std.testing.expectEqual(types.MessageAuthor.parent, job.author);
             try std.testing.expectEqual(@as(usize, 0), job.grants.len);
         }
     };
     try App.AgentsAppRuntime.visit(&app, child, {}, Snapshot.run);
     // Main has no credential of its own here, so its turn cannot borrow the
     // child's.
-    try std.testing.expectError(error.MissingApiKey, app.snapshotPrompt(app.screenAgent(), "main prompt", &.{}, null, null, 2, false));
+    try std.testing.expectError(error.MissingApiKey, app.snapshotPrompt(app.screenAgent(), "main prompt", .user, &.{}, null, null, 2, false));
 }
 
 test "a report reaches the agent that owns its host as its subagent's message" {
@@ -11395,8 +11401,6 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     try std.testing.expectEqual(types.MessageAuthor.child, queued.author);
     try std.testing.expectEqual(@as(usize, 0), queued.images.len);
     try std.testing.expectEqual(@as(usize, 1), child.agent.pending_images.items.len);
-    // A subagent's turn keeps its run's root request.
-    try std.testing.expectEqualStrings("ROOT_REQUEST", queued.root_user_intent_context);
     try std.testing.expect(queued.delivery == .continuation);
 }
 
@@ -11427,7 +11431,6 @@ test "a turn another agent's message opened continues as that agent's after a cr
     // Who wrote the message counts for the reviewer and for what the user
     // typed this turn, so a continued turn keeps it.
     try std.testing.expectEqual(types.MessageAuthor.parent, queued.author);
-    try std.testing.expectEqualStrings("ROOT_REQUEST", queued.root_user_intent_context);
 }
 
 test "dropping a closed subagent frees its own images and keeps the image in main's draft" {
@@ -12132,6 +12135,7 @@ test "a hidden agent's turn that its own tick commits reaches the report queued 
         .assistant = try gpa.dupe(u8, "earlier answer"),
     } };
     try worker.postMail(gpa, .{
+        .author = .child,
         .prompt = try gpa.dupe(u8, "a report"),
         .images = &.{},
         .model = try gpa.dupe(u8, "test-model"),

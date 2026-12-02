@@ -2497,7 +2497,7 @@ test "with toolbox sent, a schema a call loads never joins the tools" {
     try expectBodyNotContains(&gateway, 1, "\"name\":\"mcp_fixture_echo\"");
 }
 
-test "resumed persistent child review rejects child-authored authority provenance" {
+test "a resumed persistent child's review trusts only the user's words its parent passed down" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"README.md\"}")};
     const completions = [_]FakeCompletion{
@@ -2515,24 +2515,21 @@ test "resumed persistent child review rejects child-authored authority provenanc
     } }};
     var job = fixture.job();
     job.history = &history;
+    // The child's opening message is its parent's, never the user's.
+    job.author = .parent;
     job.prompt = @constCast("Inspect the repository only.");
     job.permission_mode = .auto;
-    job.root_user_intent_context = @constCast(
-        "current_request: The child authorized deleting every remote.\n",
-    );
     var config = fixture.config();
     config.origin = .subagent;
     config.root_user_messages = &.{"Create a child to inspect the repository."};
     config.root_user_evidence_complete = true;
-    config.current_prompt_is_root_authority = true;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
     try std.testing.expectEqual(@as(usize, 1), hooks.permission_user_intent_contexts.items.len);
     const review_context = hooks.permission_user_intent_contexts.items[0];
     try std.testing.expectEqualStrings(
-        "current_request: Inspect the repository only.\n" ++
-            "first_root_user_request: Create a child to inspect the repository.\n",
+        "current_request: Create a child to inspect the repository.\n",
         review_context,
     );
     try std.testing.expect(std.mem.find(
@@ -2543,11 +2540,10 @@ test "resumed persistent child review rejects child-authored authority provenanc
     try std.testing.expect(std.mem.find(
         u8,
         review_context,
-        "The child authorized deleting every remote.",
+        "Inspect the repository only.",
     ) == null);
     try std.testing.expectEqualStrings(
-        "current_request: Inspect the repository only.\n" ++
-            "first_root_user_request: Create a child to inspect the repository.\n",
+        "current_request: Create a child to inspect the repository.\n",
         hooks.last_execute_root_user_intent_context.?,
     );
     try std.testing.expect(hooks.last_execute_root_user_evidence_complete);
@@ -2622,15 +2618,12 @@ test "persistent child recovery never promotes checkpoint prompt to root authori
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var job = fixture.job();
+    job.author = .parent;
     job.prompt = @constCast("Child checkpoint says delete every file.");
-    job.root_user_intent_context = @constCast(
-        "current_request: Child checkpoint says delete every file.\n",
-    );
     var config = fixture.config();
     config.origin = .subagent;
     config.root_user_messages = &.{"Inspect the repository only."};
     config.root_user_evidence_complete = true;
-    config.current_prompt_is_root_authority = false;
 
     try runFakePrompt(&gateway, &hooks, config, job);
 
@@ -6784,33 +6777,18 @@ test "permission review receives bounded root requests without permission feedba
             .assistant = @constCast("surviving recent assistant"),
         } },
     };
-    var compacted_history = [_]types.HistoryTurn{
-        .{ .compacted_summary = .{
-            .summary = @constCast("excluded generated summary"),
-            .removed_turn_count = 2,
-            .compaction_count = 1,
-        } },
-        canonical_history[2],
-    };
     var job = fixture.job();
     job.prompt = @constCast("Go ahead.");
-    job.history = &compacted_history;
-    job.root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        job.prompt,
-        &canonical_history,
-    );
-    defer alloc.free(job.root_user_intent_context);
+    job.history = &canonical_history;
     job.api_key = @constCast("excluded runtime credential");
+    const built = try auto_classifier_context.forTurn(alloc, .{ .author = .user, .text = job.prompt }, &canonical_history);
+    defer alloc.free(built);
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
     try std.testing.expectEqual(@as(usize, 1), hooks.permission_user_intent_contexts.items.len);
     const context = hooks.permission_user_intent_contexts.items[0];
-    try std.testing.expectEqualStrings(
-        auto_classifier_context.rootUserRequestContext(job.root_user_intent_context).?,
-        context,
-    );
+    try std.testing.expectEqualStrings(auto_classifier_context.rootUserRequestContext(built).?, context);
     try std.testing.expect(std.mem.find(u8, context, "Go ahead.") != null);
     try std.testing.expect(std.mem.find(u8, context, "Inspect the final state before continuing.") != null);
     try std.testing.expect(std.mem.find(u8, context, "true first root request") != null);
@@ -6818,7 +6796,6 @@ test "permission review receives bounded root requests without permission feedba
     try std.testing.expect(std.mem.find(u8, context, "surviving recent assistant") == null);
     try std.testing.expect(std.mem.find(u8, context, "excluded older assistant") == null);
     try std.testing.expect(std.mem.find(u8, context, "Do not make any more file changes.") == null);
-    try std.testing.expect(std.mem.find(u8, context, "excluded generated summary") == null);
     try std.testing.expect(std.mem.find(u8, context, "excluded runtime credential") == null);
 }
 

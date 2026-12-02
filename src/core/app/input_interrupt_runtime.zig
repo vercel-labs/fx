@@ -249,6 +249,7 @@ test "a steer's interrupt of the model leaves the user's cancel to stop the turn
     try std.testing.expect(worker.beginDirectProcessing(41));
     defer worker.finishProcessing();
     try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "follow-up"),
         .images = &.{},
         .model = try alloc.dupe(u8, "model"),
@@ -318,6 +319,7 @@ test "a cancel drops the finished turn the pacer held, so a later report is not 
     agent.worker.direct_steering_closed = true;
     try agent.worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     try agent.worker.postMail(alloc, .{
+        .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
