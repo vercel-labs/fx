@@ -783,7 +783,7 @@ pub const Process = struct {
         p.tail_lock.lockUncancelable(p.io);
         defer p.tail_lock.unlock(p.io);
         const slot = p.tail_next;
-        p.tail_len[slot] = @intCast(maskedPrefix(&p.tail[slot], std.mem.trimEnd(u8, line, " \t\r")).len);
+        p.tail_len[slot] = @intCast(maskedPrefix(&p.tail[slot], std.mem.trimEnd(u8, line, &std.ascii.whitespace)).len);
         p.tail_next = (slot + 1) % tail_lines;
         p.tail_count = @min(p.tail_count + 1, tail_lines);
     }
@@ -1182,6 +1182,18 @@ test "a server's last stderr lines reach the sink and the tail before its exit d
     try testing.expectEqualStrings("trace-me", sink.text());
     var tail: [tail_max]u8 = undefined;
     try testing.expectEqualStrings("trace-me", p.stderrTail(&tail));
+}
+
+test "a server's stderr tail drops the whitespace at each line's end, VT and FF too" {
+    // The tail is shown through the terminal-safe encoding, which turns each into a space.
+    const argv = shell("printf 'vt\\013\\nff\\014\\ntab \\t\\r\\n' >&2; exit 3");
+    var p: Process = undefined;
+    p.init(testing.io, testing.allocator, .{ .argv = &argv, .config = test_config, .poll_ms = 5, .max_line = 64 });
+    defer p.deinit();
+    try p.start();
+    try expectState(&p, .backoff);
+    var tail: [tail_max]u8 = undefined;
+    try testing.expectEqualStrings("vt / ff / tab", p.stderrTail(&tail));
 }
 
 test "a child that keeps stderr open delays a server's exit by at most stderr_drain_ms" {
