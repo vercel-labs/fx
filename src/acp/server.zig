@@ -1636,6 +1636,9 @@ pub const RunningCopy = struct {
         /// A steer chunk: a member takes `with` when its listing of `sh.fx/sessionClients` is
         /// `listed`, and its `sh.fx/steerInput` is `steer_input`.
         steer_chunk: struct { listed: bool, steer_input: bool },
+        /// A context notice's text: a member that does not show notices takes `with` when its listing of
+        /// `sh.fx/contextNotice` is `listed`.
+        context_text: struct { listed: bool },
         /// A member takes `with` unless it is `sender`, the connection that sent the
         /// prompt, which sees its own prompt in its own client.
         except_sender: ConnectionId,
@@ -1916,6 +1919,7 @@ fn memberTakes(member: *const Member, need: RunningCopy.Need) bool {
         .prompt_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and takesPromptFrom(member, chunk.sender),
         .steer_chunk => |chunk| member.extensions.contains(.session_clients) == chunk.listed and
             member.sendsSteerInput() == chunk.steer_input,
+        .context_text => |text| !member.client_notices and member.extensions.contains(.context_notice) == text.listed,
         .except_sender => |sender| !connection.sameConnection(member.connection_id, sender),
     };
 }
@@ -7549,7 +7553,7 @@ fn agentCapabilities(state: *ServerState) acp_types.AgentCapabilities {
 /// tools. Every build sends hooks, tool call identities, permission modes,
 /// model recovery, and turn events to a client that lists them.
 fn agentExtensions(minimal_kernel: bool) sh_fx.Set {
-    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients });
+    var set: sh_fx.Set = .initMany(&.{ .hooks, .tool_call, .permission_mode, .model_response_recovery, .turn_progress, .model_calls, .usage, .command_result, .keep_turn_on_disconnect, .session_clients, .context_notice });
     if (minimal_kernel) {
         set.setUnion(.initMany(&.{ .host_steering, .journal, .host_tools }));
     } else if (!host_target.is_wasm) {

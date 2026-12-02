@@ -1857,6 +1857,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           "sh.fx/hostSteering": {},
           "sh.fx/journal": {},
           "sh.fx/hooks": {},
+          "sh.fx/contextNotice": {},
           ...(hostTools.descriptors.length ? { "sh.fx/hostTools": { tools: hostTools.descriptors } } : {}),
         },
       },
@@ -2146,7 +2147,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     const eventFor = (update) => {
       if (update.sessionUpdate === "agent_message_chunk") {
         const delta = update.content?.text;
-        if (!delta || delta.startsWith("[context]")) return null;
+        // The core marks its context notices, so model text that starts with "[context]" is kept.
+        if (!delta || update._meta?.["sh.fx/contextNotice"]) return null;
         return { type: "text_delta", delta };
       }
       if (update.sessionUpdate === "agent_thought_chunk") {

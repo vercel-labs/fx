@@ -749,11 +749,21 @@ const AcpContext = struct {
 
     /// The params of an agent text chunk, with ANSI stripped. The caller frees them.
     fn agentTextParams(self: *AcpContext, message_id: []const u8, text: []const u8) ![]u8 {
+        return self.textParams(message_id, text, false);
+    }
+
+    /// The params of an agent text chunk, with ANSI stripped; `marked` makes it a context notice's
+    /// chunk, which carries `sh.fx/contextNotice`. The caller frees them.
+    fn textParams(self: *AcpContext, message_id: []const u8, text: []const u8, marked: bool) ![]u8 {
         const plain = try stripAnsiAlloc(self.alloc, text);
         defer if (plain.ptr != text.ptr) self.alloc.free(plain);
         var update: std.Io.Writer.Allocating = .init(self.alloc);
         defer update.deinit();
-        try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain);
+        if (marked) {
+            try acp_types.writeContextNoticeChunk(&update.writer, message_id, plain);
+        } else {
+            try acp_types.writeAgentMessageChunk(&update.writer, message_id, plain);
+        }
         return self.updateParams(update.writer.buffered());
     }
 
@@ -5701,7 +5711,49 @@ fn pushContextNotice(raw_ctx: *anyopaque, text: []const u8) !void {
         return;
     };
     defer if (with) |params| ctx.alloc.free(params);
-    deliverNotice(ctx, with, text, .shared, "context notice");
+    deliverContextNotice(ctx, with, text);
+}
+
+/// Sends a context notice. A member whose client shows notices takes `with`. Any other member takes the
+/// notice's text as agent text, marked with `sh.fx/contextNotice` when it lists that capability, so a
+/// client that hides the marked text keeps the model's own text. A member that lists neither takes the
+/// text it took before. Display only: a failed send is traced and the turn goes on.
+fn deliverContextNotice(ctx: *AcpContext, with: ?[]const u8, text: []const u8) void {
+    // Without `follow_supported` the owner is the only member, so only its version is built.
+    const owner_notices: ?bool = if (comptime server.follow_supported) null else owner: {
+        const main_record = server.holdMain(ctx.session);
+        defer main_record.drop();
+        break :owner main_record.client_notices;
+    };
+    var audience = server.lockAudience(ctx.session);
+    defer audience.unlock();
+    var fresh: acp_types.MessageIdBuffer = undefined;
+    const message_id: ?[]const u8 = if (owner_notices orelse false) null else ctx.fallbackMessageId(&fresh, .notices);
+    if (with) |notice| {
+        audience.next_member = 0;
+        audience.deliver(ctx.alloc, "session/update", .notices, notice, null) catch |err| {
+            debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        };
+    }
+    const id = message_id orelse return;
+    const marked = ctx.textParams(id, text, true) catch |err| {
+        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        return;
+    };
+    defer ctx.alloc.free(marked);
+    const plain = ctx.agentTextParams(id, text) catch |err| {
+        debug_trace.logf("acp", "dropped context notice message for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+        return;
+    };
+    defer ctx.alloc.free(plain);
+    audience.next_member = 0;
+    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = true } }, marked, null) catch |err| {
+        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
+    audience.next_member = 0;
+    audience.deliver(ctx.alloc, "session/update", .{ .context_text = .{ .listed = false } }, plain, null) catch |err| {
+        debug_trace.logf("acp", "dropped context notice for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
 }
 
 fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
@@ -7590,6 +7642,42 @@ test "a hook notice is an ACP notice when the client set notices, and agent text
     try pushHookNotice(@ptrCast(&ctx), .warning, text);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
     try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+}
+
+test "a context notice is marked for a client that lists sh.fx/contextNotice, and plain for one that does not" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var turn_settings = try TurnSettings.capture(alloc, server.firstSession(&state).?);
+    defer turn_settings.deinit(alloc);
+    var capture: HookNoticeCapture = .{};
+    defer capture.bytes.deinit(alloc);
+    state.writer = transport.Writer.initCallback(&capture, HookNoticeCapture.write);
+    const session = server.firstSession(&state).?;
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = "session_1",
+    };
+
+    setTestClientNotices(session, false);
+    state.extensions = sh_fx.Set.initMany(&.{.context_notice});
+    session.members.items[0].extensions = state.extensions;
+    try pushContextNotice(@ptrCast(&ctx), "[context] skill descriptions shortened: 2");
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"_meta\":{\"sh.fx/contextNotice\":{}}") != null);
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"notice\"") == null);
+
+    capture.bytes.clearRetainingCapacity();
+    state.extensions = .empty;
+    session.members.items[0].extensions = state.extensions;
+    try pushContextNotice(@ptrCast(&ctx), "[context] skill descriptions shortened: 3");
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "sh.fx/contextNotice") == null);
+    try std.testing.expect(std.mem.find(u8, capture.bytes.items, "\"sessionUpdate\":\"agent_message_chunk\"") != null);
 }
 
 /// Marks the session's main client initialized, as its `initialize` would have.
