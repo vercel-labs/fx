@@ -77,8 +77,7 @@ pub const Store = union(enum) {
 
 pub const SessionLog = struct {
     append_turn_piece: Hook("append_turn_piece"),
-    /// Null on a host that keeps no recovery record, as `fx acp` does today.
-    save_recovery_record: ?Hook("save_recovery_record"),
+    save_recovery_record: Hook("save_recovery_record"),
     record_usage: Hook("record_usage"),
     save_prompt_images: Hook("save_prompt_images"),
     /// The host ends a turn that fails with no reply itself, as `fx acp`

@@ -2717,7 +2717,7 @@ fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
 fn acpSocketStore(session: *server.ActiveSessionState) libfx.socket.Store {
     if (session.v2 != null) return .{ .session_log = .{
         .append_turn_piece = appendTurnPiece,
-        .save_recovery_record = null,
+        .save_recovery_record = saveRecoveryRecord,
         .record_usage = recordUsage,
         .save_prompt_images = savePromptImages,
         .host_ends_failed_turns = true,
@@ -3806,9 +3806,21 @@ fn appendTurnPiece(raw_ctx: *anyopaque, progress: agent_runtime.TurnProgress) !v
     session.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer session.session_write_mutex.unlock(io_mod.getIo());
     const v2 = session.v2 orelse return;
-    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, .keep) catch |err| {
+    v2.appendProgressWithRecord(progress.user, progress.execution, progress.saved_execution, .{ .calls = progress.running_calls, .assistant = progress.running_assistant }, progress.recovery_record) catch |err| {
         debug_trace.logf("session", "event=sessions_v2_stream_failed session={s} err={s} deferred=commit", .{ v2.id(), @errorName(err) });
     };
+}
+
+/// `AgentRuntimeDeps.save_recovery_record` on v2: writes or clears the
+/// recovery module's record on the open turn, so a request that a crash
+/// stopped resumes where it was (`tests/tla/recovery/Resume.tla`).
+fn saveRecoveryRecord(raw_ctx: *anyopaque, record: types.RecoveryRecordWrite) !bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session = ctx.session;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    const v2 = session.v2 orelse return false;
+    return v2.saveRecovery(record);
 }
 
 /// `AgentRuntimeDeps.record_usage` on v2: each reply's usage reaches the
@@ -7865,6 +7877,7 @@ fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
         // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
         .session_log_turns = false,
+        .save_recovery_record = if (session.v2 != null) saveRecoveryRecord else null,
         .record_usage = if (session.v2 != null) recordUsage else null,
         .cache_warmer = acpCacheWarmer(ctx.host, session),
         .save_prompt_images = if (session.v2 != null) savePromptImages else null,
