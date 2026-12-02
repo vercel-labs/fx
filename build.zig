@@ -75,6 +75,14 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "libfx_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
 
+    // The ACP and sh.fx message types and the JSON-RPC codec, for clients in
+    // other repositories that add fx as a Zig dependency. src/protocol/
+    // imports only std, so the module needs nothing else
+    // (scripts/check-protocol-boundary.sh).
+    _ = b.addModule("protocol", .{
+        .root_source_file = b.path("src/protocol/protocol.zig"),
+    });
+
     const fuzz_corpora = readFuzzCorpora(b);
     const fuzz_corpus = addFuzzCorpusModule(b, fuzz_corpora);
     // Encodes the fuzz tests' inline seeds the way they read them.
