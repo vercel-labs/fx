@@ -1258,7 +1258,7 @@ fn reuseOpenSession(
     // The host is freed only in the session's close (`stopSubagentHost`), which starts only when no member
     // is listed, so a member's reload reads it without the lock.
     if (state.host.cfg.allowsNativeTools()) if (session.subagent_host) |subagents| {
-        @import("prompt_test_controls.zig").noteSubagentHostInHand(subagents);
+        @import("../protocol/libfx/prompt_test_controls.zig").noteSubagentHostInHand(subagents);
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session.session_id, interrupted });
@@ -4298,12 +4298,12 @@ test "ACP new and loaded sessions provide a writable subagent host" {
 
 /// Parks the first of two callers that stop one subagent host at once. A caller that the red code lets
 /// stop a host already stopped stays parked, as its stop would use freed memory, so the gate outlives the test.
-var two_stoppers_gate: @import("prompt_test_controls.zig").Gate = .{};
+var two_stoppers_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
 
 // The last holder's end stops a session's subagent host while a client that joined after its look closes
 // the session, which stops the same host. Only one caller may stop it: the other must find no host.
 test "two callers that stop one session's subagent host at once stop it only once" {
-    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4359,13 +4359,13 @@ test "two callers that stop one session's subagent host at once stop it only onc
 /// Parks a session/close that has the session's subagent host in hand. A close that the red code lets
 /// hold a host another caller then stops stays parked, as its use would read freed memory, so the gate
 /// outlives the test.
-var close_in_hand_gate: @import("prompt_test_controls.zig").Gate = .{};
+var close_in_hand_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
 
 // A client's session/close stops the session's subagent tree while another caller, such as the last
 // holder's end after its look, stops the same host. The close must take the host from the session in the
 // same hold that stops it, so it never holds a host that the other caller frees.
 test "a session/close that stops the subagent host while another caller stops it never holds a host the other took" {
-    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4425,7 +4425,7 @@ test "a session/close that stops the subagent host while another caller stops it
 // fx acp's end frees a session's subagent host only in the session's close, after the close began, so no
 // client that joins after the end looked at the session, and no turn it starts, holds a freed host.
 test "fx acp's end stops a session's subagent host only after the session's close began" {
-    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -4466,15 +4466,15 @@ test "fx acp's end stops a session's subagent host only after the session's clos
 
 /// Parks the joiner's reload that holds the host. A reload that the red code lets hold a host the close
 /// then stops stays parked, as its use would read freed memory, so the gate outlives the test.
-var reload_in_hand_gate: @import("prompt_test_controls.zig").Gate = .{};
-var close_decided_gate: @import("prompt_test_controls.zig").Gate = .{};
+var reload_in_hand_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
+var close_decided_gate: @import("../protocol/libfx/prompt_test_controls.zig").Gate = .{};
 
 // The last holder of an empty session decides to close it. A client that joins after that decision and
 // before the close takes the session out of the table, and then loads it again, must never hold the
 // subagent host that the close stops.
 test "a client that joins after the last holder decided to close never holds the subagent host that the close stops" {
     if (comptime !server.follow_supported) return error.SkipZigTest;
-    const prompt_test_controls = @import("prompt_test_controls.zig");
+    const prompt_test_controls = @import("../protocol/libfx/prompt_test_controls.zig");
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
