@@ -98,7 +98,13 @@
 # sender running (LastInputEndKeepsKeptTurn): mutant-b-last-stops-kept stops a
 # kept turn at the last input end, mutant-b-stop-kept-queued stops it there only
 # while its sender has a prompt queued, and each -others config shows that its
-# mutant breaks no other rule.
+# mutant breaks no other rule. A turn keeps by its own sender's keep, also when
+# it is a queued prompt of another client than the turn before it:
+# mutant-b-keep-carries-kept is fx before, where the record kept a kept turn's
+# keep for the next sender's turn (LastLeaveStopsUnkeptTurn; its -others config
+# also leaves out LastLeaverRule, the same rule for a last leaver that sent the
+# turn), and mutant-b-keep-carries-unkept carries an unkept turn's keep
+# (LastInputEndKeepsKeptTurn).
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -350,6 +356,10 @@ AcpSessionStaysOpen mutant-b-last-stops-kept LastInputEndKeepsKeptTurn
 AcpSessionStaysOpen mutant-b-last-stops-kept-others -
 AcpSessionStaysOpen mutant-b-stop-kept-queued LastInputEndKeepsKeptTurn
 AcpSessionStaysOpen mutant-b-stop-kept-queued-others -
+AcpSessionStaysOpen mutant-b-keep-carries-kept LastLeaveStopsUnkeptTurn
+AcpSessionStaysOpen mutant-b-keep-carries-kept-others -
+AcpSessionStaysOpen mutant-b-keep-carries-unkept LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-keep-carries-unkept-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

@@ -630,7 +630,7 @@ A turn's notifications from this extension, and its compaction updates, reach th
 
 ### Keeping turns after a disconnect
 
-When the last client of a session ends its input, a client that lists `sh.fx/keepTurnOnDisconnect` keeps its session's running turn: the turn finishes and is saved, and the prompts it queued run after it. fx lists the capability for every client. A client that doesn't list it gets the usual behavior: fx stops the running turn and saves it as interrupted, and the prompts it queued still run. While another client remains, the turn goes on, as "Leaving a session" describes.
+When the last client of a session ends its input, a client that lists `sh.fx/keepTurnOnDisconnect` keeps its session's running turn: the turn finishes and is saved, and the prompts it queued run after it. fx lists the capability for every client. A client that doesn't list it gets the usual behavior: fx stops the running turn and saves it as interrupted, and the prompts it queued still run. A running turn also finishes when the client that sent it listed the capability, even if that client has left: the client whose prompt or steers started that turn, which for a queued prompt is the client that queued it, not the client of the turn before. While another client remains, the turn goes on, as "Leaving a session" describes.
 
 Once the last client's input ends, fx never waits for it: a permission request is denied at once, an SDK host tool and an MCP server's question get an error result, and the turn goes on. A session whose host keeps its journal (`sh.fx/journal`) can't save without that host, so its turn stops at its next journal flush. fx keeps writing updates until a write fails, so a client that closed only its input still reads them.
 
