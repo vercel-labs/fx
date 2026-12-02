@@ -1366,8 +1366,10 @@ fn validFormat(format: Format, value: []const u8) bool {
 
 /// A URI that `std.Uri` reads, whatever its scheme, and whose authority, when it has one, is not a bracketed host that
 /// the parser reads wrongly (`url_authority.bracketedAuthorityIsBad`). A scheme without `//` after it has no authority,
-/// so a `://` further on, in a `mailto:` query for one, is no authority.
+/// so a `://` further on, in a `mailto:` query for one, is no authority. A space or a control character, which `std.Uri`
+/// keeps, is refused, as the other MCP URL checks refuse it (`url_authority.hasSpaceOrControl`).
 fn validUri(value: []const u8) bool {
+    if (url_authority.hasSpaceOrControl(value)) return false;
     _ = std.Uri.parse(value) catch return false;
     const colon = std.mem.findScalar(u8, value, ':') orelse return true;
     if (!std.mem.startsWith(u8, value[colon + 1 ..], "//")) return true;
@@ -1774,6 +1776,33 @@ test "a uri field takes a URI of any scheme and refuses a bracketed authority th
             return err;
         };
     }
+}
+
+test "a uri field refuses a space or a control character, as an answer and as a default" {
+    const refused = [_][]const u8{
+        "https://example.test/my path", "https://example.test/x\r\n", "mailto:user@example.test\r\n",
+        "https://example.test/x\x7f",   "urn:isbn:0451450523\tnext",  "https://example.test/\x00x",
+        "https://exa mple.test/x",      "tel:+15555550100\x1b[2J",
+    };
+    for (refused) |url| {
+        std.testing.expect(!validFormat(.uri, url)) catch |err| {
+            std.debug.print("url {s}\n", .{url});
+            return err;
+        };
+    }
+    // A percent escape is not a space.
+    try std.testing.expect(validFormat(.uri, "https://example.test/my%20path"));
+
+    const alloc = std.testing.allocator;
+    const params = "{\"message\":\"Where?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"u\"]}}";
+    var request = try parseRequest(alloc, .modern_mcp, params, .{});
+    defer request.deinit(alloc);
+    const with_crlf = "{\"action\":\"accept\",\"content\":{\"u\":\"https://example.test/x\\r\\n\"}}";
+    try std.testing.expectError(error.InvalidResponse, validateResponse(alloc, request, with_crlf, .{}));
+    const with_space = "{\"action\":\"accept\",\"content\":{\"u\":\"https://example.test/my path\"}}";
+    try std.testing.expectError(error.InvalidResponse, validateResponse(alloc, request, with_space, .{}));
+    const with_default = "{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\",\"default\":\"mailto:user@example.test\\r\\n\"}}}";
+    try std.testing.expectError(error.InvalidResponse, parseFormSchema(alloc, .modern_mcp, with_default, .{}));
 }
 
 test "a uri value with a broken bracketed host is refused as a typed answer, as a form's answer and as a default" {
