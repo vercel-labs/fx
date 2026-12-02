@@ -630,8 +630,29 @@ fn writeReply(stream: std.Io.net.Stream, status: wire.Status, reason: ?wire.Reas
     var buffer: [256]u8 = undefined;
     var header: std.Io.Writer = .fixed(&buffer);
     wire.writeHeader(&header, .{ .status = status, .reason = reason, .bytes = bytes.len }) catch return false;
+    const fd = stream.socket.handle;
+    // macOS can block a large `send` on a Unix socket whose client does not
+    // read, even with MSG_DONTWAIT, so the stall limit needs a non-blocking socket.
+    setNonBlocking(fd) catch |err| debug_trace.logf("mcp-call", "reply write may block: the socket could not be made non-blocking err={s}", .{@errorName(err)});
     const stall_ms = replyStallMs();
-    return sendAll(stream.socket.handle, header.buffered(), stall_ms) and sendAll(stream.socket.handle, bytes, stall_ms);
+    return sendAll(fd, header.buffered(), stall_ms) and sendAll(fd, bytes, stall_ms);
+}
+
+fn setNonBlocking(fd: posix.socket_t) error{FileControlFailed}!void {
+    const flags = while (true) {
+        const rc = posix.system.fcntl(fd, posix.F.GETFL, @as(usize, 0));
+        switch (posix.errno(rc)) {
+            .SUCCESS => break @as(usize, @intCast(rc)),
+            .INTR => continue,
+            else => return error.FileControlFailed,
+        }
+    };
+    const nonblock = @as(usize, 1) << @bitOffsetOf(posix.O, "NONBLOCK");
+    while (true) switch (posix.errno(posix.system.fcntl(fd, posix.F.SETFL, flags | nonblock))) {
+        .SUCCESS => return,
+        .INTR => continue,
+        else => return error.FileControlFailed,
+    };
 }
 
 /// Sends all of `bytes` to `fd`. Gives up when the client left, or when
