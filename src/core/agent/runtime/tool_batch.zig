@@ -616,7 +616,7 @@ pub fn appendOrdinaryExecutedResult(
     memory: types.ToolResultMemory,
     execution: ToolExecutionResult,
 ) !void {
-    const activity = runtime_tool_presentation.activityKindForCall(arena, tool_registry, tool_call);
+    const activity = runtime_tool_presentation.activityKindForCall(tool_registry, tool_call);
     const is_write = activity == .write or activity == .edit;
     const failed = execution.status == .failure or tool_result_errors.isToolOutputError(model_output);
     if (is_write and !failed) batch.step_changed_files = true;

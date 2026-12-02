@@ -12,6 +12,7 @@ const server_json_depth = @import("server_json_depth.zig");
 const tools_feature = @import("features/tools.zig");
 
 const tool_content = @import("../tooling/tool_content.zig");
+const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const image_data = @import("../images/image_data.zig");
 const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
@@ -536,10 +537,10 @@ const max_cause_bytes = 240;
 /// arguments when an MCP server refuses a call's parameters")
 pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[]const u8 {
     if (!std.mem.startsWith(u8, text, invalid_params_prefix)) return null;
-    const message = (try protocolErrorWithoutData(arena, text))[invalid_params_prefix.len..];
+    const message = (try protocolErrorWithoutData(text))[invalid_params_prefix.len..];
     var line: std.Io.Writer.Allocating = .init(arena);
     const named = (writeGoRejections(&line.writer, message) catch return error.OutOfMemory) or
-        try writeZodRejections(arena, &line.writer, message);
+        try writeZodRejections(&line.writer, message);
     if (!named) line.writer.writeAll("the server rejected the call's parameters (-32602)") catch return error.OutOfMemory;
     // Mask before the length cut, which could leave a token too short to match.
     const masked = text_utils.maskSecrets(arena, line.written()) catch return error.OutOfMemory;
@@ -552,7 +553,7 @@ pub fn invalidParamsCause(arena: Allocator, text: []const u8) Allocator.Error!?[
 /// `withoutData`). Text that does not start with those words comes back as it is. A line that shows what the
 /// server said, and not what it sent for the model, reads this.
 /// (`tests/e2e/mcp-stdio.test.ts` "an error's data never reaches a trace, a log line, the trace report or the cause line")
-pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+pub fn protocolErrorWithoutData(text: []const u8) Allocator.Error![]const u8 {
     if (!std.mem.startsWith(u8, text, protocol_error_words)) return text;
     const code_start = protocol_error_words.len;
     var at = code_start;
@@ -561,7 +562,7 @@ pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Er
     while (at < text.len and std.ascii.isDigit(text[at])) at += 1;
     if (at == digits_start or !std.mem.startsWith(u8, text[at..], ": ")) return text;
     const message_start = at + ": ".len;
-    const message = try withoutData(arena, text[message_start..]);
+    const message = try withoutData(text[message_start..]);
     return text[0 .. message_start + message.len];
 }
 
@@ -574,12 +575,12 @@ pub fn protocolErrorWithoutData(arena: Allocator, text: []const u8) Allocator.Er
 /// whether fx cuts there, so the cause can lose the fields after it. The cause still never holds a
 /// word of the data, because every cut is inside the message. The marker that ends a text the result
 /// cap cut is not part of the data.
-fn withoutData(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+fn withoutData(text: []const u8) Allocator.Error![]const u8 {
     const body = withoutCutMarker(text);
     var from: usize = 0;
     while (std.mem.find(u8, body[from..], data_label)) |found| {
         const at = from + found;
-        if (try isJsonOrPrefix(arena, body[at + data_label.len ..])) return text[0..at];
+        if (try isJsonOrPrefix(body[at + data_label.len ..])) return text[0..at];
         from = at + 1;
     }
     return text;
@@ -595,8 +596,9 @@ fn withoutCutMarker(text: []const u8) []const u8 {
 }
 
 /// Whether `rest` is one JSON value, or the start of one that was cut (it ends inside the value).
-fn isJsonOrPrefix(arena: Allocator, rest: []const u8) Allocator.Error!bool {
-    var scanner: std.json.Scanner = .initCompleteInput(arena, rest);
+/// The scanner's own memory is freed here, so it stays out of the caller's allocator.
+fn isJsonOrPrefix(rest: []const u8) Allocator.Error!bool {
+    var scanner: std.json.Scanner = .initCompleteInput(tool_dispatch.presentation_scratch_allocator, rest);
     defer scanner.deinit();
     while (true) {
         const token = scanner.next() catch |err| switch (err) {
@@ -648,17 +650,20 @@ fn wantedType(after_want: []const u8) ?[]const u8 {
 
 /// The TypeScript SDK sends zod's issues as a JSON array:
 /// `[{"code":"invalid_type","expected":"number","received":"string","path":["limit"]}]`.
-fn writeZodRejections(arena: Allocator, writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
+fn writeZodRejections(writer: *std.Io.Writer, message: []const u8) Allocator.Error!bool {
     const open = std.mem.findScalar(u8, message, '[') orelse return false;
     const close = std.mem.findScalarLast(u8, message, ']') orelse return false;
     if (close <= open) return false;
     const issues_json = message[open .. close + 1];
     // The list is text in the message, which `server_json_depth.require` never saw, and a deep parse costs many times its bytes.
     if (json_depth.exceedsDepth(issues_json, server_json_depth.max_server_json_depth)) return false;
-    const issues = std.json.parseFromSliceLeaky(std.json.Value, arena, issues_json, .{}) catch |err| switch (err) {
+    // The issues are only read here, and their text is copied into `writer`, so the parse stays in the scratch allocator.
+    var parsed = std.json.parseFromSlice(std.json.Value, tool_dispatch.presentation_scratch_allocator, issues_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return false,
     };
+    defer parsed.deinit();
+    const issues = parsed.value;
     if (issues != .array) return false;
     var count: usize = 0;
     for (issues.array.items) |issue| {
@@ -1824,15 +1829,15 @@ test "a protocol error without its data keeps the code and the message, for any 
         const text = try arena.print("{s}" ++ data_label ++ "{s}", .{ message, data });
         // The whole text, and every head of it from the label on (the trace report reads one, and the result cap cuts one).
         const first = message.len + data_label.len;
-        for (first..text.len + 1) |end| try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(arena, text[0..end]));
+        for (first..text.len + 1) |end| try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(text[0..end]));
         // A head that ends inside the label holds no data yet.
         for (message.len..first) |end| {
-            const head = try protocolErrorWithoutData(arena, text[0..end]);
+            const head = try protocolErrorWithoutData(text[0..end]);
             try std.testing.expectEqualStrings(text[0..end], head);
         }
         // A text the result cap cut, with its marker.
         const cut = try arena.print("{s}{s}mcp_srv_tool: original 3299 bytes; cap is 2000{s}", .{ text[0 .. first + 20], tool_result_cut_marker.cut_marker_start, tool_result_cut_marker.cut_marker_end });
-        try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(arena, cut));
+        try std.testing.expectEqualStrings(message, try protocolErrorWithoutData(cut));
     }
     // Without data, and without the words of a protocol error, the text comes back as it is.
     for ([_][]const u8{
@@ -1845,7 +1850,7 @@ test "a protocol error without its data keeps the code and the message, for any 
         protocol_error_words,
         "",
     }) |text| {
-        const same = try protocolErrorWithoutData(arena, text);
+        const same = try protocolErrorWithoutData(text);
         try std.testing.expectEqual(text.ptr, same.ptr);
         try std.testing.expectEqual(text.len, same.len);
     }
@@ -1853,7 +1858,7 @@ test "a protocol error without its data keeps the code and the message, for any 
     // that does.
     try std.testing.expectEqualStrings(
         protocol_error_words ++ "-32603: tried" ++ data_label ++ "none",
-        try protocolErrorWithoutData(arena, protocol_error_words ++ "-32603: tried" ++ data_label ++ "none" ++ data_label ++ "{\"a\":1}"),
+        try protocolErrorWithoutData(protocol_error_words ++ "-32603: tried" ++ data_label ++ "none" ++ data_label ++ "{\"a\":1}"),
     );
 }
 
@@ -1945,6 +1950,15 @@ test "an invalid-params cause reads the same from a text the result cap cut, mar
     }
 }
 
+test "a zod issue list padded past its fields parses in the scratch allocator and leaves only the cause in the turn" {
+    const message = protocol_error_words ++ "-32602: Invalid arguments: [{\"expected\":\"number\",\"received\":\"string\",\"path\":[\"limit\"],\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}]";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const cause = (try invalidParamsCause(turn.allocator(), message)).?;
+    try std.testing.expectEqualStrings("arguments rejected: limit is a string, the schema wants a number", cause);
+    try std.testing.expect(turn.requested_bytes < 4096);
+}
+
 fn invalidParamsCauseAllocationFailures(alloc: Allocator) !void {
     var arena_state: std.heap.ArenaAllocator = .init(alloc);
     defer arena_state.deinit();
@@ -2018,7 +2032,7 @@ test "the readers of a protocol error's words follow what write_protocol_diagnos
             // The message and no data, whatever the code, and whether or not the server gave data.
             try std.testing.expectEqualStrings(
                 try arena.print(protocol_error_words ++ "{d}: Invalid params", .{code}),
-                try protocolErrorWithoutData(arena, text),
+                try protocolErrorWithoutData(text),
             );
             // A cause for -32602 only.
             try std.testing.expectEqual(code == -32602, (try invalidParamsCause(arena, text)) != null);
