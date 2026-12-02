@@ -320,6 +320,14 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/acp/libfx_steering.zig",
         ), libfx=True, mcp=False, acp=True)
 
+    def test_protocol_code_needs_the_libfx_and_acp_checks(self) -> None:
+        self.commit_each((
+            "src/protocol/acp/types.zig",
+            "src/protocol/jsonrpc.zig",
+            "src/protocol/fx/sh_fx.zig",
+            "src/protocol/spec/sh-fx.md",
+        ), libfx=True, mcp=False, acp=True)
+
     def test_acp_driver_folders_do_not_need_the_libfx_check(self) -> None:
         self.write("tests/tla/drivers/acp/speed/fixtures/plan.mjs", "export {};\n")
         self.commit("nested driver")

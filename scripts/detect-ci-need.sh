@@ -10,8 +10,8 @@
 # models in tests/tla/sdk/, their drivers in tests/tla/drivers/*.mjs and
 # tests/tla/drivers/sdk/, the shared driver code in tests/tla/drivers/lib/,
 # the shared TLC code in tests/tla/lib/, the Node-API and WebAssembly core
-# entry points, src/acp/, src/core/hosts/, src/core/session_manager/, or
-# scripts/sdk-model-check.sh.
+# entry points, src/acp/, src/protocol/, src/core/hosts/,
+# src/core/session_manager/, or scripts/sdk-model-check.sh.
 #
 # mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
 # drivers (three parts of one job: the SignIn model, the other models, and the
@@ -77,10 +77,10 @@
 #
 # acp: the TLA+ ACP models and drivers job model-checks tests/tla/acp/ and
 # drives the built fx acp along those models. A pull request runs it only when
-# it touches src/acp/, those models, their drivers in tests/tla/drivers/acp/,
-# the code they share: tests/tla/drivers/lib/ and tests/tla/lib/, or the
-# helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts and
-# tests/evals/eval-helpers.ts.
+# it touches src/acp/, src/protocol/, those models, their drivers in
+# tests/tla/drivers/acp/, the code they share: tests/tla/drivers/lib/ and
+# tests/tla/lib/, or the helpers the drivers load: the fake Gateway in
+# tests/e2e/tmux-helpers.ts and tests/evals/eval-helpers.ts.
 #
 # All six run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
@@ -216,7 +216,7 @@ while IFS= read -r -d '' path; do
       fi ;;
     src/napi_*.zig | src/wasm_core_main.zig)
       require_libfx "$path: libfx entry point changed" ;;
-    src/acp/*)
+    src/acp/* | src/protocol/*)
       require_libfx "$path: code libfx owns changed"
       require_acp "$path: ACP code changed" ;;
     # Before the src/core/hosts/* arm below, which would match this file and stop there.
