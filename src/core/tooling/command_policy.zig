@@ -928,6 +928,16 @@ test "semantic annotation reads the command a comment leaves" {
 
 test "semantic annotation sees past operators inside substitutions" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep $(echo a; echo b) file", 1, "").?);
+    // A backslash and a newline between `$` and `(` still open a substitution, so `ls` ran last.
+    try std.testing.expect(semantic_exit_annotation("ls $\\\n(echo a; grep foo)", 1, "") == null);
+}
+
+test "semantic annotation reads the last command before a trailing comment line" {
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n# note", 1, "").?);
+}
+
+test "command risk note sees a substitution opened across a line continuation" {
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$\\\n(echo a b) rm -rf /tmp/x").?);
 }
 
 test "semantic annotation ignores unknown base command" {
