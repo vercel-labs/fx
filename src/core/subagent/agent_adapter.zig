@@ -83,6 +83,15 @@ pub const Config = struct {
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
     /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
+    /// The root session's permission mode as its host reads it now, which the child's hooks and its
+    /// action check follow. Null when the host has none, so the child uses only what its authority gives.
+    root_permission_mode: ?RootPermissionMode = null,
+};
+
+/// Reads the root session's live permission mode: `snapshot(context)`, once per action.
+pub const RootPermissionMode = struct {
+    context: *anyopaque,
+    snapshot: *const fn (*anyopaque) types.PermissionMode,
 };
 
 const Context = struct {
@@ -491,6 +500,12 @@ pub fn childFunctions(
     return kept.items;
 }
 
+fn snapshotRootPermissionMode(raw: *anyopaque) types.PermissionMode {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const root = context.config.root_permission_mode.?;
+    return root.snapshot(root.context);
+}
+
 fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
@@ -505,6 +520,7 @@ fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
         .take_steering_boundary = takeChildSteeringBoundary,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
+        .snapshot_root_permission_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,

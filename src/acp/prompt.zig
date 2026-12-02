@@ -2646,6 +2646,7 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(active),
         .user_hooks = active.hooksRuntime(),
         .hooks_trust_required = true,
+        .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
 }
 
@@ -3370,9 +3371,7 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
 /// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
 fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    ctx.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    defer ctx.host.subagent_authority_mutex.unlock(io_mod.getIo());
-    return ctx.session.permission_mode;
+    return server.liveSessionPermissionMode(ctx.host, ctx.session);
 }
 
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
@@ -3851,7 +3850,7 @@ fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agen
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const mode = ctx.captured_mode orelse ctx.session.mode;
+    const mode = server.liveSessionModeId(ctx.host, ctx.session);
     if (try ctx.host.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.session), mode, call.name)) |reason| {
         return .{ .result = .{ .failure = reason } };
     }
