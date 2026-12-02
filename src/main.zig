@@ -5280,7 +5280,9 @@ fn emptyEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
 fn runAcpServer(_: ?*anyopaque, alloc: Allocator, cfg: acp_runner.Config) anyerror!void {
     // Only the `fx acp` command installs the signal handlers. The libfx addon starts the server through
     // `acp_server.runWithTransport` (napi_core_main.zig) and never reaches this function (R1.4, R3.9).
-    hooks_host.installExitSignals(&hooks_host.surface_exit_signals);
+    // A signal saves each request in flight as closed first, as the TUI's close does, so an editor that
+    // stops fx acp with SIGTERM does not count a crash.
+    hooks_host.installClosingExitSignals(&hooks_host.surface_exit_signals);
     defer hooks_host.restoreExitSignals(&hooks_host.surface_exit_signals);
     return acp_server.run(alloc, cfg);
 }
