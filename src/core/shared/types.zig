@@ -56,6 +56,12 @@ pub const SemanticNotice = struct {
     /// notice that shows after it, such as a model call's line, which waits
     /// until fx knows what came of the call. Null for now.
     at_ms: ?i64 = null,
+    /// Whether the notice tells of the turn the person stopped with Esc,
+    /// after fx wrote that turn's `Cancelled` line, as the line of a call
+    /// that settled as the turn stopped does. A notice that shows only in
+    /// the full transcript goes just above that line, where a resume shows
+    /// it; any other one, such as a later command's, goes after it.
+    of_stopped_turn: bool = false,
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
@@ -86,6 +92,7 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .detail = try alloc.dupe(u8, notice.detail),
         .detail_visibility = notice.detail_visibility,
         .at_ms = notice.at_ms,
+        .of_stopped_turn = notice.of_stopped_turn,
     };
 }
 
