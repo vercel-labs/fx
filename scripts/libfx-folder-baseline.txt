@@ -45,3 +45,8 @@ src/libfx/lib.zig -> src/core/workspace/context_contract.zig
 src/libfx/lib.zig -> src/gateway/google_gemini.zig
 src/libfx/lib.zig -> src/gateway/openai_codex.zig
 src/libfx/lib.zig -> src/gateway/vercel_model_policy.zig
+src/libfx/skills/skill_invocation.zig -> src/core/config/context_limits.zig
+src/libfx/skills/skill_runtime.zig -> src/core/config/context_limits.zig
+src/libfx/skills/skill_runtime.zig -> src/core/input/file_picker_path.zig
+src/libfx/skills/skill_runtime.zig -> src/core/mods/mods.zig
+src/libfx/skills/skill_runtime.zig -> src/core/workspace/pathing.zig

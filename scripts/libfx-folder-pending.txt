@@ -27,7 +27,6 @@ src/core/subagent/
 !src/core/subagent/tool_host.zig
 !src/core/subagent/delivery_test_controls.zig
 
-
 src/core/mcp/
 !src/core/mcp/operation_control.zig
 

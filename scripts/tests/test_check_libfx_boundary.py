@@ -300,10 +300,10 @@ class HostThroughLibTests(unittest.TestCase):
     def test_a_second_import_of_a_baselined_pair_fails(self) -> None:
         found = self.report(
             {
-                "src/main.zig": 'const a = @import("core/skills/skill_runtime.zig");\ntest "x" {\n    _ = @import("core/skills/skill_runtime.zig");\n}\n',
-                "src/core/skills/skill_runtime.zig": "",
+                "src/main.zig": 'const a = @import("libfx/skills/skill_runtime.zig");\ntest "x" {\n    _ = @import("libfx/skills/skill_runtime.zig");\n}\n',
+                "src/libfx/skills/skill_runtime.zig": "",
             },
-            baseline="src/main.zig -> src/core/skills/skill_runtime.zig\n",
+            baseline="src/main.zig -> src/libfx/skills/skill_runtime.zig\n",
         )
         self.assertEqual([("src/main.zig", 3)], [(e.source, e.line) for e in found.new])
 
@@ -322,7 +322,7 @@ class HostThroughLibTests(unittest.TestCase):
             "src/core/session/session.zig": "session",
             "src/libfx/compactor/compactor.zig": "compactor",
             "src/core/subagent/authority.zig": "subagent",
-            "src/core/skills/skill_runtime.zig": "skills",
+            "src/libfx/skills/skill_runtime.zig": "skills",
             "src/core/mcp/mcp_contract.zig": "MCP core",
             "src/core/tooling/tool_runtime.zig": "tool runner",
             "src/core/permissions/permissions.zig": "permissions",
@@ -386,14 +386,14 @@ class HostThroughLibTests(unittest.TestCase):
             write_tree(
                 root,
                 {
-                    "src/main.zig": 'const a = @import("core/skills/skill_runtime.zig");\nconst b = @import("libfx/compactor/compactor.zig");\n',
-                    "src/core/skills/skill_runtime.zig": "",
+                    "src/main.zig": 'const a = @import("libfx/skills/skill_runtime.zig");\nconst b = @import("libfx/compactor/compactor.zig");\n',
+                    "src/libfx/skills/skill_runtime.zig": "",
                     "src/libfx/compactor/compactor.zig": "",
                 },
             )
             check_libfx_boundary.write_host_baseline(root, ("compactor",))
             text = (root / check_libfx_boundary.HOST_BASELINE).read_text(encoding="utf-8")
-        self.assertEqual(["src/main.zig -> src/core/skills/skill_runtime.zig"], [line for line in text.splitlines() if line and not line.startswith("#")])
+        self.assertEqual(["src/main.zig -> src/libfx/skills/skill_runtime.zig"], [line for line in text.splitlines() if line and not line.startswith("#")])
 
     def test_this_repository_matches_its_host_baseline(self) -> None:
         found = check_libfx_boundary.host_report(REPO_ROOT)
