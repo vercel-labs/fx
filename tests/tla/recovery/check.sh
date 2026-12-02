@@ -30,7 +30,7 @@
 #
 #   unbounded-wait      a Retry-After past the 30-second cap               WaitBounded
 #   frozen-countdown    the countdown stops changing every second          StatusFresh
-#   no-handoff          a retry status left over a model thinking quietly  HandsOff
+#   handoff             a resend shown as plain thinking after two seconds RetryStaysUntilAnswer
 #
 # Resume.tla models the app around the module across process exits,
 # including the restart Ctrl+G makes for an upgrade.
@@ -56,7 +56,9 @@
 #   fail-open           a turn that failed for good left open              CancelNeverResumes
 #
 # RestartWait.tla models one process's main loop against the workers it
-# asks to stop, subagents included, for the restart, and the cancel.
+# asks to stop, subagents included, for the restart, and the cancel, with
+# the parent's messages to its subagents, which the host keeps for a busy
+# one and refuses while the restart waits.
 # restart-wait.cfg is the design and must pass, with its WaitEnds liveness;
 # restart-wait-current.cfg is fx before the cancel, whose turn stops for good
 # at its boundary (NoStopWhileCancellable); restart-wait-subagents-not-asked.cfg
@@ -70,6 +72,12 @@
 #   release-early       the release closes the cancel while a turn runs    NoUncancellableWait
 #   cancel-skips-subagents  a cancel leaves a held subagent held         HeldOnlyWhileRestartWaits
 #   auto-ignores-draft  the automatic restart fires with a draft open      AutoRestartOnlyWhenIdle
+#   screen-mail-ignored Ctrl+G skips a message waiting for the subagent on screen  NoMailLostAtExit
+#   admits-during-wait  a subagent not yet opened takes a message while the restart waits  NoTurnPassesBoundaryWhileWaiting
+#   queue-skips-wait    a message admitted before Ctrl+G queues during the wait  NoMailLostAtExit
+#   ctrlg-no-recheck    Ctrl+G waits for the turns though a message queued after its check  NoMailLostAtExit
+#   steer-skips-ask     a busy subagent's worker takes a steered message after the ask  NoMailLostAtExit
+#   recheck-skips-unregistered  Ctrl+G's check skips a message for a subagent the app does not list yet  NoMailLostAtExit
 #
 # The two restart-wait-simulate-*.cfg run random behaviors with and
 # without faults.
@@ -90,6 +98,28 @@
 #   double            a second continuation for the same yielded turn       OneContinuation
 #   start-in-open     the open starts the slot before the app is in place   BindReachesLoop
 #
+# HeadlessClose.tla models how `fx ask` and `fx acp` end on a signal, or
+# on the end of the client's input, in the middle of a turn, with the
+# closer's two steps: the save, then the exit.
+# headless-close-ask.cfg and headless-close-acp.cfg are the design and must
+# pass. headless-close-*-current-*.cfg are fx before it: `fx ask` cancels on
+# SIGTERM (CloseResumes) and dies on SIGHUP with its send's record
+# (NoFalseCrash); `fx acp` cancels on the end of its input (CloseResumes)
+# and saves no record, so the crash guard never counts its deaths
+# (KillCounts). headless-close-*-design-b.cfg are the smaller change, which
+# each break one rule. Each headless-close-mutation-*.cfg plants one defect:
+#
+#   int-closes          fx ask's Ctrl+C closes instead of cancelling       InterruptCancels
+#   close-skips-save    the closer ends fx without closeActive             NoFalseCrash
+#   eof-cancels         fx acp's end of input still cancels the turn       CloseResumes
+#   no-record           fx acp gets the closer but saves no record         KillCounts
+#   no-latch            the turn sends and starts tools after the close's
+#                       save                                               NoStepAfterClose
+#   no-latch-crash      the same, and its send record counts the close as
+#                       a death                                            NoFalseCrash
+#   latch-skips-record-only  a request after the save writes no record
+#                       but is still sent                                  NoStepAfterClose
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -99,7 +129,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'EOF'
@@ -127,7 +157,7 @@ Recovery recovery-mutation-updates-return DropsUpdatesOnce
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
-RecoveryTimed recovery-mutation-no-handoff HandsOff
+RecoveryTimed recovery-mutation-handoff RetryStaysUntilAnswer
 RecoveryTimed recovery-mutation-poll-hot PollWaits
 RecoveryTimed recovery-mutation-never-poll PollBounded
 Resume resume -
@@ -161,6 +191,12 @@ RestartWait restart-wait-mutation-busy-ctrl-g-asks IdleWaitHoldsNothing
 RestartWait restart-wait-mutation-release-early NoUncancellableWait
 RestartWait restart-wait-mutation-cancel-skips-subagents HeldOnlyWhileRestartWaits
 RestartWait restart-wait-mutation-auto-ignores-draft AutoRestartOnlyWhenIdle
+RestartWait restart-wait-mutation-screen-mail-ignored NoMailLostAtExit
+RestartWait restart-wait-mutation-admits-during-wait NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-mutation-queue-skips-wait NoMailLostAtExit
+RestartWait restart-wait-mutation-ctrlg-no-recheck NoMailLostAtExit
+RestartWait restart-wait-mutation-steer-skips-ask NoMailLostAtExit
+RestartWait restart-wait-mutation-recheck-skips-unregistered NoMailLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -
@@ -171,4 +207,19 @@ ChildResume childresume-mutation-reports-first NoReplacedReport
 ChildResume childresume-mutation-double OneContinuation
 ChildResume childresume-mutation-start-in-open BindReachesLoop
 ChildResume childresume-simulate simulate -simulate num=20000 -depth 40 -seed 1
+HeadlessClose headless-close-ask -
+HeadlessClose headless-close-acp -
+HeadlessClose headless-close-ask-current-term CloseResumes
+HeadlessClose headless-close-ask-current-hup NoFalseCrash
+HeadlessClose headless-close-acp-current-eof CloseResumes
+HeadlessClose headless-close-acp-current-kill KillCounts
+HeadlessClose headless-close-ask-design-b CloseResumes
+HeadlessClose headless-close-acp-design-b KillCounts
+HeadlessClose headless-close-mutation-int-closes InterruptCancels
+HeadlessClose headless-close-mutation-close-skips-save NoFalseCrash
+HeadlessClose headless-close-mutation-eof-cancels CloseResumes
+HeadlessClose headless-close-mutation-no-record KillCounts
+HeadlessClose headless-close-mutation-no-latch NoStepAfterClose
+HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
+HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
 EOF

@@ -12,6 +12,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
+const testing_corpus = @import("testing_corpus.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -32,6 +33,26 @@ const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 /// tables instead of one byte per step ("slicing by 8"). Every line of a
 /// resume and every page read is checked, so this is on the hot path.
 pub fn crc32c(bytes: []const u8) u32 {
+    if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
+        var c: u32 = 0xFFFF_FFFF;
+        var i: usize = 0;
+        while (i + 8 <= bytes.len) : (i += 8) {
+            const word = std.mem.readInt(u64, bytes[i..][0..8], .little);
+            c = asm ("crc32cx %[out:w], %[in:w], %[w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [w] "r" (word),
+            );
+        }
+        for (bytes[i..]) |byte| {
+            c = asm ("crc32cb %[out:w], %[in:w], %[b:w]"
+                : [out] "=r" (-> u32),
+                : [in] "r" (c),
+                  [b] "r" (@as(u32, byte)),
+            );
+        }
+        return ~c;
+    }
     const t = &crc_tables;
     var c: u32 = 0xFFFF_FFFF;
     var i: usize = 0;
@@ -774,6 +795,10 @@ test "any prefix of a valid log scans to its last complete line" {
 
 test "scanning never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzScan, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_log_scan.*) });
+}
+
+test "every saved input of the session_log_scan fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_log_scan);
 }
 
 fn fuzzScan(_: void, smith: *testing.Smith) anyerror!void {

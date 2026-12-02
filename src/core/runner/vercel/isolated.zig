@@ -341,6 +341,10 @@ test "a sandbox list page parses or is refused, and a parsed page has bounded na
     });
 }
 
+test "every saved input of the vercel_list_page fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_list_page);
+}
+
 test "the profile's network arguments name one policy, and the first unknown word is named (I2)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

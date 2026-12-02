@@ -1,11 +1,9 @@
 const std = @import("std");
-const agents = @import("../../core/agents/agents.zig");
 const agent_runtime = @import("../../core/agent/agent_runtime.zig");
 const hooks = @import("../../core/hooks/hooks.zig");
 const notification_contract = @import("../../core/notifications/notification_contract.zig");
 const notification_sound = @import("../../core/notifications/sound.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const app_session_runtime = @import("../../core/app/app_session_runtime.zig");
 
 const Preferences = notification_contract.Preferences;
 const Kind = notification_contract.Kind;
@@ -269,7 +267,8 @@ fn Runtime(comptime App: type) type {
         /// Queues a cue on the first slot's worker queue. Only interactive
         /// scopes, which are main's turns, are enabled, and the turn-end hook
         /// runs on the worker of the turn that ended. The main loop
-        /// still drains that queue after the first instance closes.
+        /// still drains that queue after the first instance closes
+        /// (`app_agents_runtime.zig` `handOnClosedFirstCues`).
         fn enqueue(app: *App, notification: Notification) void {
             app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .notification = notification }) catch |err| {
                 debug_trace.logf(

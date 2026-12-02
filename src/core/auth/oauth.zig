@@ -151,23 +151,25 @@ pub fn expiryTimestampMs(now_ms: i64, expires_in_seconds: i64) OAuthError!i64 {
 pub fn randomUrlSafeSecret(alloc: Allocator) ![]u8 {
     var entropy: [32]u8 = undefined;
     try io_mod.getIo().randomSecure(&entropy);
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(entropy.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(entropy.len);
     const encoded = try alloc.alloc(u8, encoded_len);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, &entropy);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, &entropy);
     return encoded;
 }
 
 pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
     var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(digest.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(digest.len);
     const encoded = try alloc.alloc(u8, encoded_len);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, &digest);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, &digest);
     return encoded;
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
+    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
+    if (url_authority.hasSpaceOrControl(url)) return false;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -719,6 +721,22 @@ test "a loopback endpoint override refuses a bracketed host with text after it, 
     }
 }
 
+test "a loopback endpoint override refuses a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/token\r\nX-Injected: 1",
+        "http://127.0.0.1:43123/to\nken",
+        "http://127.0.0.1:43123/to ken",
+        "http://localhost:43123/to\tken",
+        "http://[::1]:43123/to\x7fken",
+    }) |url| {
+        std.testing.expect(!isLoopbackHttpUrl(url)) catch |err| {
+            std.debug.print("url {f}\n", .{std.zig.fmtString(url)});
+            return err;
+        };
+    }
+    try std.testing.expect(isLoopbackHttpUrl("http://127.0.0.1:43123/to%20ken"));
+}
+
 test "OAuth form codec preserves encoding and first-value query semantics" {
     const alloc = std.testing.allocator;
     var encoded: std.Io.Writer.Allocating = .init(alloc);
@@ -1156,6 +1174,10 @@ test "an OAuth reply gives back no block that still holds its secrets on fuzzed 
             "\x00\x00\x08\x03\x02\x00",
         }) ++ @import("fuzz_corpus").oauth_reply_secrets.*),
     });
+}
+
+test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").oauth_reply_secrets);
 }
 
 /// Builds a reply from a fuzzed recipe, three bytes a field, in which only

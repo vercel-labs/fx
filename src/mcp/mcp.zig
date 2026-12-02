@@ -3,8 +3,6 @@
 //! Files under `src/mcp/` import only `std` and each other. The host passes in
 //! `std.Io` and everything else through `host.zig`.
 
-const std = @import("std");
-
 /// JSON-RPC message decoding and encoding.
 pub const wire = @import("protocol/wire.zig");
 

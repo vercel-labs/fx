@@ -289,7 +289,6 @@ const Entry = struct {
         const converted_content = try alloc.dupe(u8, data.converted_content);
         errdefer alloc.free(converted_content);
         const artifact_ref = if (data.artifact_ref) |ref| try cloneArtifactRef(alloc, ref) else null;
-        errdefer if (artifact_ref) |owned| freeArtifactRef(alloc, owned);
 
         return .{
             .submitted_url = submitted_url,
@@ -324,7 +323,6 @@ const Entry = struct {
         const converted_content = try alloc.dupe(u8, self.converted_content);
         errdefer alloc.free(converted_content);
         const artifact_ref = if (self.artifact_ref) |ref| try cloneOwnedArtifactRef(alloc, ref) else null;
-        errdefer if (artifact_ref) |owned| freeArtifactRef(alloc, owned);
 
         return .{
             .submitted_url = submitted_url,

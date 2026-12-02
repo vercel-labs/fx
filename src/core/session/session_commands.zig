@@ -1,5 +1,4 @@
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -11,6 +10,7 @@ const auth_runtime = @import("../auth/auth_runtime.zig");
 const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const host = @import("../hosts/host.zig");
@@ -19,7 +19,6 @@ const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -180,6 +179,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => {},
         }
     }
@@ -813,16 +813,14 @@ pub fn Commands(comptime App: type) type {
 
         const ultrafast_unavailable_notice = "This model does not come with an Ultrafast mode.";
 
-        /// What fx knows about the agent's model's Ultrafast mode. An app with no catalog to ask counts the model's
-        /// capabilities as loaded.
+        /// What fx knows about the agent's model's Ultrafast mode, from one read of its capabilities. A command
+        /// takes this once and both decides and explains from it.
         fn ultrafastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.UltrafastAvailability {
             const model = provider_runtime.modelOf(app, agent);
-            const entry_loaded = if (comptime @hasDecl(App, "modelCatalogEntryLoaded")) app.modelCatalogEntryLoaded(model) else true;
             return model_capabilities.ultrafastAvailability(
                 model_capabilities.resolveForApp(App, app, model),
                 provider_runtime.providerOf(app, agent),
                 model,
-                entry_loaded,
             );
         }
 
@@ -841,57 +839,83 @@ pub fn Commands(comptime App: type) type {
             }, true);
         }
 
-        /// Says why `/ultrafast on` left Ultrafast off on a model without verified support. Only a model fx knows has
-        /// none gets the "does not come with" line; before its catalog entry loads, fx says it cannot tell yet.
-        fn writeUltrafastOnRefused(app: *App, agent: *AppAgent) !void {
-            const loading = if (comptime @hasDecl(App, "isModelCacheLoading")) app.isModelCacheLoading() else false;
-            const body = switch (ultrafastAvailabilityOf(app, agent)) {
-                .unknown => if (loading)
-                    "Ultrafast availability for this model is still loading; try /ultrafast on again in a moment."
-                else
-                    "fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off.",
-                .missing, .available => ultrafast_unavailable_notice,
+        /// Says why `/ultrafast on` left Ultrafast off, from the availability the refusal was decided on. Only a
+        /// model fx knows has none gets the "does not come with" line; before its catalog entry loads, fx says it
+        /// cannot tell yet.
+        fn writeUltrafastOnRefused(app: *App, refused: UltrafastRefusal) !void {
+            const body = switch (refused) {
+                .missing => ultrafast_unavailable_notice,
+                .loading => "Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+                .unconfirmed => "fx cannot confirm that this model has an Ultrafast mode, so Ultrafast stays off.",
             };
             try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = body }, true);
+        }
+
+        /// Why Ultrafast cannot turn on: the availability values that refuse it.
+        const UltrafastRefusal = enum { missing, loading, unconfirmed };
+
+        fn ultrafastRefusal(availability: model_capabilities.UltrafastAvailability) ?UltrafastRefusal {
+            return switch (availability) {
+                .available => null,
+                .missing => .missing,
+                .loading => .loading,
+                .unconfirmed => .unconfirmed,
+            };
         }
 
         /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
         /// that supports it. A value that already matches applies at once, as before.
         pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
-            if (!try fastModeReachable(app, agent, enabled)) return;
-            if (try app_agent_runtime.holdConfigChange(app, agent, app_agent_runtime.onOffSettingChange(.fast_mode, enabled))) return;
-            try applyFastChange(app, agent, enabled);
+            const availability = fastAvailabilityOf(app, agent);
+            if (!try fastChangeAllowed(app, availability, enabled)) return;
+            if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.fast_mode, enabled))) return;
+            try applyFastModeFrom(app, agent, enabled, availability, true, true);
         }
 
         /// The fast mode apply step, once no hook holds it. `setFastMode` calls it after its check, and so does the
-        /// settings gate's finish.
+        /// settings gate's finish. It reads the capabilities once, for its own check and apply.
         pub fn applyFastChange(app: *App, agent: *AppAgent, enabled: bool) !void {
-            if (!try fastModeReachable(app, agent, enabled)) return;
-            try applyFastMode(app, agent, enabled, true, true);
+            const availability = fastAvailabilityOf(app, agent);
+            if (!try fastChangeAllowed(app, availability, enabled)) return;
+            try applyFastModeFrom(app, agent, enabled, availability, true, true);
         }
 
-        /// Whether fast mode can turn to `enabled` on the agent's model. Only turning it on needs support, and a model
-        /// without it gets a notice.
-        fn fastModeReachable(app: *App, agent: *AppAgent, enabled: bool) !bool {
+        /// What fx knows about the agent's model's fast mode, from one read of its capabilities. A command takes this
+        /// once and both decides and applies from it.
+        fn fastAvailabilityOf(app: *App, agent: *AppAgent) model_capabilities.FastAvailability {
+            const model = provider_runtime.modelOf(app, agent);
+            return model_capabilities.fastAvailability(
+                model_capabilities.resolveForApp(App, app, model),
+                provider_runtime.providerOf(app, agent),
+            );
+        }
+
+        /// Whether fast mode can turn to `enabled` given `availability`, the one read its caller decided on. Only
+        /// turning it on needs support; any other answer gets its notice and no change.
+        fn fastChangeAllowed(app: *App, availability: model_capabilities.FastAvailability, enabled: bool) !bool {
             if (!enabled) return true;
-            if (model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_fast_mode) return true;
-            try app.writeDomainNotice(.{
-                .topic = "fast",
-                .tone = .neutral,
-                .body = "This model does not come with a fast mode.",
-            }, true);
+            const body = switch (availability) {
+                .available => return true,
+                .missing => "This model does not come with a fast mode.",
+                .loading => "Fast mode availability for this model is still loading; try /fast again in a moment.",
+                .unconfirmed => "fx cannot confirm that this model has a fast mode, so fast mode stays off.",
+            };
+            try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = body }, true);
             app.shell.render_requests.request(.footer);
             return false;
         }
 
         /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (R2.1). A model without
-        /// ultrafast mode gets applyUltrafastMode's notice and no check, because nothing changes.
+        /// ultrafast mode gets the refusal notice and no check, because nothing changes. One availability read
+        /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
-            if (enabled != agent.worker.agent_turn_settings.ultrafast_mode and ultrafastReachable(app, agent, enabled)) {
-                if (try app_agent_runtime.holdConfigChange(app, agent, app_agent_runtime.onOffSettingChange(.ultrafast_mode, enabled))) return;
+            const availability = ultrafastAvailabilityOf(app, agent);
+            const applies = !enabled or availability == .available;
+            if (enabled != agent.worker.agent_turn_settings.ultrafast_mode and applies) {
+                if (try app_agent_runtime.holdConfigChange(app, agent, setting_change.onOffSettingChange(.ultrafast_mode, enabled))) return;
             }
-            try applyUltrafastChange(app, agent, enabled);
+            try applyUltrafastModeFrom(app, agent, enabled, availability, true, true);
         }
 
         /// The ultrafast mode apply step, once no hook holds it. `setUltrafastMode` calls it after its check, and so does
@@ -900,15 +924,10 @@ pub fn Commands(comptime App: type) type {
             try applyUltrafastMode(app, agent, enabled, true, true);
         }
 
-        fn ultrafastReachable(app: *App, agent: *AppAgent, enabled: bool) bool {
-            if (!enabled) return true;
-            return model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_ultrafast_mode;
-        }
-
         /// `agent`'s fast mode: the app's for the agent in context, else the
         /// mode its slot keeps while it is hidden. The setter follows the
         /// same split, so a subagent's change never moves the screen's mode.
-        fn fastModeOf(app: *App, agent: *const AppAgent) bool {
+        pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime @hasDecl(App, "fastModeOf")) return app.fastModeOf(agent);
             return app.fast_mode;
         }
@@ -919,6 +938,11 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyFastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
+            try applyFastModeFrom(app, agent, enabled, fastAvailabilityOf(app, agent), announce, persist);
+        }
+
+        /// Applies fast mode from `availability`, the one read its caller decided on.
+        fn applyFastModeFrom(app: *App, agent: *AppAgent, enabled: bool, availability: model_capabilities.FastAvailability, announce: bool, persist: bool) !void {
             const previous = fastModeOf(app, agent);
             const previous_ultrafast = agent.worker.agent_turn_settings.ultrafast_mode;
             storeFastMode(app, agent, enabled);
@@ -941,7 +965,7 @@ pub fn Commands(comptime App: type) type {
                     if (previous_ultrafast) "true" else "false",
                     if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
                     provider_runtime.modelOf(app, agent),
-                    if (model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent)).supports_fast_mode) "true" else "false",
+                    if (availability == .available) "true" else "false",
                 },
             );
 
@@ -964,7 +988,7 @@ pub fn Commands(comptime App: type) type {
                 const label = if (fastModeOf(app, agent)) "on" else "off";
                 try app.writeDomainNotice(.{ .topic = "fast", .tone = .neutral, .body = label }, true);
                 const model = provider_runtime.modelOf(app, agent);
-                if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and tokenPassModelRunsFast(app, agent, model)) {
+                if (fastModeOf(app, agent) and isGatewayTokenPassModel(app, agent, model) and availability == .available) {
                     try warnTokenPassFast(app);
                 }
                 if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
@@ -973,14 +997,26 @@ pub fn Commands(comptime App: type) type {
         }
 
         fn applyUltrafastMode(app: *App, agent: *AppAgent, enabled: bool, announce: bool, persist: bool) !void {
-            const capabilities = model_capabilities.resolveForApp(App, app, provider_runtime.modelOf(app, agent));
-            if (enabled and !capabilities.supports_ultrafast_mode) {
+            try applyUltrafastModeFrom(app, agent, enabled, ultrafastAvailabilityOf(app, agent), announce, persist);
+        }
+
+        /// Applies the mode from `availability`, the one read its caller decided on.
+        fn applyUltrafastModeFrom(
+            app: *App,
+            agent: *AppAgent,
+            enabled: bool,
+            availability: model_capabilities.UltrafastAvailability,
+            announce: bool,
+            persist: bool,
+        ) !void {
+            const refused = ultrafastRefusal(availability);
+            if (enabled and refused != null) {
                 // A request that is already on stays on, so it is reported as `/ultrafast status` reports it.
                 if (announce) {
                     if (agent.worker.agent_turn_settings.ultrafast_mode) {
                         try app.writeDomainNotice(.{ .topic = "ultrafast", .tone = .neutral, .body = "requested on" }, true);
                     } else {
-                        try writeUltrafastOnRefused(app, agent);
+                        try writeUltrafastOnRefused(app, refused.?);
                     }
                 }
                 app.shell.render_requests.request(.footer);
@@ -998,14 +1034,14 @@ pub fn Commands(comptime App: type) type {
             if (previous_fast != fastModeOf(app, agent)) agent.worker.syncQueuedPromptFastMode(fastModeOf(app, agent));
             debug_trace.logf(
                 "session",
-                "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} supports_ultrafast={s}",
+                "ultrafast mode changed old={s} new={s} fast_old={s} fast_new={s} model={s} availability={s}",
                 .{
                     if (previous_ultrafast) "true" else "false",
                     if (agent.worker.agent_turn_settings.ultrafast_mode) "true" else "false",
                     if (previous_fast) "true" else "false",
                     if (fastModeOf(app, agent)) "true" else "false",
                     provider_runtime.modelOf(app, agent),
-                    if (capabilities.supports_ultrafast_mode) "true" else "false",
+                    @tagName(availability),
                 },
             );
 
@@ -1053,8 +1089,8 @@ pub fn Commands(comptime App: type) type {
             app: *App,
             agent: *AppAgent,
             effort: types.ReasoningEffort,
-            feedback: app_hook_gate_runtime.SettingFeedback,
-            pick: ?app_hook_gate_runtime.PickedModel,
+            feedback: setting_change.SettingFeedback,
+            pick: ?setting_change.PickedModel,
         ) !bool {
             if (std.mem.eql(u8, effort.label(), agent.effort.label())) return false;
             return app_agent_runtime.holdConfigChange(app, agent, .{
@@ -1111,7 +1147,7 @@ pub fn Commands(comptime App: type) type {
 
         /// The effort apply step after its hooks allowed it: applies and saves `effort` as the synchronous path does,
         /// reported as `feedback` says.
-        pub fn applyEffortChange(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, feedback: app_hook_gate_runtime.SettingFeedback) !void {
+        pub fn applyEffortChange(app: *App, agent: *AppAgent, effort: types.ReasoningEffort, feedback: setting_change.SettingFeedback) !void {
             const report: EffortReport = switch (feedback) {
                 .saved => .saved,
                 .named => .named,
@@ -1133,7 +1169,7 @@ pub fn Commands(comptime App: type) type {
             const model = provider_runtime.modelOf(app, agent);
             const capabilities = model_capabilities.resolveForApp(App, app, model);
             const next = model_capabilities.nextReasoningEffort(capabilities, agent.effort) orelse {
-                try writeNoEffortLevelsNotice(app, model, "ctrl+t");
+                try writeNoEffortLevelsNotice(app, model, "ctrl+t", capabilities.catalog_loading and !capabilities.catalog_listed);
                 return;
             };
             if (try holdEffortChange(app, agent, next, .none, null)) return;
@@ -1141,9 +1177,9 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Says why `model` offers no levels: it has none, or its catalog
-        /// entry has not loaded, in which case `retry` names what to try again.
-        fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8) !void {
-            const loading = if (comptime @hasDecl(App, "isModelCacheLoading")) app.isModelCacheLoading() else false;
+        /// entry has not loaded, in which case `retry` names what to try again. `loading` is the catalog state of the
+        /// capabilities the caller read, so the notice explains the same read that found no levels.
+        fn writeNoEffortLevelsNotice(app: *App, model: []const u8, retry: []const u8, loading: bool) !void {
             const message = if (loading)
                 try app.alloc.print("levels for {s} are still loading; try {s} again in a moment", .{ model, retry })
             else
@@ -1167,7 +1203,7 @@ pub fn Commands(comptime App: type) type {
             const model = provider_runtime.modelOf(app, agent);
             const capabilities = model_capabilities.resolveForApp(App, app, model);
             if (capabilities.reasoning_efforts.len == 0) {
-                try writeNoEffortLevelsNotice(app, model, "/effort");
+                try writeNoEffortLevelsNotice(app, model, "/effort", capabilities.catalog_loading and !capabilities.catalog_listed);
                 return .done;
             }
             const level = std.mem.trim(u8, rest, " \t\r\n");
@@ -1204,22 +1240,40 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectModelFromPickerFrom(app, agent, model, model_capabilities.resolveForApp(App, app, model), effort, fast_mode, ultrafast_mode);
+        }
+
+        /// `selectModelFromPicker` for a model whose capabilities `picked` the caller already read.
+        pub fn selectModelFromPickerFrom(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
+            // Submitting the choice ends the picker: it lets go of its agent
+            // and gives back the draft it borrowed the composer for. The pick
+            // now owns its target, and a hook check that holds it carries the
+            // target itself (`app_agent_runtime.gatedAgent`), so closing menus
+            // never drops it and its end never touches a newer picker.
+            endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const picked = model_capabilities.resolveForApp(App, app, model);
-            const pick: app_hook_gate_runtime.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
+            const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
-            try continuePickedModel(app, target, pick, effort);
+            try continuePickedModel(app, target, pick, effort, picked);
         }
 
         /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
         /// offers a speed gets it.
-        fn pickedSpeed(app: *App, model: []const u8, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
-            const capabilities = model_capabilities.resolveForApp(App, app, model);
-            const ultrafast = capabilities.supports_ultrafast_mode and ultrafast_mode;
+        /// `capabilities` is `model`'s, read once by the caller.
+        fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, capabilities: model_capabilities.Capabilities, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
+            const ultrafast = ultrafast_mode and model_capabilities.ultrafastSupported(capabilities, provider_runtime.providerOf(app, agent), model);
             return .{ .fast = capabilities.supports_fast_mode and fast_mode and !ultrafast, .ultrafast = ultrafast };
         }
 
@@ -1227,8 +1281,8 @@ pub fn Commands(comptime App: type) type {
         /// turns a speed on is named first, so a pick is checked as the speed it chooses.
         const PickedSpeedChange = struct { setting: settings_catalog.SettingId, enabled: bool };
 
-        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel) ?PickedSpeedChange {
-            const speed = pickedSpeed(app, pick.model, pick.fast_mode, pick.ultrafast_mode);
+        fn pickedSpeedChange(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, capabilities: model_capabilities.Capabilities) ?PickedSpeedChange {
+            const speed = pickedSpeed(app, agent, pick.model, capabilities, pick.fast_mode, pick.ultrafast_mode);
             const ultrafast_now = agent.worker.agent_turn_settings.ultrafast_mode;
             const fast_now = fastModeOf(app, agent);
             if (speed.ultrafast and !ultrafast_now) return .{ .setting = .ultrafast_mode, .enabled = true };
@@ -1239,9 +1293,10 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
-        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, effort: types.ReasoningEffort) !bool {
-            const change = pickedSpeedChange(app, agent, pick) orelse return false;
-            var setting = app_agent_runtime.onOffSettingChange(change.setting, change.enabled);
+        /// `capabilities` is the picked model's, read once by `continuePickedModel`.
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
+            const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
+            var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
             setting.effort = effort;
             setting.picked = pick;
             return app_agent_runtime.holdConfigChange(app, agent, setting);
@@ -1249,27 +1304,31 @@ pub fn Commands(comptime App: type) type {
 
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
         /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
-        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, effort: types.ReasoningEffort) !void {
-            if (try holdPickedSpeed(app, agent, pick, effort)) return;
-            try startPickedModel(app, agent, pick, effort);
+        pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
+            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+            if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
+            try startPickedModel(app, agent, pick, effort, capabilities);
         }
 
         /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
         /// has allowed the pick.
-        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: app_hook_gate_runtime.PickedModel, effort: types.ReasoningEffort) !void {
+        pub fn startPickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             try startModelChange(app, agent, .{
                 .from = provider_runtime.modelOf(app, agent),
                 .to = pick.model,
                 .announce = false,
                 .picker = .{ .effort = effort, .fast_mode = pick.fast_mode, .ultrafast_mode = pick.ultrafast_mode },
-            });
+            }, picked);
         }
 
-        /// Gives back the draft a card's "Change model" set aside when it
-        /// opened the picker for a subagent (`openModelPickerForAgent`).
-        fn restoreCardModelPickerDraft(app: *App) void {
+        /// Ends the picker opened for an agent (`openModelPickerForAgent`)
+        /// once its choice is submitted: the picker lets go of the agent and
+        /// gives back the draft it set aside. A Ctrl+P draft settles after
+        /// the key (`settleModelPickerDraft`).
+        fn endPickerOnSubmit(app: *App) void {
+            clearModelChoiceTarget(app);
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -1283,12 +1342,6 @@ pub fn Commands(comptime App: type) type {
         /// screen again.
         fn clearModelChoiceTarget(app: *App) void {
             if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = null;
-        }
-
-        /// Cleans up card model picker state when a gated picker choice is refused or cancelled.
-        pub fn finishAbortedModelPick(app: *App) void {
-            clearModelChoiceTarget(app);
-            restoreCardModelPickerDraft(app);
         }
 
         fn permissionWorkspaceRoot(
@@ -1481,7 +1534,7 @@ pub fn Commands(comptime App: type) type {
                 .to = resolved,
                 .announce = announce,
                 .picker = null,
-            });
+            }, null);
         }
 
         /// Whether a `/fast` or `/ultrafast` change is saved. Each saves the
@@ -1565,9 +1618,11 @@ pub fn Commands(comptime App: type) type {
 
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
         /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
-        fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange) !void {
-            if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change);
-            if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change);
+        /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
+        /// now; a change that a hook holds reads them again when it finishes.
+        fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
+            if (comptime !@hasField(App, "hook_gate")) return applyModelChange(app, agent, change, picked);
+            if (std.mem.eql(u8, change.from, change.to)) return applyModelChange(app, agent, change, picked);
             const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
             const session_id = app_session_runtime.Runtime(App).activeSessionId(agent);
             const started = app.hook_gate.begin(lifecycle, .{ .model = change }, @intFromPtr(agent), session_id) catch |err| {
@@ -1580,13 +1635,13 @@ pub fn Commands(comptime App: type) type {
                 }
                 return;
             };
-            if (!started) try applyModelChange(app, agent, change);
+            if (!started) try applyModelChange(app, agent, change, picked);
         }
 
         /// The model change itself and what follows it, once no hook refuses it: replaces the model, starts the
         /// PostModelSwitch check, then finishes what the change asked for. A picker change sets its effort and speed; a
         /// typed change prints its announcement. Both save the choice. Runs on the UI thread.
-        fn applyModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange) !void {
+        fn applyModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
             var arena_state = std.heap.ArenaAllocator.init(app.alloc);
             defer arena_state.deinit();
             // Copied before the change: replacing the model frees the text it was holding.
@@ -1595,7 +1650,7 @@ pub fn Commands(comptime App: type) type {
             try applyResolvedModel(app, agent, change.to);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
             settleStartModel(app);
-            if (change.picker) |choice| return finishPickerChoice(app, agent, change.to, choice);
+            if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
             }
@@ -1617,27 +1672,33 @@ pub fn Commands(comptime App: type) type {
             );
         }
 
-        /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved choice.
+        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
         fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
+            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model));
+        }
+
+        /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
+        /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
+        fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities) !void {
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.providerOf(app, agent),
                 .model = model,
             };
-            const capabilities = model_capabilities.resolveForApp(App, app, model);
+            const provider = provider_runtime.providerOf(app, agent);
             if (capabilities.reasoning_efforts.len > 0) {
                 try applyEffort(app, agent, choice.effort, .none, false);
                 patch.effort = choice.effort;
             }
-            const speed = pickedSpeed(app, model, choice.fast_mode, choice.ultrafast_mode);
+            const speed = pickedSpeed(app, agent, model, capabilities, choice.fast_mode, choice.ultrafast_mode);
             if (speed.fast != fastModeOf(app, agent)) {
-                try applyFastMode(app, agent, speed.fast, false, false);
+                try applyFastModeFrom(app, agent, speed.fast, model_capabilities.fastAvailability(capabilities, provider), false, false);
             }
             if (speed.ultrafast != agent.worker.agent_turn_settings.ultrafast_mode) {
-                try applyUltrafastMode(app, agent, speed.ultrafast, false, false);
+                try applyUltrafastModeFrom(app, agent, speed.ultrafast, model_capabilities.ultrafastAvailability(capabilities, provider, model), false, false);
             }
             patch.fast_mode = fastModeOf(app, agent);
             patch.ultrafast_mode = agent.worker.agent_turn_settings.ultrafast_mode;
-            try announceModelSelection(app, agent);
+            try announceModelSelectionFrom(app, agent, model, capabilities);
             try persistPreferenceTargets(app, agent, patch, "model picker", false);
             // A view that changed a waiting subagent's model continues that
             // subagent's request with it, as its picker would on its own
@@ -1654,10 +1715,6 @@ pub fn Commands(comptime App: type) type {
                     if (comptime @hasDecl(@TypeOf(agent.worker), "requestRecoveryContinue")) agent.worker.requestRecoveryContinue();
                 }
             }
-            clearModelChoiceTarget(app);
-            // The pick is done: the draft the picker borrowed the composer for
-            // comes back exactly as the person left it.
-            restoreCardModelPickerDraft(app);
         }
 
         /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the screen and its session
@@ -1666,7 +1723,6 @@ pub fn Commands(comptime App: type) type {
             if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
                 debug_trace.logf("hooks", "dropped the model change: the screen or the session changed while its hook check ran", .{});
                 app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was dropped: the session changed while its hooks ran.");
-                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
                 return;
             }
             switch (taken.result.outcome) {
@@ -1675,24 +1731,24 @@ pub fn Commands(comptime App: type) type {
                 .cancelled => app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was cancelled. Its hooks were stopped."),
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PreModelSwitch");
-            if (taken.result.outcome != .allowed) {
-                if (taken.change == .model and taken.change.model.picker != null) finishAbortedModelPick(app);
-                return;
-            }
+            // A refused or stopped pick changes nothing: its picker ended when
+            // it was submitted.
+            if (taken.result.outcome != .allowed) return;
             switch (taken.change) {
                 .model => |change| {
-                    const target = if (change.picker != null) modelChoiceTarget(app) orelse agents.screenAgentOf(app) else agents.screenAgentOf(app);
-                    try applyModelChange(app, target, change);
+                    const target = app_agent_runtime.gatedAgent(app, taken) orelse return;
+                    try applyModelChange(app, target, change, null);
                 },
                 .permission_mode, .setting, .model_switched => unreachable,
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the session's next turn. A
-        /// changed screen or session drops it, with a trace. A cancelled check keeps no context.
+        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
+        /// trace. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
             if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the screen or the session changed while its hooks ran", .{});
+                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the agent that switched closed or changed session while its hooks ran", .{});
                 return;
             }
             if (taken.result.outcome == .cancelled) {
@@ -1701,7 +1757,9 @@ pub fn Commands(comptime App: type) type {
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
             const framed = taken.result.context orelse return;
-            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, agents.screenAgentOf(app)).user_hooks orelse return;
+            // The agent that switched, wherever the screen is: `gatedTargetIsCurrent` found it above.
+            const switched = app_agent_runtime.gatedAgent(app, taken) orelse return;
+            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
             runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
 
@@ -1718,28 +1776,28 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// A model the user chose keeps its place: the Token Pass check no
-        /// longer picks the start model (`src/core/app/token_pass_check.zig`).
+        /// longer picks the start model (`src/core/gateway/token_pass_check.zig`).
         fn settleStartModel(app: *App) void {
             if (comptime @hasField(App, "token_pass_check")) app.token_pass_check.settle("model_choice");
         }
 
         /// Puts `agent` on `model` at `fast_mode` for this run, without a
         /// notice and without saving either: the model a new session starts
-        /// on for its team (`src/core/app/token_pass_check.zig`).
+        /// on for its team (`src/core/app/token_pass_runtime.zig`).
         pub fn adoptStartModel(app: *App, agent: *AppAgent, model: []const u8, fast_mode: bool) !void {
             // Not asked of the hooks or announced: the token-pass start model is picked for the person.
             try applyResolvedModel(app, agent, model);
-            if (app.fast_mode != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
+            if (fastModeOf(app, agent) != fast_mode) try applyFastMode(app, agent, fast_mode, false, false);
         }
 
         /// The line a model change writes: the view's own for the agent on
         /// screen, and the subagent's name for a change a view made for a
         /// subagent, since that choice never reaches the agent on screen.
         /// Caller owns the returned text.
-        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8) ![]u8 {
+        fn modelChangeLine(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) ![]u8 {
             const speed: []const u8 = if (agent.worker.agent_turn_settings.ultrafast_mode)
                 "ultrafast"
-            else if (fastModeOf(app, agent) or model_capabilities.resolveForApp(App, app, selected).intrinsic_fast)
+            else if (fastModeOf(app, agent) or capabilities.intrinsic_fast)
                 "fast"
             else
                 "normal";
@@ -1764,18 +1822,23 @@ pub fn Commands(comptime App: type) type {
 
         fn announceModelSelection(app: *App, agent: *AppAgent) !void {
             const selected = provider_runtime.modelOf(app, agent);
-            const line = try modelChangeLine(app, agent, selected);
+            try announceModelSelectionFrom(app, agent, selected, model_capabilities.resolveForApp(App, app, selected));
+        }
+
+        /// The announcement of `selected`, from `capabilities`, the one read its caller made of `selected`.
+        fn announceModelSelectionFrom(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) !void {
+            const line = try modelChangeLine(app, agent, selected, capabilities);
             defer app.alloc.free(line);
             try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = line }, true);
-            try announceTokenPass(app, agent, selected);
+            try announceTokenPass(app, agent, selected, capabilities);
             if (comptime @hasDecl(App, "playInteractionSound")) app.playInteractionSound();
         }
 
         /// After a switch to a Token Pass model of a team with Token Pass: a
         /// warning when Fast mode would bill AI Gateway credits instead.
-        fn announceTokenPass(app: *App, agent: *AppAgent, selected: []const u8) !void {
+        fn announceTokenPass(app: *App, agent: *AppAgent, selected: []const u8, capabilities: model_capabilities.Capabilities) !void {
             if (!isGatewayTokenPassModel(app, agent, selected)) return;
-            if (tokenPassModelRunsFast(app, agent, selected)) try warnTokenPassFast(app);
+            if (tokenPassModelRunsFast(app, agent, capabilities)) try warnTokenPassFast(app);
         }
 
         /// Whether Token Pass credit can pay for `model` on the agent's
@@ -1787,11 +1850,11 @@ pub fn Commands(comptime App: type) type {
             return token_pass_team.paysFor(model);
         }
 
-        /// Whether the agent's speed setting sends `model` at a speed Token
+        /// Whether the agent's speed setting sends a model with `capabilities` at a speed Token
         /// Pass credit does not pay for.
-        fn tokenPassModelRunsFast(app: *App, agent: *AppAgent, model: []const u8) bool {
+        fn tokenPassModelRunsFast(app: *App, agent: *AppAgent, capabilities: model_capabilities.Capabilities) bool {
             return agent.worker.agent_turn_settings.ultrafast_mode or
-                (app.fast_mode and model_capabilities.resolveForApp(App, app, model).supports_fast_mode);
+                (fastModeOf(app, agent) and capabilities.supports_fast_mode);
         }
 
         fn warnTokenPassFast(app: *App) !void {
@@ -2158,83 +2221,6 @@ fn formatAllowlistChange(
     return out.toOwnedSlice();
 }
 
-/// Scores prefix and substring matches above token, subsequence, and partial matches.
-/// Higher scores rank first; zero means no match.
-pub fn fuzzyModelScore(id: []const u8, query: []const u8) i32 {
-    if (query.len == 0) return 0;
-    if (id.len == 0) return 0;
-
-    if (containsIgnoreCase(id, query)) {
-        const bonus: i32 = @intCast(@min(query.len, 50));
-        if (std.mem.startsWith(u8, id, query) or
-            (id.len > query.len and id[id.len - query.len - 1] == '/' and
-                std.ascii.eqlIgnoreCase(id[id.len - query.len ..], query)))
-        {
-            return 120 + bonus;
-        }
-        return 100 + bonus;
-    }
-
-    var tokens_buf: [16][]const u8 = undefined;
-    const token_count = splitQueryTokens(query, &tokens_buf);
-    if (token_count > 1) {
-        var all_present = true;
-        for (tokens_buf[0..token_count]) |token| {
-            if (!containsIgnoreCase(id, token)) {
-                all_present = false;
-                break;
-            }
-        }
-        if (all_present) {
-            return 80 + @as(i32, @intCast(token_count)) * 5;
-        }
-    }
-
-    var qi: usize = 0;
-    var matched: usize = 0;
-    for (id) |c| {
-        if (qi < query.len and std.ascii.toLower(c) == std.ascii.toLower(query[qi])) {
-            qi += 1;
-            matched += 1;
-        }
-    }
-    if (qi == query.len) {
-        return 40 + @as(i32, @intCast(@min(matched, 20)));
-    }
-
-    if (token_count >= 1) {
-        var any_match = false;
-        for (tokens_buf[0..token_count]) |token| {
-            if (containsIgnoreCase(id, token)) {
-                any_match = true;
-                break;
-            }
-        }
-        if (any_match) return 20;
-    }
-
-    return 0;
-}
-
-fn splitQueryTokens(query: []const u8, out: *[16][]const u8) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < query.len and count < 16) {
-        while (i < query.len and isSplitter(query[i])) : (i += 1) {}
-        const start = i;
-        while (i < query.len and !isSplitter(query[i])) : (i += 1) {}
-        if (i > start) {
-            out[count] = query[start..i];
-            count += 1;
-        }
-    }
-    return count;
-}
-
-fn isSplitter(c: u8) bool {
-    return c == ' ' or c == '-' or c == '/' or c == '_';
-}
-
 const FakeSession = struct {
     history_len: usize = 0,
 
@@ -2349,6 +2335,8 @@ const FakeApp = struct {
     transcript: std.ArrayList(u8) = .empty,
     agent_step_limit: usize = 24,
     fast_mode: bool = false,
+    /// The fast mode a hidden subagent keeps, which `fastModeOf` reports for any agent that is not on screen.
+    hidden_fast_mode: bool = false,
     main_agent: struct {
         effort: types.ReasoningEffort = .auto,
         session: FakeSession = .{},
@@ -2361,6 +2349,8 @@ const FakeApp = struct {
     fail_fetch: bool = false,
     last_tone: ?types.NoticeTone = null,
     model_cache_loading: bool = false,
+    catalog_misses_left: usize = 0,
+    capability_reads: usize = 0,
     preference_commit_count: usize = 0,
     last_preference_model: std.ArrayList(u8) = .empty,
     last_preference_provider: ?model_provider.ProviderId = null,
@@ -2467,21 +2457,34 @@ const FakeApp = struct {
     }
 
     pub fn resolvedModelCapabilities(self: *FakeApp, model: []const u8) model_capabilities.Capabilities {
+        self.capability_reads += 1;
+        // A catalog that lands while a command runs: the first reads still miss the entry, with the catalog loading.
+        if (self.catalog_misses_left > 0) {
+            self.catalog_misses_left -= 1;
+            var missed = model_capabilities.capabilitiesForModel(model);
+            missed.catalog_loading = true;
+            return missed;
+        }
+        var capabilities = model_capabilities.capabilitiesForModel(model);
         if (self.gateway_metadata_model) |metadata_model| {
             if (std.mem.eql(u8, metadata_model, model)) {
-                return model_capabilities.resolveCapabilities(model, self.gateway_metadata);
+                capabilities = model_capabilities.resolveCapabilities(model, self.gateway_metadata);
             }
         }
-        return model_capabilities.capabilitiesForModel(model);
+        capabilities.catalog_loading = self.model_cache_loading;
+        return capabilities;
     }
 
     pub fn isModelCacheLoading(self: *const FakeApp) bool {
         return self.model_cache_loading;
     }
 
-    pub fn modelCatalogEntryLoaded(self: *const FakeApp, model: []const u8) bool {
-        const loaded = self.gateway_metadata_model orelse return false;
-        return std.mem.eql(u8, loaded, model);
+    pub fn fastModeOf(self: *const FakeApp, who: *const @FieldType(FakeApp, "main_agent")) bool {
+        return if (who == &self.main_agent) self.fast_mode else self.hidden_fast_mode;
+    }
+
+    pub fn setFastModeFor(self: *FakeApp, who: *const @FieldType(FakeApp, "main_agent"), enabled: bool) void {
+        if (who == &self.main_agent) self.fast_mode = enabled else self.hidden_fast_mode = enabled;
     }
 
     fn setGatewayControls(
@@ -3445,6 +3448,91 @@ test "session_commands /ultrafast on an OpenAI model whose loaded catalog entry 
     }
 }
 
+test "session_commands /ultrafast on refuses a model off the Ultrafast route even when its catalog entry has the tier" {
+    const alloc = std.testing.allocator;
+    // The Gateway catalog marks an OpenAI-owned model with an Ultrafast price, but fx sends Ultrafast only to
+    // `openai/` models, so the request would fail every prompt.
+    for ([_][]const u8{ "on", "status" }) |payload| {
+        var app = try FakeApp.init(alloc, "/tmp/workspace", "partner/gpt-6-astra");
+        defer app.deinit();
+        app.setGatewayControls("partner/gpt-6-astra", &.{}, false);
+        app.gateway_metadata.supports_ultrafast_mode = true;
+
+        try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), payload);
+
+        try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, app.text(), "* ultrafast: This model does not come with an Ultrafast mode."));
+        try std.testing.expect(std.mem.find(u8, app.text(), "requested") == null);
+        try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    }
+}
+
+test "session_commands /ultrafast on decides and explains from one read of the catalog" {
+    const alloc = std.testing.allocator;
+    // The catalog entry lands while the command runs: its first reads miss the entry, later ones find it. The
+    // refusal must explain the read it decided on, never call the model one without Ultrafast.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+    app.model_cache_loading = true;
+    app.catalog_misses_left = 2;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        app.text(),
+        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+    ));
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "session_commands /ultrafast on asks its hook and applies from the same read" {
+    const alloc = std.testing.allocator;
+    // The ConfigChange check is asked only for a change that can apply. When the check and the apply read the catalog
+    // apart, a catalog that lands between them turns Ultrafast on with no check asked. One read decides both.
+    var supported = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer supported.deinit();
+    supported.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    supported.gateway_metadata.supports_ultrafast_mode = true;
+    try Commands(FakeApp).handleUltrafast(&supported, (&supported).agent(), "on");
+    try std.testing.expect(supported.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), supported.capability_reads);
+
+    var landing = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer landing.deinit();
+    landing.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    landing.gateway_metadata.supports_ultrafast_mode = true;
+    landing.catalog_misses_left = 1;
+    try Commands(FakeApp).handleUltrafast(&landing, (&landing).agent(), "on");
+    try std.testing.expect(!landing.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), landing.capability_reads);
+    try std.testing.expectEqual(@as(usize, 0), landing.preference_commit_count);
+}
+
+test "session_commands /ultrafast on says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The refused read found the catalog still loading. By the time the notice is written the catalog has landed
+    // without this entry, so a second look at the loading state would say fx cannot confirm instead.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 2;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).handleUltrafast(&app, (&app).agent(), "on");
+
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(
+        u8,
+        app.text(),
+        "* ultrafast: Ultrafast availability for this model is still loading; try /ultrafast on again in a moment.",
+    ));
+    try std.testing.expect(std.mem.find(u8, app.text(), "cannot confirm") == null);
+}
+
 test "session_commands /ultrafast off on a model without Ultrafast still turns an active request off" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "google/gemini-4-neon");
@@ -3458,10 +3546,254 @@ test "session_commands /ultrafast off on a model without Ultrafast still turns a
     try std.testing.expect(std.mem.find(u8, app.text(), "does not come with") == null);
 }
 
+test "session_commands /effort says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The one read found the catalog still loading. By the time the notice is written the catalog has landed
+    // without this model, so a second look at the loading state would say the model has no levels.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for openai/gpt-6-astra are still loading; try /effort again in a moment\n",
+        app.text(),
+    );
+}
+
+test "session_commands /fast on says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    // The refused read found the catalog still loading, so fx says so instead of calling the model unable to take fast mode.
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, true);
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expectEqualStrings(
+        "* fast: Fast mode availability for this model is still loading; try /fast again in a moment.\n",
+        app.text(),
+    );
+}
+
+test "session_commands /fast on decides and applies from one capability read" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands applyFastChange refuses fast mode on an unlisted Gateway model once its catalog has settled" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).applyFastChange(&app, (&app).agent(), true);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(!app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expect(app.agent().worker.synced_fast_mode == null);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try expectTranscriptContains(&app, "* fast: fx cannot confirm that this model has a fast mode, so fast mode stays off.");
+}
+
+test "session_commands /fast on a Token Pass model reads capabilities once" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+
+    try Commands(FakeApp).toggleFast(&app, (&app).agent());
+
+    try std.testing.expect(app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands picker choice for a hidden subagent warns about Token Pass fast from the subagent's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode and the hidden subagent is on it, so the warning must follow the subagent.
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+}
+
+test "session_commands picker choice for a hidden subagent does not warn from the screen's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is on fast mode and the hidden subagent is off it, so the warning must not follow the screen.
+    app.fast_mode = true;
+    app.hidden_fast_mode = false;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
+
+    try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
+}
+
+test "session_commands adoptStartModel keeps a hidden subagent's fast mode when it already matches" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode and the hidden subagent is on it, so asking for fast mode changes nothing.
+    app.fast_mode = false;
+    app.hidden_fast_mode = true;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+
+    try std.testing.expect(!app.fast_mode);
+    try std.testing.expect(app.hidden_fast_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.capability_reads);
+    try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+    try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode") == null);
+}
+
+test "session_commands adoptStartModel changes only the hidden subagent's fast mode when it differs" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is on fast mode and the hidden subagent is off it, so only the subagent's mode may change.
+    app.fast_mode = true;
+    app.hidden_fast_mode = false;
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).adoptStartModel(&app, &hidden, "zai/glm-5.3", true);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(app.hidden_fast_mode);
+}
+
+test "session_commands selectModelFromPicker with a speed reads the picked model's capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", .auto, true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands continuePickedModel reads the picked model's capabilities once when no hook asks" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    const pick: setting_change.PickedModel = .{ .model = "anthropic/claude-opus-4.6", .fast_mode = true, .ultrafast_mode = false };
+    try Commands(FakeApp).continuePickedModel(&app, (&app).agent(), pick, .auto, null);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands fast on for a hidden subagent warns about Token Pass fast from the subagent's fast mode" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+    // The screen is off fast mode, and so is the hidden subagent until this turns it on.
+    var hidden: @FieldType(FakeApp, "main_agent") = .{};
+
+    try Commands(FakeApp).applyFastChange(&app, &hidden, true);
+
+    try std.testing.expect(app.hidden_fast_mode);
+    try std.testing.expect(!app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+}
+
+test "session_commands picker choice for fast mode and a Token Pass model reads capabilities once" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.clear();
+    defer token_pass_team.clear();
+    token_pass_team.publishCatalog(&entries);
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "zai/glm-5.3");
+    defer app.deinit();
+    app.setGatewayControls("zai/glm-5.3", &.{}, true);
+
+    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+
+    try std.testing.expect(app.fast_mode);
+    try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands picker choice for Ultrafast reads capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
+    app.gateway_metadata.supports_ultrafast_mode = true;
+
+    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true });
+
+    try std.testing.expect(app.agent().worker.agent_turn_settings.ultrafast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "session_commands toggleFast reports unsupported model and redraws footer" {
     const alloc = std.testing.allocator;
     var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
     defer app.deinit();
+    // The catalog lists this model without fast mode, so the notice is the model's answer, not a missing catalog entry.
+    app.setGatewayControls("openai/gpt-4o", &.{}, false);
 
     try Commands(FakeApp).toggleFast(&app, (&app).agent());
 
@@ -3622,6 +3954,37 @@ test "session_commands /effort and ctrl+t say why a model offers no levels" {
     try std.testing.expectEqual(types.ReasoningEffort.auto, app.agent().effort);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.effort_sync_count);
     try std.testing.expectEqual(@as(usize, 0), app.preference_commit_count);
+}
+
+test "session_commands /effort and ctrl+t say a listed model has no levels while its catalog reloads" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "provider/plain");
+    defer app.deinit();
+    // The catalog lists this model with no levels, and another catalog read is still in flight.
+    app.setGatewayControls("provider/plain", &.{}, false);
+    app.model_cache_loading = true;
+
+    try std.testing.expect(try Commands(FakeApp).handleEffort(&app, (&app).agent(), "") == .done);
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+    app.clearTranscript();
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+    try std.testing.expectEqualStrings("* effort: provider/plain has no levels to choose from\n", app.text());
+}
+
+test "session_commands effort cycle via ctrl+t says still loading from the read it refused on" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-6-astra");
+    defer app.deinit();
+    app.catalog_misses_left = 1;
+    app.model_cache_loading = false;
+
+    try Commands(FakeApp).cycleEffort(&app, (&app).agent());
+
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+    try std.testing.expectEqualStrings(
+        "* effort: levels for openai/gpt-6-astra are still loading; try ctrl+t again in a moment\n",
+        app.text(),
+    );
 }
 
 test "session_commands cycleEffort steps through default and the model's levels, syncs queued prompts, and saves each one" {
@@ -4059,54 +4422,6 @@ test "session_commands model controls remain catalog validated and clear unsuppo
     try std.testing.expect(supported_options.fast);
 }
 
-test "session_commands fuzzyModelScore returns high score for exact substring" {
-    const score = fuzzyModelScore("anthropic/claude-sonnet-4-20250514", "claude-sonnet");
-    try std.testing.expect(score >= 100);
-}
-
-test "session_commands fuzzyModelScore returns higher score for prefix match" {
-    const prefix = fuzzyModelScore("openai/gpt-4o", "openai/gpt-4o");
-    const substr = fuzzyModelScore("openai/gpt-4o-mini", "gpt-4o");
-    try std.testing.expect(prefix > substr);
-}
-
-test "session_commands fuzzyModelScore returns positive for multi-token match" {
-    const score = fuzzyModelScore("anthropic/claude-sonnet-4-20250514", "claude sonnet");
-    try std.testing.expect(score >= 80);
-}
-
-test "session_commands fuzzyModelScore returns positive for subsequence match" {
-    const score = fuzzyModelScore("anthropic/claude-sonnet-4-20250514", "anth son");
-    try std.testing.expect(score > 0);
-}
-
-test "session_commands fuzzyModelScore returns zero for no match" {
-    const score = fuzzyModelScore("openai/gpt-4o", "zzzzz");
-    try std.testing.expectEqual(@as(i32, 0), score);
-}
-
-test "session_commands fuzzyModelScore returns zero for empty query" {
-    try std.testing.expectEqual(@as(i32, 0), fuzzyModelScore("openai/gpt-4o", ""));
-}
-
-test "session_commands splitQueryTokens splits on separators" {
-    var buf: [16][]const u8 = undefined;
-    const count = splitQueryTokens("claude-sonnet/fast", &buf);
-    try std.testing.expectEqual(@as(usize, 3), count);
-    try std.testing.expectEqualStrings("claude", buf[0]);
-    try std.testing.expectEqualStrings("sonnet", buf[1]);
-    try std.testing.expectEqualStrings("fast", buf[2]);
-}
-
-test "session_commands isSplitter recognizes separator characters" {
-    try std.testing.expect(isSplitter(' '));
-    try std.testing.expect(isSplitter('-'));
-    try std.testing.expect(isSplitter('/'));
-    try std.testing.expect(isSplitter('_'));
-    try std.testing.expect(!isSplitter('a'));
-    try std.testing.expect(!isSplitter('0'));
-}
-
 test "session_commands startsWithWord matches word boundary" {
     try std.testing.expect(startsWithWord("add bash gh", "add"));
     try std.testing.expect(startsWithWord("remove bash gh", "remove"));
@@ -4166,13 +4481,13 @@ test "wait card: a model change for a subagent is told in its name and its own s
 
     // The subagent's choice is not the screen's: the line names it, and the
     // speed is the subagent's, not the screen's.
-    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model);
+    const line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.child_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(line);
     try std.testing.expectEqualStrings("payer continues with openai/gpt-5-mini (effort: default, speed: fast)", line);
 
     // The screen's own notice keeps its wording and its speed.
     app.fast_mode = true;
-    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model);
+    const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
 }

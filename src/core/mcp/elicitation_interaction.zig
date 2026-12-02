@@ -7,6 +7,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("server_json_depth.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -248,6 +250,16 @@ const FieldValue = struct {
     }
 };
 
+/// Traces the answers a form drops without sending them: how many and why, never their text (RULES.md R3.8).
+fn traceDroppedFormAnswers(values: []const FieldValue, reason: []const u8) void {
+    var answered: usize = 0;
+    for (values) |value| {
+        if (value.answered) answered += 1;
+    }
+    if (answered == 0) return;
+    debug_trace.logf("mcp", "mcp elicitation dropped form answers count={d} reason={s}", .{ answered, reason });
+}
+
 const FieldAnswer = union(enum) {
     cancelled,
     declined,
@@ -328,11 +340,36 @@ fn answerForm(
     for (form.fields, values) |field, *value| {
         value.* = .{ .name = field.name, .json = null };
     }
+    var sent = false;
+    var drop_reason: []const u8 = "cancelled";
     defer {
+        if (!sent) traceDroppedFormAnswers(values, drop_reason);
         for (values) |*value| value.deinit(alloc);
         alloc.free(values);
     }
+    return askForm(alloc, display_speaker, display_message, request, form, values, compact, deadline_ms, cancel_flag, options, &sent, &drop_reason) catch |err| {
+        drop_reason = @errorName(err);
+        return err;
+    };
+}
 
+/// Asks the form's fields until the user sends, declines or cancels it. Sets
+/// `sent` when it returns the accepted response, and `drop_reason` when the
+/// user declines.
+fn askForm(
+    alloc: Allocator,
+    display_speaker: Speaker,
+    display_message: []const u8,
+    request: elicitation.Request,
+    form: elicitation.FormSchema,
+    values: []FieldValue,
+    compact: bool,
+    deadline_ms: i64,
+    cancel_flag: ?*const std.atomic.Value(bool),
+    options: Options,
+    sent: *bool,
+    drop_reason: *[]const u8,
+) Error![]u8 {
     var attempt: usize = 0;
     while (attempt < options.max_form_attempts) : (attempt += 1) {
         var cancelled = false;
@@ -357,7 +394,10 @@ fn answerForm(
             };
             var chosen_index: ?usize = null;
             const value = switch (answer) {
-                .declined => return alloc.dupe(u8, "{\"action\":\"decline\"}"),
+                .declined => {
+                    drop_reason.* = "declined";
+                    return alloc.dupe(u8, "{\"action\":\"decline\"}");
+                },
                 .cancelled => {
                     cancelled = true;
                     break;
@@ -411,6 +451,7 @@ fn answerForm(
         std.debug.assert(action == .accept);
         if (compact) {
             response_owned = false;
+            sent.* = true;
             return response;
         }
 
@@ -444,9 +485,11 @@ fn answerForm(
         defer alloc.free(review_answer);
         if (std.mem.eql(u8, review_answer, "Submit")) {
             response_owned = false;
+            sent.* = true;
             return response;
         }
         if (std.mem.eql(u8, review_answer, "Decline")) {
+            drop_reason.* = "declined";
             return alloc.dupe(u8, "{\"action\":\"decline\"}");
         }
         if (std.mem.eql(u8, review_answer, "Cancel")) {
@@ -831,7 +874,7 @@ fn answerMultiSelect(
     try out.writer.writeByte('[');
     for (selected.items, 0..) |value, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     try out.writer.writeByte(']');
     return .{ .value = try out.toOwnedSlice() };
@@ -942,7 +985,7 @@ fn buildAcceptedFormResponse(alloc: Allocator, values: []const FieldValue) Error
     for (values) |value| {
         const json = value.json orelse continue;
         if (wrote) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value.name, &out.writer);
         try out.writer.writeByte(':');
         try out.writer.writeAll(json);
         wrote = true;
@@ -992,7 +1035,7 @@ fn buildReviewQuestion(
 fn stringifyString(alloc: Allocator, value: []const u8) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -1018,6 +1061,8 @@ fn validateNumberAnswer(
 ) Error![]u8 {
     const trimmed = std.mem.trim(u8, answer, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidAnswer;
+    // A number never nests, so text past the server limit is refused without a parse that could recurse this deep.
+    if (json_depth.exceedsDepth(trimmed, server_json_depth.max_server_json_depth)) return error.InvalidAnswer;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{
         .parse_numbers = false,
     }) catch return error.InvalidAnswer;
@@ -1030,6 +1075,22 @@ fn validateNumberAnswer(
     // Constraint and integer checks run immediately afterward in the pure
     // elicitation core, which retains the original JSON number lexeme.
     return alloc.dupe(u8, trimmed);
+}
+
+test "a number answer nested past the server limit is refused before it is parsed" {
+    const nested = text_utils.repeat("[", server_json_depth.max_server_json_depth + 1) ++
+        text_utils.repeat("]", server_json_depth.max_server_json_depth + 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidAnswer, validateNumberAnswer(failing.allocator(), nested));
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "a number answer nested at the server limit still reaches the parse" {
+    const at_limit = text_utils.repeat("[", server_json_depth.max_server_json_depth) ++
+        text_utils.repeat("]", server_json_depth.max_server_json_depth);
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    try std.testing.expectError(error.InvalidAnswer, validateNumberAnswer(counting.allocator(), at_limit));
+    try std.testing.expect(counting.allocations > 0);
 }
 
 /// The most answers one single-select question takes while each typed label matches
@@ -2074,6 +2135,63 @@ test "form interaction releases an accepted response when review fails" {
     );
 }
 
+test "a form that ends before it is sent traces how many typed answers it dropped and why, never their text" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+
+    const required = tool_mcp_runtime.InputRequired{
+        .input_requests_json =
+        \\{"form":{"method":"elicitation/create","params":{"message":"Two","requestedSchema":{"type":"object","properties":{"team":{"type":"string"},"region":{"type":"string"}},"required":["team","region"]}}}}
+        ,
+    };
+
+    // The input ends at the second field.
+    var ended = Fixture{ .answers = &.{"secret-team"} };
+    const cancelled = try respond(alloc, Fixture.origin(), required, .{
+        .questioner = ended.questioner(),
+        .browser = ended.browser(),
+        .capabilities = .{ .form = true },
+    });
+    defer alloc.free(cancelled);
+    try std.testing.expectEqualStrings("{\"form\":{\"action\":\"cancel\"}}", cancelled);
+
+    // The terminal hangs up at the second field.
+    var hung_up = Fixture{ .answers = &.{ "secret-team", "eu" }, .ask_error_after = 1, .ask_error_value = error.TerminalHungUp };
+    if (respond(alloc, Fixture.origin(), required, .{
+        .questioner = hung_up.questioner(),
+        .browser = hung_up.browser(),
+        .capabilities = .{ .form = true },
+    })) |response| {
+        alloc.free(response);
+    } else |err| try std.testing.expectEqual(@as(anyerror, error.TerminalHungUp), err);
+
+    // A sent form drops nothing.
+    var submitted = Fixture{ .answers = &.{ "secret-team", "eu", "Submit" } };
+    const accepted = try respond(alloc, Fixture.origin(), required, .{
+        .questioner = submitted.questioner(),
+        .browser = submitted.browser(),
+        .capabilities = .{ .form = true },
+    });
+    defer alloc.free(accepted);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "[mcp] mcp elicitation dropped form answers"));
+    try std.testing.expect(std.mem.find(u8, trace, "[mcp] mcp elicitation dropped form answers count=1 reason=cancelled\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "[mcp] mcp elicitation dropped form answers count=1 reason=TerminalHungUp\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "secret-team") == null);
+}
+
 fn checkAcceptedFormAllocationFailures(alloc: Allocator) !void {
     const required = tool_mcp_runtime.InputRequired{
         .input_requests_json =
@@ -2295,6 +2413,7 @@ const Fixture = struct {
     display_fragment_mask: u64 = 0,
     ask_error: bool = false,
     ask_error_after: ?usize = null,
+    ask_error_value: anyerror = error.InjectedQuestionFailure,
     open_error: bool = false,
     expected_question: ?[]const u8 = null,
     saw_expected_question: bool = false,
@@ -2340,7 +2459,7 @@ const Fixture = struct {
     ) anyerror!?[][]u8 {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         if (self.ask_error or self.ask_error_after == self.answer_index) {
-            return error.InjectedQuestionFailure;
+            return self.ask_error_value;
         }
         if (entries.len != 1 or self.answer_index >= self.answers.len) return null;
         if (self.expected_question) |expected| {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../../shared/types.zig");
+const durable_model = @import("../../shared/durable_model.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const session_codec = @import("../../session/session_codec.zig");
 
@@ -53,7 +54,7 @@ pub const Meta = struct {
     pub fn fits(self: Meta) bool {
         return self.libfx_version.len <= max_meta_field_bytes and
             self.tool_schema_hash.len <= max_meta_field_bytes and
-            self.model.len <= max_meta_field_bytes;
+            self.model.len <= durable_model.max_bytes;
     }
 
     /// A copy owned by `alloc`, for `free`.
@@ -75,15 +76,16 @@ pub const Meta = struct {
     /// Writes it as the JSON object `fromJson` reads.
     pub fn writeJson(self: Meta, writer: *std.Io.Writer) std.Io.Writer.Error!void {
         try writer.writeAll("{\"libfxVersion\":");
-        try std.json.Stringify.value(self.libfx_version, .{}, writer);
+        try text_utils.writeJsonCompact(self.libfx_version, writer);
         try writer.writeAll(",\"toolSchemaHash\":");
-        try std.json.Stringify.value(self.tool_schema_hash, .{}, writer);
+        try text_utils.writeJsonCompact(self.tool_schema_hash, writer);
         try writer.writeAll(",\"model\":");
-        try std.json.Stringify.value(self.model, .{}, writer);
+        try text_utils.writeJsonCompact(self.model, writer);
         try writer.writeByte('}');
     }
 };
-/// As long as the longest model id a host may give.
+/// The longest libfx version or tool schema hash a host may give. A model id
+/// is bounded by `durable_model.max_bytes` instead.
 pub const max_meta_field_bytes: usize = 1024;
 
 pub const Decoded = struct {
@@ -161,7 +163,7 @@ fn encodeWith(
         }
     }
     json.writer.writeAll("],\"usage\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(usage, .{}, &json.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(usage, &json.writer) catch return error.OutOfMemory;
     if (!meta.isEmpty()) {
         json.writer.writeAll(",\"meta\":") catch return error.OutOfMemory;
         meta.writeJson(&json.writer) catch return error.OutOfMemory;
@@ -374,12 +376,24 @@ test "kernel checkpoint carries the saving agent's libfx, tools and model" {
     try std.testing.expect(plain.meta.isEmpty());
 }
 
+test "checkpoint keeps a model id of 300 and 1024 bytes and refuses 1025" {
+    const alloc = std.testing.allocator;
+    inline for (.{ 300, 1024 }) |len| {
+        const json = "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", len) ++ "\"}}";
+        var decoded = try decodeJson(alloc, json, .{});
+        defer decoded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, len), decoded.meta.model.len);
+    }
+    const too_long = "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", 1025) ++ "\"}}";
+    try std.testing.expectError(error.InvalidCheckpoint, decodeJson(alloc, too_long, .{}));
+}
+
 test "kernel checkpoint refuses meta that is not short text" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{
         "{\"history\":[],\"usage\":{},\"meta\":7}",
         "{\"history\":[],\"usage\":{},\"meta\":{\"model\":7}}",
-        "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", max_meta_field_bytes + 1) ++ "\"}}",
+        "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", durable_model.max_bytes + 1) ++ "\"}}",
     };
     for (cases) |json| try std.testing.expectError(error.InvalidCheckpoint, decodeJson(alloc, json, .{}));
     // Fields it does not know are left alone.
@@ -544,7 +558,7 @@ test "kernel checkpoint decodes version 1 checkpoints with base64 images" {
     try payload.writer.writeAll("{\"history\":[");
     try session_codec.writeHistoryTurn(&payload.writer, fixture.history[0]);
     try payload.writer.writeAll("],\"usage\":");
-    try std.json.Stringify.value(types.Usage{}, .{}, &payload.writer);
+    try text_utils.writeJsonCompact(types.Usage{}, &payload.writer);
     try payload.writer.writeByte('}');
 
     const legacy = try alloc.alloc(u8, header_bytes + payload.written().len);
@@ -732,7 +746,7 @@ const TestToolImageHistory = struct {
         var digest: [Sha256.digest_length]u8 = undefined;
         Sha256.hash(png, &digest, .{});
         self.digest_hex = std.fmt.bytesToHex(digest, .lower);
-        const data = std.base64.standard.Encoder.encode(&self.encoded, png);
+        const data = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&self.encoded, png);
         self.images = .{.{ .data = @constCast(data), .mime_type = @constCast("image/png"), .name = self.digest_hex }};
         self.calls = .{.{ .id = "call-1", .name = "screenshot", .arguments_json = "{}" }};
         self.results = .{.{

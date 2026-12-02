@@ -5,6 +5,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const apply = @import("apply.zig");
 const process_tree = @import("../execution/process_tree.zig");
 const records = @import("records.zig");
@@ -240,7 +241,7 @@ const Fake = struct {
     /// Reads a pid that the fake script wrote into `name`.
     fn readPid(self: *Fake, name: []const u8) !std.posix.pid_t {
         const text = try self.tmp.dir.readFileAlloc(io_mod.getIo(), name, self.arena.allocator(), .limited(64));
-        return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10);
+        return testing_pid.parse(text);
     }
 };
 

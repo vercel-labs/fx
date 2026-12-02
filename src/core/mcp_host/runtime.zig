@@ -315,6 +315,9 @@ pub const Error = Allocator.Error || error{
     TerminalHungUp,
     /// The engine refused the request; the trace says why.
     Failed,
+    /// The server already runs as many calls as its engine takes at once, so
+    /// the call was not sent and can go again once one ends.
+    ServerFull,
     /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
     /// sign-in or sign-out changes nothing.
     CredentialStoreUnreadable,
@@ -385,8 +388,9 @@ const Request = struct {
         logout: []const u8,
         /// Servers that need a login take one another fx saved since.
         pick_up,
-        /// What the user answered, posted by the caller that asked.
-        answer: struct { pending: Pending, json: ?[]u8 },
+        /// What the user answered, posted by the caller that asked. `hung_up`:
+        /// the terminal hung up at this question, so the answer is the null one.
+        answer: struct { pending: Pending, json: ?[]u8, hung_up: bool = false },
         /// The config changed: see `reload`.
         reload: struct {
             configs: []const mcp_contract.McpServerConfig,
@@ -1207,7 +1211,11 @@ pub const Runtime = struct {
 
     /// Queues `req` and waits for the owner to finish it. A cancel is sent
     /// once when `cancel` is set, and waited for too, so the owner never
-    /// holds a request that has gone.
+    /// holds a request that has gone. When the terminal hangs up at a
+    /// question, the question gets its null answer and the cancel goes out
+    /// once, in that order: the owner handles the answer before the cancel.
+    /// After a hang-up nothing asks the terminal again, so the call ends
+    /// without waiting on the server or on the dead terminal.
     fn submit(r: *Runtime, req: *Request, cancel: ?*const std.atomic.Value(bool)) Error!void {
         _ = r.active.fetchAdd(1, .acq_rel);
         defer _ = r.active.fetchSub(1, .acq_rel);
@@ -1220,16 +1228,20 @@ pub const Runtime = struct {
         while (!req.done.isSet()) {
             req.done.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(100), .clock = .awake } }) catch {};
             if (req.asker) |asker| {
-                r.askWaiting(req, asker) catch {
+                r.askWaiting(req, if (hung_up) null else asker) catch {
                     hung_up = true;
                 };
             }
             if (req.progress) |sink| r.reportProgress(req, sink);
-            if (!cancel_tried) if (cancel) |flag| if (flag.load(.acquire)) {
+            const cancelled = if (cancel) |flag| flag.load(.acquire) else false;
+            if (!cancel_tried and (hung_up or cancelled)) {
                 cancel_tried = true;
                 // When stopping, the owner ends the request itself.
-                cancel_sent = if (r.post(&cancel_req)) |_| true else |_| false;
-            };
+                cancel_sent = if (r.post(&cancel_req)) |_| true else |err| blk: {
+                    if (err != error.Stopped) debug_trace.logf("mcp", "MCP cancel not sent server={s} reason={s}", .{ req.kind.starts() orelse "none", dropReason(err) });
+                    break :blk false;
+                };
+            }
         }
         if (cancel_sent) cancel_req.done.waitUncancelable(io);
         // A note that came with the end is shown too, and freed.
@@ -1254,9 +1266,12 @@ pub const Runtime = struct {
     /// On the caller's thread: asks the question the owner left, if any, and
     /// posts the answer back. The call may end meanwhile; the answer is then
     /// dropped.
-    /// A hang-up still gets the null answer the server expects, and then the
-    /// caller learns of it, so the question ends the call instead of declining it.
-    fn askWaiting(r: *Runtime, req: *Request, asker: Asker) error{TerminalHungUp}!void {
+    /// A null `asker` means the terminal already hung up: the question gets the
+    /// null answer at once, and nobody is asked. A hang-up still gets the null
+    /// answer the server expects, and then the caller learns of it, so the
+    /// question ends the call instead of declining it. The owner handles that
+    /// answer before the cancel that `submit` posts after it.
+    fn askWaiting(r: *Runtime, req: *Request, asker: ?Asker) error{TerminalHungUp}!void {
         r.mutex.lockUncancelable(r.io);
         var pending = req.question orelse {
             r.mutex.unlock(r.io);
@@ -1266,25 +1281,40 @@ pub const Runtime = struct {
         r.mutex.unlock(r.io);
         var scratch: std.heap.ArenaAllocator = .init(r.gpa);
         defer scratch.deinit();
-        var hung_up = false;
-        const answer = asker.ask(asker.context, scratch.allocator(), .{
-            .server = pending.name,
-            .input_requests_json = pending.json,
-            .requests = switch (pending.reply) {
-                .input => |input| input.requests,
-                else => &.{},
-            },
-            .version = pending.version,
-            .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
-        }) catch |err| answer: {
-            debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
-            if (err == error.TerminalHungUp) hung_up = true;
-            break :answer null;
+        var hung_up = asker == null;
+        var answer: ?[]u8 = null;
+        if (asker) |a| {
+            answer = a.ask(a.context, scratch.allocator(), .{
+                .server = pending.name,
+                .input_requests_json = pending.json,
+                .requests = switch (pending.reply) {
+                    .input => |input| input.requests,
+                    else => &.{},
+                },
+                .version = pending.version,
+                .url_wait = if (pending.reply == .url_wait) &req.url_signal else null,
+            }) catch |err| blk: {
+                debug_trace.logf("mcp", "MCP question not answered server={s} err={s}", .{ pending.name, @errorName(err) });
+                if (err == error.TerminalHungUp) hung_up = true;
+                break :blk null;
+            };
+        }
+        const reply = r.gpa.create(Request) catch {
+            // The server gets no answer. A hang-up still cancels the call, from `submit`.
+            debug_trace.logf("mcp", "MCP answer dropped server={s} reason=out of memory", .{pending.name});
+            pending.deinit(r.gpa);
+            if (hung_up) return error.TerminalHungUp;
+            return;
         };
-        const reply = r.gpa.create(Request) catch return pending.deinit(r.gpa);
-        reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null } }, .alloc = r.gpa, .owned = true };
-        if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch null;
-        r.post(reply) catch r.finish(reply, .ok);
+        reply.* = .{ .kind = .{ .answer = .{ .pending = pending, .json = null, .hung_up = hung_up } }, .alloc = r.gpa, .owned = true };
+        if (answer) |text| reply.kind.answer.json = r.gpa.dupe(u8, text) catch blk: {
+            debug_trace.logf("mcp", "MCP answer text dropped server={s} reason=out of memory", .{pending.name});
+            break :blk null;
+        };
+        r.post(reply) catch |err| {
+            debug_trace.logf("mcp", "MCP answer not queued server={s} reason={s}", .{ pending.name, dropReason(err) });
+            r.finish(reply, .ok);
+        };
         if (hung_up) return error.TerminalHungUp;
     }
 
@@ -1397,12 +1427,21 @@ pub const Runtime = struct {
             defer taken.deinit(r.gpa);
             for (taken.items) |req| {
                 if (stopping) {
+                    if (req.owned) switch (req.kind) {
+                        .answer => |a| debug_trace.logf("mcp", "MCP request dropped kind=answer server={s} reason=stopped", .{a.pending.name}),
+                        .finish_login => |f| debug_trace.logf("mcp", "MCP request dropped kind=finish_login server={s} reason=stopped", .{f.server}),
+                        else => {},
+                    };
                     r.finish(req, .{ .failed = error.Stopped });
                     continue;
                 }
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
-                    r.finish(req, .{ .failed = if (err == error.OutOfMemory) error.OutOfMemory else error.Failed });
+                    r.finish(req, .{ .failed = switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.TooManyCalls => error.ServerFull,
+                        else => error.Failed,
+                    } });
                 };
             }
             if (stopping or !after_reload) return stopping;
@@ -1488,8 +1527,14 @@ pub const Runtime = struct {
             },
             .login => |l| try r.startLogin(req, l.server, l.open_browser),
             .finish_login => |f| {
-                const i = r.engineServer(f.server) orelse return r.finish(req, .{ .failed = error.UnknownServer });
-                const l = r.loginFor(i) orelse return r.finish(req, .{ .failed = error.NotSigningIn });
+                const i = r.engineServer(f.server) orelse {
+                    if (req.owned) debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason=unknown server", .{f.server});
+                    return r.finish(req, .{ .failed = error.UnknownServer });
+                };
+                const l = r.loginFor(i) orelse {
+                    if (req.owned) debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason=not signing in", .{f.server});
+                    return r.finish(req, .{ .failed = error.NotSigningIn });
+                };
                 const url = req.owned_url orelse try r.gpa.dupe(u8, f.url);
                 req.owned_url = null;
                 if (l.callback) |old| r.gpa.free(old);
@@ -1556,6 +1601,8 @@ pub const Runtime = struct {
                     // Every completion came, or the user chose Retry. The
                     // signal wins over a choice made as it came, as on screen.
                     .url_wait => |held| if (r.isHeld(held) and held.url_phase == .waiting) {
+                        // The terminal hung up: the call ends even when its URLs completed.
+                        if (a.hung_up) return r.endHeld(held, null);
                         const completed = held.url_signal.status.load(.acquire) == .completed;
                         if (!completed and urlChoice(scratch.allocator(), a.json, held.urls.items.len) != .accepted) return r.endHeld(held, null);
                         r.callAgain(held);
@@ -1778,7 +1825,8 @@ pub const Runtime = struct {
                 return;
             },
         };
-        const req = r.gpa.create(Request) catch {
+        const req = r.gpa.create(Request) catch |err| {
+            debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason={s}", .{ l.name, dropReason(err) });
             r.gpa.free(url);
             return;
         };
@@ -1788,7 +1836,8 @@ pub const Runtime = struct {
             .owned = true,
             .owned_url = url,
         };
-        r.post(req) catch {
+        r.post(req) catch |err| {
+            debug_trace.logf("mcp", "MCP sign-in callback dropped server={s} reason={s}", .{ l.name, dropReason(err) });
             r.gpa.free(url);
             r.gpa.destroy(req);
         };
@@ -3387,6 +3436,16 @@ fn wakeEngine(context: *anyopaque) void {
     r.engine.wake();
 }
 
+/// The trace's reason for a request that the owner never took: out of memory, the runtime stopping,
+/// or any other error's name.
+fn dropReason(err: anyerror) []const u8 {
+    return switch (err) {
+        error.OutOfMemory => "out of memory",
+        error.Stopped => "stopped",
+        else => @errorName(err),
+    };
+}
+
 /// The client capabilities that declare `questions`.
 fn declaredCapabilities(questions: elicitation.Capabilities) []const u8 {
     if (questions.form and questions.url) return "{\"elicitation\":{\"form\":{},\"url\":{}}}";
@@ -3422,14 +3481,18 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         .internal_endpoint => "its sign-in server points at an internal address fx won't contact",
         .metadata_not_json => "its sign-in metadata isn't JSON",
     };
-    var said = std.mem.trimEnd(u8, message orelse return what, ". \t\r\n");
-    if (said.len == 0) return what;
+    // Every byte the terminal-safe encoding turns into a space, at either end,
+    // and dots at the end, cut again after the 300-byte cut, so the words
+    // never start with "( " or end in " )".
+    const ends = "." ++ std.ascii.whitespace;
+    var said = std.mem.trimEnd(u8, std.mem.trimStart(u8, message orelse return what, &std.ascii.whitespace), ends);
     // At most 300 bytes of it, never inside a character.
     if (said.len > 300) {
         var end: usize = 300;
         while (end > 0 and said[end] & 0xC0 == 0x80) end -= 1;
-        said = said[0..end];
+        said = std.mem.trimEnd(u8, said[0..end], ends);
     }
+    if (said.len == 0) return what;
     return std.mem.print(buffer, "{s} ({s})", .{ what, said }) catch what;
 }
 
@@ -3530,6 +3593,19 @@ test "a failed sign-in says why in words, with the server's own" {
     try std.testing.expectEqualStrings("the sign-in was cancelled", signInFailure(&buffer, .cancelled, null));
     try std.testing.expectEqualStrings("it didn't register fx as a client; set oauth.client_id for it in mcp.json", signInFailure(&buffer, .registration, null));
     try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, " . "));
+    // A vertical tab or form feed shows as a space, so it is cut like one.
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0b."));
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant: expired)", signInFailure(&buffer, .redemption, "invalid_grant: expired\x0c."));
+    try std.testing.expectEqualStrings("the sign-in page returned an error", signInFailure(&buffer, .response, "\x0b"));
+    // The 300-byte cut can end on a space too.
+    const kept = text_utils.repeat("a", 299);
+    inline for (.{ " ", "\x0b" }) |space| {
+        try std.testing.expectEqualStrings("it didn't accept the sign-in (" ++ kept ++ ")", signInFailure(&buffer, .redemption, kept ++ space ++ "more words"));
+    }
+    // So can the start, and the words after it are kept.
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (x)", signInFailure(&buffer, .redemption, text_utils.repeat(" ", 300) ++ "x"));
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant)", signInFailure(&buffer, .redemption, " invalid_grant"));
+    try std.testing.expectEqualStrings("the sign-in page returned an error (access_denied)", signInFailure(&buffer, .response, "\x0baccess_denied"));
     try std.testing.expectEqualStrings("the answer that came back wasn't for this sign-in", signInFailure(&buffer, .mismatch, null));
     const long = text_utils.repeat("\xc3\xa9", 200);
     const said = signInFailure(&buffer, .redemption, long);
@@ -3763,9 +3839,9 @@ fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?Com
         else => return null,
     };
     var counted: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counted.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &counted.writer) catch return error.OutOfMemory;
     var held: std.Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &held) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &held) catch |err| switch (err) {
         error.WriteFailed => {}, // `buffer` is full: the rest is only counted
     };
     return .{ .head = held.buffered(), .len = @intCast(counted.fullCount()) };
@@ -4606,6 +4682,50 @@ test "a call in flight keeps an idle server up" {
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
 }
 
+test "a call past the most calls its server's engine takes fails at once as ServerFull" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The fake never answers a call that mentions "slow", so a call holds its
+    // place until it is cancelled.
+    const Full = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        first: std.Io.Event = .unset,
+    };
+    const Caller = struct {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *Full) void {
+            var ca: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer ca.deinit();
+            _ = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
+                if (err != error.ServerFull) return;
+                _ = full.count.fetchAdd(1, .acq_rel);
+                full.first.set(testing.io);
+            };
+        }
+    };
+    // One more call than the engine takes for one server.
+    const calls = mcp.core.engine.max_calls + 1;
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var full: Full = .{};
+    var callers: [calls]std.Thread = undefined;
+    for (&callers) |*caller| caller.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &full });
+    defer {
+        cancel.store(true, .release);
+        for (callers) |caller| caller.join();
+    }
+
+    try full.first.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    // Only the one past the limit ends; the others still hold their places.
+    // A fixed window is the point: no event announces a refusal that never comes.
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
+}
+
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {
     var f: Fixture = undefined;
     try f.init();
@@ -4813,6 +4933,466 @@ test "a question no call can show is answered cancel, and the server goes on" {
     const result = try r.call(arena.allocator(), "fake", "echo", "{\"text\":\"confirm\"}", null, null);
     try testing.expect(result == .result);
     try testing.expectEqualStrings("[{\"type\":\"text\",\"text\":\"c1=cancel\"}]", result.result.content);
+}
+
+test "after a terminal hang-up, a question gets the null answer at once and the terminal is not asked again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    const Hangup = struct {
+        fn ask(context: *anyopaque, _: Allocator, _: Question) anyerror!?[]u8 {
+            const asks: *u8 = @ptrCast(@alignCast(context));
+            asks.* += 1;
+            return error.TerminalHungUp;
+        }
+    };
+    var asks: u8 = 0;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, .{ .context = &asks, .ask = Hangup.ask }));
+    try testing.expectEqual(@as(u8, 1), asks);
+    try testing.expect(req.question == null);
+
+    // A second question after the hang-up is answered null, and nobody is asked.
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 2 } } };
+    try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, null));
+    try testing.expectEqual(@as(u8, 1), asks);
+    try testing.expect(req.question == null);
+}
+
+test "a hang-up in a URL wait ends the call even when its URLs completed, and the tool is not called again" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var options = f.options();
+    options.questions = .{ .form = true, .url = true };
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, options);
+    var stopped = false;
+    defer if (!stopped) r.deinit();
+
+    // The user accepts the URL, the server completes it, and the terminal then hangs up.
+    const Hangup = struct {
+        fn ask(context: *anyopaque, alloc: Allocator, question: Question) anyerror!?[]u8 {
+            const asks: *u8 = @ptrCast(@alignCast(context));
+            asks.* += 1;
+            const signal = question.url_wait orelse return try alloc.dupe(u8, "{\"a0\":{\"action\":\"accept\"}}");
+            const completed: *tool_mcp_runtime.LegacyUrlCompletionSignal = @constCast(signal);
+            completed.status.store(.completed, .release);
+            completed.wake.store(true, .release);
+            return error.TerminalHungUp;
+        }
+    };
+    var asks: u8 = 0;
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    try testing.expectError(error.TerminalHungUp, r.call(arena.allocator(), "fake", "echo", "{\"text\":\"urlwait\"}", null, .{ .context = &asks, .ask = Hangup.ask }));
+    r.deinit();
+    stopped = true;
+    try testing.expectEqual(@as(u8, 2), asks);
+    // The server reads its input until the runtime closes it, so every call it got is counted by now.
+    try testing.expectEqual(@as(usize, 1), f.urlCalls());
+}
+
+test "a hang-up whose answer cannot be queued for lack of memory still reports the hang-up, and the trace says the answer was dropped" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    const trace_path = try std.Io.Dir.path.join(testing.allocator, &.{ root, "trace.log" });
+    defer testing.allocator.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(testing.allocator, trace_path);
+
+    // No owner runs here: askWaiting uses only the mutex, the allocator, and, when it posts, the queue.
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    const Hangup = struct {
+        fn ask(_: *anyopaque, _: Allocator, _: Question) anyerror!?[]u8 {
+            return error.TerminalHungUp;
+        }
+    };
+    var user: u8 = 0;
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try testing.expectError(error.TerminalHungUp, r.askWaiting(&req, .{ .context = &user, .ask = Hangup.ask }));
+    try testing.expect(req.question == null);
+
+    var file = try std.Io.Dir.openFileAbsolute(testing.io, trace_path, .{});
+    defer file.close(testing.io);
+    const trace = try io_mod.readFileToEnd(testing.allocator, &file, 8192);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer dropped server=fake reason=out of memory") != null);
+}
+
+/// Points the debug trace at `trace.log` in `dir`; the caller frees the path it returns.
+fn startTrace(dir: std.Io.Dir) ![]u8 {
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, dir, ".");
+    defer testing.allocator.free(root);
+    const path = try std.Io.Dir.path.join(testing.allocator, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(testing.allocator, path);
+    return path;
+}
+
+/// The trace file's text; the caller frees it.
+fn readTrace(path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.openFileAbsolute(testing.io, path, .{});
+    defer file.close(testing.io);
+    return io_mod.readFileToEnd(testing.allocator, &file, 8192);
+}
+
+test "answer text out of memory: the server still gets a decline and the trace names the drop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // Allocation 0 is the scratch arena's, 1 the reply, 2 the answer copy. A failing allocator stays failed,
+    // so the queue gets its room before the call and the post allocates nothing.
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 2 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = false;
+    r.queue = .empty;
+    try r.queue.ensureTotalCapacity(testing.allocator, 1);
+    defer r.queue.deinit(testing.allocator);
+    var user: u8 = 0;
+    const Refuse = struct {
+        fn allow(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) bool {
+            return false;
+        }
+        fn log(_: *anyopaque, _: []const u8, _: []const u8) void {}
+    };
+    try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
+    defer r.engine.deinit();
+    const Answer = struct {
+        fn ask(_: *anyopaque, alloc: Allocator, _: Question) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "ANSWER-TEXT-7");
+        }
+    };
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try r.askWaiting(&req, .{ .context = &user, .ask = Answer.ask });
+    try testing.expect(req.question == null);
+    const reply = r.queue.pop() orelse return error.TestExpectedReply;
+    try testing.expect(reply.kind.answer.json == null);
+    r.finish(reply, .ok);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer text dropped server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
+}
+
+test "answer post out of memory: the request finishes and the trace names the drop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // Allocation 1 is the reply, 2 the answer copy, 3 the queue's first room: the post fails there.
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 3 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = false;
+    r.queue = .empty;
+    defer r.queue.deinit(r.gpa);
+    var user: u8 = 0;
+    const Answer = struct {
+        fn ask(_: *anyopaque, alloc: Allocator, _: Question) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "ANSWER-TEXT-7");
+        }
+    };
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try r.askWaiting(&req, .{ .context = &user, .ask = Answer.ask });
+    try testing.expect(req.question == null);
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer not queued server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
+}
+
+test "answer post stopped: the request finishes and the trace names the drop" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{});
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.queue = .empty;
+    defer r.queue.deinit(r.gpa);
+    var user: u8 = 0;
+    const Answer = struct {
+        fn ask(_: *anyopaque, alloc: Allocator, _: Question) anyerror!?[]u8 {
+            return try alloc.dupe(u8, "ANSWER-TEXT-7");
+        }
+    };
+    var req: Request = .{ .kind = .pick_up, .alloc = testing.allocator };
+    req.question = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } };
+    try r.askWaiting(&req, .{ .context = &user, .ask = Answer.ask });
+    try testing.expect(req.question == null);
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP answer not queued server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-7") == null);
+}
+
+/// Runs `awaitBrowser` on one browser return, with allocation `fail_index` failing and the runtime
+/// stopping when `stopping`. Returns the trace text, which the caller frees. It fails the test when
+/// the trace shows the callback's URL or code, or when the queue took the request.
+fn awaitDroppedCallback(fail_index: usize, stopping: bool) ![]u8 {
+    const callback_code = "CB-SECRET-7";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var listener = try loopback.Listener.open(testing.io, null);
+    defer listener.close(testing.io);
+    listener.expect(testing.io, "https://as.example/authorize?response_type=code&client_id=c&state=s1");
+    // The browser's return waits in the listener's backlog until `awaitBrowser` accepts it.
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", listener.port);
+    const stream = try address.connect(testing.io, .{ .mode = .stream });
+    defer stream.close(testing.io);
+    var out: [256]u8 = undefined;
+    var writer = stream.writer(testing.io, &out);
+    try writer.interface.print("GET /callback?code={s}&state=s1 HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", .{callback_code});
+    try writer.interface.flush();
+
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = stopping;
+    r.queue = .empty;
+    defer r.queue.deinit(r.gpa);
+    var login: Login = .{ .runtime = &r, .server = 0, .name = "fake", .listener = listener, .deadline_ms = 0, .open_browser = false };
+    try Runtime.awaitBrowser(&login);
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const url = try testing.allocator.print("http://127.0.0.1:{d}/callback?code={s}&state=s1", .{ listener.port, callback_code });
+    defer testing.allocator.free(url);
+    const trace = try readTrace(trace_path);
+    errdefer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, callback_code) == null);
+    try testing.expect(std.mem.find(u8, trace, url) == null);
+    return trace;
+}
+
+test "sign-in callback create out of memory: the trace names the drop, and nothing leaks" {
+    const trace = try awaitDroppedCallback(4, false);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
+}
+
+test "sign-in callback post out of memory: the trace names the drop, and nothing leaks" {
+    // Allocations 0 to 3 are the listener's accept and the URL's growth (`no_resize` counts each growth),
+    // 4 the request, 5 the queue's first room.
+    const trace = try awaitDroppedCallback(5, false);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=out of memory") != null);
+}
+
+test "sign-in callback post stopped: the trace names the drop, and nothing leaks" {
+    const trace = try awaitDroppedCallback(std.math.maxInt(usize), true);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=stopped") != null);
+}
+
+test "cancel not sent out of memory: the trace names the drop, and the call still ends" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    // The queue has room for the call, so the cancel is the first allocation that fails.
+    var failing: testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var r: Runtime = undefined;
+    r.gpa = failing.allocator();
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = false;
+    r.active = .init(0);
+    r.queue = .empty;
+    try r.queue.ensureTotalCapacityPrecise(testing.allocator, 1);
+    defer r.queue.deinit(testing.allocator);
+    var user: u8 = 0;
+    const Refuse = struct {
+        fn allow(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) bool {
+            return false;
+        }
+        fn log(_: *anyopaque, _: []const u8, _: []const u8) void {}
+    };
+    try r.engine.init(testing.io, testing.allocator, .{ .context = &user, .allow = &Refuse.allow, .log = &Refuse.log }, .{ .client = .{ .info = .{ .name = "fx", .version = "test" } } }, &.{});
+    defer r.engine.deinit();
+    // No owner runs here, so the progress callback ends the wait once the cancel has been tried.
+    const Finish = struct {
+        req: *Request,
+        fn note(context: *anyopaque, _: mcp_contract.Progress) void {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            self.req.done.set(testing.io);
+        }
+    };
+    var finish: Finish = undefined;
+    var req: Request = .{
+        .kind = .{ .call = .{ .server = "fake", .tool = "echo", .arguments = "{\"secret\":\"CALL-ARG-11\"}" } },
+        .alloc = testing.allocator,
+        .progress = .{ .context = &finish, .callback = Finish.note },
+        .note = .{ .progress = 0 },
+    };
+    finish = .{ .req = &req };
+    var cancel: std.atomic.Value(bool) = .init(true);
+    try r.submit(&req, &cancel);
+    try testing.expectEqual(@as(usize, 1), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP cancel not sent server=fake reason=out of memory") != null);
+    try testing.expect(std.mem.find(u8, trace, "CALL-ARG-11") == null);
+}
+
+/// A runtime that is stopping, with an empty queue, for a test that queues requests and drains them.
+fn stoppingRuntime(r: *Runtime) void {
+    r.gpa = testing.allocator;
+    r.io = testing.io;
+    r.mutex = .init;
+    r.stopping = true;
+    r.holding = false;
+    r.queue = .empty;
+}
+
+test "stopping drops a queued answer: the trace names the drop, and the answer text stays out" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var r: Runtime = undefined;
+    stoppingRuntime(&r);
+    defer r.queue.deinit(testing.allocator);
+    const reply = try testing.allocator.create(Request);
+    reply.* = .{
+        .kind = .{ .answer = .{
+            .pending = .{ .name = "fake", .server = 0, .json = try testing.allocator.dupe(u8, "{}"), .version = null, .reply = .{ .elicit = .{ .slot = 1, .n = 1 } } },
+            .json = try testing.allocator.dupe(u8, "ANSWER-TEXT-9"),
+        } },
+        .alloc = testing.allocator,
+        .owned = true,
+    };
+    try r.queue.append(testing.allocator, reply);
+    try testing.expect(r.drain());
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP request dropped kind=answer server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "ANSWER-TEXT-9") == null);
+}
+
+test "stopping drops a queued sign-in callback: the trace names the drop, and the callback stays out" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    const url = "https://as.example/callback?code=CB-SECRET-12&state=s12";
+    var r: Runtime = undefined;
+    stoppingRuntime(&r);
+    defer r.queue.deinit(testing.allocator);
+    const reply = try testing.allocator.create(Request);
+    reply.* = .{
+        .kind = .{ .finish_login = .{ .server = "fake", .url = url } },
+        .alloc = testing.allocator,
+        .owned = true,
+        .owned_url = try testing.allocator.dupe(u8, url),
+    };
+    try r.queue.append(testing.allocator, reply);
+    try testing.expect(r.drain());
+    try testing.expectEqual(@as(usize, 0), r.queue.items.len);
+
+    const trace = try readTrace(trace_path);
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP request dropped kind=finish_login server=fake reason=stopped") != null);
+    try testing.expect(std.mem.find(u8, trace, "CB-SECRET-12") == null);
+    try testing.expect(std.mem.find(u8, trace, url) == null);
+}
+
+/// Hands the owner a sign-in callback for `server` with no sign-in running, and returns the trace
+/// text, which the caller frees. It fails the test when the trace shows the callback's URL or code.
+fn finishLoginWithoutSignIn(server: []const u8) ![]u8 {
+    const url = "https://as.example/callback?code=CB-SECRET-13&state=s13";
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const trace_path = try startTrace(tmp.dir);
+    defer testing.allocator.free(trace_path);
+    defer debug_trace.resetForTest();
+
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.startOwner(testing.allocator, testing.io, &configs, &f.inherited, f.options(), false);
+    defer r.deinit();
+    const req = try testing.allocator.create(Request);
+    req.* = .{
+        .kind = .{ .finish_login = .{ .server = server, .url = url } },
+        .alloc = testing.allocator,
+        .owned = true,
+        .owned_url = try testing.allocator.dupe(u8, url),
+    };
+    try r.handle(req);
+
+    const trace = try readTrace(trace_path);
+    errdefer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, url) == null);
+    try testing.expect(std.mem.find(u8, trace, "CB-SECRET-13") == null);
+    return trace;
+}
+
+test "sign-in callback for an unknown server: the trace names the drop, and the callback stays out" {
+    const trace = try finishLoginWithoutSignIn("missing");
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=missing reason=unknown server") != null);
+}
+
+test "sign-in callback with no sign-in running: the trace names the drop, and the callback stays out" {
+    const trace = try finishLoginWithoutSignIn("fake");
+    defer testing.allocator.free(trace);
+    try testing.expect(std.mem.find(u8, trace, "MCP sign-in callback dropped server=fake reason=not signing in") != null);
 }
 
 test "saved credentials load on the owner thread, and statuses wait for them" {
@@ -5719,6 +6299,10 @@ test "a failed call's error data is kept whole or cut at a character, within the
     try std.testing.fuzz({}, fuzzErrorData, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_error_data.*),
     });
+}
+
+test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_error_data);
 }
 
 test "a session past the owner's key limit runs the extra server itself" {

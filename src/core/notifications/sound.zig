@@ -16,19 +16,17 @@ pub const Cue = notification_contract.Cue;
 pub const Kind = notification_contract.Kind;
 
 // Chimes derived from cuelume's MIT-licensed recipes by Daniel Belyi, rendered
-// at 48kHz and encoded as AAC. `click` has no recipe to re-render from, so it
-// stays the original IMA4 CAF.
+// at 48kHz, encoded as AAC, and muxed into minimal CAF containers without
+// filler chunks. `click` stays the original IMA4 CAF without filler/info chunks.
 fn embeddedChime(cue: Cue) []const u8 {
     return switch (cue) {
-        .click => @embedFile("click.caf"),
-        inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".m4a"),
+        inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".caf"),
     };
 }
 
 fn materializedName(cue: Cue) []const u8 {
     return switch (cue) {
-        .click => "fx-click.caf",
-        inline else => |named_cue| "fx-" ++ @tagName(named_cue) ++ ".m4a",
+        inline else => |named_cue| "fx-" ++ @tagName(named_cue) ++ ".caf",
     };
 }
 
@@ -80,10 +78,10 @@ fn cueFileMatches(path: []const u8, expected: []const u8) bool {
     var offset: usize = 0;
     while (true) {
         const read_len = reader.interface.readSliceShort(&chunk) catch return false;
-        if (read_len == 0) return offset == expected.len;
         if (read_len > expected.len - offset) return false;
         if (!std.mem.eql(u8, chunk[0..read_len], expected[offset .. offset + read_len])) return false;
         offset += read_len;
+        if (read_len < chunk.len) return offset == expected.len;
     }
 }
 
@@ -413,6 +411,29 @@ test "cue cache match verifies content, not only size" {
     try std.testing.expect(!cueFileMatches(cue_path, "sound"));
     try writeCueFile(cue_path, "sound");
     try std.testing.expect(cueFileMatches(cue_path, "sound"));
+}
+
+test "FXC-2597: cue file match reads each chunk edge exactly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const cue_path = try std.Io.Dir.path.join(alloc, &.{ root, "cue.wav" });
+    defer alloc.free(cue_path);
+
+    const sizes = [_]usize{ 0, 4095, 4096, 4097 };
+    for (sizes) |size| {
+        const expected = try alloc.alloc(u8, size);
+        defer alloc.free(expected);
+        @memset(expected, 'a');
+        try writeCueFile(cue_path, expected);
+        try std.testing.expect(cueFileMatches(cue_path, expected));
+        if (size > 0) {
+            expected[size - 1] = 'b';
+            try std.testing.expect(!cueFileMatches(cue_path, expected));
+        }
+    }
 }
 
 test "macOS sound plays the materialized chime and reaps the child" {

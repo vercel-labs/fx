@@ -1,7 +1,7 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const session_layout = @import("../session/session_layout.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -3098,7 +3098,7 @@ test "authority wire encoding excludes host-authenticated process ownership" {
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(claim, .{}, &output.writer);
+    try text_utils.writeJsonCompact(claim, &output.writer);
     try std.testing.expect(std.mem.find(
         u8,
         output.written(),

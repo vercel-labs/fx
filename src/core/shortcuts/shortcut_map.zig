@@ -51,6 +51,7 @@ pub const ParseError = error{
     InvalidEffort,
     InvalidFastMode,
     InvalidCommand,
+    RefusedCommand,
     ReservedChord,
 };
 
@@ -72,7 +73,7 @@ pub const Preset = struct {
 /// command router, never to a shell, so arguments may hold any terminal-safe UTF-8.
 pub const Command = struct {
     len: u16 = 0,
-    bytes: [max_command_bytes]u8 = @splat(0),
+    bytes: [max_command_bytes]u8 = undefined,
 
     /// The command with its leading "/", borrowed from `self`.
     pub fn text(self: *const Command) []const u8 {
@@ -95,6 +96,10 @@ pub const Map = struct {
     entries_len: usize = 0,
     entries: [max_entries]Entry = undefined,
 
+    pub fn clear(self: *Map) void {
+        self.entries_len = 0;
+    }
+
     pub fn items(self: *const Map) []const Entry {
         return self.entries[0..self.entries_len];
     }
@@ -107,14 +112,35 @@ pub const Map = struct {
     }
 };
 
+/// Longest explanation a rejected chord carries. Callers size their buffers to it.
+pub const max_reason_bytes: usize = 256;
+
+/// Says whether a fx command line may be bound to a key. The caller supplies the
+/// rule: the command router and its registry live outside this folder.
+pub const CommandRule = *const fn (command: []const u8) bool;
+
 /// Where a rejected `shortcuts` value went wrong. Slices borrow from the
 /// parsed JSON, so a caller copies them before that JSON is freed. `reserved`
-/// is set when the chord is a key fx keeps for itself, and says why.
+/// is set when the chord is a key fx keeps for itself; `command` is set when
+/// the command is one the rule refuses. Each says why.
 pub const Problem = struct {
     chord: []const u8 = "",
     field: []const u8 = "",
     reserved: ?Reserved = null,
+    command: ?[]const u8 = null,
 };
+
+/// Why the problem's chord is rejected, written into `buffer`. Null when the
+/// problem names neither a reserved key nor a refused command.
+pub fn problemReason(problem: Problem, buffer: []u8) ?[]const u8 {
+    if (problem.reserved) |reserved| return reserved.chord.reservedMessage(buffer) orelse "that key is reserved for fx";
+    if (problem.command) |command| {
+        var writer: std.Io.Writer = .fixed(buffer);
+        writer.print("{s} is not available from shortcuts", .{command}) catch return "this command is not available from shortcuts";
+        return writer.buffered();
+    }
+    return null;
+}
 
 /// The reserved table entry a chord text names, in any letter case, or null.
 /// The chord module's canonical names are the only spellings compared, so this
@@ -128,17 +154,36 @@ pub fn reservedEntry(text: []const u8) ?Reserved {
     return null;
 }
 
-pub fn parseJsonObject(value: std.json.Value) ParseError!Map {
+/// Validates `value` against the `shortcuts` grammar without materializing a `Map`.
+pub fn validateJsonObject(value: std.json.Value, rule: CommandRule) ParseError!void {
     var ignored: Problem = .{};
-    return parseJsonObjectChecked(value, &ignored);
+    return parseJsonObjectImpl(value, &ignored, rule, null);
 }
 
-/// Like `parseJsonObject`, and records the chord and field that failed.
-pub fn parseJsonObjectChecked(value: std.json.Value, problem: *Problem) ParseError!Map {
+/// Like `validateJsonObject`, and records the chord and field that failed.
+pub fn validateJsonObjectChecked(value: std.json.Value, problem: *Problem, rule: CommandRule) ParseError!void {
+    return parseJsonObjectImpl(value, problem, rule, null);
+}
+
+/// Parses `value` into `out` in place. On error, `out` is left unchanged.
+pub fn parseJsonObjectInto(value: std.json.Value, rule: CommandRule, out: *Map) ParseError!void {
+    var ignored: Problem = .{};
+    return parseJsonObjectCheckedInto(value, &ignored, rule, out);
+}
+
+/// Like `parseJsonObjectInto`, and records the chord and field that failed.
+/// Validates the full object before modifying `out` so a failing entry keeps
+/// the caller's previous map intact.
+pub fn parseJsonObjectCheckedInto(value: std.json.Value, problem: *Problem, rule: CommandRule, out: *Map) ParseError!void {
+    return parseJsonObjectImpl(value, problem, rule, out);
+}
+
+fn parseJsonObjectImpl(value: std.json.Value, problem: *Problem, rule: CommandRule, out: ?*Map) ParseError!void {
     if (value != .object) return error.NotAnObject;
     if (value.object.count() > max_entries) return error.TooManyShortcuts;
 
-    var map: Map = .{};
+    var chords: [max_entries]Chord = undefined;
+    var count: usize = 0;
     var iterator = value.object.iterator();
     while (iterator.next()) |field| {
         problem.* = .{ .chord = field.key_ptr.* };
@@ -150,30 +195,57 @@ pub fn parseJsonObjectChecked(value: std.json.Value, problem: *Problem) ParseErr
                 return error.ReservedChord;
             },
         };
-        if (map.find(chord) != null) return error.DuplicateChord;
-        const action = try parseActionChecked(field.value_ptr.*, problem);
-        map.entries[map.entries_len] = .{ .chord = chord, .action = action };
-        map.entries_len += 1;
+        for (chords[0..count]) |seen| {
+            if (seen.eql(chord)) return error.DuplicateChord;
+        }
+        try fillActionChecked(field.value_ptr.*, problem, rule, null);
+        chords[count] = chord;
+        count += 1;
     }
-    return map;
+
+    const dst = out orelse return;
+    dst.entries_len = 0;
+    var fill_iter = value.object.iterator();
+    var idx: usize = 0;
+    while (fill_iter.next()) |field| : (idx += 1) {
+        dst.entries[idx].chord = chords[idx];
+        var ignored: Problem = .{};
+        fillActionChecked(field.value_ptr.*, &ignored, rule, &dst.entries[idx].action) catch unreachable;
+    }
+    dst.entries_len = count;
 }
 
-/// One entry's action, the grammar `parseJsonObject` uses for each value.
-pub fn parseAction(value: std.json.Value) ParseError!Action {
+/// Validates one entry's action without returning a 1 KiB `Action` by value.
+pub fn validateAction(value: std.json.Value, rule: CommandRule) ParseError!void {
     var ignored: Problem = .{};
-    return parseActionChecked(value, &ignored);
+    return fillActionChecked(value, &ignored, rule, null);
 }
 
 /// A string is one command line; an object is a model preset. Any other JSON
 /// type is refused. The failing field is the chord's own entry, so a command
 /// error names `shortcuts.<chord>` and never a field of the value.
-fn parseActionChecked(value: std.json.Value, problem: *Problem) ParseError!Action {
+fn fillActionChecked(value: std.json.Value, problem: *Problem, rule: CommandRule, out: ?*Action) ParseError!void {
     switch (value) {
         .string => |text| {
-            const command = makeCommand(text) catch |err| return fail(problem, "", err);
-            return .{ .command = command };
+            if (out) |dst| {
+                dst.* = .{ .command = .{ .len = 0, .bytes = undefined } };
+                fillCommand(text, &dst.command) catch |err| return fail(problem, "", err);
+            } else {
+                fillCommand(text, null) catch |err| return fail(problem, "", err);
+            }
+            if (!rule(text)) {
+                problem.command = text;
+                return error.RefusedCommand;
+            }
         },
-        .object => |object| return .{ .select_model = try parsePreset(object, problem) },
+        .object => |object| {
+            if (out) |dst| {
+                dst.* = .{ .select_model = undefined };
+                try fillPreset(object, problem, &dst.select_model);
+            } else {
+                try fillPreset(object, problem, null);
+            }
+        },
         else => return fail(problem, "", error.InvalidAction),
     }
 }
@@ -181,7 +253,7 @@ fn parseActionChecked(value: std.json.Value, problem: *Problem) ParseError!Actio
 /// A command is "/name", then optional arguments, all on one line. Its name is
 /// lowercase letters, digits, and hyphens, starting with a letter. The arguments
 /// may hold any terminal-safe UTF-8.
-fn makeCommand(text: []const u8) ParseError!Command {
+fn fillCommand(text: []const u8, out: ?*Command) ParseError!void {
     if (text.len < 2 or text.len > max_command_bytes) return error.InvalidCommand;
     if (text[0] != '/' or text[text.len - 1] == ' ' or !text_utils.isTerminalSafe(text)) return error.InvalidCommand;
     const name_end = std.mem.findScalar(u8, text, ' ') orelse text.len;
@@ -190,9 +262,10 @@ fn makeCommand(text: []const u8) ParseError!Command {
     for (name) |byte| {
         if (!std.ascii.isLower(byte) and !std.ascii.isDigit(byte) and byte != '-') return error.InvalidCommand;
     }
-    var command: Command = .{ .len = @intCast(text.len) };
-    @memcpy(command.bytes[0..text.len], text);
-    return command;
+    if (out) |dst| {
+        dst.len = @intCast(text.len);
+        @memcpy(dst.bytes[0..text.len], text);
+    }
 }
 
 /// Records the field that failed, so the caller can name it, and returns `err`.
@@ -201,7 +274,7 @@ fn fail(problem: *Problem, field: []const u8, err: ParseError) ParseError {
     return err;
 }
 
-fn parsePreset(object: std.json.ObjectMap, problem: *Problem) ParseError!Preset {
+fn fillPreset(object: std.json.ObjectMap, problem: *Problem, out: ?*Preset) ParseError!void {
     for (object.keys()) |key| {
         if (!containsField(key)) return fail(problem, key, error.UnknownField);
     }
@@ -221,29 +294,28 @@ fn parsePreset(object: std.json.ObjectMap, problem: *Problem) ParseError!Preset 
     const fast_value = object.get("fast_mode") orelse return fail(problem, "fast_mode", error.MissingField);
     if (fast_value != .bool) return fail(problem, "fast_mode", error.InvalidFastMode);
 
-    return makePreset(provider, model_value.string, effort, fast_value.bool) catch |err| return fail(problem, "model", err);
+    writePreset(provider, model_value.string, effort, fast_value.bool, out) catch |err| return fail(problem, "model", err);
 }
 
 /// The one rule for a preset's fields.
-fn makePreset(
+fn writePreset(
     provider: model_provider.ProviderId,
     model_text: []const u8,
     effort: types.ReasoningEffort,
     fast_mode: bool,
-) ParseError!Preset {
+    out: ?*Preset,
+) ParseError!void {
     if (provider == .configured) return error.InvalidProvider;
     durable_model.validate(model_text) catch return error.InvalidModel;
     if (!text_utils.isTerminalSafe(model_text)) return error.InvalidModel;
 
-    var preset: Preset = .{
-        .provider = provider,
-        .model_bytes = undefined,
-        .model_len = @intCast(model_text.len),
-        .effort = effort,
-        .fast_mode = fast_mode,
-    };
-    @memcpy(preset.model_bytes[0..model_text.len], model_text);
-    return preset;
+    if (out) |dst| {
+        dst.provider = provider;
+        dst.model_len = @intCast(model_text.len);
+        @memcpy(dst.model_bytes[0..model_text.len], model_text);
+        dst.effort = effort;
+        dst.fast_mode = fast_mode;
+    }
 }
 
 fn containsField(key: []const u8) bool {
@@ -256,7 +328,9 @@ fn containsField(key: []const u8) bool {
 fn parseMapText(text: []const u8) !Map {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, text, .{});
     defer parsed.deinit();
-    return parseJsonObject(parsed.value);
+    var map: Map = .{};
+    try parseJsonObjectInto(parsed.value, allowEveryCommand, &map);
+    return map;
 }
 
 fn chordOf(text: []const u8) Chord {
@@ -438,9 +512,13 @@ test "a command keeps its arguments whole, with punctuation and UTF-8" {
 
 test "a command is one slash line of terminal-safe text" {
     const refused = [_][]const u8{ "", "/", "fast", "/Fast", "/ fast", "/fast ", "/fast\n", "/fast\x1b[2J", "/fast\x7f", "/fast\xc2\x9b", "/fast\xff", "/-fast" };
-    for (refused) |text| try std.testing.expectError(error.InvalidCommand, makeCommand(text));
+    for (refused) |text| try std.testing.expectError(error.InvalidCommand, fillCommand(text, null));
     const accepted = [_][]const u8{ "/fast", "/model gpt-5", "/a-1 é ü ; !" };
-    for (accepted) |text| try std.testing.expectEqualStrings(text, (try makeCommand(text)).text());
+    for (accepted) |text| {
+        var cmd: Command = .{};
+        try fillCommand(text, &cmd);
+        try std.testing.expectEqualStrings(text, cmd.text());
+    }
 }
 
 test "a shortcut value is a string or a preset object, nothing else" {
@@ -458,9 +536,10 @@ test "a reserved chord is refused as reserved, and keeps its reason" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"alt+m\":\"/model\",\"Ctrl+C\":\"/fast\"}", .{});
     defer parsed.deinit();
     var problem: Problem = .{};
-    try std.testing.expectError(error.ReservedChord, parseJsonObjectChecked(parsed.value, &problem));
+    var map: Map = .{};
+    try std.testing.expectError(error.ReservedChord, parseJsonObjectCheckedInto(parsed.value, &problem, allowEveryCommand, &map));
     try std.testing.expectEqualStrings("Ctrl+C", problem.chord);
-    var buffer: [256]u8 = undefined;
+    var buffer: [max_reason_bytes]u8 = undefined;
     try std.testing.expectEqualStrings(
         "ctrl+c is reserved for fx: interrupts a running turn and exits",
         problem.reserved.?.chord.reservedMessage(&buffer).?,
@@ -473,6 +552,28 @@ test "reservedEntry finds the reserved table entry in any letter case" {
     try std.testing.expect(reservedEntry("ctrl+f") == null);
 }
 
+fn allowEveryCommand(_: []const u8) bool {
+    return true;
+}
+
+fn refusePermissions(command: []const u8) bool {
+    return !std.mem.startsWith(u8, command, "/permissions");
+}
+
+test "a command the rule refuses fails the whole map and names the command" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"alt+m\":\"/model\",\"ctrl+u\":\"/permissions ask\"}", .{});
+    defer parsed.deinit();
+    var problem: Problem = .{};
+    var map: Map = .{};
+    try std.testing.expectError(error.RefusedCommand, parseJsonObjectCheckedInto(parsed.value, &problem, refusePermissions, &map));
+    try std.testing.expectEqualStrings("ctrl+u", problem.chord);
+    try std.testing.expectEqualStrings("/permissions ask", problem.command.?);
+    var buffer: [max_reason_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("/permissions ask is not available from shortcuts", problemReason(problem, &buffer).?);
+    var small: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("this command is not available from shortcuts", problemReason(problem, &small).?);
+}
+
 test "shortcut map parses or is refused on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzShortcutMap, .{
         .corpus = &(@import("fuzz_seed").slices(.{
@@ -480,10 +581,16 @@ test "shortcut map parses or is refused on fuzzed bytes" {
             "{}",
             "[]",
             "{\"alt+m\":\"/model\"}",
+            "{\"alt+m\":\"/model\",\"ctrl+u\":\"/permissions ask\"}",
+            "{\"ctrl+c\":\"/fast\"}",
             "{\"ctrl+1\":{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":true}}",
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").shortcut_map.*),
     });
+}
+
+test "every saved input of the shortcut_map fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").shortcut_map);
 }
 
 /// Whatever bytes the profile holds, the map is refused or keeps its laws:
@@ -495,11 +602,40 @@ fn fuzzShortcutMap(_: void, smith: *std.testing.Smith) anyerror!void {
     var parsed = std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{}) catch return;
     defer parsed.deinit();
     var problem: Problem = .{};
-    const map = parseJsonObjectChecked(parsed.value, &problem) catch return;
-    try expectMapLaws(map);
+    var map: Map = .{};
+    if (parseJsonObjectCheckedInto(parsed.value, &problem, allowEveryCommand, &map)) {
+        try expectMapLaws(&map);
+    } else |_| {}
+    try expectRefusalLaws(parsed.value);
 }
 
-fn expectMapLaws(map: Map) !void {
+/// Under a rule that refuses some commands, the map keeps none of them, and a
+/// refused or reserved chord carries a reason that fits its buffer and is safe
+/// to draw.
+fn expectRefusalLaws(value: std.json.Value) !void {
+    var problem: Problem = .{};
+    var map: Map = .{};
+    parseJsonObjectCheckedInto(value, &problem, refusePermissions, &map) catch |err| {
+        var reason_buffer: [max_reason_bytes]u8 = undefined;
+        const reason = problemReason(problem, &reason_buffer);
+        switch (err) {
+            error.RefusedCommand => {
+                const command = problem.command orelse return error.TestUnexpectedResult;
+                try std.testing.expect(!refusePermissions(command));
+                try std.testing.expect(text_utils.isTerminalSafe(reason orelse return error.TestUnexpectedResult));
+            },
+            error.ReservedChord => try std.testing.expect(text_utils.isTerminalSafe(reason orelse return error.TestUnexpectedResult)),
+            else => try std.testing.expect(reason == null),
+        }
+        return;
+    };
+    for (map.items()) |entry| switch (entry.action) {
+        .command => |command| try std.testing.expect(refusePermissions(command.text())),
+        .select_model => {},
+    };
+}
+
+fn expectMapLaws(map: *const Map) !void {
     try std.testing.expect(map.items().len <= max_entries);
     var buffer: [max_key_bytes]u8 = undefined;
     for (map.items(), 0..) |entry, index| {

@@ -142,23 +142,32 @@ pub const TruncateOptions = struct {
     trace_label: []const u8 = "result",
 };
 
+/// What `truncateText` keeps of a text: all of it, or, when it is longer
+/// than `max_bytes`, a start that ends on a UTF-8 boundary and leaves room
+/// for the marker. Borrows `text`.
+pub const TruncatedParts = struct {
+    kept: []const u8,
+    cut: bool,
+};
+
+pub fn truncatedParts(text: []const u8, max_bytes: usize, marker: []const u8) TruncatedParts {
+    if (text.len <= max_bytes) return .{ .kept = text, .cut = false };
+    const prefix_cap = if (max_bytes > marker.len) max_bytes - marker.len else 0;
+    return .{ .kept = text[0..text_utils.utf8BackwardBoundary(text, prefix_cap)], .cut = true };
+}
+
 pub fn truncateText(arena: std.mem.Allocator, opts: TruncateOptions) ![]const u8 {
-    if (opts.text.len <= opts.max_bytes) return opts.text;
+    const parts = truncatedParts(opts.text, opts.max_bytes, opts.marker);
+    if (!parts.cut) return parts.kept;
 
-    const prefix_cap = if (opts.max_bytes > opts.marker.len)
-        opts.max_bytes - opts.marker.len
-    else
-        0;
-    const prefix_len = text_utils.utf8BackwardBoundary(opts.text, prefix_cap);
-
-    debug_trace.logf(
+    debug_trace.logfDynamic(
         opts.trace_scope,
         "model-facing tool result truncated label={s} original_bytes={d} cap_bytes={d}",
         .{ opts.trace_label, opts.text.len, opts.max_bytes },
     );
 
-    if (prefix_len == 0) return try arena.dupe(u8, opts.marker);
-    return try std.mem.concat(arena, u8, &.{ opts.text[0..prefix_len], opts.marker });
+    if (parts.kept.len == 0) return try arena.dupe(u8, opts.marker);
+    return try std.mem.concat(arena, u8, &.{ parts.kept, opts.marker });
 }
 
 test "prepareModelOutput preserves secret-shaped assignments verbatim" {

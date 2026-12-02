@@ -2,20 +2,21 @@
 // call` bridge design. In order, and every step must pass:
 //
 //   1. the pinned TLC and the Java that runs it;
-//   2. TLC on McpCall.tla with MCMcpCall.cfg, which also writes the state
-//      graph;
+//   2. TLC on McpCall.tla: MCMcpCall.cfg (every safety law, every fault)
+//      and MCQueue.cfg (two requests waiting at once), which also write their
+//      state graphs, and MCDrained.cfg (the liveness law);
 //   3. the core's own tests, `zig test src/core/mcp_host/mcp_call.zig`;
 //   4. the harness, built from the real src/core/mcp_host/mcp_call.zig;
-//   5. spec to code: every distinct transition of the graph replayed against
-//      the real core;
+//   5. spec to code: every distinct transition of both graphs replayed
+//      against the real core;
 //   6. code to spec: scripted and random traces with faults, checked by TLC;
 //   7. every planted bug in the spec caught by its property;
 //   8. every planted bug in the code caught in both directions;
 //   9. traceability: DESIGN.md accounts for every question, rule, and law,
 //      and rejects designs that drop one.
 //
-// The shell around the core has not landed, so nothing here runs the fx
-// binary yet; design/FINISH.md tracks the binary stage.
+// The binary stage in design/FINISH.md (D1) is still open, so nothing here runs
+// the fx binary yet.
 //
 // Settings: FX_MCP_CALL_SEED (default 20261029), FX_MCP_CALL_TRACES (random
 // traces, default 300), FX_TLA_OUT (where the report goes).
@@ -23,8 +24,8 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { REPO_ROOT, outDir, writeJson } from "../lib/tlc.ts";
 import { codeToSpec } from "./code-to-spec.ts";
-import { CORE_SOURCE, MODEL_DIR, PINNED_TLC_VERSION, buildHarness, checkTlc, pinnedToolchain, specFiles } from "./lib.ts";
-import { codeMutations, specMutations } from "./mutations.ts";
+import { CORE_SOURCE, MODEL_DIR, PINNED_TLC_VERSION, SPEC_DIR, buildHarness, checkTlc, limitsOf, pinnedToolchain, specFiles } from "./lib.ts";
+import { codeMutations, specMutations, type Graph } from "./mutations.ts";
 import { specToCode } from "./spec-to-code.ts";
 import { checkTraceability } from "./traceability.ts";
 
@@ -55,12 +56,26 @@ try {
   stage("toolchain", true, `tla2tools.jar sha256 ${toolchain.jarSha256.slice(0, 12)}, ${toolchain.javaVersion}`);
 
   let at = performance.now();
-  const model = await checkTlc(join(out, "model"), "McpCall", "MCMcpCall.cfg", specFiles(), [...workers, "-dump", "dot,actionlabels", join(out, "model", "graph")]);
-  const counts = finalCounts(model.output);
-  report.model = { verdict: model.verdict, property: model.property, ...counts, depth: model.depth, durationMs: model.durationMs, tlcVersion: model.tlcVersion };
-  stage("model check", model.verdict === "pass" && model.tlcVersion === PINNED_TLC_VERSION && counts.left === 0,
-    `${model.verdict}${model.property ? ` (${model.property})` : ""}, ${counts.distinct} distinct of ${counts.generated} generated states, depth ${model.depth}, ${model.durationMs} ms, ${model.tlcVersion}`);
-  const graphPath = join(out, "model", "graph.dot");
+  // The safety configs write the state graphs the sweeps replay. Liveness
+  // is checked once, on the whole graph, rather than as TLC goes.
+  const configs = [
+    { name: "MCMcpCall.cfg", dir: "model", args: ["-dump", "dot,actionlabels", join(out, "model", "graph")] },
+    { name: "MCQueue.cfg", dir: "queue", args: ["-dump", "dot,actionlabels", join(out, "queue", "graph")] },
+    { name: "MCDrained.cfg", dir: "drained", args: ["-lncheck", "final"] },
+  ];
+  const models: Record<string, unknown> = {};
+  for (const config of configs) {
+    const model = await checkTlc(join(out, config.dir), "McpCall", config.name, specFiles(), [...workers, ...config.args]);
+    const counts = finalCounts(model.output);
+    models[config.name] = { verdict: model.verdict, property: model.property, ...counts, depth: model.depth, durationMs: model.durationMs, tlcVersion: model.tlcVersion };
+    stage(`model check ${config.name}`, model.verdict === "pass" && model.tlcVersion === PINNED_TLC_VERSION && counts.left === 0,
+      `${model.verdict}${model.property ? ` (${model.property})` : ""}, ${counts.distinct} distinct of ${counts.generated} generated states, depth ${model.depth}, ${model.durationMs} ms, ${model.tlcVersion}`);
+  }
+  report.model = models;
+  const graphs: Graph[] = ["model", "queue"].map((dir, index) => {
+    const name = configs[index]!.name;
+    return { name, path: join(out, dir, "graph.dot"), limits: limitsOf(readFileSync(join(SPEC_DIR, name), "utf8")) };
+  });
 
   at = performance.now();
   const tests = Bun.spawnSync(["zig", "test", CORE_SOURCE, "--cache-dir", join(REPO_ROOT, ".zig-cache")], { cwd: REPO_ROOT, stdout: "pipe", stderr: "pipe" });
@@ -73,13 +88,17 @@ try {
   const bin = buildHarness(join(out, "harness"));
   stage("harness", true, `built from src/core/mcp_host/mcp_call.zig in ${elapsed(at)}`);
 
-  at = performance.now();
-  const sweep = await specToCode(bin, graphPath);
-  report.specToCode = sweep;
-  stage("spec to code", sweep.failure === null,
-    sweep.failure
-      ? `the core left the model after ${sweep.failure.path.join(" > ")}: expected ${sweep.failure.expected}, shown ${sweep.failure.shown}`
-      : `${sweep.transitions} of ${sweep.transitions} distinct transitions (from ${sweep.edges} graph edges over ${sweep.states} states, ${sweep.coreStates} core states), ${sweep.steps} steps, ${sweep.crashes} crashes, ${elapsed(at)}`);
+  const sweeps: Record<string, unknown> = {};
+  for (const graph of graphs) {
+    at = performance.now();
+    const sweep = await specToCode(bin, graph.path, graph.limits);
+    sweeps[graph.name] = sweep;
+    stage(`spec to code ${graph.name}`, sweep.failure === null,
+      sweep.failure
+        ? `the core left the model after ${sweep.failure.path.join(" > ")}: expected ${sweep.failure.expected}, shown ${sweep.failure.shown}`
+        : `${sweep.transitions} of ${sweep.transitions} distinct transitions (from ${sweep.edges} graph edges over ${sweep.states} states, ${sweep.coreStates} core states), ${sweep.steps} steps, ${sweep.crashes} crashes, ${elapsed(at)}`);
+  }
+  report.specToCode = sweeps;
 
   at = performance.now();
   const traces = await codeToSpec({ bin, dir: join(out, "code-to-spec"), seed, randomTraces, maxLength: 40 });
@@ -90,11 +109,12 @@ try {
   at = performance.now();
   const specBugs = await specMutations(join(out, "spec-mutations"), workers);
   report.specMutations = specBugs;
-  for (const bug of specBugs) console.log(`  ${bug.caught ? "caught" : "MISSED"} ${bug.id} by ${bug.expect}: alone ${bug.detail.alone}, full ${bug.detail.full}`);
+  for (const bug of specBugs) console.log(`  ${bug.caught ? "caught" : "MISSED"} ${bug.id} by ${bug.expect} on ${bug.detail.cfg}: alone ${bug.detail.alone}, full ${bug.detail.full}`);
   stage("spec mutations", specBugs.every((bug) => bug.caught), `${specBugs.filter((bug) => bug.caught).length} of ${specBugs.length} caught, ${elapsed(at)}`);
 
   at = performance.now();
-  const codeBugs = await codeMutations(join(out, "code-mutations"), graphPath, seed, Math.min(randomTraces, 150));
+  // The small queue graph first: a bug it shows is found without a sweep of the large one.
+  const codeBugs = await codeMutations(join(out, "code-mutations"), [...graphs].reverse(), seed, Math.min(randomTraces, 150));
   report.codeMutations = codeBugs;
   for (const bug of codeBugs) console.log(`  ${bug.caught ? "caught" : "MISSED"} ${bug.id} by ${bug.expect}: alone ${bug.detail.alone}, full ${bug.detail.full}; spec to code ${bug.detail.specToCode}`);
   stage("code mutations", codeBugs.every((bug) => bug.caught), `${codeBugs.filter((bug) => bug.caught).length} of ${codeBugs.length} caught, ${elapsed(at)}`);

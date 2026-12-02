@@ -21,12 +21,13 @@ import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { copyV1Fixture, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
+import { copyV1Fixture, rebuildLog, savedSession, savedSessionIds, savedText, savedToolResults, sessionDir, storeRoot, withoutConversionNotice } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
 
@@ -227,6 +228,154 @@ test("conversation language survives an ordinary saved turn and resume", async (
     rmSync(fixture.root, { recursive: true, force: true });
   }
 }, TIMEOUT);
+
+/// Adds lines to the end of session `id`'s log, sealed as fx seals its
+/// own, as another writer could have saved them.
+function appendLines(home: string, id: string, extra: Record<string, unknown>[]) {
+  const lines = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean)
+    .map((text) => JSON.parse(text)).filter((line) => line.kind !== "snapshot");
+  let seen = 0;
+  rebuildLog(home, id, (line) => {
+    seen += 1;
+    if (seen < lines.length) return line;
+    return [line, ...extra.map((added) => ({ v: line.v, seq: 0, ts: line.ts, ...added }))];
+  });
+}
+
+/// Adds `set` lines for settings another writer saved.
+function appendSettings(home: string, id: string, settings: Record<string, unknown>) {
+  appendLines(home, id, Object.entries(settings).map(([key, value]) => ({ kind: "set", key, value })));
+}
+
+/// The newest `set` value for `key` in session `id`'s log.
+function newestSetting(home: string, id: string, key: string): unknown {
+  const sets = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean)
+    .map((text) => JSON.parse(text)).filter((line) => line.kind === "set" && line.key === key);
+  return sets.at(-1)?.value;
+}
+
+test("a saved workspace that is a list of bytes leaves line 1's workspace in effect for listing, show, fork and resume", async () => {
+  const fixture = createFixture("fx-saved-text-bytes-");
+  const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER"), fakeGatewayFinalText("RESUMED_AGAIN")]);
+  const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+  try {
+    const seeded = await run(["ask", "--json", "hello"]);
+    expect(seeded.code).toBe(0);
+    const id = JSON.parse(seeded.stdout).session_id;
+    // Bytes that are not UTF-8, and a terminal's escape sequence.
+    for (const bytes of [[255], [27, 91, 50, 74]]) {
+      appendSettings(fixture.home, id, { workspace: bytes });
+      const listed = await run(["sessions", "--all", "--json"]);
+      expect(listed.signal).toBeNull();
+      expect(listed.code).toBe(0);
+      const entry = JSON.parse(listed.stdout).sessions.find((session: { id: string }) => session.id === id);
+      expect(entry.workspace_root).toBe(fixture.workspace);
+      expect(listed.stdout).not.toContain("\\u001b");
+      const shown = await run(["session", "--id", id, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.code).toBe(0);
+      expect(JSON.parse(shown.stdout).id).toBe(id);
+      const forked = await run(["session", "fork", id, "--json"]);
+      expect(forked.signal).toBeNull();
+      expect(forked.code).toBe(0);
+      // A resume writes the workspace again as text.
+      const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.code).toBe(0);
+      expect(newestSetting(fixture.home, id, "workspace")).toBe(fixture.workspace);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);
+
+test("a saved title, language or client prompt that is a list of bytes is never read as text", async () => {
+  for (const key of ["title", "language", "client_prompt"]) {
+    // Bytes that are not UTF-8, and a terminal's escape sequence.
+    for (const bytes of [[255], [27, 91, 50, 74]]) {
+      const fixture = createFixture("fx-saved-text-bytes-");
+      const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
+      const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+      try {
+        const seeded = await run(["ask", "--json", "hello"]);
+        expect(seeded.code).toBe(0);
+        const id = JSON.parse(seeded.stdout).session_id;
+        appendSettings(fixture.home, id, { [key]: bytes });
+        // Only an ACP client reads its own prompt; the other two make the
+        // record corrupt, and fx says so instead of showing the bytes.
+        const readable = key === "client_prompt";
+        const listed = await run(["sessions", "--all", "--json"]);
+        expect(listed.signal).toBeNull();
+        expect(listed.stdout).not.toContain("\\u001b");
+        expect(listed.stdout).not.toContain("\\u00ff");
+        if (readable) {
+          expect(listed.code).toBe(0);
+          expect(JSON.parse(listed.stdout).sessions.find((session: { id: string }) => session.id === id).title).toBe("hello");
+        } else {
+          expect(listed.code).toBe(1);
+          expect(JSON.parse(listed.stdout).code).toBe("InvalidSessionFormat");
+        }
+        const text = await run(["sessions", "--all"]);
+        expect(text.signal).toBeNull();
+        expect(text.stdout + text.stderr).not.toContain("\u001b[2J");
+        expect(text.stdout + text.stderr).not.toContain("\ufffd");
+        const shown = await run(["session", "--id", id, "--json"]);
+        expect(shown.signal).toBeNull();
+        expect(shown.code).toBe(readable ? 0 : 1);
+        if (!readable) expect(JSON.parse(shown.stdout).code).toBe("InvalidSessionFormat");
+        const forked = await run(["session", "fork", id, "--json"]);
+        expect(forked.signal).toBeNull();
+        expect(forked.code).toBe(0);
+        const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+        expect(resumed.signal).toBeNull();
+        expect(resumed.code).toBe(readable ? 0 : 1);
+        expect(resumed.stderr).not.toContain("panic");
+      } finally {
+        gateway.stop();
+        rmSync(fixture.root, { recursive: true, force: true });
+      }
+    }
+  }
+}, TIMEOUT * 20);
+
+test("a saved compaction summary that is a list of bytes damages the session, and is never read as text", async () => {
+  // A summary as fx writes it, bytes that are not UTF-8, and a terminal's
+  // escape sequence, which is UTF-8.
+  for (const summary of ["EARLIER_WORK_SUMMARY", [255], [27, 91, 50, 74]]) {
+    const fixture = createFixture("fx-saved-summary-bytes-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
+    const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+    try {
+      const seeded = await run(["ask", "--json", "hello"]);
+      expect(seeded.code).toBe(0);
+      const id = JSON.parse(seeded.stdout).session_id;
+      appendLines(fixture.home, id, [{ kind: "compacted", data: { summary, removed_turn_count: 1, compaction_count: 1 } }]);
+      const readable = typeof summary === "string";
+      const shown = await run(["session", "--id", id, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.stdout).not.toContain("\\u001b");
+      if (readable) {
+        expect(shown.code).toBe(0);
+        expect(shown.stdout).toContain("EARLIER_WORK_SUMMARY");
+      } else {
+        expect(shown.code).toBe(1);
+        expect(JSON.parse(shown.stdout).code).toBe("InvalidSessionFormat");
+      }
+      const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.stderr).not.toContain("panic");
+      expect(resumed.code).toBe(readable ? 0 : 1);
+      // The model reads the summary only when it is text.
+      expect(gateway.requests).toHaveLength(readable ? 2 : 1);
+      if (readable) expect(gateway.requests[1]!.body).toContain("EARLIER_WORK_SUMMARY");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
+
 const LEGACY_ANSWER = "LEGACY_COMMITTED_ANSWER";
 const LEGACY_PARTIAL = "LEGACY_PARTIAL_EVIDENCE";
 const LEGACY_TOOL_CALL_ID = "legacy-recorded-read";
@@ -427,11 +576,10 @@ describe("session recovery", () => {
       const oldHashes = savedFileHashes(legacy.source);
       const healthyId = await createSavedSession(fixture, gateway);
       const env = { ...legacyGatewayEnv(fixture, gateway), FX_SOUND: "0", FX_TEST_SKIP_ONBOARDING: "1" };
-      const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
       async function resume(args: string[], marker: string, label: string) {
         const stderrPath = join(fixture.root, `${label}.stderr`);
         tui = await TmuxSession.create({
-          cmd: [FX_BIN, ...args].map(quote).join(" "), cwd: fixture.workspace,
+          cmd: [FX_BIN, ...args].map(shellQuote).join(" "), cwd: fixture.workspace,
           isolated: true, remainOnExit: true, width: 110, height: 40, stderrPath,
           env: { ...env, FX_RECORD: join(fixture.root, `${label}.fxtape`) },
         });

@@ -181,7 +181,7 @@ pub fn decode(arena: Allocator, json: []const u8) DecodeError!Message {
 
 fn writeObject(writer: *std.Io.Writer, message: anytype) std.Io.Writer.Error!void {
     try writer.writeAll("{\"v\":");
-    try std.json.Stringify.value(version, .{}, writer);
+    try text_utils.writeJsonCompact(version, writer);
     switch (message) {
         inline else => |m, tag| {
             try writer.writeAll(",\"t\":\"" ++ @tagName(tag) ++ "\"");
@@ -266,10 +266,10 @@ fn writeOwnerFields(writer: *std.Io.Writer, comptime tag: std.meta.Tag(OwnerMess
         .progress => {
             try uint(writer, "id", m.id);
             try writer.writeAll(",\"progress\":");
-            try std.json.Stringify.value(m.progress, .{}, writer);
+            try text_utils.writeJsonCompact(m.progress, writer);
             if (m.total) |total| {
                 try writer.writeAll(",\"total\":");
-                try std.json.Stringify.value(total, .{}, writer);
+                try text_utils.writeJsonCompact(total, writer);
             }
             if (m.message) |message| try textField(writer, "message", message);
         },
@@ -319,15 +319,15 @@ fn writeServerConfig(writer: *std.Io.Writer, config: ServerConfig) std.Io.Writer
     try writer.writeAll("{\"argv\":[");
     for (config.argv, 0..) |arg, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(arg, .{}, writer);
+        try text_utils.writeJsonCompact(arg, writer);
     }
     try writer.writeAll("],\"env\":[");
     for (config.env, 0..) |entry, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(entry.name, .{}, writer);
+        try text_utils.writeJsonCompact(entry.name, writer);
         try writer.writeAll(",\"value\":");
-        try std.json.Stringify.value(entry.value, .{}, writer);
+        try text_utils.writeJsonCompact(entry.value, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -616,7 +616,7 @@ fn optionalRaw(object: std.json.ObjectMap, key: []const u8) DecodeError!?[]const
 
 fn textField(writer: *std.Io.Writer, comptime key: []const u8, value: []const u8) std.Io.Writer.Error!void {
     try writer.writeAll(",\"" ++ key ++ "\":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 /// Server-provided JSON travels as a JSON string, never as a value, so a
@@ -964,6 +964,10 @@ test "an owner wire frame decodes or is refused on fuzzed bytes, and what decode
             "[]",
         }) ++ @import("fuzz_corpus").mcp_owner_wire.*),
     });
+}
+
+test "every saved input of the mcp_owner_wire fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_owner_wire);
 }
 
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {

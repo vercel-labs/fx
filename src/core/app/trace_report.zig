@@ -84,11 +84,12 @@
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
 //!   report that `writeCrashReport` saved. A missing file is `none`, and a file
-//!   that cannot be read is `unreadable`. When `recorded`: `error` and `message` (from the
-//!   `fatal_error` record), `at` and `at_ms`, `fx_version` and `git_commit`
-//!   (from the header), `records` (the lines embedded), and `skipped` (the
-//!   lines that are not JSON objects). Then a `last_crash_record` per embedded
-//!   line, with the line's object as `record`.
+//!   that cannot be read is `unreadable`. When `recorded`: `error`, `message`,
+//!   and `pc_offset` when present (from the `fatal_error` record), `at` and
+//!   `at_ms`, `fx_version` and `git_commit` (from the header), `records` (the
+//!   lines embedded), and `skipped` (the lines that are not JSON objects). Then
+//!   a `last_crash_record` per embedded line, with the line's object as
+//!   `record`.
 //! - `compaction`: `retained`, `failed`, `overwritten_before`, the events the
 //!   bounded ring dropped; then a `compaction_event` per retained event:
 //!   `at`, `sequence`, `event`, `turn_id`, `step_id`, `subagent_id`, `failed`,
@@ -155,8 +156,12 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind`, `source`, `error`, `status`, `duration_ms`, `response_bytes`,
-//!   `input_tokens`, `output_tokens`, `web_search_requests` (web search calls
+//!   `kind` (`gateway` for every model call, whatever its provider, or
+//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
+//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
+//!   (web search calls
 //!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
@@ -590,6 +595,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
 }
 
 pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@divFloor(ms, 1000));
     const ms_part: u64 = @intCast(@mod(ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
@@ -1386,6 +1392,7 @@ fn writeLastCrash(r: *Records, contents: ?[]const u8, now_ms: i64) !void {
     try r.text("status", "recorded");
     try textField(r, "error", crash, "error");
     try maskedTextField(r, "message", crash, "message");
+    try textField(r, "pc_offset", crash, "pc_offset");
     if (known_at_ms) |ms| try r.time("at", ms);
     try textField(r, "fx_version", head, "fx_version");
     try textField(r, "git_commit", head, "git_commit");
@@ -1822,6 +1829,7 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.time("at", call.started_at_ms);
     try r.text("model", call.model());
     try r.text("kind", @tagName(call.kind));
+    try r.optionalText("provider", call.providerName());
     try r.source(call.subagent_id);
     try r.optionalText("error", call.errorName());
     if (call.status != 0) try r.number("status", call.status);
@@ -2454,19 +2462,22 @@ fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !vo
     try r.text("origin", @tagName(review.origin));
     try r.boolean("reused", review.reused);
     if (!review.reused) try r.number("elapsed_ms", review.elapsed_ms);
-    // Each send to the reviewer, so a held review shows whether a timeout
-    // was retried and how long each try took.
+    // Each send to the reviewer, so a held review shows each try, how long
+    // it took, and what failed it.
     const attempts = review.attempts();
     if (attempts.len > 0) {
         try r.beginArray("attempts");
-        for (attempts) |attempt| {
+        for (attempts) |*attempt| {
             try r.beginItem();
             try r.text("result", @tagName(attempt.result));
             try r.number("elapsed_ms", attempt.elapsed_ms);
+            try r.optionalText("error", attempt.errorName());
+            if (attempt.http_status != 0) try r.number("http_status", attempt.http_status);
             try r.endItem();
         }
         try r.endArray();
     }
+    if (review.attempts_omitted > 0) try r.number("attempts_omitted", review.attempts_omitted);
     try r.text("call_id", review.callId());
     try r.optionalText("action_kind", review.actionKind());
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
@@ -3297,7 +3308,7 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
     const now_ms = io_mod.milliTimestamp();
-    const now_secs: i64 = @max(@divFloor(now_ms, 1000), 0);
+    const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
     const year_day = epoch_secs.getEpochDay().calculateYearDay();
@@ -3968,7 +3979,25 @@ test "trace last crash record reads a signal record as recorded" {
     try std.testing.expectEqualStrings("recorded", try testString(crash, "status"));
     try std.testing.expectEqualStrings("signal", try testString(crash, "error"));
     try std.testing.expectEqualStrings("Segmentation fault at address 0x1234", try testString(crash, "message"));
+    try std.testing.expect(crash.get("pc_offset") == null);
     try std.testing.expectEqual(@as(usize, 2), trace.count("last_crash_record"));
+}
+
+test "trace last crash record includes pc_offset on last_crash and last_crash_record when present" {
+    var buf: [8192]u8 = undefined;
+    const record = crash_panic.formatRecordWithPcOffset(&buf, "9.9.9", "abc1234", 1_700_000_000_123, "panic", "index out of bounds", 0x2f4a8);
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeLastCrash(&w.records, record, crash_test_now_ms);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const crash = try trace.one("last_crash");
+    try std.testing.expectEqualStrings("recorded", try testString(crash, "status"));
+    try std.testing.expectEqualStrings("panic", try testString(crash, "error"));
+    try std.testing.expectEqualStrings("index out of bounds", try testString(crash, "message"));
+    try std.testing.expectEqualStrings("0x2f4a8", try testString(crash, "pc_offset"));
+    const shown = try testObject(try trace.nth("last_crash_record", 1), "record");
+    try std.testing.expectEqualStrings("0x2f4a8", try testString(shown, "pc_offset"));
 }
 
 test "trace last crash record masks a secret in the panic message in both places" {
@@ -4100,6 +4129,13 @@ test "trace time to the minute reads as a UTC clock time" {
     var buf: [32]u8 = undefined;
     try std.testing.expectEqualStrings("2026-11-18 01:42 UTC", try formatUtcMinute(&buf, 1_794_966_120_000));
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
+}
+
+test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
+    var buf: [40]u8 = undefined;
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
 }
 
 test "trace last crash record shows a crash one hour old" {
@@ -5000,6 +5036,50 @@ test "trace command output rows keep every redaction marker whole when a value s
 // A narrow table cell shows only the column minimum of a token per row, so the piece rule must reach that size.
 test "trace cell piece length reaches the narrowest table column" {
     try std.testing.expect(text_utils.min_secret_cell_piece_bytes <= transcript_blocks.table_min_column_width);
+}
+
+// A table's layout (boxed grid, borderless grid, or cards) depends on the
+// screen width, so the rows are checked at every width up to 120 columns.
+test "trace masks every piece of a secret that a table wraps, in every layout and width" {
+    const alloc = std.testing.allocator;
+    const random = "K3M8Q2W7Z5V1R6T4Y9U0P8L3J5H2G7F4D1S6";
+    const token = "ghp_" ++ random;
+    const sources = [_][]const u8{
+        "| Service | Token | Region |\n|---|---|---|\n| staging-api-v1-alpha-beta | " ++ token ++ " | us-east-1-prod-az1-blue |\n",
+        "| Token | Region |\n|---|---|\n| " ++ token ++ " | us-east-1-prod-alpha-beta |\n",
+        "| Region | Token |\n|---|---|\n| us-east-1-prod-alpha-beta | " ++ token ++ " |\n",
+        "| Token |\n|---|\n| " ++ token ++ " |\n",
+        "| Rank | Sev | Service | Token | Notes |\n|---|---|---|---|---|\n| 1 | P0 | staging-api | " ++ token ++ " | rotate after the incident review |\n",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each masked row that still shows four bytes of the token, with its width.
+    var shown: std.ArrayList(u8) = .empty;
+    for (sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        var secrets: text_utils.SecretValues = .{};
+        try secrets.collect(arena, source);
+        try std.testing.expectEqual(@as(usize, 1), secrets.values.items.len);
+        for (3..121) |width| {
+            const out = try transcript_blocks.renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            var rows = std.mem.splitScalar(u8, try stripAnsiEscapes(arena, out), '\n');
+            while (rows.next()) |row| {
+                const trimmed = std.mem.trimEnd(u8, row, " \t\r");
+                var budget: usize = text_utils.max_piece_compare_bytes;
+                const pieces = try text_utils.maskSecretPieces(arena, trimmed, secrets.values.items, &budget);
+                const masked = try text_utils.maskSecretsCutShort(arena, pieces);
+                for (0..random.len - 3) |at| {
+                    if (std.mem.find(u8, masked, random[at..][0..4]) == null) continue;
+                    try shown.print(arena, "{d}: {s}\n", .{ width, masked });
+                    break;
+                }
+            }
+        }
+    }
+    try std.testing.expectEqualStrings("", shown.items);
 }
 
 test "trace compaction records events without file tracing" {
@@ -5964,6 +6044,10 @@ test "trace subagent records stay valid JSON lines and never show part of a plan
     });
 }
 
+test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_task_line);
+}
+
 test "trace tool calls name why an MCP server refused the parameters" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -6441,6 +6525,44 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
     try std.testing.expectEqualStrings("os_error", try testString(newest, "kind"));
     try std.testing.expectEqualStrings("lookup", try testString(newest, "call"));
     try std.testing.expectEqualStrings("EINVAL", try testString(try trace.nth("problem", 1), "errno_name"));
+}
+
+test "trace network calls name their provider and keep the gateway kind" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var google: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 403 };
+    google.setModel("gemini-4-hydrogen");
+    google.setProvider("google");
+    diagnostics.recordNetworkCall(google);
+    var gateway: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .status = 200 };
+    gateway.setModel("zai/glm-5.2-fast");
+    gateway.setProvider("gateway");
+    diagnostics.recordNetworkCall(gateway);
+    var search: diagnostics.NetworkCall = .{ .kind = .web_search, .started_at_ms = 3_000, .status = 200 };
+    search.setModel("gateway/native-search-worker");
+    diagnostics.recordNetworkCall(search);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records);
+    try writeNetworkProblems(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const first = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("gateway", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("google", try testString(first, "provider"));
+    const second = try trace.nth("network_call", 1);
+    try std.testing.expectEqualStrings("gateway", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("gateway", try testString(second, "provider"));
+    const third = try trace.nth("network_call", 2);
+    try std.testing.expectEqualStrings("web_search", try testString(third, "kind"));
+    try expectAbsent(third, "provider");
+    // The kept failure and its problem carry the same field.
+    try std.testing.expectEqualStrings("google", try testString(try trace.one("failed_network_call"), "provider"));
+    const problem_call = try testObject(try trace.one("problem"), "call");
+    try std.testing.expectEqualStrings("google", try testString(problem_call, "provider"));
 }
 
 test "trace network keeps a failed call after later calls fill the window" {
@@ -7480,8 +7602,10 @@ test "a review record lists each send to the reviewer" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
     const sends = [_]diagnostics.AutoReviewAttempt{
-        .{ .result = .timed_out, .elapsed_ms = 30_001 },
-        .{ .result = .answered, .elapsed_ms = 900 },
+        .init(.timed_out, 30_001, "Timeout", 0),
+        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0),
+        .init(.transient_failure, 40, "", 503),
+        .init(.answered, 900, "", 0),
     };
     diagnostics.recordAutoReview(.{
         .outcome = .clear,
@@ -7489,6 +7613,7 @@ test "a review record lists each send to the reviewer" {
         .call_id = "call_retried",
         .tool_name = "shell",
         .attempts = &sends,
+        .attempts_omitted = 2,
         .at_ms = 1_700_000_000_000,
     });
     diagnostics.recordAutoReview(.{
@@ -7506,13 +7631,22 @@ test "a review record lists each send to the reviewer" {
     const retried = try trace.nth("auto_review", 0);
     try std.testing.expectEqualStrings("call_retried", try testString(retried, "call_id"));
     const items = retried.get("attempts").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqual(@as(usize, 4), items.len);
     try std.testing.expectEqualStrings("timed_out", try testString(items[0].object, "result"));
     try std.testing.expectEqual(@as(i64, 30_001), try testInt(items[0].object, "elapsed_ms"));
-    try std.testing.expectEqualStrings("answered", try testString(items[1].object, "result"));
+    try std.testing.expectEqualStrings("Timeout", try testString(items[0].object, "error"));
+    // The reviewer error name of each failed send.
+    try std.testing.expectEqualStrings("ConnectionSetupTimedOut", try testString(items[1].object, "error"));
+    try std.testing.expectEqual(@as(i64, 503), try testInt(items[2].object, "http_status"));
+    try expectAbsent(items[2].object, "error");
+    try std.testing.expectEqualStrings("answered", try testString(items[3].object, "result"));
+    try expectAbsent(items[3].object, "error");
+    try expectAbsent(items[3].object, "http_status");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(retried, "attempts_omitted"));
     // A review with no recorded sends writes no list.
     const plain = try trace.nth("auto_review", 1);
     try std.testing.expect(plain.get("attempts") == null);
+    try expectAbsent(plain, "attempts_omitted");
 }
 
 test "trace git record says when fx won't run git or the folder is not a repository" {
@@ -7846,6 +7980,10 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
     });
 }
 
+test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_review_records);
+}
+
 test "trace log tail leaves out a line its read starts inside" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8026,6 +8164,10 @@ test "trace records stay one valid JSON line for fuzzed text" {
             "AI_GATEWAY_API_KEY=abcdefghijklmnop exa_search \u{2028}",
         }) ++ @import("fuzz_corpus").trace_record_text.*),
     });
+}
+
+test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_record_text);
 }
 
 test "trace stays well formed with every ring full and a long transcript" {

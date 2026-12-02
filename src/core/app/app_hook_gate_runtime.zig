@@ -9,6 +9,7 @@ const runtime_lifecycle = @import("../agent/runtime/lifecycle.zig");
 const user_hooks = @import("../agent/runtime/user_hooks.zig");
 const types = @import("../shared/types.zig");
 const settings_catalog = @import("../config/settings_catalog.zig");
+const setting_change = @import("../config/setting_change.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const hooks_view = @import("../hooks/hooks.zig");
@@ -24,33 +25,6 @@ pub const PermissionModeChange = struct {
     target: types.PermissionMode,
     reset: bool,
     typed: bool,
-};
-
-/// How a setting's apply step reports itself: the feedback the synchronous path gave. `saved`, `named`, and `none`
-/// are the effort's reports; `announce` and `silent` are the statusline's.
-pub const SettingFeedback = enum { none, announce, silent, saved, named };
-
-/// The model a picker pick chose, with the speed it chose. It waits behind the effort's check: once the effort is
-/// allowed, the model changes with it (R2.1).
-pub const PickedModel = struct {
-    model: []const u8,
-    fast_mode: bool,
-    ultrafast_mode: bool,
-};
-
-/// A setting change: which setting, the hook fields it presents (`source`, `old_value`, `new_value`, and the key, which
-/// is the setting's tag name), and the text its apply step reads (`value`). `effort` is set for the effort setting and
-/// for a picker pick's speed step, which carries the pick's effort on to the model. `picked` is set for a model picker
-/// pick. The strings are borrowed when a change starts; the pending change owns copies.
-pub const SettingChange = struct {
-    setting: settings_catalog.SettingId,
-    source: []const u8,
-    old_value: []const u8,
-    new_value: []const u8,
-    value: []const u8,
-    effort: ?types.ReasoningEffort = null,
-    feedback: SettingFeedback = .none,
-    picked: ?PickedModel = null,
 };
 
 /// The effort and speed the model picker chose. They apply after the model changes.
@@ -79,9 +53,30 @@ pub const ModelSwitch = struct {
 /// What waits for its hooks. A permission-mode, setting, or model change waits for its refusal. A model switch only observes.
 pub const Change = union(enum) {
     permission_mode: PermissionModeChange,
-    setting: SettingChange,
+    setting: setting_change.SettingChange,
     model: ModelChange,
     model_switched: ModelSwitch,
+
+    /// Whose change this is when its check ends.
+    pub const Owner = enum {
+        /// The screen and the session it was made on: a typed command, a setting, or a permission mode. It is dropped when
+        /// either changed (R2.1).
+        screen,
+        /// A pick the person submitted in a model picker. It belongs to the agent it was made for, wherever the screen is.
+        pick,
+        /// The PostModelSwitch check of a switch that already applied. Its notices and context belong to the agent that
+        /// switched, wherever the screen is.
+        switched,
+    };
+
+    pub fn owner(self: Change) Owner {
+        return switch (self) {
+            .model => |change| if (change.picker != null) .pick else .screen,
+            .setting => |change| if (change.picked != null) .pick else .screen,
+            .permission_mode => .screen,
+            .model_switched => .switched,
+        };
+    }
 
     /// A copy of this change whose strings `alloc` owns. The pending change dupes into its own arena.
     fn dupe(self: Change, alloc: std.mem.Allocator) !Change {
@@ -102,7 +97,7 @@ pub const Change = union(enum) {
     }
 };
 
-fn dupeSetting(alloc: std.mem.Allocator, setting: SettingChange) !SettingChange {
+fn dupeSetting(alloc: std.mem.Allocator, setting: setting_change.SettingChange) !setting_change.SettingChange {
     var copy = setting;
     copy.source = try alloc.dupe(u8, setting.source);
     copy.old_value = try alloc.dupe(u8, setting.old_value);
@@ -214,19 +209,27 @@ pub const State = struct {
         return self.gate.requestCancel();
     }
 
-    /// Whether a change waits for its hooks.
+    /// Whether a change waits for its hooks, or for the tick to take their finished decision.
     pub fn isPending(self: *const State) bool {
         return self.pending != null;
     }
 
-    /// A picker pick waits for its hooks, so the picker's target must stay until the pick finishes.
-    pub fn holdsPickerChoice(self: *const State) bool {
-        const pending = self.pending orelse return false;
-        return switch (pending.change) {
-            .setting => |setting| setting.picked != null,
-            .model => |model| model.picker != null,
-            .permission_mode, .model_switched => false,
-        };
+    /// The agent, by address, whose submitted pick the waiting change is, or null when the waiting change is no pick.
+    pub fn heldPickAgent(self: *const State) ?usize {
+        const pending = self.pending orelse return null;
+        return if (pending.change.owner() == .pick) pending.agent_key else null;
+    }
+
+    /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,
+    /// that agent's request is being answered, not waiting for the person.
+    pub fn holdsPickFor(self: *const State, agent_key: usize) bool {
+        return self.heldPickAgent() == agent_key;
+    }
+
+    /// Whether Esc and Ctrl-C can still stop the waiting change's hooks: they run. A check that has finished is
+    /// no longer active work, as for `cancel`, though the change still waits for the tick (`isPending`).
+    pub fn cancelable(self: *const State) bool {
+        return self.pending != null and self.gate.cancelable();
     }
 
     /// The footer's working line while a change waits, or "" when none does.
@@ -393,6 +396,7 @@ test "cancel stops a waiting hook, and the change is taken as cancelled" {
     var state: State = .{};
     defer state.deinit();
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), autoChange(), 1, null));
+    try testing.expect(state.cancelable());
     try testing.expect(state.cancel());
 
     var taken = try waitTaken(&state);
@@ -476,6 +480,29 @@ test "an observed PostModelSwitch check gives its notices and framed context whe
     try testing.expect(std.mem.find(u8, context, "the new model is faster") != null);
 }
 
+test "a finished PostModelSwitch check is no longer active work, and a late Esc keeps its context" {
+    var hooks = try TestHooks.init(testing.allocator, eventHooks("PostModelSwitch", "printf '%s' 'the new model is faster'"));
+    defer hooks.deinit(testing.allocator);
+    try hooks.start(testing.allocator);
+
+    var state: State = .{};
+    defer state.deinit();
+    const change: Change = .{ .model_switched = .{ .from = "acme/thinker", .to = "acme/other" } };
+    try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 1, "s-3"));
+    // The check is done, and the tick has not taken it yet.
+    const job = state.gate.current orelse return error.CheckDidNotFinish;
+    if (!testing_listener.waitFor(&job.done, 5000)) return error.CheckDidNotFinish;
+    try testing.expect(state.isPending());
+    try testing.expect(!state.cancelable());
+    try testing.expect(!state.cancel());
+
+    var taken = state.take() orelse return error.CheckDidNotFinish;
+    defer taken.deinit();
+    try testing.expectEqual(user_hooks.HookGate.Outcome.allowed, taken.result.outcome);
+    const context = taken.result.context orelse return error.MissingContext;
+    try testing.expect(std.mem.find(u8, context, "the new model is faster") != null);
+}
+
 test "a setting change with no hook to run starts no check" {
     var state: State = .{};
     defer state.deinit();
@@ -528,49 +555,7 @@ test "a refusing ConfigChange hook answers a waiting effort change as refused, a
     try testing.expectEqualStrings("high", setting.value);
     const effort = setting.effort orelse return error.MissingEffort;
     try testing.expectEqualStrings("high", effort.label());
-    try testing.expectEqual(SettingFeedback.named, setting.feedback);
+    try testing.expectEqual(setting_change.SettingFeedback.named, setting.feedback);
     try testing.expect(setting.picked == null);
     try testing.expectEqual(@as(usize, 5), taken.agent_key);
-}
-
-test "holdsPickerChoice reflects only pending picker changes" {
-    var hooks = try TestHooks.init(testing.allocator, configHooks("exec sleep 30"));
-    defer hooks.deinit(testing.allocator);
-    try hooks.start(testing.allocator);
-
-    var state: State = .{};
-    defer state.deinit();
-    try testing.expect(!state.holdsPickerChoice());
-
-    const lifecycle = testLifecycle(hooks.home, &hooks.runtime.?);
-
-    const with_picked: Change = .{ .setting = .{
-        .setting = .effort,
-        .source = "effort",
-        .old_value = "medium",
-        .new_value = "high",
-        .value = "high",
-        .effort = types.ReasoningEffort.literal("high"),
-        .picked = .{ .model = "openai/gpt-5-mini", .fast_mode = false, .ultrafast_mode = false },
-    } };
-    try testing.expect(try state.begin(lifecycle, with_picked, 1, null));
-    try testing.expect(state.holdsPickerChoice());
-    try testing.expect(state.cancel());
-    var picked_taken = try waitTaken(&state);
-    picked_taken.deinit();
-    try testing.expect(!state.holdsPickerChoice());
-
-    const without_picked: Change = .{ .setting = .{
-        .setting = .effort,
-        .source = "effort",
-        .old_value = "medium",
-        .new_value = "high",
-        .value = "high",
-        .effort = types.ReasoningEffort.literal("high"),
-    } };
-    try testing.expect(try state.begin(lifecycle, without_picked, 1, null));
-    try testing.expect(!state.holdsPickerChoice());
-    try testing.expect(state.cancel());
-    var plain_taken = try waitTaken(&state);
-    plain_taken.deinit();
 }

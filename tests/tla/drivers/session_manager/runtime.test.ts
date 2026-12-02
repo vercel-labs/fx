@@ -4,10 +4,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, repetitions, targetHelpers, worktree } from "../lib/context";
+import { artifacts, binary, repetitions, targetHelpers, targetModule, worktree } from "../lib/context";
 import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } from "./bridge";
 
 const { startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, FAKE_GATEWAY_MODEL } = await targetHelpers();
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 type Outcome = { pid: number; exitCode: number | null; signal: string | null; stdout: string; stderr: string; args: string[] };
 
 function fixture(label: string) {
@@ -51,7 +52,7 @@ function fixture(label: string) {
     assert(!/panic|aborted/i.test(outcome.stderr), outcome.stderr);
     return { outcome, json: JSON.parse(outcome.stdout) };
   };
-  const lines = (id: string) => readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+  const lines = (id: string): any[] => parseCompleteJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
   const evidence = (ids: string[], models: Model[]): RuntimeEvidence => ({
     version: 1, sessionsRoot, sessionIds: ids, wiringTrace: trace,
     processes: outcomes.map(({ pid, exitCode, signal }) => ({ pid, exitCode, signal })), requiredModels: models,

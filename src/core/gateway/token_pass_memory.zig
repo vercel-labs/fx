@@ -245,6 +245,10 @@ test "token pass memory: a saved-answers file reads and rewrites on fuzzed bytes
     });
 }
 
+test "every saved input of the token_pass_memory fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").token_pass_memory);
+}
+
 fn fuzzSavedAnswers(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [max_file_bytes]u8 = undefined;
