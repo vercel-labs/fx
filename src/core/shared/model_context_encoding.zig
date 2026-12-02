@@ -280,7 +280,8 @@ test "decodeScalarAlloc reverses writeScalar" {
         defer alloc.free(encoded);
         const decoded = try decodeScalarAlloc(alloc, encoded);
         defer alloc.free(decoded);
-        try std.testing.expectEqualStrings(input, decoded);
+        // The inputs hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        try @import("fuzz_seed").expectEqualEscaped(input, decoded);
     }
 }
 

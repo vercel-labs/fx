@@ -399,7 +399,9 @@ fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
 /// Language 2.2, 2.3, and 2.6): the quotes and substitutions still open,
 /// innermost last, and whether the next byte starts a word, since only a `#`
 /// that starts a word starts a comment. Quotes nest inside `$(...)`, `${...}`,
-/// and backquotes, so a `"` there does not close the `"` around them.
+/// and backquotes, so a `"` there does not close the `"` around them. It reads
+/// no grammar: a `case` pattern without its optional `(`, such as `foo)`,
+/// closes a `$(...)` early.
 const ShellCommand = struct {
     const Context = enum {
         single,
@@ -494,6 +496,9 @@ const ShellCommand = struct {
                 .comment => return self.depth > 0,
             }
         }
+        // Inside `$(...)` the newline ends the word, so a `#` that starts the
+        // next line starts a comment. Inside quotes it is part of the word.
+        if (self.depth > 0 and self.open[self.depth - 1] == .command) self.word_start = true;
         return self.depth > 0;
     }
 
@@ -657,7 +662,14 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
             body = listContent(line).?;
             item_fence = block.parseCodeFence(body);
             if (item_fence) |open| {
-                const fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                var fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                // After a task box, the spaces before the fence count in its
+                // column and leave its line, so the inner scan does not strip
+                // them from the body a second time.
+                if (fence_column > column) {
+                    fence_column += open.indent;
+                    body = body[open.indent..];
+                }
                 fence_body_column = fenceBodyColumn(source[pos..], open, column, fence_column);
             }
         } else {
@@ -1055,6 +1067,19 @@ test "a task list fence keeps the indentation inside its body" {
     try std.testing.expectEqualStrings("flush\n  nested\n", findTarget(targets, "code_flush").?.text);
 }
 
+test "spaces between a task box and its fence are stripped once" {
+    const reply = "- [X]   ```python\n  def extra_sp():\n      return 2\n  ```\n" ++
+        "- [ ]     ```\n          deep\n            nested\n          ```\n" ++
+        "-   ```\n  def g():\n      return 3\n  ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("def extra_sp():\n    return 2\n", findTarget(targets, "code_def_extra_sp").?.text);
+    try std.testing.expectEqualStrings("deep\n  nested\n", findTarget(targets, "code_deep").?.text);
+    // Without a task box the fence strips its own indent from the item's
+    // content, as CommonMark reads it.
+    try std.testing.expectEqualStrings("def g():\n  return 3\n", findTarget(targets, "code_def_g").?.text);
+}
+
 test "collect keeps at most max_targets targets" {
     const alloc = std.testing.allocator;
     var reply: std.ArrayList(u8) = .empty;
@@ -1412,6 +1437,29 @@ test "prompted command edges: escaped quotes, joined lines, comments in substitu
     );
 }
 
+test "a # that starts a line inside $(...) starts a comment" {
+    try expectPromptedCommands(
+        "$ x=$(echo a\n" ++
+            "# 1) step\n" ++
+            "echo b)\n" ++
+            "$ echo next\n" ++
+            "next\n" ++
+            "$ y=$(echo a\n" ++
+            "# don't print\n" ++
+            "echo b)\n" ++
+            "$ echo after\n" ++
+            "after\n" ++
+            // A newline inside quotes stays in the word, so `#c` is no comment.
+            "$ z=$(echo \"a\n" ++
+            "b\"#c)\n" ++
+            "$ echo end\n" ++
+            "end\n",
+        "x=$(echo a\n# 1) step\necho b)\necho next\n" ++
+            "y=$(echo a\n# don't print\necho b)\necho after\n" ++
+            "z=$(echo \"a\nb\"#c)\necho end\n",
+    );
+}
+
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
     const alloc = std.testing.allocator;
     var body: std.ArrayList(u8) = .empty;
@@ -1563,12 +1611,14 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
     try std.testing.fuzz({}, fuzzCollect, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
+            "```sh\n$ x=$(echo a\n# 1) don't\necho \"b\nc\"#d)\n$ y\nout\n```\n",
             "# Title\n\nIntro text.\n\n```bash\n# note\n$ npm test \\\n  --watch\nok\n```\n",
             "> quote\n> - item\n>   ```sh\n>   $ echo hi\n>   ```\n\x00| a | b |\n| - | - |\n| 1 | 2 |\n",
             "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",
             "~~~~\n```\nunclosed\r\n",
             "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
             "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
+            "- [X]   ```python\n  def f():\n      return 1\n  ```\n- [ ]     ~~~\n          x\n  ~~~\n-   ```\n  y\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
 }

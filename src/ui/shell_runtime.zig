@@ -366,41 +366,27 @@ pub const TerminalState = struct {
         };
     }
 
-    /// Whether terminal bytes wait to be read now. It polls stdin alone and
-    /// does not wait, so the resize wake pipe stays for `pollInput`.
+    /// Whether terminal bytes wait to be read now (`peekInput`).
     pub fn inputWaiting(self: TerminalState) bool {
-        if (comptime builtin.target.os.tag == .wasi) return wasm_terminal.pollInput(0) == 1;
-        var fds = [_]std.posix.pollfd{.{
-            .fd = self.stdin_fd,
-            .events = std.posix.POLL.IN,
-            .revents = 0,
-        }};
-        const outcome = poll_once.pollOnce(&fds, 0) catch return false;
-        if (outcome != .ready) return false;
-        return pollResultFromRevents(fds[0].revents).readable;
+        const state = self.peekInput() catch return false;
+        return state.readable;
+    }
+
+    /// What stdin holds now, without waiting. It polls stdin alone, so a
+    /// look from outside the event loop leaves the resize wake pipe for the
+    /// loop's `pollInput`, and the loop still redraws after a resize.
+    pub fn peekInput(self: TerminalState) !PollResult {
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(0);
+        return self.pollStdin(0);
     }
 
     /// Waits at most `timeout_ms` for input. A signal ends the wait with
     /// nothing to read, so a caller with a deadline, such as the theme
     /// query, works out the time left again.
     pub fn pollInput(self: TerminalState, timeout_ms: i32) !PollResult {
-        if (comptime builtin.target.os.tag == .wasi) {
-            return switch (wasm_terminal.pollInput(timeout_ms)) {
-                1 => .{ .readable = true },
-                -1 => .{ .hung_up = true },
-                else => .{},
-            };
-        }
+        if (comptime builtin.target.os.tag == .wasi) return wasmPollResult(timeout_ms);
         const wake_fd = self.resize_wake_pipe[0];
-        if (wake_fd < 0) {
-            var fds = [_]std.posix.pollfd{.{
-                .fd = self.stdin_fd,
-                .events = std.posix.POLL.IN,
-                .revents = 0,
-            }};
-            if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
-            return pollResultFromRevents(fds[0].revents);
-        }
+        if (wake_fd < 0) return self.pollStdin(timeout_ms);
 
         var fds = [_]std.posix.pollfd{
             .{
@@ -420,6 +406,24 @@ pub const TerminalState = struct {
         }
         // Hangup and error state must come only from stdin (`TerminalHangup.tla` `NoSpin`).
         return pollResultFromRevents(fds[0].revents);
+    }
+
+    fn pollStdin(self: TerminalState, timeout_ms: i32) !PollResult {
+        var fds = [_]std.posix.pollfd{.{
+            .fd = self.stdin_fd,
+            .events = std.posix.POLL.IN,
+            .revents = 0,
+        }};
+        if (try poll_once.pollOnce(&fds, timeout_ms) == .interrupted) return .{};
+        return pollResultFromRevents(fds[0].revents);
+    }
+
+    fn wasmPollResult(timeout_ms: i32) PollResult {
+        return switch (wasm_terminal.pollInput(timeout_ms)) {
+            1 => .{ .readable = true },
+            -1 => .{ .hung_up = true },
+            else => .{},
+        };
     }
 };
 
@@ -853,6 +857,76 @@ test "pollInput reports a revoked or closed descriptor as closed" {
     const terminal = TerminalState{ .stdin_fd = closed };
     const poll_result = try terminal.pollInput(0);
     try std.testing.expect(poll_result.closed());
+}
+
+fn testNonblockingPipe() ![2]std.posix.fd_t {
+    return std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+}
+
+fn closeTestPipe(pipe: [2]std.posix.fd_t) void {
+    for (pipe) |fd| _ = std.c.close(fd);
+}
+
+fn writeTestByte(fd: std.posix.fd_t, byte: u8) !void {
+    const bytes = [_]u8{byte};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(fd, &bytes, 1));
+}
+
+fn testByteWaits(fd: std.posix.fd_t) !bool {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    return try std.posix.poll(&fds, 0) == 1;
+}
+
+test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    try std.testing.expect(!terminal.inputWaiting());
+    const empty = try terminal.peekInput();
+    try std.testing.expect(!empty.readable);
+    try std.testing.expect(!empty.closed());
+
+    try writeTestByte(stdin_pipe[1], 'x');
+    try std.testing.expect(terminal.inputWaiting());
+    try std.testing.expect((try terminal.peekInput()).readable);
+}
+
+test "inputWaiting and peekInput leave the resize wake for pollInput" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const wake_pipe = try testNonblockingPipe();
+    defer closeTestPipe(wake_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe };
+    try writeTestByte(wake_pipe[1], 1);
+
+    try std.testing.expect(!terminal.inputWaiting());
+    try std.testing.expect(!(try terminal.peekInput()).readable);
+    try std.testing.expect(try testByteWaits(wake_pipe[0]));
+
+    _ = try terminal.pollInput(0);
+    try std.testing.expect(!try testByteWaits(wake_pipe[0]));
+}
+
+test "inputWaiting finds nothing to read on a closed descriptor, and peekInput reports it closed" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "closed-peek", .{});
+    defer file.close(std.testing.io);
+
+    const floor: c_int = @intCast(@min((try std.posix.getrlimit(.NOFILE)).cur -| 1, 900));
+    var closed = std.c.fcntl(file.handle, std.posix.F.DUPFD, floor);
+    if (closed < 0) closed = std.c.dup(file.handle);
+    try std.testing.expect(closed >= 0);
+    try std.testing.expectEqual(@as(c_int, 0), std.c.close(closed));
+
+    const terminal = TerminalState{ .stdin_fd = closed };
+    try std.testing.expect(!terminal.inputWaiting());
+    try std.testing.expect((try terminal.peekInput()).closed());
 }
 
 /// Test support for SIGWINCH. The handler wakes `pollInput` and then counts its

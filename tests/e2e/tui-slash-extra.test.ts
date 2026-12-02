@@ -558,7 +558,8 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n\n" +
         "```bash\n# setup\n$ echo foo\\\\\nfoo\\\n$ docker run \\\n  $ HOME\nstarted\n```\n\n" +
         "```bash\n$ echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\nmsg: don't # x hi more\n" +
-        "$ echo \"${msg:-\"it's\"}\" # tail \\\nit's\n$ echo \"first\nsecond\"\nfirst\nsecond\n```\n\n" +
+        "$ echo \"${msg:-\"it's\"}\" # tail \\\nit's\n$ echo \"first\nsecond\"\nfirst\nsecond\n" +
+        "$ v=$(echo a\n# 1) don't stop\necho b)\nv_out\n```\n\n" +
         "    indented one\n\n    indented two\n\n\nAfter.\n";
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
       try {
@@ -586,8 +587,75 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
           ["cmd_cat_eof_docs_md", "cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n"],
           ["cmd_echo_foo", "echo foo\\\\\ndocker run \\\n  $ HOME\n"],
           // Quotes and comments nest in $(...), ${...}, and backquotes as in a shell.
-          ["cmd_echo_msg_echo_don", "echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\necho \"${msg:-\"it's\"}\" # tail \\\necho \"first\nsecond\"\n"],
+          ["cmd_echo_msg_echo_don", "echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\necho \"${msg:-\"it's\"}\" # tail \\\necho \"first\nsecond\"\nv=$(echo a\n# 1) don't stop\necho b)\n"],
           ["code_indented_one", "indented one\n\nindented two\n"],
+        ]) {
+          rmSync(capturePath, { force: true });
+          await session.sendLiteral(`/copy ${target}`);
+          await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === target), 5_000);
+          await session.sendKeys("Enter");
+          await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === text, 5_000);
+          expect(readFileSync(capturePath, "utf8")).toBe(text);
+          await session.waitForComposer(5_000);
+        }
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/copy keeps code indentation when spaces sit between a task box and its fence",
+    async () => {
+      if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
+      const home = createIsolatedTestHome();
+      const binDir = join(home, "bin");
+      const capturePath = join(home, "clipboard.txt");
+      const stderrPath = join(home, "stderr.log");
+      mkdirSync(binDir);
+      const clipboardPath = join(binDir, CLIPBOARD_PROGRAM);
+      writeFileSync(clipboardPath, "#!/bin/sh\ncat > \"$FX_TEST_CLIPBOARD_CAPTURE\"\n");
+      chmodSync(clipboardPath, 0o755);
+      const reply = "Steps:\n" +
+        "- [X]   ```python\n  def extra_sp():\n      return 2\n  ```\n" +
+        "- [ ]     ```\n          deep\n            nested\n          ```\n\n" +
+        "Plain:\n\n" +
+        "-   ```\n  def g():\n      return 3\n  ```\n\nAfter.\n";
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "clipboard-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TEST_CLIPBOARD_CAPTURE: capturePath,
+            PATH: `${binDir}:${process.env.PATH ?? ""}`,
+          },
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText("show steps");
+        await session.waitForReplyAndTurnEnd("After.", 10_000);
+        await session.waitForComposer(10_000);
+        for (const [target, text] of [
+          ["code_def_extra_sp", "def extra_sp():\n    return 2\n"],
+          ["code_deep", "deep\n  nested\n"],
+          // Without a task box the fence strips its own indent, as CommonMark reads it.
+          ["code_def_g", "def g():\n  return 3\n"],
         ]) {
           rmSync(capturePath, { force: true });
           await session.sendLiteral(`/copy ${target}`);
@@ -1288,3 +1356,60 @@ function countOccurrences(value: string, needle: string): number {
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+
+describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
+  test(
+    "only lowercase /model <id> <effort> switches the model from the composer",
+    async () => {
+      const home = createIsolatedTestHome();
+      const stderrPath = join(home, "stderr.log");
+      const requests: Array<{ model: string; body: string }> = [];
+      const gateway = startDynamicFakeGateway((body) => {
+        let model = "";
+        try { model = String(JSON.parse(body).model ?? ""); } catch {}
+        requests.push({ model, body });
+        return fakeGatewayFinalText("plain reply");
+      });
+      const upper = "/MODEL anthropic/claude-opus-4.7 auto";
+      try {
+        session = await TmuxSession.create({
+          stderrPath,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "model-case-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 32,
+        });
+        await session.waitForComposer(10_000);
+        // The router runs only the lowercase command, so this goes out as a prompt.
+        await session.pasteText(upper);
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("plain reply", 10_000);
+        const prompted = requests.filter((request) => request.body.includes(upper));
+        expect(prompted.length).toBeGreaterThan(0);
+        for (const request of prompted) expect(request.model).not.toContain("claude-opus-4.7");
+        expect(await session.capturePane()).not.toContain("Switched to anthropic/claude-opus-4.7");
+
+        await session.pasteText("/model anthropic/claude-opus-4.7 auto");
+        await session.sendKeys("Enter");
+        await session.waitForText("* Switched to anthropic/claude-opus-4.7", 10_000);
+        expect(session.isAlive()).toBe(true);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+});

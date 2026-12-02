@@ -2039,19 +2039,23 @@ const HeldReopen = struct {
     fn heldWhenCloseComesFirst(self: *HeldReopen) !bool {
         const io = io_mod.getIo();
         self.request.mutex.lockUncancelable(io);
+        // An earlier reopen's thread can count once more after the last reset, so this reopen waits for a count
+        // above the one it starts from.
+        const locks_before = RequestRecovery.reopenLocksForTest();
         const thread = std.Thread.spawn(.{}, HeldReopen.run, .{self}) catch |err| {
             self.request.mutex.unlock(io);
             return err;
         };
         const deadline_ms = io_mod.milliTimestamp() + 5000;
-        while (RequestRecovery.reopenLocksForTest() == 0 and io_mod.milliTimestamp() < deadline_ms) {
+        while (RequestRecovery.reopenLocksForTest() == locks_before and io_mod.milliTimestamp() < deadline_ms) {
             // A failed yield only makes this bounded wait look again sooner.
             std.Thread.yield() catch {};
         }
+        const began_to_lock = RequestRecovery.reopenLocksForTest() > locks_before;
         const written = RequestRecovery.closeActive();
         self.request.mutex.unlock(io);
         const held = try self.endHold(thread);
-        return held and written == 0;
+        return began_to_lock and held and written == 0;
     }
 
     fn endHold(self: *HeldReopen, thread: std.Thread) !bool {

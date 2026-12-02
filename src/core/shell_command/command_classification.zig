@@ -229,9 +229,23 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
     if (depth > max_shell_nesting) return null;
     // Parentheses inside `$(...)`, as in `$((1 + 2))` or a subshell.
     var parens: usize = 0;
+    // Inside `$(...)`, whether the next byte starts a word: only a `#` there
+    // starts a comment, which runs to the end of its line and can hide a `)`.
+    var word_start = true;
     var i = start;
     while (i < input.len) {
         const ch = input[i];
+        if (text == .command) {
+            if (ch == '#' and word_start) {
+                i = std.mem.findScalarPos(u8, input, i, '\n') orelse return null;
+                continue;
+            }
+            // A backslash before a newline joins the lines and keeps the state.
+            // Only the shell's blanks and operators end a word: `\r` is part
+            // of one, so `a\r#` starts no comment.
+            const joins_lines = ch == '\\' and i + 1 < input.len and input[i + 1] == '\n';
+            if (!joins_lines) word_start = std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null;
+        }
         switch (text) {
             .word => if (is_whitespace(ch)) return i,
             .double_quote => if (ch == '"') return i + 1,
@@ -562,16 +576,47 @@ test "word end reads substitutions as the shell does" {
     }
 }
 
+test "word end skips comments inside $(...) as the shell does" {
+    const multiline = "CI=$(echo a\n# 1) step\necho b) grep foo";
+    try std.testing.expectEqual(@as(?usize, std.mem.find(u8, multiline, " grep").?), word_end(multiline, 0));
+    try std.testing.expectEqualStrings("grep foo", analysis_command_tail(multiline));
+    // The base command still fails closed on any newline.
+    try std.testing.expect(base_command_token(multiline) == null);
+    // After `;` a `#` starts a comment; inside a word or quotes it does not.
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(a;# 1) x\nb) ls"));
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a#b) ls"));
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo '#)') ls"));
+    // A backslash before a newline joins the lines: after a space the next
+    // line's `#` starts a comment, right after a word it does not.
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a \\\n# 1)\nb) ls"));
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a\\\n#b) ls"));
+    // A comment that runs to the end hides the `)`, so the substitution never closes.
+    try std.testing.expect(word_end("CI=$(echo # x) ls", 0) == null);
+    try std.testing.expectEqualStrings("CI=$(echo # x) ls", analysis_command_tail("CI=$(echo # x) ls"));
+}
+
+test "word end reads a carriage return inside $(...) as part of a word" {
+    // `\r` is not a blank to the shell, so `a\r#` is one word, and the `)`
+    // after it closes the substitution.
+    const single = "CI=$(echo a\r# ) rm -rf /tmp/x";
+    try std.testing.expectEqual(@as(?usize, std.mem.find(u8, single, " rm").?), word_end(single, 0));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(single));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x\n) ls", analysis_command_tail("CI=$(echo a\r# ) rm -rf /tmp/x\n) ls"));
+    // A newline after the `\r` still ends the line, with or without a backslash before the `\r`.
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a\r\n# 1)\nb) ls"));
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a \\\r\n# 1)\nb) ls"));
+}
+
 /// Pieces of generated commands: the wrappers and environment assignments
-/// the classifier peels, and the quotes, escapes, and substitutions that move
-/// a word boundary that a split on whitespace cannot see.
+/// the classifier peels, and the quotes, escapes, substitutions, and comments
+/// that move a word boundary that a split on whitespace cannot see.
 const fuzz_fragments = [_][]const u8{
     " ",    "\t",   "\n",   "ls",    "rm",   "grep",   "git",  "find",
     "-rf",  "x",    "[",    "CI=",   "CI=1", "TERM=",  "FOO=", "env",
     "nice", "-n",   "5",    "-5",    "time", "stdbuf", "-oL",  "timeout",
     "10s",  "sudo", "bash", "nohup", "'",    "\"",     "\\",   "\\ ",
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
-    "$(",   ")",    "${",   "}",     "`",    "$'",
+    "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {

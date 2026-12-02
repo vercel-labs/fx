@@ -853,6 +853,11 @@ pub const FakeAgentRuntimeDeps = struct {
     /// The steering at `steering_take_at` cannot join the turn, as a
     /// `$skill` or image steer cannot, so the turn hands off to it.
     steering_handoff: bool = false,
+    /// How many texts the turn had shown when it last took steering.
+    texts_at_steering_take: ?usize = null,
+    /// Set as the turn next reads its runtime context, as a cancel that
+    /// comes while fx inspects the workspace does.
+    cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
@@ -1199,6 +1204,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
         };
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
+        self.texts_at_steering_take = self.texts.items.len;
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
         for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
         return .{ .continue_turn = messages };
@@ -1390,6 +1396,10 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, _: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.cancel_on_runtime_context) |flag| {
+            self.cancel_on_runtime_context = null;
+            flag.store(true, .seq_cst);
+        }
         if (self.runtime_context_error) |err| return err;
         if (self.runtime_context_texts.len > 0) {
             const index = @min(self.runtime_context_index, self.runtime_context_texts.len - 1);

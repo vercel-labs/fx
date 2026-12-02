@@ -1737,7 +1737,18 @@ const RequestGoneWatch = select_watch.Watch(RequestGone);
 /// (`gateway_step.zig`), freed when the attempt returns, which can come
 /// while the job still waits for a lookup. Tests use the testing allocator,
 /// so its leak check covers every job.
-const own_client_gpa = if (builtin.is_test) std.testing.allocator else std.heap.c_allocator;
+/// Every block of an own client, and of the job that opens it, is wiped before
+/// it goes back to the child, because a request head holds its secrets.
+var own_client_wiping: secret.Wiping = .init(if (builtin.is_test) std.testing.allocator else std.heap.c_allocator);
+const own_client_gpa = own_client_wiping.allocator();
+
+/// Tests only: swaps the child that own clients free through, and returns the
+/// one it had, so a test restores it with `defer`.
+fn swapOwnClientChildForTest(child: std.mem.Allocator) std.mem.Allocator {
+    const previous = own_client_wiping.child;
+    own_client_wiping.child = child;
+    return previous;
+}
 
 /// Open jobs on clients of their own that are still running. A request may
 /// have walked away from one that waits for a lookup.
@@ -13768,6 +13779,25 @@ test "a provider POST hands over its request with the provider's headers on its 
     opened.deinit();
     try waitForOwnClientOpenJobs();
     try std.testing.expectEqual(UnpooledOpenFixture.Late.closed, try fixture.lateConnection(2_000));
+}
+
+test "own client wipes every block it gives back, plain or grown" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const previous_child = swapOwnClientChildForTest(scan.allocator());
+    defer _ = swapOwnClientChildForTest(previous_child);
+
+    const plain = try own_client_gpa.alloc(u8, 32);
+    @memcpy(plain[0..11], "SECRET_MARK");
+    own_client_gpa.rawFree(plain, .of(u8), @returnAddress());
+
+    var grown: std.Io.Writer.Allocating = .init(own_client_gpa);
+    try grown.writer.writeAll("SECRET_MARK");
+    const filler: [4096]u8 = @splat('x');
+    try grown.writer.writeAll(&filler);
+    const text = try grown.toOwnedSlice();
+    own_client_gpa.rawFree(text, .of(u8), @returnAddress());
+
+    try scan.expectWiped();
 }
 
 /// Opens through `pool`, or on a job's own client when it is null, against a

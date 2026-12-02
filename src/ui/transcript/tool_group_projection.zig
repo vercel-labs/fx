@@ -2006,6 +2006,16 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
     return std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop");
 }
 
+/// The command a call's own arguments run. A session follow-up runs none:
+/// it acts on its session's command, which its row reads from the session
+/// (`command_display`), and a `command` it carries, such as a strict-schema
+/// model's "null", is one the tool drops before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields).
+fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (isSessionFollowUp(scratch, record)) return null;
+    return storyArgString(scratch, record, "command");
+}
+
 /// Core's labels for a shell check, an `interact` call that sends no input:
 /// one while it runs and one once it came back (sessionPresentation in
 /// src/tools/shell/shell.zig).
@@ -3397,7 +3407,7 @@ fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: Transcrip
 fn combinedCommandSteps(scratch: std.mem.Allocator, records: []const *const ToolDetailRecord) !ShortCommand {
     var ran: std.ArrayList([]const u8) = .empty;
     for (records) |record| {
-        const source = storyArgString(scratch, record, "command") orelse record.command_display orelse continue;
+        const source = storyCommandArg(scratch, record) orelse record.command_display orelse continue;
         const before = ran.items.len;
         var raw_steps: usize = 0;
         if (!try collectShortSteps(scratch, source, &ran, &raw_steps, 0) or ran.items.len == before) {
@@ -3768,7 +3778,7 @@ const OutputSourceName = struct { full: []const u8, short: []const u8 };
 
 fn outputSourceName(scratch: std.mem.Allocator, source: *const ToolDetailRecord) !?OutputSourceName {
     if (isShellCommandCall(scratch, source)) {
-        const command = storyArgString(scratch, source, "command") orelse source.command_display orelse return null;
+        const command = storyCommandArg(scratch, source) orelse source.command_display orelse return null;
         const trimmed = std.mem.trim(u8, command, " \t\r\n");
         return .{ .full = trimmed, .short = try shortCommand(scratch, command) orelse trimmed };
     }
@@ -5851,7 +5861,7 @@ fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
 /// form of its command, so a fixed request for the same steps counts as its
 /// retry even when the model also reworded the command.
 fn shellRetryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
-    const command = storyArgString(scratch, record, "command") orelse record.command_display orelse return null;
+    const command = storyCommandArg(scratch, record) orelse record.command_display orelse return null;
     if (std.mem.trim(u8, command, " \t\r\n").len == 0) return null;
     const short = try shortCommand(scratch, command) orelse command;
     return try std.mem.concat(scratch, u8, &.{ "shell\x00", short });
@@ -6355,7 +6365,7 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },
                 else => {},
             };
-            const command = storyArgString(scratch, record, "command") orelse record.command_display orelse "";
+            const command = storyCommandArg(scratch, record) orelse record.command_display orelse "";
             if (command.len > 0) return .{ .kind = .command, .key = command };
             return .{};
         },
@@ -6732,7 +6742,7 @@ fn sessionLaunchCommand(scratch: std.mem.Allocator, details: []const ToolDetailR
         const run = &details[index];
         if (run.entry_id >= record.entry_id or isSessionFollowUp(scratch, run)) continue;
         const run_display = run.command_display orelse continue;
-        if (std.mem.eql(u8, run_display, display)) return storyArgString(scratch, run, "command");
+        if (std.mem.eql(u8, run_display, display)) return storyCommandArg(scratch, run);
     }
     return null;
 }
@@ -6871,7 +6881,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     // call the model got wrong, and leaves why to Ctrl+O, unless the turn
     // ended on it, as for any failure a turn ends on.
     if (row.detail) |record| if (shellCallNeverRan(scratch, record)) {
-        const command = storyArgString(scratch, record, "command") orelse row.launch_command orelse record.command_display orelse record.tool_name;
+        const command = storyCommandArg(scratch, record) orelse row.launch_command orelse record.command_display orelse record.tool_name;
         const short = try shortCommand(scratch, command) orelse try terminalSafeText(scratch, command);
         const phrase = try inFailureStyle(scratch, try std.mem.concat(scratch, u8, &.{ "Couldn't run ", short }), style);
         const reason = if (row.ends_turn) try neverRanReason(scratch, record) orelse "" else "";
@@ -7351,7 +7361,7 @@ fn programReports(line: []const u8, programs: []const []const u8) bool {
 /// The programs a command runs, by name, such as "sed" and "git" for
 /// "sed -n 2p f && git status", so its output can tell their own messages.
 fn commandPrograms(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ![]const []const u8 {
-    const command = storyArgString(scratch, record, "command") orelse record.command_display orelse return &.{};
+    const command = storyCommandArg(scratch, record) orelse record.command_display orelse return &.{};
     var steps: std.ArrayList([]const u8) = .empty;
     var raw_steps: usize = 0;
     if (!try collectShortSteps(scratch, command, &steps, &raw_steps, 0)) return &.{};
@@ -9124,7 +9134,7 @@ fn shortPhraseParts(
     // Lex the command as the model sent it. The display folds its lines into
     // one, which would turn a comment line into a comment over the whole
     // command.
-    const source = storyArgString(scratch, record, "command") orelse launch_command orelse display;
+    const source = storyCommandArg(scratch, record) orelse launch_command orelse display;
     const short = try shortCommandSteps(scratch, source, display) orelse return null;
     return .{ .label = label, .short = short };
 }

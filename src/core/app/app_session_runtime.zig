@@ -4739,24 +4739,15 @@ pub fn Runtime(comptime App: type) type {
                     return self.app.historicalToolActivityKind(agents.screenAgentOf(self.app), call);
                 }
 
-                /// Terminal-session actions (interact, stop) carry no command
-                /// argument; restore their full launch command from the recorded
-                /// session label so resumed rows reclip to the live width.
-                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
+                /// Names the row of a saved call that acts on a terminal
+                /// session, such as an interact or a stop, by the session's
+                /// full launch command from its recorded label, so resumed
+                /// rows reclip to the live width; `label` is the verb the
+                /// finished row puts first.
+                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall, label: []const u8) void {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
-                    const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        self.app.toolRegistry(agents.screenAgentOf(self.app)),
-                        call,
-                    ) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical session action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    } orelse return;
                     const reflow = historicalSessionReflow(scratch, self.labels, call) orelse {
                         debug_trace.logf(
                             "session",
@@ -4777,74 +4768,33 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn attachCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
-                    var parsed = std.json.parseFromSlice(std.json.Value, self.projection.alloc, call.arguments_json, .{}) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical command metadata parse failed entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value != .object) return;
-                    const command_value = parsed.value.object.get("command") orelse {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    };
-                    if (command_value != .string) {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    }
                     // Use the app's live workspace root: the replayed status
                     // phrases are generated with that same root, so this keeps
-                    // both halves of the row consistent.
-                    const display = (tooling_presentation.formatRunCommandDetailBounded(
-                        self.projection.alloc,
-                        command_value.string,
-                        self.app.workspace_root,
-                        tooling_presentation.max_run_command_reflow_bytes,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    }) orelse {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display withheld entry_id={d}",
-                            .{entry_id},
-                        );
-                        return;
-                    };
-                    defer self.projection.alloc.free(display);
-                    const label = tooling_presentation.runCommandCompletedActionLabel(
+                    // both halves of the row consistent. No live session runs
+                    // a saved call's command, so a session action's row reads
+                    // the session's recorded label.
+                    switch (tooling_presentation.startedCommandRow(
                         self.projection.alloc,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
+                        self.app.workspace_root,
+                        null,
                         call,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    };
-                    if (label == null) debug_trace.logf(
-                        "session",
-                        "historical command action label withheld entry_id={d}",
-                        .{entry_id},
-                    );
-                    if (label) |value| self.projection.setHistoricalToolCommandMetadata(
-                        entry_id,
-                        display,
-                        value,
-                    ) catch |err| debug_trace.logf(
-                        "session",
-                        "historical command metadata unavailable entry_id={d} err={s}",
-                        .{ entry_id, @errorName(err) },
-                    );
+                    )) {
+                        .named => |row| {
+                            defer self.projection.alloc.free(row.display);
+                            self.projection.setHistoricalToolCommandMetadata(
+                                entry_id,
+                                row.display,
+                                row.action_label,
+                            ) catch |err| debug_trace.logf(
+                                "session",
+                                "historical command metadata unavailable entry_id={d} err={s}",
+                                .{ entry_id, @errorName(err) },
+                            );
+                        },
+                        .session => |label| self.attachSessionCommandDisplay(entry_id, call, label),
+                        .none, .unnamed => {},
+                    }
                 }
 
                 fn appendNotice(self: *Self, notice: types.SemanticNotice) !void {
@@ -5156,8 +5106,10 @@ pub fn Runtime(comptime App: type) type {
         /// Records the launch command of a completed `run` call whose result
         /// still owns a live session, so later interact/stop calls naming that
         /// session render the command instead of the raw session id. Calls
-        /// without a command argument, or whose result names no session,
-        /// return without recording.
+        /// that run no command, or whose result names no session, return
+        /// without recording: an interact or a stop can carry a `command` the
+        /// tool drops, such as a strict-schema model's "null", and that must
+        /// not rename the session.
         fn recordHistoricalSessionLabel(
             app: *App,
             labels: *HistoricalSessionLabels,
@@ -5168,6 +5120,7 @@ pub fn Runtime(comptime App: type) type {
             defer mem_utils.deinit_arena(scratch_state);
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
+            if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
             const command = tool_args.optionalStringArg(args, "command") orelse return;
             const output = if (result.output.len > 0)
                 result.output
@@ -6993,10 +6946,7 @@ pub fn Runtime(comptime App: type) type {
                     next.history = history;
                     next.context_history_start = 0;
                     const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    if (owner.revision) |old| app.alloc.free(old);
-                    owner.state.deinit(app.alloc);
-                    owner.state = next;
-                    owner.revision = revision;
+                    owner.replaceCommitted(app.alloc, next, revision);
                     next_owned = false;
                 }
             }
@@ -7097,10 +7047,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
 
-            if (owner.revision) |old_revision| app.alloc.free(old_revision);
-            owner.state.deinit(app.alloc);
-            owner.state = next;
-            owner.revision = revision;
+            owner.replaceCommitted(app.alloc, next, revision);
             switch (checkpoint) {
                 .keep, .clear => {},
                 .set => |value| owner.saved_turn = value.turn,
@@ -8590,6 +8537,53 @@ test "js-host /new starts with what the closing session saved, not the workspace
     try std.testing.expectEqualStrings("resumed/model", fresh.preferences.model);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), fresh.preferences.effort);
     try std.testing.expectEqualStrings("resumed/model", app.agent().session_persistence.session_preferences.?.model);
+}
+
+test "js-host snapshot commits keep activeSessionId memory stable across a turn" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "test/model",
+        .user_global,
+        "test/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, (&app).agent(), null);
+
+    // Borrowed at turn start by `lifecycleContext` and held across mid-turn commits.
+    const borrowed = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    const expected = try alloc.dupe(u8, borrowed);
+    defer alloc.free(expected);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "turn_piece", .keep);
+    const after_snapshot = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_snapshot.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
+
+    try Runtime(TestApp).commitContextCompaction(
+        &app,
+        (&app).agent(),
+        .{ .summary = @constCast("summary"), .removed_turn_count = 0, .compaction_count = 1 },
+        null,
+        null,
+    );
+    const after_compaction = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_compaction.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
 }
 
 test "js-host preference changes snapshot the updated session preferences" {

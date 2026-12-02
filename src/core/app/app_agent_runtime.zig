@@ -147,14 +147,33 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     };
 }
 
-/// Whether a finished hook check still targets the screen agent (or an active card model-picker subagent) and its session.
+/// The agent a finished hook check changes. A picker's pick owns its target from the moment it was submitted: it is the
+/// agent the check started for (`Taken.agent_key`), whatever pickers opened or closed while its hooks ran, and null once
+/// that agent is gone. A subagent keeps its own model choice in its session, so its pick applies whatever is on screen;
+/// main's choice is the screen's selection, so main's pick applies only while main is on screen, and is dropped
+/// otherwise. Any other change is the screen agent's.
+pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
+    const App = @TypeOf(app.*);
+    const picked = switch (taken.change) {
+        .model => |change| change.picker != null,
+        .setting => |change| change.picked != null,
+        .permission_mode, .model_switched => false,
+    };
+    const screen = agents.screenAgentOf(app);
+    if (!picked) return screen;
+    if (@intFromPtr(screen) == taken.agent_key) return screen;
+    if (comptime @hasField(App, "child_agents")) {
+        for (app.child_agents.items) |child| {
+            if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
+        }
+    }
+    return null;
+}
+
+/// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
 pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
     const App = @TypeOf(app.*);
-    const agent = switch (taken.change) {
-        .model => |change| if (change.picker != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
-        .setting => |change| if (change.picked != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
-        .permission_mode, .model_switched => agents.screenAgentOf(app),
-    };
+    const agent = gatedAgent(app, taken) orelse return false;
     return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
 }
 
@@ -1582,7 +1601,7 @@ pub fn Runtime(comptime App: type) type {
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
-                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(arena, job.history),
+                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -1735,6 +1754,7 @@ pub fn Runtime(comptime App: type) type {
                     base_context.credential_source,
                 ) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.Cancelled) return error.Cancelled;
                     if (turn) |value| value.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
                     return error.ProviderFailed;
                 };

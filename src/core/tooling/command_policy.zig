@@ -127,7 +127,8 @@ fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
             in_comment = true;
             continue;
         }
-        if (ch == ' ' or ch == '\t' or ch == '\r') {
+        // `\r` is not a blank to the shell, so it stays part of the word.
+        if (ch == ' ' or ch == '\t') {
             word_active = false;
             continue;
         }
@@ -759,6 +760,25 @@ test "command risk note sees past substitutions in safe assignment values" {
     // Other assignments stay in the analyzed command, and a substitution can
     // expand to any command, so the note doesn't guess.
     try std.testing.expect(command_risk_note_for("X=$(date +%s) rm -rf /tmp/x") == null);
+    // A `)` in a comment inside the substitution does not end it.
+    try std.testing.expectEqualStrings(
+        "note: command may remove files forcefully",
+        command_risk_note_for("CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x").?,
+    );
+}
+
+test "command risk note reads a carriage return as part of a word" {
+    // The shell reads `a\r#` as one word, so the `#` starts no comment and
+    // the removal after it runs.
+    for ([_][]const u8{
+        "CI=$(echo a\r# ) rm -rf /tmp/x",
+        "printf a\r#x; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    // After a newline, a `#` still starts a comment that hides the removal.
+    try std.testing.expect(command_risk_note_for("printf a\r\n# x; rm -rf /tmp/x") == null);
 }
 
 test "command risk note detects quoted su command payload" {
