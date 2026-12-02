@@ -1779,6 +1779,10 @@ const durableInternals = Symbol.for("libfx.durableInternals");
 
 // The longest bound a hand-off takes: setTimeout runs a longer delay at once.
 const maxHandOffMs = 2 ** 31 - 1;
+// The bound a hand-off gets by default: half the 500 ms a Vercel function gets
+// after SIGTERM, so the cut-off's writes fit in the rest. A close waits this long
+// for its turns to end or for another process to take them, then cuts them off.
+export const defaultHandOffMs = 250;
 
 // Returns `within`, a hand-off's bound, or throws a TypeError that names it
 // as `name`. Undefined means no bound.
@@ -2806,6 +2810,8 @@ function turnView({ messageId, resumeRequest = null, start }) {
   }
   return {
     get messageId() { return id; },
+    // Settles the view as cancelled here: the turn stays in the log for a later open.
+    cutOff() { finish({ messageId, stopReason: "cancelled", usage: {} }); },
     get result() {
       follow();
       return result;
@@ -2900,6 +2906,18 @@ function turnView({ messageId, resumeRequest = null, start }) {
  * does, so that agents created without a durability share a store. `name` is
  * the factory's name in errors, and `label` the agent's.
  */
+// Resolves once the given work has ended, or once `ms` have passed, whichever comes first.
+async function waitForActive(active, ms) {
+  let expired = false;
+  let timer;
+  const budget = new Promise((done) => { timer = setTimeout(() => { expired = true; done(); }, ms); });
+  try {
+    while (active.size > 0 && !expired) await Promise.race([Promise.allSettled([...active]), budget]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 export function createDurableAgentFactory({ harness, defaultDurability, defaultShared = false, name = "createAgent", label = "agent" }) {
   return function createDurableAgent(options = {}) {
     if (!options || typeof options !== "object" || Array.isArray(options)) {
@@ -2945,6 +2963,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     let handOffRequest = null;
     const workers = new Map();
     const active = new Set();
+    // The turn views this agent has not settled. Close settles the ones it cut off.
+    const openViews = new Set();
     // Session ids this process minted whose first prompt has not yet tried
     // to create their run, newest kept. Only a hint that the run may not
     // exist: whether it did is what that prompt's own write shows.
@@ -3233,6 +3253,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
             }
           },
         });
+        openViews.add(view);
+        const forget = () => openViews.delete(view);
+        void view.result.then(forget, forget);
         return Object.assign(view, { accepted });
       };
       const session = {
@@ -3581,12 +3604,19 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         for (const worker of workers.values()) worker.handOff?.(handOffRequest.cutAt);
         while (active.size > 0) await Promise.allSettled([...active]);
       },
-      /** Waits for the work this process is running, then lets go. */
+      /**
+       * Lets go of the sessions. The turns this process runs get
+       * `defaultHandOffMs` to end or to be taken by another process; then they
+       * are cut off as handOff() cuts them, and a later open resumes them.
+       */
       async close() {
         if (closed) return;
         closed = true;
         leaveGroup(agentsByName, agentName, registered, member);
+        await waitForActive(active, defaultHandOffMs);
+        if (active.size > 0) await durableAgent.handOff({ within: 0 });
         while (active.size > 0) await Promise.allSettled([...active]);
+        for (const view of [...openViews]) view.cutOff();
         if (backendPromise) {
           const created = await backendPromise.catch(() => null);
           unlisten?.();

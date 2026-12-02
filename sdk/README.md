@@ -110,6 +110,8 @@ libfx stores a prompt before `turn.accepted` resolves, and stores each step of a
 
 A process that is about to stop can hand its turns off instead: `await agent.handOff()` stops each turn the process runs at its next safe point, the moment before a model request after the turn's first, sends new work to other processes, and resolves once the process has let go of its sessions. The next process continues each turn without telling the model, because nothing was interrupted. With `{ within }`, a turn that reaches no safe point in that many milliseconds is cut off as at a function's time limit; when several calls give a bound, the earliest cut-off holds. On `local()`, whose queue lives in its process, a handed-off turn continues at the session's next prompt or `resume()`. On Node.js, `createFxAgent()` hands off on `SIGTERM` by itself, as [On Vercel](#on-vercel) describes.
 
+`await agent.close()` lets go of the sessions the same way, but cuts off what is still running: it waits up to 250 milliseconds for each turn the process runs to end or for another process to take it, then cancels the rest as `handOff()` cuts them off. A cancelled turn stays in the log, and a later open of its session resumes it.
+
 Where sessions live depends on where your code runs. libfx picks for you:
 
 | Where | Durability | Sessions live in |
