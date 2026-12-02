@@ -241,8 +241,10 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
                 continue;
             }
             // A backslash before a newline joins the lines and keeps the state.
+            // Only the shell's blanks and operators end a word: `\r` is part
+            // of one, so `a\r#` starts no comment.
             const joins_lines = ch == '\\' and i + 1 < input.len and input[i + 1] == '\n';
-            if (!joins_lines) word_start = is_whitespace(ch) or std.mem.findScalar(u8, ";&|()<>", ch) != null;
+            if (!joins_lines) word_start = std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null;
         }
         switch (text) {
             .word => if (is_whitespace(ch)) return i,
@@ -593,6 +595,18 @@ test "word end skips comments inside $(...) as the shell does" {
     try std.testing.expectEqualStrings("CI=$(echo # x) ls", analysis_command_tail("CI=$(echo # x) ls"));
 }
 
+test "word end reads a carriage return inside $(...) as part of a word" {
+    // `\r` is not a blank to the shell, so `a\r#` is one word, and the `)`
+    // after it closes the substitution.
+    const single = "CI=$(echo a\r# ) rm -rf /tmp/x";
+    try std.testing.expectEqual(@as(?usize, std.mem.find(u8, single, " rm").?), word_end(single, 0));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(single));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x\n) ls", analysis_command_tail("CI=$(echo a\r# ) rm -rf /tmp/x\n) ls"));
+    // A newline after the `\r` still ends the line, with or without a backslash before the `\r`.
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a\r\n# 1)\nb) ls"));
+    try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a \\\r\n# 1)\nb) ls"));
+}
+
 /// Pieces of generated commands: the wrappers and environment assignments
 /// the classifier peels, and the quotes, escapes, substitutions, and comments
 /// that move a word boundary that a split on whitespace cannot see.
@@ -602,7 +616,7 @@ const fuzz_fragments = [_][]const u8{
     "nice", "-n",   "5",    "-5",    "time", "stdbuf", "-oL",  "timeout",
     "10s",  "sudo", "bash", "nohup", "'",    "\"",     "\\",   "\\ ",
     "|",    "&&",   "&",    ";",     ">",    "=",      "-",    "\u{e9}",
-    "$(",   ")",    "${",   "}",     "`",    "$'",     "#",
+    "$(",   ")",    "${",   "}",     "`",    "$'",     "#",    "\r",
 };
 
 fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
