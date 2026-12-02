@@ -36,7 +36,7 @@ CONSTANTS
 
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
-         "run_after_off"}
+         "run_after_off", "unoffered_runs"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -68,6 +68,11 @@ vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap>>
 Ids == 1..MaxCalls
 Answers == {"yes", "no", "cancelled"}
 
+\* An answer the question did not offer: an option id that the question does not
+\* list. The SDK refuses it, so the core stores it as cancelled. The planted
+\* defect unoffered_runs stores it as it came.
+Unoffered == "unoffered"
+
 \* The planted defect builtin_tool ships one tool that the host never registered.
 BuiltinSet == IF Bug = "builtin_tool" THEN {"t2"} ELSE {}
 
@@ -93,7 +98,7 @@ TypeOK ==
     /\ asked \subseteq Ids
     /\ ran \subseteq Ids
     /\ errored \subseteq Ids
-    /\ answer \in [Ids -> ({"none"} \cup Answers)]
+    /\ answer \in [Ids -> ({"none"} \cup Answers \cup {Unoffered})]
 
 Init ==
     /\ registry = InitRegistry
@@ -166,10 +171,10 @@ AskHost(c) ==
 \* sdk_answers_no lets it answer no.
 HostAnswers(c, a) ==
     /\ c \in asked
-    /\ a \in Answers
+    /\ a \in Answers \cup {Unoffered}
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
-    /\ answer' = [answer EXCEPT ![c] = a]
+    /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
     /\ UNCHANGED <<hostVars, modelVars, ran, errored, effects, power, ranAtOff, startSnap>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
@@ -184,7 +189,8 @@ RunTool(c) ==
     /\ Available(callName[c])
     /\ (policy = "some" \/ answer[c] = "yes" \/ (Mode = "auto" /\ policy = "none")
         \/ callName[c] \in providerOn
-        \/ (Bug = "run_unanswered" /\ answer[c] = "none"))
+        \/ (Bug = "run_unanswered" /\ answer[c] = "none")
+        \/ (Bug = "unoffered_runs" /\ answer[c] = Unoffered))
     /\ pending' = pending \ {c}
     /\ ran' = ran \cup {c}
     /\ effects' = effects \cup {[kind |-> KindOf(callName[c]), by |-> CallBy(callName[c])]}
@@ -215,7 +221,7 @@ Next ==
     \/ \E p \in Providers : HostEnableProviderTool(p)
     \/ \E n \in Names \cup Providers : ModelCalls(n)
     \/ \E c \in Ids : AskHost(c)
-    \/ \E c \in Ids, a \in Answers : HostAnswers(c, a)
+    \/ \E c \in Ids, a \in Answers \cup {Unoffered} : HostAnswers(c, a)
     \/ \E c \in Ids : RunTool(c)
     \/ \E c \in Ids : ToolError(c)
     \/ PowerOff

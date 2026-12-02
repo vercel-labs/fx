@@ -18,6 +18,7 @@
 #   only-host-tools        a tool libfx ships, never registered        OnlyHostTools
 #   ask-without-policy     a call runs before the host answers yes     AskWithoutPolicy
 #   sdk-answers-no         the SDK answers no with no policy           SdkAnswersYes
+#   unoffered-runs         an answer the question did not offer runs   AskWithoutPolicy
 #   unregistered-no-error  an unknown name never gets the tool error   UnregisteredIsToolError
 #   provider-offered       a provider tool offered before it is on     ProviderToolsOffUntilOn
 #   own-effect             libfx writes a file on its own              NoOwnEffects
@@ -66,6 +67,7 @@ MCSockets sockets-mutation-empty-at-start EmptyAtStart
 MCSockets sockets-mutation-only-host-tools OnlyHostTools
 MCSockets sockets-mutation-ask-without-policy AskWithoutPolicy
 MCSockets sockets-mutation-sdk-answers-no SdkAnswersYes
+MCSockets sockets-mutation-unoffered-runs AskWithoutPolicy
 MCSockets sockets-mutation-unregistered-no-error temporal
 MCSockets sockets-mutation-provider-offered ProviderToolsOffUntilOn
 MCSockets sockets-mutation-own-effect NoOwnEffects
