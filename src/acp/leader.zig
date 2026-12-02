@@ -306,13 +306,23 @@ fn setSendLimit(fd: posix.socket_t, ms: i64) SocketOptionError!void {
 
 /// Writes the frames of one connection. Each frame gets `max_write_wait_ms`
 /// from its start, so a client that stops reading, or reads too slowly, ends
-/// the write at that deadline.
+/// the write at that deadline. A frame that fails is cut, and a cut frame breaks
+/// the JSON-RPC stream, so the connection ends: the socket is shut down, which
+/// ends its reader as a client that closed does, and no later frame reaches it.
 const Sink = struct {
     fd: posix.socket_t,
+    broken: bool = false,
 
     fn write(context: ?*anyopaque, bytes: []const u8) anyerror!void {
         const sink: *Sink = @ptrCast(@alignCast(context.?));
-        try sendAll(sink.fd, bytes, io_mod.milliTimestamp() + max_write_wait_ms);
+        if (sink.broken) return error.BrokenPipe;
+        sendAll(sink.fd, bytes, io_mod.milliTimestamp() + max_write_wait_ms) catch |err| {
+            sink.broken = true;
+            debug_trace.logf("acp", "event=leader_frame_cut err={s}", .{@errorName(err)});
+            // A failed shutdown means the socket is already gone, and its reader ends by itself.
+            _ = std.c.shutdown(sink.fd, std.c.SHUT.RDWR);
+            return error.BrokenPipe;
+        };
     }
 };
 
