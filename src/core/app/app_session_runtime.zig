@@ -4747,7 +4747,7 @@ pub fn Runtime(comptime App: type) type {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
-                    const reflow = historicalSessionReflow(scratch, self.labels, call) orelse {
+                    const reflow = historicalSessionReflow(scratch, self.app.toolRegistry(agents.screenAgentOf(self.app)), self.labels, call) orelse {
                         debug_trace.logf(
                             "session",
                             "historical session command unknown entry_id={d}",
@@ -5029,10 +5029,11 @@ pub fn Runtime(comptime App: type) type {
         /// (borrowed from `labels`), or null when the session is unknown.
         fn historicalSessionTarget(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?[]const u8 {
-            const entry = historicalSessionLabelEntry(arena, labels, call) orelse return null;
+            const entry = historicalSessionLabelEntry(arena, registry, labels, call) orelse return null;
             return entry.label;
         }
 
@@ -5041,20 +5042,26 @@ pub fn Runtime(comptime App: type) type {
         /// session is unknown or no full display was recorded.
         fn historicalSessionReflow(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?[]const u8 {
-            const entry = historicalSessionLabelEntry(arena, labels, call) orelse return null;
+            const entry = historicalSessionLabelEntry(arena, registry, labels, call) orelse return null;
             return entry.reflow;
         }
 
+        /// The recorded label of the session `call` acts on. Only a call
+        /// whose presentation names a session target acts on one, as its
+        /// live status line reads it (`tooling_presentation.sessionTargetId`):
+        /// a `session_id` that any other call carries, such as a
+        /// strict-schema run's "null", never names its row.
         fn historicalSessionLabelEntry(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?HistoricalSessionLabels.Label {
-            const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch return null;
-            const session_id = tool_args.optionalStringArg(args, "session_id") orelse return null;
+            const session_id = tooling_presentation.sessionTargetId(arena, registry, call) orelse return null;
             return labels.map.get(session_id);
         }
 
@@ -5709,7 +5716,7 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 action_arena.allocator(),
                 call,
-                historicalSessionTarget(action_arena.allocator(), labels, call),
+                historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call),
                 "Cancelled",
                 &.{},
             );
@@ -5768,7 +5775,7 @@ pub fn Runtime(comptime App: type) type {
             const target = if (cancelled_wait) |wait|
                 wait.waited_for
             else
-                historicalSessionTarget(arena, labels, call) orelse
+                historicalSessionTarget(arena, app.toolAdvertisementSet(agent).registry, labels, call) orelse
                     try tool_presentation.readToolResultDisplayTarget(
                         arena,
                         app.toolAdvertisementSet(agent).registry,
@@ -5993,7 +6000,7 @@ pub fn Runtime(comptime App: type) type {
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
-            const action_target = historicalSessionTarget(action_arena.allocator(), labels, call) orelse
+            const action_target = historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call) orelse
                 try tool_presentation.readToolResultDisplayTarget(
                     action_arena.allocator(),
                     app.toolAdvertisementSet(agent).registry,

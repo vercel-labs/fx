@@ -6359,7 +6359,11 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // run still joins, so a row can say "passed on the 3rd run".
             if (record.outcome) |outcome| if (outcome == .denied or outcome == .cancelled) return .{};
             if (shellCallNeverRan(scratch, record)) return .{};
-            if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            // A follow-up names the session it acts on. A run's session is
+            // the one its result names: a `session_id` the run carries, such
+            // as a strict-schema model's "null", is one the tool drops
+            // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },

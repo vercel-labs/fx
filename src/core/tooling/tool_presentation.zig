@@ -1771,12 +1771,24 @@ fn terminalDisplayTargetSessionId(
 ) ?[]const u8 {
     const spec = registry.lookup(call.name) orelse return null;
     if (spec.executor_kind != .terminal) return null;
-    const args = tool_args.parseToolArgsObject(
-        scratch,
-        call.arguments_json,
-    ) catch return null;
-    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-    if (presentation.label_arg_kind != .session_id) return null;
+    return sessionTargetId(scratch, registry, call);
+}
+
+/// The session a call acts on, such as a shell interact or stop or a
+/// monitor stop: its `session_id` argument, read only when the call's
+/// presentation names a session target, as its status line does. Any other
+/// call acts on no session, whatever its arguments hold: a shell `run`
+/// drops a strict-schema model's `"session_id": "null"` before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), and a `read_file`
+/// ignores a `session_id` it does not take. Borrows from `scratch`.
+pub fn sessionTargetId(
+    scratch: Allocator,
+    registry: tool_dispatch.Registry,
+    call: ToolCall,
+) ?[]const u8 {
+    const spec = registry.lookup(call.name) orelse return null;
+    const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
+    if (tool_dispatch.presentationForArgs(spec.*, args).label_arg_kind != .session_id) return null;
     return tool_args.optionalStringArg(args, "session_id");
 }
 
@@ -2851,6 +2863,33 @@ test "terminal session completed action label matches the interact and stop pres
         .arguments_json = "{\"path\":\"note.txt\"}",
     };
     try std.testing.expect(try terminalSessionCompletedActionLabel(test_tool_registry, read) == null);
+}
+
+test "a call acts on the session its presentation names, whatever session_id its arguments hold" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{
+        test_builtin_tools.shell,
+        test_builtin_tools.read_file,
+        test_builtin_tools.monitor,
+    } };
+    const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
+        .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // A run takes no session id, and a read acts on no session.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },
+        .{ .name = "read_file", .arguments_json = "{\"path\":\"notes.md\",\"session_id\":\"shell-1\"}", .expected = null },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "call", .name = case.name, .arguments_json = case.arguments_json };
+        const got = sessionTargetId(scratch, registry, call);
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, got orelse return error.TestExpectedSession);
+        } else try std.testing.expect(got == null);
+    }
 }
 
 test "terminal display target is call-local across a cold inspect projection update" {
