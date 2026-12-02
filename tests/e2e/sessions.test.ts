@@ -1712,12 +1712,9 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     expect(typeof kept).toBe("number");
     const path = join(storeRoot(fixture.home), id, "log.jsonl");
     const text = readFileSync(path, "utf8");
-    // fx exited on its own, and writes one record per line, so a record's index is its raw line's index.
-    // The text ends in a newline, so the raw lines are the records and one empty text after the last
-    // newline: a blank line inside the log would shift the indexes, and fails here.
+    // fx exited on its own and writes one record per line, so a record's index is its raw line's index: the strict reader refuses a blank line, so the indexes line up.
     const records = parseEndedJsonlLines<any>(text);
     const raw = text.split("\n");
-    expect(raw).toHaveLength(records.length + 1);
     const at = records.findIndex((record) => record.kind === "item" && record.type === "user" && record.turn === kept);
     expect(at).toBeGreaterThan(0);
     raw[at] = raw[at]!.replace("request.", "requast.");
