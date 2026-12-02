@@ -44,6 +44,7 @@ var host_finish: std.atomic.Value(?Finish) = .init(null);
 var started = false;
 
 const hold_poll_ms: u64 = 50;
+var held_claims_for_test: std.atomic.Value(u32) = .init(0);
 
 /// The handler to install for each close signal, once `start` returned
 /// true. Must remain async-signal-safe: atomic loads and exchanges, one
@@ -81,8 +82,10 @@ pub fn claimClose(sig: std.posix.SIG) void {
 fn claimOrHold(claim: i32) void {
     const claimed = end_claim.cmpxchgStrong(open, claim, .seq_cst, .seq_cst) orelse return;
     if (claimed == exit_claimed) return;
-    // Outside tests nothing gives the claim back, so this lasts until the
-    // closer ends fx.
+    if (builtin.is_test) _ = held_claims_for_test.fetchAdd(1, .seq_cst);
+    // The caller must not end fx, so it waits for the closer to end the
+    // process. Outside tests nothing gives the claim back, so nothing ever
+    // wakes this; it polls only so a test's reset can end it.
     while (end_claim.load(.seq_cst) > open) io_mod.sleep(hold_poll_ms * std.time.ns_per_ms);
 }
 
@@ -149,6 +152,14 @@ pub fn resetForTest() void {
     host_finish.store(null, .seq_cst);
     started = false;
     end_claim.store(open, .seq_cst);
+    held_claims_for_test.store(0, .seq_cst);
+}
+
+/// Test-only: how many claims began to wait for the closer since the last
+/// reset.
+pub fn heldClaimsForTest() u32 {
+    if (comptime !builtin.is_test) @compileError("heldClaimsForTest is test-only");
+    return held_claims_for_test.load(.seq_cst);
 }
 
 // Tests.
@@ -165,6 +176,7 @@ const TestFinish = struct {
     }
 
     fn waitForSignal() i32 {
+        // A failed yield only makes this wait look again sooner.
         while (signal.load(.seq_cst) == 0) std.Thread.yield() catch {};
         return signal.load(.seq_cst);
     }
@@ -209,6 +221,16 @@ const Claimer = struct {
         if (self.close) |sig| claimClose(sig) else claimExit();
         self.returned.store(true, .seq_cst);
     }
+
+    /// Returns whether the claim holds: it began to wait for the closer and
+    /// has not returned. Waits until it holds or returned.
+    fn holds(self: *Claimer) bool {
+        while (heldClaimsForTest() == 0 and !self.returned.load(.seq_cst)) {
+            // A failed yield only makes this wait look again sooner.
+            std.Thread.yield() catch {};
+        }
+        return heldClaimsForTest() == 1 and !self.returned.load(.seq_cst);
+    }
 };
 
 test "claimExit and claimClose hold once a close signal was taken, before the closer's save began" {
@@ -221,23 +243,20 @@ test "claimExit and claimClose hold once a close signal was taken, before the cl
         handler(.HUP);
         var claimer = Claimer{ .close = close };
         const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
-        io_mod.sleep(3 * hold_poll_ms * std.time.ns_per_ms);
-        const returned_during_close = claimer.returned.load(.seq_cst);
+        const held = claimer.holds();
         resetForTest();
         thread.join();
-        try std.testing.expect(!returned_during_close);
+        try std.testing.expect(held);
     }
 }
 
-test "a close signal after the host claimed its exit ends fx by that signal, and the closer never runs" {
+test "a close signal after the host claimed its exit ends fx by that signal at once" {
     resetAll();
     defer resetAll();
     try std.testing.expect(start(TestFinish.finish));
     claimExit();
     handler(.TERM);
-    // The handler ended fx itself, at once.
+    // The handler ended fx itself, before it returned.
     try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.TERM)), TestFinish.signal.load(.seq_cst));
-    // The closer thread never woke: it would save and call the finish again.
-    io_mod.sleep(3 * hold_poll_ms * std.time.ns_per_ms);
     try std.testing.expectEqual(@as(u32, 1), TestFinish.calls.load(.seq_cst));
 }

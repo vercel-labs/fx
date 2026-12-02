@@ -1571,13 +1571,16 @@ test "uninstalling the close handlers waits for the closer once fx took a close 
     };
     var uninstaller = Uninstaller{};
     const thread = try std.Thread.spawn(.{}, Uninstaller.run, .{&uninstaller});
-    io_mod.sleep(150 * std.time.ns_per_ms);
-    const returned_during_close = uninstaller.returned.load(.seq_cst);
+    while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !uninstaller.returned.load(.seq_cst);
     // Gives the claim back, as only a test can, so the uninstall ends.
     closer.resetForTest();
     thread.join();
     // The shutdown neither ended fx nor gave SIGTERM and SIGHUP back.
-    try std.testing.expect(!returned_during_close);
+    try std.testing.expect(held);
 }
 
 test "the close path puts back the tty mode fx found at startup" {

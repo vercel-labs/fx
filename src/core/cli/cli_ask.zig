@@ -7797,13 +7797,16 @@ test "a headless ask run that ends after fx took a close signal waits for the cl
     };
     var restorer = Restorer{};
     const thread = try std.Thread.spawn(.{}, Restorer.run, .{ &restorer, &scope });
-    io_mod.sleep(150 * std.time.ns_per_ms);
-    const returned_during_close = restorer.returned.load(.seq_cst);
+    while (closer.heldClaimsForTest() == 0 and !restorer.returned.load(.seq_cst)) {
+        // A failed yield only makes this wait look again sooner.
+        std.Thread.yield() catch {};
+    }
+    const held = closer.heldClaimsForTest() == 1 and !restorer.returned.load(.seq_cst);
     // Gives the claim back, as only a test can, so the restore ends.
     closer.resetForTest();
     thread.join();
     // The run neither ended fx nor gave the signals back.
-    try std.testing.expect(!returned_during_close);
+    try std.testing.expect(held);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {
