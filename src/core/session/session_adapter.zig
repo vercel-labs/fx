@@ -88,6 +88,47 @@ const PieceIdentity = struct {
 };
 const PieceKind = std.meta.Tag(Event);
 
+/// A continuation of a stopped turn, from `Session.setContinuesYielded`
+/// until its turn commits or fx gives it up (`Session.endFailedContinuation`).
+/// Set and cleared whole, so nothing of it reaches the next turn.
+const Continuation = struct {
+    /// The next turn this session opens is this continuation's: its first
+    /// item is the marker. Cleared once that turn starts or a host drops it
+    /// (`dropOpenTurn`), and set again when a write supersedes it, so its
+    /// fresh copy starts with the marker too.
+    marker_pending: bool,
+    /// The yielded turn's pieces the log already holds, in order: a continuation
+    /// whose first write starts with them skips them (`continuedSkip`). Owned.
+    base: std.ArrayList(PieceIdentity) = .empty,
+    /// The abrupt deaths of the continued turn so far, as its marker counts
+    /// them. Kept for the whole continued turn, so a supersede copy writes the
+    /// same count.
+    crashes: u8,
+    /// The yielded turn's log number, taken out of `turn_numbers` by
+    /// `setContinuesYielded`: the number an `extends` continuation keeps
+    /// (RULES R1.8). Null when none was taken.
+    from: ?u64,
+    /// fx's cut when the continuation began: the cut its stopped turn has
+    /// again if fx gives the continuation up (`givenUpStart`).
+    trim: Trim,
+
+    /// The base is not empty, so the marker says `extends`.
+    fn extends(self: *const Continuation) bool {
+        return self.base.items.len > 0;
+    }
+
+    /// Drops the base and its marker's `extends`, leaving the copy format.
+    fn clearBase(self: *Continuation, alloc: Allocator) void {
+        freePieceIdentities(alloc, self.base.items);
+        self.base.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Continuation, alloc: Allocator) void {
+        freePieceIdentities(alloc, self.base.items);
+        self.base.deinit(alloc);
+    }
+};
+
 /// Folder of the side files older v2 sessions kept, under `~/.fx`; a
 /// session moves out of it on its first writable open (D47).
 pub const files_dir_name = profile_paths.session_files_dir_name;
@@ -2157,26 +2198,10 @@ pub const Session = struct {
     open_registered: bool = false,
     /// Highest turn number started; the manager numbers turns the same way.
     last_turn: u64 = 0,
-    /// The next turn this session opens continues the turn that yielded
-    /// before it: its first item says so. Cleared once that turn starts.
-    continues_yielded: bool = false,
-    /// The yielded turn's pieces the log already holds, in order: a continuation
-    /// whose first write starts with them skips them (`continuedSkip`). Owned.
-    continued_base: std.ArrayList(PieceIdentity) = .empty,
-    /// The continuation's base is not empty, so its marker says `extends`.
-    continued_extends: bool = false,
-    /// The abrupt deaths of the continued turn so far, as its marker counts
-    /// them. Kept for the whole continued turn, so a supersede copy writes the
-    /// same count, and cleared when the turn commits.
-    continued_crashes: u8 = 0,
-    /// The yielded turn's log number, taken out of `turn_numbers` by
-    /// `setContinuesYielded`: the number an `extends` continuation keeps
-    /// (RULES R1.8). Null when none was taken. Cleared when the turn commits.
-    continued_from: ?u64 = null,
-    /// fx's cut when `setContinuesYielded` began the continuation: the cut
-    /// its stopped turn has again if fx gives the continuation up
-    /// (`givenUpStart`). Cleared when the turn commits or is given up.
-    continued_trim: Trim = .{},
+    /// The continuation under way, if any, owned: set by
+    /// `setContinuesYielded`, cleared when its turn commits or fx gives it
+    /// up (`endFailedContinuation`).
+    continuation: ?Continuation = null,
     /// The history start of a give-up whose close has not reached the log
     /// yet: the write that closes the turn carries it (`supersedeOpenTurn`).
     given_up_start: ?HistoryStart = null,
@@ -2571,8 +2596,7 @@ pub const Session = struct {
         self.prompt_blobs.deinit(alloc);
         self.clearCaptures();
         self.captures.deinit(alloc);
-        self.clearContinuedBase();
-        self.continued_base.deinit(alloc);
+        self.clearContinuation();
         self.turn_numbers.deinit(alloc);
         if (self.language) |value| alloc.free(value);
         if (self.instructions) |value| alloc.free(value);
@@ -2629,7 +2653,7 @@ pub const Session = struct {
         var batch: std.ArrayList(sm.Event) = .empty;
         defer batch.deinit(self.alloc);
         try batch.append(self.alloc, .turn_started);
-        if (self.continues_yielded) try batch.append(self.alloc, try continuedItem(arena.allocator(), self.continued_extends, self.continued_crashes));
+        if (self.markedContinuation()) |continuation| try batch.append(self.alloc, try continuedItem(arena.allocator(), continuation.extends(), continuation.crashes));
         try self.appendHeldStarts(self.alloc, &batch, opener);
         _ = try self.write(batch.items);
         self.startedTurn(opener);
@@ -2814,11 +2838,8 @@ pub const Session = struct {
         try self.writePieces(a, written.events[start..], written.encoded[start..], tail.items, openingAuthor(turn), owner);
         // An `extends` continuation numbers its turn as its chain's first turn
         // (RULES R1.8). The copy format numbers it as its own log turn.
-        const number = if (self.open_extends) self.continued_from orelse self.last_turn else self.last_turn;
-        self.clearContinuedBase();
-        self.continued_from = null;
-        self.continued_crashes = 0;
-        self.continued_trim = .{};
+        const number = if (self.open_extends) self.continuedFrom() orelse self.last_turn else self.last_turn;
+        self.clearContinuation();
         self.turn_numbers.appendAssumeCapacity(number);
         self.turn_open = false;
         unregisterOpenTurn(self);
@@ -3343,42 +3364,33 @@ pub const Session = struct {
     /// already have output handles, so `withResultFiles` stores no blob here.
     /// A base that cannot be read leaves the copy format, which is always safe.
     /// `crashes` is the continued turn's abrupt deaths so far, which its marker
-    /// carries (`continued_crashes`).
+    /// carries (`Continuation.crashes`).
     pub fn setContinuesYielded(self: *Session, base: ?*const types.ExecutionMemory, crashes: u8) void {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        self.clearContinuedBase();
-        self.continued_trim = .{};
         const execution = base orelse {
-            self.continues_yielded = false;
-            self.continued_crashes = 0;
             // The caller put the yielded turn back into the history, so its number returns too (RULES R1.8).
-            if (self.continued_from) |number| self.turn_numbers.append(self.alloc, number) catch |err|
-                debug_trace.logf("session", "event=sessions_v2_continued_number_lost session={s} err={s}", .{ self.id(), @errorName(err) });
-            self.continued_from = null;
+            self.giveUpContinuation();
             return;
         };
-        self.continues_yielded = true;
-        self.continued_crashes = crashes;
-        self.continued_trim = self.trim;
+        self.clearContinuation();
         // The caller took the yielded turn out of the history, so its number
         // leaves `turn_numbers` too (RULES R1.8). Taken even in the copy format,
         // which then numbers its own turn.
-        self.continued_from = null;
+        var from: ?u64 = null;
         const newest = if (self.turn_numbers.items.len > 0) self.turn_numbers.items[self.turn_numbers.items.len - 1] else null;
         if (newest) |number| {
             _ = self.turn_numbers.pop();
-            self.continued_from = number;
+            from = number;
         } else {
             debug_trace.logf("session", "event=sessions_v2_continued_number_missing session={s}", .{self.id()});
         }
+        self.continuation = .{ .marker_pending = true, .crashes = crashes, .from = from, .trim = self.trim };
         const identities = self.baseIdentities(withoutDisplayRecords(execution.*)) catch |err| {
             debug_trace.logf("session", "event=sessions_v2_continued_base_unavailable session={s} err={s} dropped=base", .{ self.id(), @errorName(err) });
             return;
         };
-        self.continued_base.deinit(self.alloc);
-        self.continued_base = identities;
-        self.continued_extends = identities.items.len > 0;
+        self.continuation.?.base = identities;
     }
 
     /// Ends a continuation that did not reach fx's history, such as one whose
@@ -3402,18 +3414,40 @@ pub const Session = struct {
                 self.turn_stale = true;
             };
         }
-        self.clearContinuedBase();
-        self.continues_yielded = false;
-        self.continued_crashes = 0;
         self.trim = if (start.keep_tool_steps != 0 or start.keep_steering != 0)
             .{ .turn = start.keep_from_turn, .tool_steps = start.keep_tool_steps, .steering = start.keep_steering }
         else
             .{};
         debug_trace.logf("session", "event=sessions_v2_given_up_start session={s} keep_from={?d} tool_steps={d} steering={d}", .{ self.id(), start.keep_from_turn, start.keep_tool_steps, start.keep_steering });
-        self.continued_trim = .{};
-        if (self.continued_from) |number| self.turn_numbers.append(self.alloc, number) catch |err|
+        self.giveUpContinuation();
+    }
+
+    /// Ends the continuation without its turn: the stopped turn's number goes
+    /// back into `turn_numbers`, as the caller puts the turn back (RULES R1.8).
+    fn giveUpContinuation(self: *Session) void {
+        const from = self.continuedFrom();
+        self.clearContinuation();
+        if (from) |number| self.turn_numbers.append(self.alloc, number) catch |err|
             debug_trace.logf("session", "event=sessions_v2_continued_number_lost session={s} err={s}", .{ self.id(), @errorName(err) });
-        self.continued_from = null;
+    }
+
+    /// Forgets the continuation, once its turn commits or fx gives it up.
+    fn clearContinuation(self: *Session) void {
+        if (self.continuation) |*continuation| continuation.deinit(self.alloc);
+        self.continuation = null;
+    }
+
+    /// The stopped turn's log number the continuation took, if any.
+    fn continuedFrom(self: *const Session) ?u64 {
+        const continuation = self.continuation orelse return null;
+        return continuation.from;
+    }
+
+    /// The continuation whose marker the next turn this session opens starts
+    /// with, if any.
+    fn markedContinuation(self: *Session) ?*Continuation {
+        const continuation = if (self.continuation) |*value| value else return null;
+        return if (continuation.marker_pending) continuation else null;
     }
 
     /// Where fx's history starts once it leaves the open continuation out:
@@ -3424,12 +3458,13 @@ pub const Session = struct {
     /// carries it, fx's history takes its cut from it, and a reload starts
     /// there (`tests/tla/session/HistoryReadBack.tla` LiveIsReload).
     fn givenUpStart(self: *const Session) HistoryStart {
+        const from = self.continuedFrom();
         const first: ?u64 = for (self.turn_numbers.items) |number| {
             if (number) |kept| break kept;
-        } else self.continued_from;
+        } else from;
         const kept = first orelse return .{};
-        const chain_first = self.continued_from != null and kept == self.continued_from.?;
-        const trim = if (chain_first) self.continued_trim else self.trim;
+        const chain_first = from != null and kept == from.?;
+        const trim = if (chain_first) self.continuation.?.trim else self.trim;
         if (trim.turn != kept) return .{ .keep_from_turn = kept };
         return .{ .keep_from_turn = kept, .keep_tool_steps = trim.tool_steps, .keep_steering = trim.steering };
     }
@@ -4002,7 +4037,7 @@ pub const Session = struct {
         var batch: std.ArrayList(sm.Event) = .empty;
         if (!self.turn_open) {
             try batch.append(a, .turn_started);
-            if (self.continues_yielded) try batch.append(a, try continuedItem(a, self.continued_extends, self.continued_crashes));
+            if (self.markedContinuation()) |continuation| try batch.append(a, try continuedItem(a, continuation.extends(), continuation.crashes));
             // Held start captures go with the line that starts the turn (D98).
             try self.appendHeldStarts(a, &batch, opener);
             const needs_blob = for (encoded, reviews, displays) |bytes, review, display| {
@@ -4064,10 +4099,11 @@ pub const Session = struct {
         registerOpenTurn(self);
         self.turn_token = opener;
         // The marker was written with this turn when it continues a yielded one.
-        self.open_extends = self.continues_yielded and self.continued_extends;
-        self.open_continued = self.continues_yielded;
+        const marked = self.markedContinuation();
+        self.open_extends = if (marked) |continuation| continuation.extends() else false;
+        self.open_continued = marked != null;
         self.open_cut_copy = false;
-        self.continues_yielded = false;
+        if (marked) |continuation| continuation.marker_pending = false;
         if (opener != 0) self.markStartsWritten(opener);
     }
 
@@ -4116,11 +4152,9 @@ pub const Session = struct {
         return identities;
     }
 
-    /// Drops the base and its marker's `extends`, leaving the copy format.
+    /// Drops the continuation's base, if one is under way (`Continuation.clearBase`).
     fn clearContinuedBase(self: *Session) void {
-        freePieceIdentities(self.alloc, self.continued_base.items);
-        self.continued_base.clearRetainingCapacity();
-        self.continued_extends = false;
+        if (self.continuation) |*continuation| continuation.clearBase(self.alloc);
     }
 
     /// How many of `events`' pieces after the user piece the continuing turn
@@ -4129,7 +4163,8 @@ pub const Session = struct {
     /// (`continued_mismatch`), a copy the reader drops whole. Caller holds the
     /// mutex and `events` starts with the user piece.
     fn continuedSkip(self: *Session, events: []const Event) !usize {
-        const base = self.continued_base.items;
+        const continuation = self.continuation orelse return 0;
+        const base = continuation.base.items;
         if (base.len == 0) return 0;
         if (events.len >= 1 + base.len and samePieces(events[1 .. 1 + base.len], base)) {
             debug_trace.logf("session", "event=sessions_v2_continued_extends session={s} base={d} written={d}", .{ self.id(), base.len, events.len - base.len });
@@ -4137,9 +4172,16 @@ pub const Session = struct {
         }
         debug_trace.logf("session", "event=sessions_v2_continued_mismatch session={s} base={d} events={d} dropped=base_copy", .{ self.id(), base.len, events.len });
         if (self.turn_open) try self.supersedeOpenTurn("continued_mismatch");
-        self.clearContinuedBase();
-        self.continues_yielded = true;
+        self.markContinuationAgain();
         return 0;
+    }
+
+    /// The continuation's turn is written afresh as a full copy, so the next
+    /// turn this session opens starts with its marker again, without `extends`.
+    fn markContinuationAgain(self: *Session) void {
+        const continuation = if (self.continuation) |*value| value else return;
+        continuation.clearBase(self.alloc);
+        continuation.marker_pending = true;
     }
 
     // -- a conversion's import (D56) -----------------------------------------
@@ -4272,7 +4314,7 @@ pub const Session = struct {
             if (self.capture_turn == token) self.capture_turn = 0;
             if (self.ended_turn == token) self.ended_turn = 0;
         }
-        self.continues_yielded = false;
+        if (self.continuation) |*continuation| continuation.marker_pending = false;
     }
 
     /// Closes the open turn as superseded, which readers drop whole; the
@@ -4281,7 +4323,7 @@ pub const Session = struct {
     /// (`given_up_start`), also when a later write closes it.
     fn supersedeOpenTurn(self: *Session, reason: []const u8) !void {
         debug_trace.logf("session", "event=sessions_v2_turn_superseded session={s} reason={s}", .{ self.id(), reason });
-        const continuation = self.open_continued;
+        const was_continued = self.open_continued;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const data = if (self.given_up_start) |start| try jsonValue(arena.allocator(), start) else "{}";
@@ -4303,12 +4345,9 @@ pub const Session = struct {
         // RULES R1.8: the fresh turn that replaces a superseded continuation is a
         // continuation too, in the copy format, so the reader drops the held
         // turn and the copy keeps its own number. The next write that opens a
-        // turn reads `continues_yielded` and `continued_extends` (`openTurnLocked`,
-        // `writePieces`), so both paths write the marker.
-        if (continuation) {
-            self.clearContinuedBase();
-            self.continues_yielded = true;
-        }
+        // turn reads the pending marker (`markedContinuation`, from
+        // `openTurnLocked` and `writePieces`), so both paths write it.
+        if (was_continued) self.markContinuationAgain();
     }
 
     /// One piece as an item; a large one goes to a blob.
@@ -4359,7 +4398,7 @@ pub const Session = struct {
         // not on disk yet (D98).
         if (keep_from == null and active_prefix and self.turn_open and !self.turn_stale) {
             // An open `extends` continuation is its chain's turn, numbered by its first turn (RULES R1.8).
-            keep_from = if (self.open_extends) self.continued_from orelse self.last_turn else self.last_turn;
+            keep_from = if (self.open_extends) self.continuedFrom() orelse self.last_turn else self.last_turn;
             cut_turn = true;
         }
         // A cut inside a turn counts from where fx's view of that turn starts,
@@ -10379,7 +10418,7 @@ test "a continuing turn starts with its marker, once" {
     defer s.close();
     s.setContinuesYielded(&types.ExecutionMemory{}, 0);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    try testing.expect(!s.continues_yielded);
+    try testing.expect(s.markedContinuation() == null);
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
     try s.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), continued_type));
@@ -10704,9 +10743,9 @@ test "a finished continuation clears its crash count" {
     defer s.close();
     s.setContinuesYielded(&types.ExecutionMemory{}, 2);
     try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
-    try testing.expectEqual(@as(u8, 2), s.continued_crashes);
+    try testing.expectEqual(@as(u8, 2), s.continuation.?.crashes);
     try s.commitTurn(.{ .assistant = .{ .user = .{ .text = @constCast("work") }, .assistant = @constCast("done") } }, types.ConversationLanguage.default());
-    try testing.expectEqual(@as(u8, 0), s.continued_crashes);
+    try testing.expect(s.continuation == null);
 }
 
 /// The inline data of the last item of `item_type`. Caller owns it.
@@ -11310,6 +11349,66 @@ test "a continuation that fails leaves the stopped turn for a retry, the next pr
         try testing.expectEqual(steps, final.history[0].interrupted.execution.tool_steps.len);
         try testing.expectEqualStrings("again", final.history[1].assistant.assistant);
     }
+}
+
+test "a give-up whose close cannot be written leaves the next prompt its own turn, after the stopped turn" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var model = "m".*;
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    try s.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 1) }, .{});
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    var stopped_json: []const u8 = undefined;
+    {
+        var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{});
+        const c = try Session.resumeSession(failing.allocator(), &t.store, .{ .id = id }, "/w", .app);
+        defer c.close();
+        var restored = try c.restore(testing.allocator);
+        defer restored.deinit(testing.allocator);
+        var stopped = [_]types.HistoryTurn{restored.history[0]};
+        stopped_json = try historyJson(a, &stopped);
+        c.setContinuesYielded(&restored.history[0].interrupted.execution, 0);
+        try c.beginTurn();
+        try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
+        // The give-up's close cannot be written, so its turn stays open for the next write to close.
+        failing.fail_index = failing.alloc_index;
+        c.endFailedContinuation();
+        failing.fail_index = std.math.maxInt(usize);
+        try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, superseded_type));
+        // A new prompt, whose first write closes the continuation's turn.
+        try c.beginTurn();
+        try c.appendProgress(.{ .text = @constCast("next") }, .{}, .{});
+        try c.commitTurn(assistantTurn("next", "2"), types.ConversationLanguage.default());
+    }
+
+    // The new prompt's turn starts with its own prompt and continues nothing.
+    const newest = newestTurn(try turnLines(a, t.store.manager, id));
+    try testing.expectEqualStrings("item user", newest[1]);
+    for (newest) |line| try testing.expect(!std.mem.eql(u8, line, "item " ++ continued_type));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, id, superseded_type));
+
+    // A reload keeps the stopped turn as it was, and the new prompt as its own turn after it.
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var final = try r.restore(testing.allocator);
+    defer final.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 2), final.history.len);
+    try testing.expectEqualStrings(stopped_json, try historyJson(a, final.history[0..1]));
+    try testing.expectEqualStrings("next", final.history[1].assistant.user.text);
+    // Every turn of the log, as `fx session` and an ACP load read it.
+    const detail = try detailHistory(.{ .store = &t.store, .id = id }, testing.allocator);
+    defer types.freeHistoryTurnSlice(testing.allocator, detail);
+    try testing.expectEqual(@as(usize, 2), detail.len);
+    try testing.expectEqualStrings(stopped_json, try historyJson(a, detail[0..1]));
+    try testing.expectEqualStrings("next", detail[1].assistant.user.text);
 }
 
 test "a continuation that compacts and then fails leaves its stopped turn whole, live and on resume" {
@@ -14125,7 +14224,7 @@ test "a dropped open continuation keeps the restored history, leaves the stopped
     errdefer c.close();
     try c.appendProgress(user, .{ .tool_steps = try stepsUpTo(a, 2) }, .{});
     try c.dropOpenTurn("dropped_failure");
-    try testing.expect(!c.continues_yielded);
+    try testing.expect(c.markedContinuation() == null);
     // Readers drop the continuation whole, so the yielded turn stands again.
     try testing.expect((try c.interruptedRequest()).?.yielded);
     try testing.expectEqualStrings(before, try historyJsonOf(c, a));

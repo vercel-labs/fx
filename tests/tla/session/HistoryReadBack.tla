@@ -93,9 +93,9 @@ VARIABLES
   open,        \* the open log turn, its format, and its number in the history
   view,        \* the open turn's steps as fx's history holds them
   taken,       \* while continuing: the stopped turn fx took out of its history
-  from,        \* while continuing: the number of the chain it continues (`continued_from`)
-  pre,         \* while continuing: fx's cut when the continuation began
-  cutChain,    \* while continuing: a compaction cut its chain (`continued_cut`)
+  from,        \* while continuing: the number of the chain it continues (`continuation.from`)
+  pre,         \* while continuing: fx's cut when the continuation began (`continuation.trim`)
+  cutChain,    \* while continuing: a compaction cut its chain (the old `continued_cut`, for the current-* configs)
   stale,       \* a give-up's close did not reach the log; the next write closes it
   pending,     \* the lines that close writes
   turns,       \* log turns started
