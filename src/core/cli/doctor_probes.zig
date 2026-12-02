@@ -1514,12 +1514,6 @@ const stop_path_hung_fmt = "{s} had not returned after {d} ms, so the watchdog k
 
 /// Kills each of `pids` and its group. A pid of 0 or 1 would signal the test's
 /// own group or every process, so it is skipped.
-/// Ends a check's process and its group unless its waiter has reaped it (`done`): after the reap, its pid may name
-/// another process.
-fn killUnreaped(pid: std.posix.pid_t, done: *const std.atomic.Value(bool)) void {
-    if (!done.load(.acquire)) killStarted(&.{pid});
-}
-
 fn killStarted(pids: []const std.posix.pid_t) void {
     for (pids) |pid| {
         if (pid <= 1) continue;
@@ -1528,6 +1522,12 @@ fn killStarted(pids: []const std.posix.pid_t) void {
         // So is a process that has.
         std.posix.kill(pid, .KILL) catch {};
     }
+}
+
+/// Ends a check's process and its group unless its waiter has reaped it (`done`): after the reap, its pid may name
+/// another process.
+fn killUnreaped(pid: std.posix.pid_t, done: *const std.atomic.Value(bool)) void {
+    if (!done.load(.acquire)) killStarted(&.{pid});
 }
 
 test "an ending signal during the fan-out stops what started, starts nothing more, and is returned" {
