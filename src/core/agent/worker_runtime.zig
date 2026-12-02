@@ -1388,11 +1388,6 @@ pub const WorkerRuntime = struct {
         if (reserved and self.reserved_agent_messages > 0) self.reserved_agent_messages -= 1;
         if (self.finalization_failure != null) return error.TurnFinalizationDeliveryFailed;
         if (self.worker_stop_requested) return error.WorkerStopped;
-        // An agent that stops its turn for fx's restart takes no message
-        // before fx exits, and nothing saves a message across the restart
-        // (a report stays owed in its child's log), so the caller tells
-        // the user what was dropped.
-        if (queued.mail == .message and self.yield_requested.load(.seq_cst)) return error.ReceiverRestarting;
         if (!reserved and queued.mail == .message and self.agentMessageCountLocked() >= agent_frame.queue_cap) {
             return error.QueueFull;
         }
@@ -1947,6 +1942,17 @@ pub const WorkerRuntime = struct {
     }
 
     fn enqueuePromptLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, queued_value: QueuedPrompt) !void {
+        // An agent that stops its turn for fx's restart takes no message from
+        // another agent: nothing saves one across the restart, and fx would
+        // exit without it, so its sender hears now. Every admission passes
+        // here under this lock, and Ctrl+G asks under it too, so each message
+        // is either in the queue Ctrl+G reads after it asks, or refused
+        // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit). A report
+        // stays owed in its child's log, so it still queues.
+        if (self.yield_requested.load(.seq_cst) and fromAnotherAgent(queued_value)) {
+            debug_trace.eventf("worker", "message_refused", .{ .turn_id = self.active_turn_id }, "reason=upgrade_restart author={s} mail={s}", .{ @tagName(queued_value.author), @tagName(queued_value.mail) });
+            return error.ReceiverRestarting;
+        }
         var queued = queued_value;
         // A queued prompt owns its fields; attached files are the host's.
         std.debug.assert(queued.attached_files.isEmpty());
@@ -2075,6 +2081,18 @@ pub const WorkerRuntime = struct {
     /// own author.
     fn typedByUser(prompt: QueuedPrompt) bool {
         return prompt.author == .user and prompt.work_id == null;
+    }
+
+    /// Whether `prompt` is another agent's message: a message one agent
+    /// posts to another, the parent's steering, or main's message that
+    /// starts a subagent's work. A report is not, and neither is the user's
+    /// own text.
+    fn fromAnotherAgent(prompt: QueuedPrompt) bool {
+        return switch (prompt.mail) {
+            .message => true,
+            .report => false,
+            .none => !typedByUser(prompt),
+        };
     }
 
     pub const typed_line_cap = 8;
@@ -6215,6 +6233,52 @@ fn makeImagePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8
 
 fn makeGrant(alloc: std.mem.Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !types.PermissionGrant {
     return .{ .tool_name = try alloc.dupe(u8, tool_name), .target_path = try alloc.dupe(u8, target_path), .shell_epoch = shell_epoch };
+}
+
+/// Fails unless the admission refused `prompt` as fx's restart does. A refused
+/// prompt stays the caller's; one the worker took is its own.
+fn expectRestartRefusal(alloc: std.mem.Allocator, prompt: QueuedPrompt, admitted: anyerror!void) !void {
+    admitted catch |err| {
+        freeQueuedPrompt(alloc, prompt);
+        return std.testing.expectEqual(error.ReceiverRestarting, err);
+    };
+    return error.TestExpectedError;
+}
+
+test "a turn that stops for fx's restart refuses another agent's message under its lock and still takes a report and the user's text" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    try std.testing.expect(runtime.beginDirectProcessing(41));
+    // Ctrl+G asks the turn to stop.
+    runtime.requestYield();
+
+    // The parent's steering into the running turn, as `managed_owner.steer`
+    // sends it after it found the worker processing.
+    var steering = try makePrompt(alloc, "from the parent", "model");
+    steering.author = .parent;
+    try expectRestartRefusal(alloc, steering, if (runtime.admitActiveSteering(alloc, steering)) |accepted| {
+        if (!accepted) freeQueuedPrompt(alloc, steering);
+    } else |err| err);
+    // A message one agent posts to another.
+    var message = try makePrompt(alloc, "a subagent's message", "model");
+    message.author = .child;
+    message.mail = .message;
+    try expectRestartRefusal(alloc, message, runtime.postMail(alloc, message));
+    // Main's message that starts a subagent's work.
+    var work = try makePrompt(alloc, "main's task", "model");
+    work.work_id = try alloc.dupe(u8, "fxop:main-work");
+    try expectRestartRefusal(alloc, work, runtime.admitInteractivePrompt(alloc, work));
+    try std.testing.expectEqual(@as(usize, 0), runtime.queuedPromptCount());
+
+    // A report stays owed in its child's log, so it still queues, and the
+    // user's own text is the TUI's to hold.
+    var report = try makePrompt(alloc, "a report", "model");
+    report.author = .child;
+    report.mail = .report;
+    try runtime.postMail(alloc, report);
+    try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "typed by the user", "model"));
+    try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
 }
 
 test "direct steering applies at the boundary without cancellation and seals before teardown" {
