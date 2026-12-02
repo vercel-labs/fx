@@ -732,13 +732,13 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.permission_mode = loadPermissionMode(settings.permission_mode);
     state.yolo_acknowledged = settings.yolo_acknowledged orelse false;
     state.permission_rules = try types.dupePermissionRuleSet(alloc, settings.permission_rules);
-    const limits = resolveRunLimits(state.agent_step_limit, settings);
-    state.agent_step_limit = limits.agent_step_limit;
-    state.max_tool_result_bytes = limits.max_tool_result_bytes;
+    const folder = resolveFolderSettings(state.agent_step_limit, settings);
+    state.agent_step_limit = folder.agent_step_limit;
+    state.max_tool_result_bytes = folder.max_tool_result_bytes;
+    state.context_enabled = folder.context_enabled;
     state.auto_compact_percent = compactor.resolvePercent(settings.auto_compact_percent, io_mod.getenv("FX_AUTO_COMPACT_PERCENT"));
     state.context_limits = config_runtime.resolveContextLimits(settings, &.{});
     state.tool_placement = settings.tool_placement;
-    state.context_enabled = settings.context orelse true;
     const fast_mode = resolveStartupFastMode(
         state.model_source,
         settings.fast_mode,
@@ -887,20 +887,25 @@ test "loadSavedPermissionMode keeps the FX_PERMISSION_MODE override" {
     try std.testing.expectEqual(PermissionMode.ask, try loadSavedPermissionMode(alloc, null, home_root));
 }
 
-/// How many model steps a turn may take, and how much of a tool result the
-/// model reads, in a workspace.
-pub const RunLimits = struct {
+/// What a run takes from the folder it works in: how many model steps a turn
+/// may take, how much of a tool result the model reads, and whether the
+/// project context reaches the model.
+pub const FolderSettings = struct {
     agent_step_limit: usize,
     max_tool_result_bytes: usize,
+    context_enabled: bool,
 };
 
-/// The limits that the merged settings of one workspace give, over
+/// The folder settings that the merged settings of one workspace give, over
 /// `default_agent_step_limit`, with `FX_MAX_AGENT_STEPS` on top. Startup and
-/// each `fx acp` session, in the folder its client names, read limits through it.
-pub fn resolveRunLimits(default_agent_step_limit: usize, settings: *const config_runtime.Settings) RunLimits {
+/// each `fx acp` session, in the folder its client names, read them through it.
+/// `provider_order` and `provider_strict` are left out: ACP sessions apply no
+/// gateway provider routing (`src/builtins/commands.zig` agentRunOptions).
+pub fn resolveFolderSettings(default_agent_step_limit: usize, settings: *const config_runtime.Settings) FolderSettings {
     return .{
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .max_tool_result_bytes = tool_result_limits.resolveMaxToolResultBytes(settings.max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes),
+        .context_enabled = settings.context orelse true,
     };
 }
 

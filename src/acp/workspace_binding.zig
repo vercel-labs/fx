@@ -5,8 +5,8 @@
 //! `session/resume` name it in `cwd`, or take the directory `fx acp` was
 //! launched in; the session then uses it for file access, shell commands,
 //! project instructions, project skills, project MCP servers, and its session
-//! record, and it reads its step and tool-result limits from that folder's
-//! settings, as the TUI and `fx ask` do. Connection settings such as model,
+//! record, and it reads its step and tool-result limits and its `context`
+//! setting from that folder's settings, as the TUI and `fx ask` do. Connection settings such as model,
 //! provider, credentials, and permission policy stay as resolved at
 //! `initialize`. The libfx kernel's one session uses the launch workspace.
 
@@ -38,7 +38,7 @@ pub const Binding = struct {
     access: workspace_access.WorkspaceAccess,
     skills: skill_loading.LoadedSkills,
     /// From the folder's settings, read when the session opens.
-    limits: startup_state.RunLimits,
+    folder: startup_state.FolderSettings,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -74,13 +74,13 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     defer detailed.deinit(alloc);
     var access = try loadAccess(state, alloc, root, &detailed);
     errdefer access.deinit(alloc);
-    const limits = startup_state.resolveRunLimits(state.host.cfg.default_agent_step_limit, &detailed.settings);
+    const folder = startup_state.resolveFolderSettings(state.host.cfg.default_agent_step_limit, &detailed.settings);
     var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
     errdefer skills.deinit(alloc);
     skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
 
     root_owned = false;
-    return .{ .root = root, .access = access, .skills = skills, .limits = limits };
+    return .{ .root = root, .access = access, .skills = skills, .folder = folder };
 }
 
 /// The workspace root a session request names, as `prepare` stages it,
