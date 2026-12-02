@@ -201,7 +201,7 @@ pub fn mergeNativeConfigsWithMods(
 }
 
 /// What a host runs from the merged servers, the one place both start from: `loadHost` and an ACP session that asks
-/// for the profile's servers (`_meta.fx.profileMcpServers`) end here, so the two run the same servers (R1.4). A server
+/// for the profile's servers (`sh.fx/profileMcpServers`) end here, so the two run the same servers (R1.4). A server
 /// whose name is in `first`, the servers an ACP client sends with its request, which come first and win a name, is left
 /// out. `${VAR}` is expanded in the profile's servers, and a server whose name a terminal can't print is skipped; each
 /// skip is noted in `loaded.diagnostics`.

@@ -659,13 +659,36 @@ pub fn Bindings(comptime App: type) type {
             return app.shell.toolActivityRecord(id);
         }
 
+        /// `event`, with the MCP tool a starting call runs
+        /// (`app_session_runtime.Runtime.liveMcpToolName`), so its rows name
+        /// the server and tool; any other event as it is. The name lives in
+        /// `arena`, and the transcript copies what it keeps.
+        fn withMcpToolName(app: *App, agent: *AppAgent, arena: std.mem.Allocator, event: types.ToolLifecycleEvent) !types.ToolLifecycleEvent {
+            if (comptime !@hasField(App, "main_agent")) return event;
+            const Session = app_session_runtime.Runtime(App);
+            var named = event;
+            switch (named) {
+                .provisional => |*started| if (started.mcp_tool == null) if (started.tool_name) |name| {
+                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, name, started.arguments_json);
+                },
+                .authoritative_started => |*started| if (started.mcp_tool == null) {
+                    started.mcp_tool = try Session.liveMcpToolName(app, agent, arena, started.tool_name, started.arguments_json);
+                },
+                else => {},
+            }
+            return named;
+        }
+
         fn worker_apply_tool_lifecycle(
             raw_ctx: *anyopaque,
             alloc: std.mem.Allocator,
-            event: types.ToolLifecycleEvent,
+            unnamed_event: types.ToolLifecycleEvent,
         ) !activity_runtime.LifecycleTransition {
             const agent: *AppAgent = @ptrCast(@alignCast(raw_ctx));
             const app = appOf(agent);
+            var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            defer scratch.deinit();
+            const event = try withMcpToolName(app, agent, scratch.allocator(), unnamed_event);
             const previous_focused_entry_id = app.shell.focusedToolEntryId();
             const preserve_normal_buffer_anchor = if (comptime @hasField(App, "terminal"))
                 app.terminal.alternate_screen_owner != .none

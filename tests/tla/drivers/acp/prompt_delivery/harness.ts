@@ -1,7 +1,8 @@
 // Runtime bridge for the prompt-delivery driver: an ACP stdio client that
 // keeps several requests open at once, a fake Gateway whose replies the
 // driver holds and releases, a shell tool call that waits until the driver
-// lets it end, and fx's trace log, which shows when fx queued a steer.
+// lets it end, and fx's trace log, which shows when fx queued a steer and
+// whether the steer cut the running model request short.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +20,8 @@ export class Acp {
   stderr = "";
   /// Every notification fx sent, in order.
   readonly notifications: Array<{ method: string; params: any }> = [];
+  /// Every message fx wrote, answers and notifications, in the order it wrote them.
+  readonly inbound: any[] = [];
   readonly exited: Promise<number>;
 
   constructor(readonly proc: ReturnType<typeof Bun.spawn>, private readonly log: (entry: object) => void) {
@@ -45,6 +48,7 @@ export class Acp {
   }
 
   private receive(message: any) {
+    this.inbound.push(message);
     if ("method" in message && "id" in message) {
       this.log({ dir: "in-request", method: message.method });
       this.write({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } });
@@ -98,7 +102,8 @@ export class Acp {
 // ---------------------------------------------------------- held replies --
 
 /// One model request the fake Gateway received. Its reply has streamed one
-/// text piece and waits until the driver ends it.
+/// text piece, or nothing when the fixture's replies are silent, and waits
+/// until the driver ends it.
 export type Hold = {
   body: string;
   /// Ends the reply: with a shell tool call that waits for the driver, or
@@ -123,7 +128,9 @@ export async function waitFor<T>(what: string, probe: () => T | null | undefined
 // -------------------------------------------------------------- fx fixture --
 
 /// An isolated fx home in full-access mode (the tool runs without asking),
-/// a workspace, and a fake Gateway whose every reply the driver holds.
+/// a workspace, and a fake Gateway whose every reply the driver holds. With
+/// `silent`, a held reply sends no byte until the driver ends it, so a prompt
+/// can arrive after fx sent the model request and before its first byte.
 export class Fixture {
   readonly root: string;
   readonly home: string;
@@ -138,7 +145,7 @@ export class Fixture {
   private gateway: any = null;
   private tools = 0;
 
-  constructor(private readonly fxBin: string = binary) {
+  constructor(private readonly fxBin: string = binary, private readonly silent = false) {
     this.root = realpathSync(mkdtempSync(join(tmpdir(), "fx-acp-prompt-delivery-")));
     this.home = join(this.root, "home");
     this.workspace = join(this.root, "workspace");
@@ -176,10 +183,11 @@ export class Fixture {
           controller.close();
         },
       };
+      const silent = this.silent;
       const stream = new ReadableStream<Uint8Array>({
         start(c) {
           controller = c;
-          c.enqueue(sse({ type: "text-delta", id: "answer_1", delta: "working" }));
+          if (!silent) c.enqueue(sse({ type: "text-delta", id: "answer_1", delta: "working" }));
         },
         cancel() { hold.aborted = true; },
       });
@@ -198,6 +206,15 @@ export class Fixture {
   /// How many steers fx has queued so far, from its trace log.
   queuedSteers(): number {
     return this.traceLines("queued steering prompt");
+  }
+
+  /// Whether the latest steer fx queued cut the running model request short,
+  /// from its trace log's `interrupts_reply`; null before fx queued one.
+  lastSteerInterrupts(): boolean | null {
+    if (!existsSync(this.traceLog)) return null;
+    const lines = readFileSync(this.traceLog, "utf8").split("\n").filter((line) => line.includes("queued steering prompt"));
+    const match = /interrupts_reply=(true|false)/.exec(lines.at(-1) ?? "");
+    return match ? match[1] === "true" : null;
   }
 
   /// How many prompts fx has queued for turns of their own, from its trace log.
