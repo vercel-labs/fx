@@ -3600,7 +3600,7 @@ const App = struct {
     }
 
     fn collectNativeClearProbeFacts(self: *App) !void {
-        switch (self.terminal_input_runtime.terminal_cursor_probe.poll(io_mod.milliTimestamp())) {
+        switch (InputAppRuntime.pollCursorProbe(self, io_mod.milliTimestamp())) {
             .none => {},
             .probe_timed_out => {
                 self.terminal_input_runtime.native_clear_probe.disable(true);
@@ -3620,7 +3620,7 @@ const App = struct {
 
     fn collectThemeFacts(self: *App) !void {
         const now_ms = io_mod.milliTimestamp();
-        self.terminal_input_runtime.terminal_theme_monitor.poll(now_ms);
+        InputAppRuntime.pollThemeMonitor(self, now_ms);
 
         // A configured light|dark pin (FX_THEME or the settings "theme" key)
         // locks the variant; keep owning protocol bytes (monitor started) but

@@ -64,6 +64,7 @@ const auto_upgrade = @import("../upgrade/auto_upgrade.zig");
 const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const test_ui_input = @import("../../ui/input/runtime.zig");
 const visual_layout = @import("../../ui/input/visual_layout.zig");
+const cursor_probe = @import("../../ui/terminal/cursor_probe.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
@@ -856,6 +857,22 @@ pub fn Runtime(comptime App: type) type {
                 }
             }
             return replay_byte;
+        }
+
+        /// Applies the theme monitor's reply deadlines. Like an escape
+        /// sequence, a reply whose rest waits unread was only read late, so a
+        /// due deadline waits while terminal bytes wait.
+        pub fn pollThemeMonitor(app: *App, now: i64) void {
+            const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+            if (monitor.due(now) and terminalInputWaiting(app)) return;
+            monitor.poll(now);
+        }
+
+        /// Applies the cursor probe's reply deadlines, with the same rule.
+        pub fn pollCursorProbe(app: *App, now: i64) cursor_probe.PollResult {
+            const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+            if (probe.due(now) and terminalInputWaiting(app)) return .none;
+            return probe.poll(now);
         }
 
         /// Ends an escape sequence that has had no bytes for its timeout, such
@@ -12947,6 +12964,28 @@ test "app_input_runtime bare Escape disarms pending Ctrl-C exit" {
     try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
+}
+
+test "app_input_runtime holds due theme and cursor reply deadlines while terminal bytes wait" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const monitor = &app.terminal_input_runtime.terminal_theme_monitor;
+    const probe = &app.terminal_input_runtime.terminal_cursor_probe;
+    monitor.start();
+    _ = monitor.feed(0x1b, 0);
+    try probe.begin(.ansi_tagged, 1);
+
+    app.terminal_input_waiting = true;
+    Runtime(RoutingFakeApp).pollThemeMonitor(&app, 1_000);
+    try std.testing.expectEqual(cursor_probe.PollResult.none, Runtime(RoutingFakeApp).pollCursorProbe(&app, 1_000));
+    try std.testing.expectEqual(@as(usize, 1), monitor.candidate_len);
+    try std.testing.expect(probe.due(1_000));
+
+    app.terminal_input_waiting = false;
+    Runtime(RoutingFakeApp).pollThemeMonitor(&app, 1_000);
+    try std.testing.expectEqual(cursor_probe.PollResult.probe_timed_out, Runtime(RoutingFakeApp).pollCursorProbe(&app, 1_000));
+    try std.testing.expectEqual(@as(usize, 0), monitor.candidate_len);
 }
 
 test "app_input_runtime keeps a timed-out escape while terminal bytes wait, so its tail finishes the key" {
