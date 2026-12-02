@@ -6909,7 +6909,7 @@ describe("acp: model-independent", () => {
         // v2 keeps the prompt as one setting in the session's own log
         // (D46): nothing beside the log can go bad on its own.
         const log = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-        const prompts = log.trimEnd().split("\n").map((line) => JSON.parse(line))
+        const prompts = parseCompleteJsonlLines<any>(log)
           .filter((line) => line.kind === "set" && line.key === "client_prompt");
         expect(prompts).toHaveLength(1);
         expect(JSON.stringify(prompts[0].value)).toContain(marker);
@@ -7719,9 +7719,7 @@ describe("acp: model-independent", () => {
         expect(afterWithdraw.responses.get(13)!.error.code).toBe(-32600);
 
         const log = readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8");
-        const kinds = log.trimEnd().split("\n")
-          .filter((line) => line.length > 0)
-          .map((line) => JSON.parse(line).kind);
+        const kinds = parseCompleteJsonlLines<any>(log).map((line) => line.kind);
         expect(kinds).toContain("input_accepted");
         expect(kinds).toContain("input_withdrawn");
 
