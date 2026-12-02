@@ -81,6 +81,8 @@ fn fuzzElicitationUrl(_: void, smith: *testing.Smith) !void {
     // The engine's rules for a bracketed authority and for a space or control character are core's.
     try testing.expectEqual(mcp.elicitation_url.bracketedAuthorityIsBad(url), url_authority.bracketedAuthorityIsBad(url));
     try testing.expectEqual(mcp.elicitation_url.hasSpaceOrControl(url), url_authority.hasSpaceOrControl(url));
+    // And so is the rule for the port of a host that is not bracketed.
+    try testing.expectEqual(mcp.elicitation_url.authorityPortIsBad(url), url_authority.authorityPortIsBad(url));
     if (mcp.elicitation_url.classify(url) != .ok) return;
     try testing.expect(mcp.auth.discovery.parseUrl(url) != null);
     try testing.expect(mcp.auth.discovery.secureOrLoopback(url));

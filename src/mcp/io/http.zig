@@ -816,7 +816,7 @@ fn closedByServer(kept: *std.http.Client.Connection) bool {
 fn parseUrl(url: []const u8) error{InvalidUrl}!std.Uri {
     if (elicitation_url.hasSpaceOrControl(url)) return error.InvalidUrl;
     var uri = std.Uri.parse(url) catch return error.InvalidUrl;
-    if (elicitation_url.bracketedAuthorityIsBad(url)) uri.host = null;
+    if (elicitation_url.bracketedAuthorityIsBad(url) or elicitation_url.authorityPortIsBad(url)) uri.host = null;
     return uri;
 }
 
