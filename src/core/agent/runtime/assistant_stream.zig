@@ -2869,7 +2869,8 @@ test "publishAssistantChunkResolved emits word-step tails when tail sink is pres
     };
     defer stream_ctx.deinit();
 
-    try streamAssistantChunk(&stream_ctx, "one two three");
+    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    try streamAssistantChunk(&stream_ctx, "one two three ");
     try std.testing.expectEqual(@as(usize, 3), tail_calls);
 }
 
@@ -2934,7 +2935,8 @@ test "staged language gate streams provisional tails without committing before a
     defer stream_ctx.deinit();
 
     // Below 5-byte probe threshold: stays staged and emits provisional tail without .assistant_rendered.
-    try streamAssistantChunk(&stream_ctx, "  hi");
+    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    try streamAssistantChunk(&stream_ctx, "  hi ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("hi", tail_cap.last_text.items);
@@ -2974,7 +2976,8 @@ test "assistant stream probe accepts a Latin reply whose probe cut falls inside 
 
 test "accepting staged language gate commits identical output and replaces provisional tail" {
     const alloc = std.testing.allocator;
-    const chunks = [_][]const u8{ "\n  **bold", " word**\n", "next" };
+    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    const chunks = [_][]const u8{ "\n  **bold", " word**\n", "next " };
 
     var baseline_cap = StreamCapture{};
     defer baseline_cap.deinit(alloc);
@@ -3099,7 +3102,8 @@ test "response_language_hold_until_completion streams word-by-word provisional t
     };
     defer stream_ctx.deinit();
 
-    try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma");
+    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    try streamAssistantChunk(&stream_ctx, "alpha beta\ngamma ");
     try std.testing.expectEqual(@as(usize, 0), capture.text_spans.items.len);
     try std.testing.expectEqual(@as(usize, 3), tail_cap.calls);
     try std.testing.expectEqualStrings("alpha beta\ngamma", tail_cap.last_text.items);
@@ -3129,9 +3133,10 @@ test "English-gated first chunk accepted immediately emits word-step tails for a
     };
     defer stream_ctx.deinit();
 
+    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
     try streamAssistantChunk(
         &stream_ctx,
-        "one two three four five six seven eight nine ten eleven twelve",
+        "one two three four five six seven eight nine ten eleven twelve ",
     );
     try std.testing.expect(stream_ctx.response_language_accepted);
     try std.testing.expectEqual(@as(usize, 12), tail_cap.calls);
@@ -3204,7 +3209,7 @@ test "staged language gate throttles previews past byte cap, traces once, and ac
     try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
 
     // 5 trailing unshown words (< stride): no preview emitted yet, stays unshown until accept.
-    const unshown_tail = "tail1 tail2 tail3 tail4 tail5";
+    const unshown_tail = "tail1 tail2 tail3 tail4 tail5 ";
     try streamAssistantChunk(&stream_ctx, unshown_tail);
     try all_input.appendSlice(alloc, unshown_tail);
     try std.testing.expectEqual(@as(usize, 821), tail_cap.calls);
@@ -3278,7 +3283,8 @@ test "sink with paced_steps false keeps one-shot tail emission per chunk" {
     };
     defer stream_ctx.deinit();
 
-    try streamAssistantChunk(&stream_ctx, "one two three four");
+    // Each chunk ends with a blank: an open line's last word waits for one (FXC-2779).
+    try streamAssistantChunk(&stream_ctx, "one two three four ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expectEqualStrings("one two three four", tail_cap.last_text.items);
 }
@@ -3312,11 +3318,13 @@ test "paced sink caps a 200-word chunk to at most max_word_steps_per_chunk tails
         if (idx > 0) try big_chunk.append(alloc, ' ');
         try big_chunk.print(alloc, "w{d:0>3}", .{idx});
     }
+    // A final blank ends the last word, which an open line holds back until then (FXC-2779).
+    try big_chunk.append(alloc, ' ');
 
     try streamAssistantChunk(&stream_ctx, big_chunk.items);
     try std.testing.expect(tail_cap.calls > 1);
     try std.testing.expect(tail_cap.calls <= max_word_steps_per_chunk);
-    try std.testing.expectEqualStrings(big_chunk.items, tail_cap.last_text.items);
+    try std.testing.expectEqualStrings(std.mem.trimEnd(u8, big_chunk.items, " "), tail_cap.last_text.items);
 }
 
 test "paced sink skips word split when open tail exceeds max_paced_tail_bytes and traces once" {
@@ -3442,13 +3450,14 @@ test "sendAssistantTail skips duplicate non-empty provisional tail by value" {
     };
     defer stream_ctx.deinit();
 
-    try streamAssistantChunk(&stream_ctx, "**hello");
+    // A closed bold and a blank make the open line's words whole, so it shows (FXC-2779).
+    try streamAssistantChunk(&stream_ctx, "**hello** ");
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
     try std.testing.expect(stream_ctx.sent_tail.items.len > 0);
 
     try sendAssistantTail(&stream_ctx);
     try std.testing.expectEqual(@as(usize, 1), tail_cap.calls);
 
-    try streamAssistantChunk(&stream_ctx, " world");
-    try std.testing.expectEqual(@as(usize, 3), tail_cap.calls);
+    try streamAssistantChunk(&stream_ctx, "world ");
+    try std.testing.expectEqual(@as(usize, 2), tail_cap.calls);
 }
