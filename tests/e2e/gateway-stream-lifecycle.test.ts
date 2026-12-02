@@ -18817,3 +18817,27 @@ test("fx ask: a parent's message makes its subagent's running command yield", as
     rmSync(root.root, { recursive: true, force: true });
   }
 }, 90_000);
+
+// As in the TUI (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop of
+// a subagent turn stops the command its steering moved to the background"),
+// the parent's stop of the steered turn stops the command, while fx ask still
+// runs.
+test("fx ask: a parent's stop of a subagent turn stops the command its steering moved to the background", async () => {
+  const root = createFixtureRoot("ask-child-steered-stop");
+  const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), MODEL);
+  const tracePath = join(root.root, "trace.log");
+  try {
+    const result = await runAskChildSteering(root, run.gateway, tracePath);
+    expect(result.stderr).not.toContain("panic");
+    expect(result.code).toBe(0);
+    expect(parseAskJson(result.stdout).output).toContain(CHILD_STEERING_DONE);
+    expect(run.state.steeredChildBody).toContain("steering_notice");
+    expect(run.state.aliveWhenSteered).toBe(true);
+    expect(run.state.stoppedAfterStop).toBe(true);
+    const trace = readFileSync(tracePath, "utf8");
+    expect(trace.match(/stopping steering-detached command session_id=\S+ turn_id=\d+ reason=turn_cancelled/g) ?? []).toHaveLength(1);
+  } finally {
+    run.cleanup();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 90_000);

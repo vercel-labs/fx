@@ -17209,6 +17209,36 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  // As in the TUI (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop
+  // of a subagent turn stops the command its steering moved to the
+  // background"), the parent's stop of the steered turn stops the command,
+  // while the parent's turn still runs.
+  test(
+    "ACP: a parent's stop of a subagent turn stops the command its steering moved to the background",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-steered-stop-");
+      const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL);
+      const tracePath = join(root.root, "trace.log");
+      try {
+        client = await childSteeringClient(root, run.gateway, tracePath);
+        const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+        expect(run.state.steeredChildBody).toContain("steering_notice");
+        expect(run.state.aliveWhenSteered).toBe(true);
+        expect(run.state.stoppedAfterStop).toBe(true);
+        const trace = readFileSync(tracePath, "utf8");
+        expect(trace.match(/stopping steering-detached command session_id=\S+ turn_id=\d+ reason=turn_cancelled/g) ?? []).toHaveLength(1);
+        expect(client.stderr).not.toContain("panic");
+      } finally {
+        await client?.close();
+        run.cleanup();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP: [Image #1] in main's message to its subagent on a turn its report started names the saved image",
     async () => {
