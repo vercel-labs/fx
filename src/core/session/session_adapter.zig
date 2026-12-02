@@ -7225,7 +7225,7 @@ noinline fn replay(
                     // before it says so in Ctrl+O, even if that send never
                     // settled because fx died.
                     if (std.mem.eql(u8, piece.type, own_resend_type)) {
-                        if (parseOwnResend(pa, try src.pieceData(pa, piece))) |try_number| {
+                        if (try parseOwnResend(pa, try src.pieceData(pa, piece))) |try_number| {
                             builder.noteOwnResend(try_number);
                         } else {
                             debug_trace.logf("session", "event=sessions_v2_own_resend_unreadable session={s} dropped=retry_try", .{src.id});
@@ -7947,10 +7947,15 @@ const model_recovery_type = "model_recovery";
 /// builds drop the piece as an unknown item.
 const own_resend_type = "own_resend";
 
-/// The try of an `own_resend` item, or null for one fx cannot read.
-fn parseOwnResend(arena: Allocator, data: []const u8) ?u32 {
+/// The try of an `own_resend` item, or null for one fx cannot read or one
+/// that names no try after the first. A newer fx's extra fields are
+/// ignored. Only running out of memory is an error.
+fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
     const OwnResend = struct { @"try": u32 };
-    const parsed = json_decode.parseFromSliceLeaky(OwnResend, arena, data, .{ .ignore_unknown_fields = true }) catch return null;
+    const parsed = json_decode.parseFromSliceLeaky(OwnResend, arena, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     return if (parsed.@"try" > 1) parsed.@"try" else null;
 }
 /// The bytes of a `recovery` piece's record; null for a cleared one or one
@@ -8593,6 +8598,16 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"call_id\":\"\",\"display_output\":\"x\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"\\ud800\"}",
+            // An own resend, as v2 writes it, with a newer fx's extra field,
+            // and ones that name no try after the first or that fx cannot read.
+            "{\"try\":2}",
+            "{\"try\":3,\"future\":1}",
+            "{\"try\":1}",
+            "{\"try\":0}",
+            "{\"try\":-1}",
+            "{\"try\":4294967296}",
+            "{\"try\":true}",
+            "[]",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
     });
 }
@@ -8633,6 +8648,10 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(display.call_id.len > 0 and display.call_id.len <= session_event.max_conversation_identity_bytes);
         try std.testing.expect(display.display_output.len > 0 and display.display_output.len <= session_event.max_conversation_text_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(display.display_output));
+    }
+    // An own resend names a try after the first.
+    if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |try_number| {
+        try std.testing.expect(try_number > 1);
     }
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
@@ -9504,6 +9523,65 @@ test "the write before fx's own retry keeps its try for the failed call before i
     try testing.expectEqual(@as(usize, 2), saved.len);
     try testing.expectEqual(@as(?u32, 2), saved[0].next_try);
     try testing.expectEqual(@as(?u32, null), saved[1].next_try);
+}
+
+test "an own_resend item names a try after the first, and any other one names no resend" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const named: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":2}");
+    try testing.expectEqual(@as(?u32, 2), try named);
+    const newer: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":7,\"future\":1}");
+    try testing.expectEqual(@as(?u32, 7), try newer);
+    for ([_][]const u8{ "{\"try\":1}", "{\"try\":0}", "{\"try\":-1}", "{\"try\":4294967296}", "{\"try\":true}", "{\"bad\":2}", "[]", "", "not json", "{\"try\":}" }) |data| {
+        const none: Allocator.Error!?u32 = parseOwnResend(a, data);
+        try testing.expectEqual(@as(?u32, null), try none);
+    }
+}
+
+test "an own_resend item fx has no memory to read is an error, not an item it cannot read" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var arena = std.heap.ArenaAllocator.init(failing.allocator());
+    defer arena.deinit();
+    const got: Allocator.Error!?u32 = parseOwnResend(arena.allocator(), "{\"try\":2}");
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectError(error.OutOfMemory, got);
+}
+
+test "a resume reads past own_resend items that name no resend or that it cannot read" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("go") };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" },
+    };
+    try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+    // Items that name no resend or that fx cannot read, as another writer
+    // can leave (the log takes only JSON), then the one fx writes before
+    // its own try 3. Had one of the first counted, the failed call would
+    // keep its try instead.
+    _ = try s.handle.append(&.{
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":1}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":0}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":-1}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"bad\":2}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "[]" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":3}" } },
+    });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].interrupted.execution.model_calls;
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqual(@as(?u32, 3), saved[0].next_try);
 }
 
 test "an unfinished newest turn is interrupted unless another fx has the session open" {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { onlySessionId } from "./saved-sessions";
@@ -434,6 +434,39 @@ describe("Ctrl+O full detail", () => {
       await session.kill();
       session = await start(`${shellQuote(binary)} --resume ${onlySessionId(env.home)}`, env.workspace, env.env);
       expect(turnEndRows(await fullDetail(session))).toEqual(turnEndRows(live));
+    } finally {
+      await session?.kill();
+      env.cleanup();
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("a warning that a command writes after a stopped turn shows below that turn's end", async () => {
+    const unavailable = new Response(JSON.stringify({ error: { message: "upstream busy" } }), {
+      status: 503,
+      headers: { "content-type": "application/json", "retry-after": "20" },
+    });
+    const env = setup([unavailable]);
+    // A skill with an empty name: `/skills` skips it with a warning that
+    // shows only in Ctrl+O.
+    const skill = join(env.workspace, ".fx", "skills", "broken-skill");
+    mkdirSync(skill, { recursive: true });
+    writeFileSync(join(skill, "SKILL.md"), "---\nname: \"\"\n---\nbody\n");
+    let session: Session | undefined;
+    try {
+      session = await start(shellQuote(binary), env.workspace, env.env);
+      await session.sendText("Wait, then stop");
+      await session.waitForText("next try in", TIMEOUT);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForText("What can fx do differently?", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/skills");
+      await session.waitForText("Skills", TIMEOUT);
+      await session.sendKeys("Escape");
+      await session.waitForComposer(TIMEOUT);
+      const live = await fullDetail(session);
+      // The stopped turn's failed call stays above its end; the command's
+      // warning came after the turn, so it shows after it.
+      expectInOrder(live, [["┃ Wait, then stop"], ["Error ·", "unavailable"], ["▪ Cancelled"], ["skill discovery warning"]]);
     } finally {
       await session?.kill();
       env.cleanup();
