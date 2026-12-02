@@ -1036,6 +1036,82 @@ test "a held turn cancelled by steering sends its request in the last step" {
     try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
 }
 
+// A steer that joins a held restart rebuilds the request. The rebuilt
+// request's checkpoint must save the send's record, so no record of a send
+// that is not saved yet lands before it (`tests/tla/recovery/Resume.tla`
+// CancelRestart).
+test "a steer that joins a held turn saves the send's record with the rebuilt checkpoint" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.enable_session_log = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var yield_flag = std.atomic.Value(bool).init(true);
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .cancelled;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try std.testing.expect(hooks.record_save_count > hooks.record_saves_at_hold);
+    try std.testing.expectEqual(@as(u8, 'P'), hooks.record_saves[hooks.record_saves_at_hold]);
+    try std.testing.expect(std.mem.findScalar(u8, hooks.record_saves[hooks.record_saves_at_hold..hooks.record_save_count], 'S') == null);
+    try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
+}
+
+// A restart asked while a request is on the wire holds the retry that follows
+// its failure. A steer that cancels that hold must not carry the retry's state
+// into the steered request: the steered request opens a first attempt of a new
+// step, so its checkpoint counts no provider attempt before it.
+test "a steer that cancels a held retry starts a new step with a first attempt" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
+    var yield_flag = std.atomic.Value(bool).init(false);
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .status = .service_unavailable, .err_body = "{\"error\":{\"message\":\"try later\"}}", .set_before_answer = &yield_flag },
+        .{ .content = "final" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    hooks.enable_recovery_checkpoint = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "search output" } }};
+    const steering = [_][]const u8{"STEER_WHILE_HELD"};
+    hooks.immediate_steering_messages = &steering;
+    hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .cancelled;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.restart_holds);
+    try std.testing.expectEqual(@as(usize, 3), gateway.request_bodies.items.len);
+    try expectBodyContainsInOrder(&gateway, 2, &.{ "search output", "user_steering", "STEER_WHILE_HELD" });
+    try std.testing.expect(hooks.recovery_checkpoints.items.len > hooks.checkpoints_at_hold);
+    try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoints.items[hooks.checkpoints_at_hold].consumed_provider_attempts);
+    try std.testing.expectEqualStrings("final", hooks.finish_assistant_text.?);
+}
+
 test "a yielded turn is traced as yielded, not as an HTTP error" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

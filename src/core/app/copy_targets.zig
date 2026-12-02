@@ -315,8 +315,11 @@ fn startsBlock(line: []const u8, reply: []const u8, after_line: usize) bool {
     return block.isPipeLine(line);
 }
 
+/// The bytes around a line's content that do not count as content.
+const line_space = " \t\r";
+
 fn firstContent(line: []const u8) []const u8 {
-    return std.mem.trim(u8, line, " \t\r");
+    return std.mem.trim(u8, line, line_space);
 }
 
 fn isShellLanguage(language: []const u8) bool {
@@ -326,11 +329,14 @@ fn isShellLanguage(language: []const u8) bool {
     return false;
 }
 
+/// The first line of `content` with code in it, as written: not blank, and in
+/// a shell block not a `#` comment.
 fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
     var pos: usize = 0;
     while (pos < content.len) {
-        const line = firstContent(nextLine(content, &pos));
-        if (line.len == 0 or (shell and line[0] == '#')) continue;
+        const line = nextLine(content, &pos);
+        const code = firstContent(line);
+        if (code.len == 0 or (shell and code[0] == '#')) continue;
         return line;
     }
     return "";
@@ -356,9 +362,10 @@ fn addCode(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Na
     try add(alloc, targets, names, "cmd", if (label.len == 0) language else label, commands);
 }
 
-/// The text after a `$ ` prompt, or null when the line has no prompt.
+/// The text after a `$ ` prompt, or null when the line has no prompt. Both the
+/// block's kind and its copied text read each line through this one function.
 fn promptCommand(line: []const u8) ?[]const u8 {
-    const trimmed = text_util.leftTrim(line);
+    const trimmed = std.mem.trimStart(u8, line, line_space);
     return if (std.mem.startsWith(u8, trimmed, "$ ")) trimmed[2..] else null;
 }
 
@@ -370,25 +377,73 @@ fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;
-    var continued = false;
+    // The command being read while it goes on past its line.
+    var command: ?ShellCommand = null;
     while (pos < content.len) {
         const start = pos;
         const line = nextLine(content, &pos);
-        const kept = if (continued) line else (promptCommand(line) orelse continue);
+        const kept = if (command != null) line else blk: {
+            const prompted = promptCommand(line) orelse continue;
+            command = .{};
+            break :blk prompted;
+        };
         try out.appendSlice(alloc, kept);
         try out.appendSlice(alloc, content[start + line.len .. pos]);
-        continued = continuesOnNextLine(kept);
+        if (!command.?.continuesAfter(kept)) command = null;
     }
     return out.toOwnedSlice(alloc);
 }
 
-/// A shell line goes on to the next line when it ends in an unescaped
-/// backslash: an odd run of them, since each pair is one escaped backslash.
-fn continuesOnNextLine(line: []const u8) bool {
-    var backslashes: usize = 0;
-    while (backslashes < line.len and line[line.len - 1 - backslashes] == '\\') backslashes += 1;
-    return backslashes % 2 == 1;
-}
+/// One command as a POSIX shell reads it, line by line (Shell Command
+/// Language 2.2 and 2.3): the quote that is open, and whether the next byte
+/// starts a word, since only a `#` that starts a word starts a comment.
+const ShellCommand = struct {
+    quote: enum { none, single, double } = .none,
+    word_start: bool = true,
+
+    /// Reads `line`, without its line ending, and says whether the command
+    /// goes on to the next line: through a backslash right before the newline,
+    /// outside single quotes and comments, or through a quote still open.
+    fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const byte = line[i];
+            switch (self.quote) {
+                .single => if (byte == '\'') {
+                    self.quote = .none;
+                },
+                .double => switch (byte) {
+                    '\\' => {
+                        if (i + 1 == line.len) return true;
+                        i += 1;
+                    },
+                    '"' => self.quote = .none,
+                    else => {},
+                },
+                .none => switch (byte) {
+                    '\\' => {
+                        // The removed newline joins the next line to this word.
+                        if (i + 1 == line.len) return true;
+                        i += 1;
+                        self.word_start = false;
+                    },
+                    '\'' => {
+                        self.quote = .single;
+                        self.word_start = false;
+                    },
+                    '"' => {
+                        self.quote = .double;
+                        self.word_start = false;
+                    },
+                    '#' => if (self.word_start) return false,
+                    ' ', '\t', ';', '&', '|', '(', ')', '<', '>' => self.word_start = true,
+                    else => self.word_start = false,
+                },
+            }
+        }
+        return self.quote != .none;
+    }
+};
 
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
 fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: []const u8, content: []const u8, text: []const u8) !void {
@@ -1105,6 +1160,43 @@ test "a continued line stays as written even when it starts with a prompt" {
     try std.testing.expectEqualStrings("printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\necho done\r\n", targets[1].text);
 }
 
+test "a prompt after a bare carriage return is read the same way for the kind and the text" {
+    const reply = "```bash\n\r$ echo bare_cr\noutput\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_bare_cr", targets[1].name);
+    try std.testing.expectEqualStrings("echo bare_cr\n", targets[1].text);
+}
+
+test "a backslash in a shell comment does not continue the command" {
+    const reply = "```bash\n$ echo hi # note \\\nhi\n$ echo a;# also a comment \\\na\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("echo hi # note \\\necho a;# also a comment \\\necho done\n", targets[1].text);
+}
+
+test "a prompted command goes on while a quote is open, and quoted or mid-word # starts no comment" {
+    const reply = "```bash\r\n" ++
+        "$ echo \"first\r\n" ++
+        "second\" 'x # \\' \\\r\n" ++
+        "  third\r\n" ++
+        "out\r\n" ++
+        "$ echo a#b \\\r\n" ++
+        "  more\r\n" ++
+        "$ echo '#' # tail \\\r\n" ++
+        "gone\r\n" ++
+        "```\r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_first", targets[1].name);
+    try std.testing.expectEqualStrings("echo \"first\r\nsecond\" 'x # \\' \\\r\n  third\r\n" ++
+        "echo a#b \\\r\n  more\r\n" ++
+        "echo '#' # tail \\\r\n", targets[1].text);
+}
+
 test "allocation failures in command targets release everything" {
     const Case = struct {
         fn run(alloc: std.mem.Allocator) !void {
@@ -1247,6 +1339,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "> quote\n> - item\n>   ```sh\n>   $ echo hi\n>   ```\n\x00| a | b |\n| - | - |\n| 1 | 2 |\n",
             "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",
             "~~~~\n```\nunclosed\r\n",
+            "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
 }

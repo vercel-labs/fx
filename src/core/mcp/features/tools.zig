@@ -1,6 +1,7 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const json_depth = @import("../../shared/json_depth.zig");
+const text_utils = @import("../../shared/text_utils.zig");
 const json_number = @import("../json_number.zig");
 const mcp_contract = @import("../mcp_contract.zig");
 const server_json_depth = @import("../server_json_depth.zig");
@@ -111,6 +112,11 @@ pub const CallOutcome = union(enum) {
     }
 };
 
+/// The deepest response `parseCallOutcome` parses. An error's `data` deeper than the server limit is still
+/// dropped, as the tests pin, so this is not that limit: it only stops a response nested past any real
+/// server's depth before the parse costs its memory.
+const max_call_outcome_parse_depth: usize = 4096;
+
 pub fn parseCallOutcome(
     alloc: Allocator,
     response: []const u8,
@@ -121,6 +127,7 @@ pub fn parseCallOutcome(
 ) Error!CallOutcome {
     // The protocol once decided whether an input_required result was read; the engine reads every round now.
     _ = protocol;
+    if (json_depth.exceedsDepth(response, max_call_outcome_parse_depth)) return error.InvalidEnvelope;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -323,6 +330,10 @@ fn prepareSchema(schema: std.json.Value, object_root: bool) Error!void {
 /// Parses one tool object from a `tools/list` result, with the same checks a
 /// listed page applies. The caller owns the tool.
 pub fn parseToolJson(alloc: Allocator, json: []const u8, limits: Limits) Error!Tool {
+    if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth)) {
+        server_json_depth.traceRefused(.tool);
+        return error.NestingTooDeep;
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTool,
@@ -1196,14 +1207,21 @@ test "a listed tool nested 127 and 128 levels deep is kept whatever its site and
     };
 }
 
-test "an input schema nested past 64 levels is still refused as a schema, ahead of the depth limit" {
+test "an input schema nested past 64 levels is refused as a schema while the tool fits the server limit, and as too deep past it" {
     const alloc = std.testing.allocator;
-    for ([_]usize{ 65, 129, 300 }) |depth| {
-        const schema = try depth_testing.text(alloc, depth, .objects, true);
+    {
+        const schema = try depth_testing.text(alloc, 65, .objects, true);
         defer alloc.free(schema);
         const json = try alloc.print("{{\"name\":\"deep\",\"inputSchema\":{{\"type\":\"object\",\"x\":{s}}}}}", .{schema});
         defer alloc.free(json);
         try std.testing.expectError(error.SchemaLimitExceeded, parseToolJson(alloc, json, .{}));
+    }
+    for ([_]usize{ 129, 300 }) |depth| {
+        const schema = try depth_testing.text(alloc, depth, .objects, true);
+        defer alloc.free(schema);
+        const json = try alloc.print("{{\"name\":\"deep\",\"inputSchema\":{{\"type\":\"object\",\"x\":{s}}}}}", .{schema});
+        defer alloc.free(json);
+        try std.testing.expectError(error.NestingTooDeep, parseToolJson(alloc, json, .{}));
     }
 }
 
@@ -1416,4 +1434,29 @@ test "a refused result, tool and error data each leave one trace line with the c
     const trace = try capture.read();
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, marker) == null);
+}
+
+test "a listed tool past the server depth limit is refused before it parses, and one at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.NestingTooDeep, parseToolJson(failing.allocator(), past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseToolJson(reached.allocator(), at, .{}));
+}
+
+test "a response nested 100,000 levels is refused before the parse allocates" {
+    const alloc = std.testing.allocator;
+    const levels: usize = 100_000;
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":";
+    const tail = "}}";
+    const text = try alloc.alloc(u8, head.len + 2 * levels + tail.len);
+    defer alloc.free(text);
+    @memcpy(text[0..head.len], head);
+    @memset(text[head.len..][0..levels], '[');
+    @memset(text[head.len + levels ..][0..levels], ']');
+    @memcpy(text[head.len + 2 * levels ..], tail);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(failing.allocator(), text, .legacy, null, 4 * 1024 * 1024, .{}));
 }

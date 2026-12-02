@@ -36,6 +36,7 @@ const MODERN_RESULT = "MODERN_MCP_TOOL_RESULT";
 const LEGACY_RESULT = "LEGACY_MCP_TOOL_RESULT";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const LEGACY_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-legacy-stdio.mjs");
+const DEEP_ELICIT_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-deep-elicit-stdio.mjs");
 const REPO_ROOT = realpathSync(join(import.meta.dirname, "..", ".."));
 
 type FixtureRoot = {
@@ -4094,6 +4095,49 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
       );
     }
   }
+
+  test("a form request nested 200 levels during a tool call gets cancel back", async () => {
+    const root = createRoot("deep-elicitation", DEEP_ELICIT_FIXTURE);
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("Deep question complete."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the deep question fixture."],
+        { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
+      );
+      const replies = readWire(root.wireLogPath).filter((entry) => entry.message.id === "deep-1");
+      expect(result.code).toBe(0);
+      expect(replies).toHaveLength(1);
+      expect(replies[0].message.result).toEqual({ action: "cancel" });
+    } finally {
+      activeGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test("a modern form request nested 200 levels in a tool call's input round is declined and the call still completes", async () => {
+    const deepSchema = `${'{"a":'.repeat(199)}"x"${"}".repeat(199)}`;
+    const requests = `{"team":{"method":"elicitation/create","params":{"message":"Deep","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"x":${deepSchema}}}}}`;
+    const root = createRoot("deep-mrtr", MODERN_FIXTURE, { mode: "mrtr_raw", mrtrRaw: [{ requests, state: RAW_STATE }] });
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("Deep round complete."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the raw round fixture."],
+        { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
+      );
+      expect(result.code).toBe(0);
+    } finally {
+      activeGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
 
   test.skipIf(!tmuxAvailable())(
     "a URL request and a form request in one round both go back under their own keys",
