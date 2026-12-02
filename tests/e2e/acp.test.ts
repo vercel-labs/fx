@@ -8038,10 +8038,10 @@ describe("acp: model-independent", () => {
         // This client did not opt out of the terminal prompt.
         expect(secondSystem).toContain("which fx renders in the terminal");
 
-        expect(client.stderr).toBe("");
         // fx ends on its own when its input closes, so its log is read strictly: a torn last line is a bug.
         client.endStdin();
         expect(await client.waitForExit()).toBe(0);
+        expect(client.stderr).toBe("");
 
         // v2 keeps the prompt as one setting in the session's own log
         // (D46): nothing beside the log can go bad on its own.
@@ -8082,7 +8082,9 @@ describe("acp: model-independent", () => {
         await client.readLine();
         const first = await runPrompt(client, "Who are you?", TIMEOUT);
         expect(first.promptResult.result.stopReason).toBe("end_turn");
-        await client.close();
+        // `rebuildLog` reads the log strictly, so fx ends on its own first: `close` could kill it mid-write.
+        client.endStdin();
+        expect(await client.waitForExit()).toBe(0);
 
         // Bytes that are not UTF-8, and a terminal's escape sequence.
         for (const bytes of [[255], [27, 91, 50, 74]]) {
@@ -8099,8 +8101,9 @@ describe("acp: model-independent", () => {
             mcpServers: [],
           }, 11) as any;
           expect(loaded.error.message).toBe("Session client system prompt could not be restored");
+          client.endStdin();
+          expect(await client.waitForExit()).toBe(0);
           expect(client.stderr).toBe("");
-          await client.close();
         }
         expect(gateway.requests).toHaveLength(1);
       } finally {
@@ -21570,10 +21573,11 @@ test(
       // tool_display_output item is written beside it.
       const logPath = join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl");
       const logBytes = readFileSync(logPath, "utf8");
-      const toolResultLines = logBytes.split("\n").filter((l) => l.includes('"type":"tool_result"'));
-      expect(toolResultLines.length).toBeGreaterThanOrEqual(1);
-      for (const line of toolResultLines) {
-        expect(line).not.toContain('"display_output":');
+      // fx exited on its own, so the log is read strictly: a torn or blank line fails here.
+      const toolResults = parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_result");
+      expect(toolResults.length).toBeGreaterThanOrEqual(1);
+      for (const record of toolResults) {
+        expect(JSON.stringify(record)).not.toContain('"display_output":');
       }
       expect(logBytes).toContain('"type":"tool_display_output"');
 
@@ -21670,7 +21674,7 @@ test(
       client = undefined;
 
       const logBytes = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-      expect(logBytes.split("\n").filter((line) => line.includes('"type":"tool_display_output"')).length).toBe(2);
+      expect(parseEndedJsonlLines<any>(logBytes).filter((record) => record.type === "tool_display_output")).toHaveLength(2);
 
       reloaded = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
       await reloaded.request("initialize", { protocolVersion: 1 }, 10);
