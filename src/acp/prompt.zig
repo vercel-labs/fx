@@ -9768,6 +9768,109 @@ test "two clients of a session get the same bytes for a turn's text, tool call a
     ++ "\n", follower_bytes);
 }
 
+// Pins the bytes each client of a shared session gets for a command's output,
+// a file diff and a permission card, as the first test does for text, a tool
+// call and a notice. The expected bytes are the ones fx sent before the tool
+// lifecycle senders moved to `src/protocol/libfx/turn_updates.zig`.
+test "two clients of a session get the same bytes for a command's output, a file diff and a permission card" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .command_result });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // A command whose output cuts a character in two, then ends on a cut one.
+    const command_id = try ctx.sendToolCallPending(arena, .{ .id = "call_1", .name = "run_command", .arguments_json = "{\"command\":\"printf ok\"}" });
+    try ctx.sendCommandOutput(command_id, .stdout, "caf\xc3");
+    try ctx.sendCommandOutput(command_id, .stdout, "\xa9 ok\n\xe2");
+    try ctx.finishCommandOutput(command_id);
+    try ctx.sendToolCallCompletedWithCommandResult(
+        command_id,
+        "exit_code=0\n<stdout>\nok\n</stdout>\n",
+        "{\"kind\":\"command\",\"command\":\"printf ok\",\"cwd\":\"/tmp\",\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"duration_ms\":null,\"stdout_bytes\":2,\"stderr_bytes\":0,\"truncated\":false,\"output_file\":null,\"stdout_file\":null,\"stderr_file\":null}",
+    );
+
+    const edit_id = try ctx.sendToolCallPending(arena, .{ .id = "call_2", .name = "edit_file", .arguments_json = "{\"path\":\"b.txt\"}" });
+    try ctx.sendToolCallCompletedWithDiff(edit_id, .{ .path = "/tmp/workspace/b.txt", .old_text = "old\n", .new_text = "new\n" }, "Edited b.txt", null);
+
+    const permission_call: ToolCall = .{ .id = "call_3", .name = "edit_file", .arguments_json = "{\"path\":\"c.txt\"}" };
+    const permission_id = try ctx.sendToolCallPending(arena, permission_call);
+    const request: permission_request.PermissionRequest = .{
+        .label = "Edit c.txt",
+        .explanation = "The safety review gave no decision.",
+        .file = .{
+            .kind = .edit,
+            .intent = .mutation,
+            .preview = .{ .path = "/tmp/workspace/c.txt", .lines = &.{}, .additions = 1, .deletions = 1, .truncated = false },
+            .scope = .workspace_files,
+            .change = .{ .path = "/tmp/workspace/c.txt", .old_text = "before\n", .new_text = "after\n" },
+        },
+    };
+    const sender_params = try permissionQuestionParams(alloc, &ctx, request, permission_call, permission_id, permission_call.arguments_json, true);
+    defer alloc.free(sender_params);
+    const other_params = try permissionQuestionParams(alloc, &ctx, request, permission_call, permission_id, permission_call.arguments_json, false);
+    defer alloc.free(other_params);
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const follower_bytes = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"run_command","title":"run_command","kind":"execute","status":"pending","rawInput":{"command":"printf ok"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"caf"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"é ok\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"\\xe2"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"exit_code=0\n<stdout>\nok\n</stdout>\n"}}],"_meta":{"sh.fx/commandResult":{"command":"printf ok","cwd":"/tmp","exitCode":0,"timedOut":false,"stdoutBytes":2,"stderrBytes":0,"truncated":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{"path":"b.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","content":[{"type":"diff","path":"/tmp/workspace/b.txt","oldText":"old\n","newText":"new\n"},{"type":"content","content":{"type":"text","text":"Edited b.txt"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{"path":"c.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+    ++ "\n", owner);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"run_command","title":"run_command","kind":"execute","status":"pending","rawInput":{"command":"printf ok"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"caf"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"é ok\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","content":[{"type":"content","content":{"type":"text","text":"\\xe2"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"exit_code=0\n<stdout>\nok\n</stdout>\n"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_2","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{"path":"b.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_2","status":"completed","content":[{"type":"diff","path":"/tmp/workspace/b.txt","oldText":"old\n","newText":"new\n"},{"type":"content","content":{"type":"text","text":"Edited b.txt"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_3","name":"edit_file","title":"Editing","kind":"edit","status":"pending","rawInput":{"path":"c.txt"}}}}
+    ++ "\n", follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"sessionId":"session_1","toolCall":{"toolCallId":"call_3","name":"edit_file","title":"Edit c.txt","kind":"edit","status":"pending","rawInput":{"path":"c.txt"},"content":[{"type":"diff","path":"/tmp/workspace/c.txt","oldText":"before\n","newText":"after\n"},{"type":"content","content":{"type":"text","text":"The safety review gave no decision."}}]},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"allow_always","name":"Allow for this session","kind":"allow_always"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}
+    , sender_params);
+    try std.testing.expectEqualStrings(
+        \\{"sessionId":"session_1","toolCall":{"toolCallId":"call_3","name":"edit_file","title":"Edit c.txt","kind":"edit","status":"pending","rawInput":{"path":"c.txt"},"content":[{"type":"diff","path":"/tmp/workspace/c.txt","oldText":"before\n","newText":"after\n"},{"type":"content","content":{"type":"text","text":"The safety review gave no decision."}}]},"options":[{"optionId":"allow_once","name":"Allow once","kind":"allow_once"},{"optionId":"reject_once","name":"Reject","kind":"reject_once"}]}
+    , other_params);
+}
+
 test "an audience member whose write fails is dropped, and the owner still gets the update" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
