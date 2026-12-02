@@ -378,7 +378,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
   );
 
   test(
-    "/copy copies the newest reply after the picker was moved and dismissed",
+    "/copy copies the newest reply after a moved or space-padded picker was dismissed",
     async () => {
       if (CLIPBOARD_PROGRAM === null) throw new Error("unsupported clipboard platform");
       const home = createIsolatedTestHome();
@@ -391,11 +391,14 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       chmodSync(clipboardPath, 0o755);
       let release = () => {};
       const pending = new Promise<void>((resolve) => { release = resolve; });
-      const replies = ["first reply text", "newest reply text"];
+      let releaseThird = () => {};
+      const pendingThird = new Promise<void>((resolve) => { releaseThird = resolve; });
+      const replies = ["first reply text", "newest reply text", "third reply text"];
       let request = 0;
       const gateway = startDynamicFakeGateway(async () => {
         const index = request++;
         if (index === 1) await pending;
+        if (index === 2) await pendingThird;
         return fakeGatewayFinalText(replies[index] ?? "extra reply");
       });
       try {
@@ -430,10 +433,24 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendKeys("Enter");
         await session.waitForPane(() => existsSync(capturePath) && readFileSync(capturePath, "utf8") === replies[1], 5_000);
         expect(readFileSync(capturePath, "utf8")).toBe(replies[1]);
+
+        // Spaces after /copy name no target, as the router reads them.
+        await session.sendText("third question");
+        await session.waitForPane(() => request >= 3, 10_000);
+        await session.sendLiteral("/copy  ");
+        await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "paragraph_newest_reply_text"), 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForPane((pane) => !pane.split("\n").some((line) => line.trim() === "paragraph_newest_reply_text"), 5_000);
+        releaseThird();
+        await session.waitForReplyAndTurnEnd(replies[2], 10_000);
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => readFileSync(capturePath, "utf8") === replies[2], 5_000);
+        expect(readFileSync(capturePath, "utf8")).toBe(replies[2]);
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         release();
+        releaseThird();
         if (session) {
           await session.kill();
           session = null;
@@ -540,6 +557,8 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       const reply = "Commands ready.\n\n" +
         "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n\n" +
         "```bash\n# setup\n$ echo foo\\\\\nfoo\\\n$ docker run \\\n  $ HOME\nstarted\n```\n\n" +
+        "```bash\n$ echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\nmsg: don't # x hi more\n" +
+        "$ echo \"${msg:-\"it's\"}\" # tail \\\nit's\n$ echo \"first\nsecond\"\nfirst\nsecond\n```\n\n" +
         "    indented one\n\n    indented two\n\n\nAfter.\n";
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
       try {
@@ -566,6 +585,8 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         for (const [target, text] of [
           ["cmd_cat_eof_docs_md", "cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n"],
           ["cmd_echo_foo", "echo foo\\\\\ndocker run \\\n  $ HOME\n"],
+          // Quotes and comments nest in $(...), ${...}, and backquotes as in a shell.
+          ["cmd_echo_msg_echo_don", "echo \"msg: $(echo \"don't # x\")\" `echo hi # note` \\\n  more\necho \"${msg:-\"it's\"}\" # tail \\\necho \"first\nsecond\"\n"],
           ["code_indented_one", "indented one\n\nindented two\n"],
         ]) {
           rmSync(capturePath, { force: true });

@@ -3881,7 +3881,7 @@ const session_tests = struct {
         try testing.expectEqual(@as(usize, 0), children.len);
     }
 
-    test "stateAt takes the fork point from line 1, so a later session_created does not count a child as the source's" {
+    test "stateAt takes the fork point from line 1, so a later session_created does not count the source's child as the fork's" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();

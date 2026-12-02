@@ -1054,6 +1054,7 @@ test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals
     const created = await ask(fixture, gateway, ["A read-only index question."]);
     expect(created.code).toBe(0);
     expect(created.stderr).toBe("");
+    const id: string = JSON.parse(created.stdout).session_id;
     const indexPath = join(store, "index.jsonl");
     // A line the fold cannot read, which it would rewrite the index to drop.
     appendFileSync(indexPath, '{"op":"put","id":"unreadable","role":"root"}\n');
@@ -1061,17 +1062,24 @@ test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals
     chmodSync(indexPath, 0o400);
     chmodSync(store, 0o500);
 
-    // The listing reads what it has instead of failing.
+    // The listing reads what it has instead of failing, and it is the session
+    // that is really there: a count alone would let a wrong one pass.
     const listed = await command(fixture, gateway, ["sessions", "--json"]);
     expect(listed.code).toBe(0);
     expect(listed.stderr).toBe("");
-    expect(JSON.parse(listed.stdout).count).toBe(1);
+    const readOnly = JSON.parse(listed.stdout);
+    expect(readOnly.count).toBe(1);
+    expect(readOnly.sessions[0]?.id).toBe(id);
 
-    // Once the store can be written, the same listing drops the line.
+    // Once the store can be written, the same listing drops the line and still
+    // answers with that session.
     chmodSync(store, 0o700);
     chmodSync(indexPath, 0o600);
     const healed = await command(fixture, gateway, ["sessions", "--json"]);
     expect(healed.code).toBe(0);
+    const healedListing = JSON.parse(healed.stdout);
+    expect(healedListing.count).toBe(1);
+    expect(healedListing.sessions[0]?.id).toBe(id);
     expect(readFileSync(indexPath, "utf8")).not.toContain('"id":"unreadable"');
   } finally {
     // A failed ask can leave the profile missing, so restoring its modes must

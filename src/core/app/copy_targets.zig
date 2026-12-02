@@ -395,53 +395,144 @@ fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
 }
 
 /// One command as a POSIX shell reads it, line by line (Shell Command
-/// Language 2.2 and 2.3): the quote that is open, and whether the next byte
-/// starts a word, since only a `#` that starts a word starts a comment.
+/// Language 2.2, 2.3, and 2.6): the quotes and substitutions still open,
+/// innermost last, and whether the next byte starts a word, since only a `#`
+/// that starts a word starts a comment. Quotes nest inside `$(...)`, `${...}`,
+/// and backquotes, so a `"` there does not close the `"` around them.
 const ShellCommand = struct {
-    quote: enum { none, single, double } = .none,
+    const Context = enum {
+        single,
+        double,
+        /// `$'...'`, where a backslash quotes the next byte.
+        ansi_c,
+        /// `` `...` ``, which ends at the next backquote a backslash does not quote.
+        backquote,
+        /// `$(...)`, or a `(` inside one: a command of its own.
+        command,
+        /// `${...}`.
+        parameter,
+    };
+    /// Deeper than anyone writes. A deeper command ends at its line, so a
+    /// hostile reply cannot make the reader keep more state.
+    const max_depth = 16;
+
+    open: [max_depth]Context = undefined,
+    depth: usize = 0,
     word_start: bool = true,
+
+    /// What one byte does in the innermost open context.
+    const Step = union(enum) {
+        /// Part of a word, or text inside quotes.
+        word,
+        /// Ends a word, so a `#` after it starts a comment.
+        separator,
+        /// Opens a context. After `$`, the next byte is part of the opener.
+        opens: Context,
+        closes,
+        comment,
+    };
 
     /// Reads `line`, without its line ending, and says whether the command
     /// goes on to the next line: through a backslash right before the newline,
-    /// outside single quotes and comments, or through a quote still open.
+    /// outside single quotes and comments, or through a quote or substitution
+    /// still open.
     fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
         var i: usize = 0;
         while (i < line.len) : (i += 1) {
             const byte = line[i];
-            switch (self.quote) {
-                .single => if (byte == '\'') {
-                    self.quote = .none;
-                },
+            const innermost: ?Context = if (self.depth == 0) null else self.open[self.depth - 1];
+            if (byte == '\\' and innermost != .single) {
+                // The removed newline joins the next line to this word.
+                if (i + 1 == line.len) return true;
+                i += 1;
+                self.word_start = false;
+                continue;
+            }
+            const next: u8 = if (i + 1 < line.len) line[i + 1] else '\n';
+            const step: Step = if (innermost) |context| switch (context) {
+                .single, .ansi_c => if (byte == '\'') .closes else .word,
+                .backquote => if (byte == '`') .closes else .word,
                 .double => switch (byte) {
-                    '\\' => {
-                        if (i + 1 == line.len) return true;
-                        i += 1;
-                    },
-                    '"' => self.quote = .none,
-                    else => {},
+                    '"' => .closes,
+                    '`' => .{ .opens = .backquote },
+                    '$' => expansion(next, false),
+                    else => .word,
                 },
-                .none => switch (byte) {
-                    '\\' => {
-                        // The removed newline joins the next line to this word.
-                        if (i + 1 == line.len) return true;
-                        i += 1;
-                        self.word_start = false;
-                    },
-                    '\'' => {
-                        self.quote = .single;
-                        self.word_start = false;
-                    },
-                    '"' => {
-                        self.quote = .double;
-                        self.word_start = false;
-                    },
-                    '#' => if (self.word_start) return false,
-                    ' ', '\t', ';', '&', '|', '(', ')', '<', '>' => self.word_start = true,
-                    else => self.word_start = false,
+                .parameter => switch (byte) {
+                    '}' => .closes,
+                    '"' => .{ .opens = .double },
+                    '\'' => if (self.inDoubleQuotes()) .word else .{ .opens = .single },
+                    '`' => .{ .opens = .backquote },
+                    '$' => expansion(next, !self.inDoubleQuotes()),
+                    else => .word,
                 },
+                .command => switch (byte) {
+                    '(' => .{ .opens = .command },
+                    ')' => .closes,
+                    else => self.commandStep(byte, next),
+                },
+            } else switch (byte) {
+                '(', ')' => .separator,
+                else => self.commandStep(byte, next),
+            };
+            switch (step) {
+                .word => self.word_start = false,
+                .separator => self.word_start = true,
+                .opens => |context| {
+                    if (self.depth == max_depth) return false;
+                    self.open[self.depth] = context;
+                    self.depth += 1;
+                    if (byte == '$') i += 1;
+                    self.word_start = context == .command;
+                },
+                .closes => {
+                    self.depth -= 1;
+                    self.word_start = false;
+                },
+                // A comment ends the line. Inside `$(...)` the command goes on.
+                .comment => return self.depth > 0,
             }
         }
-        return self.quote != .none;
+        return self.depth > 0;
+    }
+
+    /// A byte where a command's words are read: at the top or inside `$(...)`.
+    fn commandStep(self: *const ShellCommand, byte: u8, next: u8) Step {
+        return switch (byte) {
+            '\'' => .{ .opens = .single },
+            '"' => .{ .opens = .double },
+            '`' => .{ .opens = .backquote },
+            '$' => expansion(next, true),
+            '#' => if (self.word_start) .comment else .word,
+            ' ', '\t', ';', '&', '|', '<', '>' => .separator,
+            else => .word,
+        };
+    }
+
+    /// What `$` opens with the byte after it. `$'` quotes only outside
+    /// double quotes.
+    fn expansion(next: u8, ansi_c: bool) Step {
+        return switch (next) {
+            '(' => .{ .opens = .command },
+            '{' => .{ .opens = .parameter },
+            '\'' => if (ansi_c) .{ .opens = .ansi_c } else .word,
+            else => .word,
+        };
+    }
+
+    /// Whether the innermost `${...}` sits inside double quotes, where a `'`
+    /// is plain text. A `$(...)` starts its own quoting.
+    fn inDoubleQuotes(self: *const ShellCommand) bool {
+        var i = self.depth - 1;
+        while (i > 0) {
+            i -= 1;
+            switch (self.open[i]) {
+                .double => return true,
+                .command => return false,
+                else => {},
+            }
+        }
+        return false;
     }
 };
 
@@ -548,22 +639,26 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
     var pos: usize = 0;
     var column: usize = 0;
     // An item's block starts after its task box, as `scan` reads it, and a
-    // fence that opens there keeps that column until it closes.
+    // fence that opens there strips each body line to the column that
+    // `fenceBodyColumn` picks, until it closes.
     var item_fence: ?block.CodeFence = null;
-    var fence_column: usize = 0;
+    var fence_body_column: usize = 0;
     while (pos < source.len) {
         const start = pos;
         const line = nextLine(source, &pos);
         const item_column = if (indentation(line) == base_indent) listContentColumn(line) else null;
         var body: []const u8 = undefined;
         if (item_fence) |open| {
-            body = block.stripFenceIndent(line, fence_column);
+            body = block.stripFenceIndent(line, fence_body_column);
             if (block.closesCodeFence(line, open)) item_fence = null;
         } else if (item_column) |next_column| {
             column = next_column;
             body = listContent(line).?;
             item_fence = block.parseCodeFence(body);
-            fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+            if (item_fence) |open| {
+                const fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                fence_body_column = fenceBodyColumn(source[pos..], open, column, fence_column);
+            }
         } else {
             body = block.stripFenceIndent(line, column);
         }
@@ -571,6 +666,20 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
         try out.appendSlice(alloc, source[start + line.len .. pos]);
     }
     return out.toOwnedSlice(alloc);
+}
+
+// A fence after a task box sits right of the item's column. Its body can sit
+// at the fence or nearer the item, so strip the least indentation of its
+// nonblank lines, kept between the two columns, to keep the code's own.
+fn fenceBodyColumn(rest: []const u8, open: block.CodeFence, item_column: usize, fence_column: usize) usize {
+    var least = fence_column;
+    var pos: usize = 0;
+    while (pos < rest.len) {
+        const line = nextLine(rest, &pos);
+        if (block.closesCodeFence(line, open)) break;
+        if (!text_util.isBlankMarkdownLine(line)) least = @min(least, indentation(line));
+    }
+    return @max(least, item_column);
 }
 
 // Remove only Markdown indentation; preserve each original line ending.
@@ -934,6 +1043,17 @@ test "task list items open fences and headings like other list items" {
     for (targets) |target| try std.testing.expect(!std.mem.startsWith(u8, target.name, "code_task"));
 }
 
+test "a task list fence keeps the indentation inside its body" {
+    const reply = "- [X] ```python\n  def f():\n\n      return 1\n  ```\n" ++
+        "- [ ] ```\n    four\n      six\n    ```\n" ++
+        "- [x] ```\n      flush\n        nested\n      ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("def f():\n\n    return 1\n", findTarget(targets, "code_def_f").?.text);
+    try std.testing.expectEqualStrings("four\n  six\n", findTarget(targets, "code_four").?.text);
+    try std.testing.expectEqualStrings("flush\n  nested\n", findTarget(targets, "code_flush").?.text);
+}
+
 test "collect keeps at most max_targets targets" {
     const alloc = std.testing.allocator;
     var reply: std.ArrayList(u8) = .empty;
@@ -1197,6 +1317,113 @@ test "a prompted command goes on while a quote is open, and quoted or mid-word #
         "echo '#' # tail \\\r\n", targets[1].text);
 }
 
+fn expectPromptedCommands(block_body: []const u8, expected: []const u8) !void {
+    const reply = try std.mem.concat(std.testing.allocator, u8, &.{ "```bash\n", block_body, "```\n" });
+    defer std.testing.allocator.free(reply);
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings(expected, targets[1].text);
+}
+
+test "quotes and # inside $(...) and ${...} in double quotes do not end the outer quote" {
+    try expectPromptedCommands(
+        "$ name=\"$(awk -F'\"' '{print $2}' config.json)\"\n" ++
+            "$ echo \"$name\"\n" ++
+            "fx\n" ++
+            "$ echo \"msg: $(echo \"don't\")\"\n" ++
+            "msg: don't\n" ++
+            "$ echo \"$(echo \"a # b\")\" \\\n" ++
+            "  next\n" ++
+            "a # b next\n" ++
+            "$ echo \"${msg:-\"don't\"}\"\n" ++
+            "don't\n" ++
+            "$ echo ${x:-'a }'} $((16#ff)) $( (cd /; pwd) )\n" ++
+            "a } 255 /\n",
+        "name=\"$(awk -F'\"' '{print $2}' config.json)\"\n" ++
+            "echo \"$name\"\n" ++
+            "echo \"msg: $(echo \"don't\")\"\n" ++
+            "echo \"$(echo \"a # b\")\" \\\n  next\n" ++
+            "echo \"${msg:-\"don't\"}\"\n" ++
+            "echo ${x:-'a }'} $((16#ff)) $( (cd /; pwd) )\n",
+    );
+}
+
+test "a # inside backquotes ends at the closing backquote" {
+    try expectPromptedCommands(
+        "$ echo `echo hi # note` \\\n" ++
+            "  more\n" ++
+            "hi more\n" ++
+            "$ echo done\n" ++
+            "done\n",
+        "echo `echo hi # note` \\\n  more\necho done\n",
+    );
+}
+
+test "an escaped quote inside $'...' does not close it, and $' in double quotes is plain text" {
+    try expectPromptedCommands(
+        "$ echo $'it\\'s fine'\n" ++
+            "it's fine\n" ++
+            "$ echo \"cost: $'5\"\n" ++
+            "cost: $'5\n" ++
+            "$ echo after_ansic\n" ++
+            "after_ansic\n",
+        "echo $'it\\'s fine'\necho \"cost: $'5\"\necho after_ansic\n",
+    );
+}
+
+test "prompted command edges: escaped quotes, joined lines, comments in substitutions, open quotes at the end" {
+    // `\"` keeps the quote open and `\\"` closes it.
+    try expectPromptedCommands(
+        "$ echo \"a \\\" b\"\n" ++
+            "a \" b\n" ++
+            "$ echo \"a\\\\\"\n" ++
+            "a\\\n" ++
+            "$ echo ok\n" ++
+            "ok\n",
+        "echo \"a \\\" b\"\necho \"a\\\\\"\necho ok\n",
+    );
+    // A joined line keeps the word state: after a space `#` starts a comment,
+    // right after a word it does not.
+    try expectPromptedCommands(
+        "$ echo a \\\n" ++
+            "# comment \\\n" ++
+            "out\n" ++
+            "$ echo a\\\n" ++
+            "#notcomment\n" ++
+            "a#notcomment\n",
+        "echo a \\\n# comment \\\necho a\\\n#notcomment\n",
+    );
+    // A comment inside $(...) runs to the end of its line, and the
+    // substitution goes on.
+    try expectPromptedCommands(
+        "$ x=$(echo a # (not closed)\n" ++
+            "echo b)\n" ++
+            "$ echo next\n" ++
+            "next\n",
+        "x=$(echo a # (not closed)\necho b)\necho next\n",
+    );
+    // A quote still open where the block ends keeps every line.
+    try expectPromptedCommands(
+        "$ echo \"open\n" ++
+            "still quoted\n",
+        "echo \"open\nstill quoted\n",
+    );
+}
+
+test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
+    const alloc = std.testing.allocator;
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    try body.appendSlice(alloc, "$ echo ");
+    for (0..ShellCommand.max_depth + 1) |_| try body.appendSlice(alloc, "\"$(");
+    const first_line_end = body.items.len;
+    try body.appendSlice(alloc, "\noutput\n$ echo after\n");
+    const expected = try std.mem.concat(alloc, u8, &.{ body.items[2..first_line_end], "\necho after\n" });
+    defer alloc.free(expected);
+    try expectPromptedCommands(body.items, expected);
+}
+
 test "allocation failures in command targets release everything" {
     const Case = struct {
         fn run(alloc: std.mem.Allocator) !void {
@@ -1340,6 +1567,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",
             "~~~~\n```\nunclosed\r\n",
             "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
+            "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
 }

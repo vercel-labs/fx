@@ -87,7 +87,7 @@ const textLabels = (text: string): Pick<Labels, "ascii" | "marks" | "named" | "d
   ascii: /^[\t\n\r\x20-\x7e]*$/.test(text),
   marks:
     /["`()\[\]{}<>]/.test(text) ||
-    text.split(/[ \t\r\n]+/).some((token) => token.startsWith("'") || token.replace(/[.,!?;:]$/, "").endsWith("'")),
+    text.split(/[ \t\r\n]+/).some((token) => token.startsWith("'") || token.replace(/[.,!?;:]+$/, "").endsWith("'")),
   named: NAMES_LANGUAGE.test(text),
   digit: /(^|[ \t\r\n])\d+[A-Za-z]/.test(text),
 });
@@ -101,8 +101,8 @@ const other = (text: string, labels: Partial<Labels>): Prompt => ({
   labels: { lang: "other", ...textLabels(text), word: false, bare: false, prefix: false, ...labels },
 });
 
-// Every other-language prompt is outside the design's one admitted case (design
-// section 7), so the model's RequestedLanguageAccepted holds for each. A prompt
+// Every other-language prompt is outside the one admitted case that no text rule
+// can remove (AllowUnmarked), so the model's RequestedLanguageAccepted holds for each. A prompt
 // with a word and no bare clause is either marked, named, not ASCII, or digit-led.
 const PROMPTS: Prompt[] = [
   english("The lockfile is broken again. Say what you will inspect next."),
@@ -173,7 +173,7 @@ const PROMPTS: Prompt[] = [
 // English word the guard trusts) and bare (a clause it can judge with none). The
 // other fields in the file are not labels any more. "form": "decomposed" stores
 // its accents as base letters and combining marks.
-type FixtureEnglish = string | { text: string; word?: boolean; bare?: boolean; switch?: boolean; form?: "decomposed" };
+type FixtureEnglish = string | { text: string; word?: boolean; bare?: boolean; form?: "decomposed" };
 type FixtureOther = {
   lang: string;
   text: string;

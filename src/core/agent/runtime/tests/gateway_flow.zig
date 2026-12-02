@@ -7387,6 +7387,18 @@ fn expectReplayMatchesLive(hooks: *const FakeAgentRuntimeDeps) !void {
     }
 }
 
+/// Every Ctrl+O row of the turn shows before its end, where a resume shows
+/// them too.
+fn expectCallsBeforeTurnEnd(hooks: *const FakeAgentRuntimeDeps) !void {
+    var ended_at: ?usize = null;
+    var last_call: ?usize = null;
+    for (hooks.log.items, 0..) |line, index| {
+        if (ended_at == null and std.mem.eql(u8, line, "event:turn_finished")) ended_at = index;
+        if (std.mem.startsWith(u8, line, "model_call:")) last_call = index;
+    }
+    try std.testing.expect(last_call.? < ended_at.?);
+}
+
 test "processQueuedPrompt shows a blocked or cut reply as a failed try, and only a call that answered recovers" {
     const alloc = std.testing.allocator;
     var gateway = FakeGateway.init(alloc, &.{
@@ -7489,6 +7501,162 @@ test "processQueuedPrompt keeps the retry of a failed call whose resend is cance
     try std.testing.expectEqual(@as(usize, 2), live.len);
     try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
     try std.testing.expectEqual(types.ModelCallOutcome.cancelled, live[1].outcome);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt saves fx's own retry in the write before it goes out, and shows the failed call after that write" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        .{ .content = "Recovered answer" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_session_log = true;
+    hooks.enable_recovery_record = true;
+    var fixture = PromptFixture{};
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    // A death any time after the failed call shows still leaves the try on
+    // disk, so a resume names the call the same way.
+    var saved_at: ?usize = null;
+    var shown_at: ?usize = null;
+    var own_writes: usize = 0;
+    for (hooks.log.items, 0..) |line, index| {
+        if (std.mem.eql(u8, line, "turn_piece:own_resend_try=2")) {
+            own_writes += 1;
+            saved_at = saved_at orelse index;
+        }
+        if (std.mem.startsWith(u8, line, "model_call:failed:")) shown_at = shown_at orelse index;
+    }
+    try std.testing.expectEqual(@as(usize, 1), own_writes);
+    try std.testing.expect(saved_at.? < shown_at.?);
+    try std.testing.expectEqual(@as(?u32, 2), hooks.model_calls.items[0].next_try);
+}
+
+test "processQueuedPrompt shows a compaction asked for during a retry's wait after the failed call, in the order it saved them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // A /compact arrives while fx waits to send the request again.
+    hooks.compact_on_retrying = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        .{ .content = "Facts:\nF1 (T1): the build ran" },
+        .{ .content = "Facts:\nF2 (T1): the build ran" },
+        .{ .content = "Answered after the compaction" },
+    });
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    const live = hooks.model_calls.items;
+    try std.testing.expect(live.len >= 3);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
+    try std.testing.expectEqual(@as(?u32, 2), live[0].next_try);
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
+    try std.testing.expectEqual(@as(?u32, 2), live[live.len - 1].recovered_on_try);
+    try expectReplayMatchesLive(&hooks);
+}
+
+test "processQueuedPrompt shows a failed call as an error when Esc ends the compaction before its retry goes out" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const result_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(result_dir);
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    // A /compact arrives while fx waits to send the request again.
+    hooks.compact_on_retrying = true;
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.tool_result_dir = result_dir;
+    var turns: FollowUpCancel = .{};
+    turns.init();
+    var job = fixture.job();
+    job.history = &turns.history;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 1 },
+        // Esc while the compaction runs, so try 2 never goes out.
+        .{ .cancel_before_output = true },
+    });
+    defer gateway.deinit();
+
+    try runFakePrompt(&gateway, &hooks, config, job);
+
+    try std.testing.expectEqual(@as(usize, 2), gateway.index);
+    const live = hooks.model_calls.items;
+    try std.testing.expect(live.len >= 2);
+    try std.testing.expectEqual(types.ModelCallOutcome.failed, live[0].outcome);
+    try std.testing.expectEqual(@as(?u32, null), live[0].next_try);
+    try std.testing.expectEqual(types.ModelCallPurpose.compaction, live[1].purpose);
+    try expectReplayMatchesLive(&hooks);
+    try expectCallsBeforeTurnEnd(&hooks);
+}
+
+test "processQueuedPrompt shows a failed call before the turn's end when Esc ends the wait for its resend" {
+    const alloc = std.testing.allocator;
+    var gateway = FakeGateway.init(alloc, &.{
+        .{ .status = .service_unavailable, .retry_after_seconds = 4 },
+        .{ .content = "must not send" },
+    });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    hooks.cancel_on_auto_retry_status = &fixture.cancel_flag;
+
+    try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+
+    try std.testing.expectEqual(@as(usize, 1), hooks.model_calls.items.len);
+    try expectCallsBeforeTurnEnd(&hooks);
+}
+
+test "processQueuedPrompt shows a blocked reply that kept its text under that text and before the turn's end, live and after a resume" {
+    const alloc = std.testing.allocator;
+    const blocked: FakeCompletion = .{ .chunks = &.{"Kept part"}, .finish_reason = .content_filter, .provider_failure_detail = "content_filter: filtered" };
+    var gateway = FakeGateway.init(alloc, &.{ blocked, blocked, blocked, blocked });
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    // Esc when fx asks the user to rephrase.
+    hooks.cancel_on_need_user = &fixture.cancel_flag;
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    // Live, the last block's row follows the text it showed.
+    var last_text: ?usize = null;
+    var last_call: ?usize = null;
+    for (hooks.log.items, 0..) |line, index| {
+        if (std.mem.eql(u8, line, "text:Kept part")) last_text = index;
+        if (std.mem.startsWith(u8, line, "model_call:")) last_call = index;
+    }
+    try std.testing.expect(last_text.? < last_call.?);
+    try expectCallsBeforeTurnEnd(&hooks);
+    // The turn keeps that text, so a resume shows the row under it too.
+    const kept = hooks.history_turns.items[hooks.history_turns.items.len - 1].interrupted;
+    try std.testing.expectEqualStrings("Kept part", kept.assistant.?);
+    const calls = full_transcript_metadata.stepModelCalls(kept.execution.model_calls, 0);
+    try std.testing.expectEqual(@as(usize, 3), calls.before.len);
+    try std.testing.expectEqual(@as(usize, 1), calls.after.len);
     try expectReplayMatchesLive(&hooks);
 }
 

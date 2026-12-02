@@ -849,6 +849,7 @@ test {
     _ = @import("session.zig");
     _ = @import("catalog.zig");
     _ = @import("lock_wait.zig");
+    _ = @import("testing_corpus.zig");
     // Fault injection and traces exist only with -Dhooks=true.
     if (storage.hooks) {
         _ = @import("storage_fault.zig");
