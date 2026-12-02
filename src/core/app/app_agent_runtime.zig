@@ -2794,6 +2794,7 @@ fn callsAgainstTurnArena(count: usize, limit: usize) !void {
     const read = ToolCall{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"missing.txt\"}" };
     const reads = [_]ToolCall{read};
     const review_turn: permission_auto_classifier.ReviewTurnContext = .{
+        .credential = .{ .direct = .{ .route = .public } },
         .model = "openai/gpt-5",
         .pending_assistant = .{ .role = .assistant, .tool_calls = &reads },
         .target_call_id = read.id,
@@ -2802,6 +2803,7 @@ fn callsAgainstTurnArena(count: usize, limit: usize) !void {
     for (0..50) |_| {
         _ = try app.requestToolPermissionSyncWithAdvertised({}, arena, read, review_turn, .ask, &.{}, null, null, &.{}, null);
         _ = try app.executeToolCall(app.agent(), .{
+            .credential = .{ .direct = .{ .route = .public } },
             .call_allocator = arena,
             .result_allocator = arena,
             .call = read,
@@ -2828,6 +2830,7 @@ test "the request an execution runs under holds the call's approvals, then the i
     try app.permission_engine.allow(alloc, "skill", "granted", 0);
     var own = [_]PermissionGrant{.{ .tool_name = @constCast("skill"), .target_path = @constCast("own"), .shell_epoch = 0 }};
     const request: agent_runtime.ToolExecutionRequest = .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = alloc,
         .result_allocator = alloc,
         .call = .{ .id = "run", .name = "shell", .arguments_json = "{}" },
@@ -3001,6 +3004,7 @@ test "interactive app prepared file mutation callback applies app permission pol
     const review_calls = [_]ToolCall{call};
     const review_root_messages = [_][]const u8{"do not bypass policy"};
     const review_turn: permission_auto_classifier.ReviewTurnContext = .{
+        .credential = .{ .direct = .{ .route = .public } },
         .model = "openai/gpt-5",
         .pending_assistant = .{ .role = .assistant, .tool_calls = &review_calls },
         .target_call_id = call.id,

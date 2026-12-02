@@ -5053,7 +5053,10 @@ fn shouldRejectRecoveryAuthority(
     route: types.GatewayRoute,
 ) bool {
     if (checkpoint.disposition == .history_only) return true;
-    const provider_may_have_received_request = checkpoint.outstanding_reservation or
+    // A gateway endpoint is bound to its address, so an interrupted request
+    // never resumes against another one, sent or not.
+    const endpoint_bound = checkpoint.authority.credential_source == .gateway_endpoint or source == .gateway_endpoint;
+    const provider_may_have_received_request = endpoint_bound or checkpoint.outstanding_reservation or
         checkpoint.consumed_provider_attempts > 0;
     return provider_may_have_received_request and !recoveryCredentialAuthorityMatches(
         checkpoint,
@@ -5061,6 +5064,49 @@ fn shouldRejectRecoveryAuthority(
         account_id,
         route,
     );
+}
+
+test "a gateway endpoint checkpoint resumes only at the chat URL it was made for, sent or not" {
+    const route = struct {
+        fn at(origin: []const u8, overrides: types.gateway_route.Overrides) !types.GatewayRoute {
+            return .{ .endpoint = try types.gateway_route.resolve(origin, overrides) };
+        }
+    };
+    const saved = try route.at("http://127.0.0.1:8787", .{});
+    var checkpoint = session_codec.RecoveryCheckpoint{
+        .turn_id = 1,
+        .user = .{ .text = @constCast("continue") },
+        .assistant_source = @constCast("partial"),
+        .cause = .response_interrupted,
+        .action = .continuing_response,
+        .authority = .{
+            .provider = .gateway,
+            .model = @constCast("zai/glm-5.2"),
+            .credential_source = .gateway_endpoint,
+            .credential_identity = credential_authority.derive(.gateway_endpoint, null, saved),
+        },
+        .requested_fast_mode = false,
+        .fast_mode = false,
+        .max_provider_attempts = 3,
+        .outstanding_reservation = false,
+        .consumed_provider_attempts = 0,
+    };
+    // Nothing changed, or the key rotated at the same address.
+    try std.testing.expect(!shouldRejectRecoveryAuthority(checkpoint, .gateway_endpoint, null, saved));
+    // Another address, though the request was never sent.
+    try std.testing.expect(shouldRejectRecoveryAuthority(checkpoint, .gateway_endpoint, null, try route.at("http://127.0.0.1:8788", .{})));
+    // The saved address moved while the same chat override stayed in force.
+    const chat = "http://127.0.0.1:9000/chat";
+    checkpoint.authority.credential_identity = credential_authority.derive(.gateway_endpoint, null, try route.at("http://127.0.0.1:1", .{ .chat_url = chat }));
+    try std.testing.expect(!shouldRejectRecoveryAuthority(checkpoint, .gateway_endpoint, null, try route.at("http://127.0.0.1:2", .{ .chat_url = chat })));
+    // The source changed to or from the endpoint.
+    try std.testing.expect(shouldRejectRecoveryAuthority(checkpoint, .ai_gateway_api_key, null, .public));
+    var api_key_checkpoint = checkpoint;
+    api_key_checkpoint.authority.credential_source = .ai_gateway_api_key;
+    api_key_checkpoint.authority.credential_identity = credential_authority.derive(.ai_gateway_api_key, null, .public);
+    try std.testing.expect(shouldRejectRecoveryAuthority(api_key_checkpoint, .gateway_endpoint, null, saved));
+    // Other sources keep the unsent exception.
+    try std.testing.expect(!shouldRejectRecoveryAuthority(api_key_checkpoint, .stored_key, null, .public));
 }
 
 test "potentially sent recovery rejects missing or changed credential authority" {
@@ -6465,7 +6511,7 @@ fn signInRepairs(credential_source: ?types.CredentialSource) bool {
     const source = credential_source orelse return false;
     return switch (source) {
         .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => false,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .gateway_endpoint => false,
     };
 }
 

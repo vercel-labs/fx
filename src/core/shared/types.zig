@@ -142,6 +142,9 @@ pub const CredentialSource = enum {
     google_subscription,
     host_managed,
     configured,
+    /// An AI Gateway on this machine, saved as `gateway_endpoint` in the
+    /// profile settings.
+    gateway_endpoint,
 };
 
 pub const DirectCredentialLease = struct {
@@ -210,7 +213,10 @@ test "empty direct credential lease preserves absent authority" {
 
 pub fn parseCredentialSource(text: []const u8) ?CredentialSource {
     const source = parseRuntimeCredentialSource(text) orelse return null;
-    return if (source == .host_managed or source == .configured) null else source;
+    return switch (source) {
+        .host_managed, .configured => null,
+        else => source,
+    };
 }
 
 pub fn parseRuntimeCredentialSource(text: []const u8) ?CredentialSource {
@@ -219,7 +225,7 @@ pub fn parseRuntimeCredentialSource(text: []const u8) ?CredentialSource {
 
 test "credential source round trips through its persisted name" {
     for (std.meta.tags(CredentialSource)) |source| {
-        if (source == .host_managed or source == .configured) continue;
+        if (source == .host_managed or source == .configured or source == .gateway_endpoint) continue;
         try std.testing.expectEqual(source, parseCredentialSource(@tagName(source)).?);
     }
     try std.testing.expect(parseCredentialSource("keychain") == null);

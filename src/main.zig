@@ -915,7 +915,9 @@ const App = struct {
         );
         if (comptime !host_target.is_wasm) {
             app.provider_selection.ensureGatewayHttpPool();
-            if (app.provider_selection.selection().provider == .gateway) {
+            // A gateway on this machine needs no warming, and its URL is not
+            // process-lifetime memory the pool may keep.
+            if (app.provider_selection.selection().provider == .gateway and !app.auth.gatewayEndpointMode()) {
                 if (app.provider_selection.gateway_http_pool) |pool| {
                     pool.warmAsync(gateway_client.resolveChatUrlForWarmup(builtin_gateway.agentChatUrl()));
                 }
@@ -6553,6 +6555,7 @@ test {
     _ = @import("core/upgrade/upgrade_runtime.zig");
     _ = @import("core/shared/types.zig");
     _ = @import("core/shared/gateway_route.zig");
+    _ = @import("core/gateway_endpoint/gateway_endpoint.zig");
     _ = @import("core/input/composer_history.zig");
     _ = @import("core/input/kill_ring.zig");
     _ = @import("core/input/horizontal_navigation.zig");

@@ -4057,6 +4057,7 @@ const TestReviewTurn = struct {
 
     fn context(self: *const TestReviewTurn) permission_auto_classifier.ReviewTurnContext {
         return .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "openai/gpt-5",
             .pending_assistant = .{ .role = .assistant, .tool_calls = &self.tool_calls },
             .target_call_id = self.tool_calls[0].id,
@@ -6385,6 +6386,7 @@ test "FXC-2427: executeToolCall passes OutOfMemory up when its card cannot be an
     defer ctx.deinitPublishedToolCalls();
     const call: ToolCall = .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
     try std.testing.expectError(error.OutOfMemory, executeToolCall(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call = call,
         .call_allocator = failing.allocator(),
         .result_allocator = alloc,
@@ -8695,6 +8697,7 @@ test "ACP prompt projection configures web search then blocks native execution" 
 
     const execute = deps.execute_tool_call;
     const execution = try execute(deps.ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = arena,
         .result_allocator = arena,
         .call = .{
@@ -10301,6 +10304,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
 
     // 3. executeToolCall with live_authority != null runs allowed tools and blocks tools outside live_authority.
     const read_res = try executeToolCall(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call = read_call,
         .call_allocator = arena,
         .result_allocator = arena,
@@ -10313,6 +10317,7 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
     });
     try std.testing.expectEqual(@as(@TypeOf(read_res.status), .success), read_res.status);
     try std.testing.expectError(error.LiveToolAuthorityUnavailable, executeToolCall(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call = .{ .id = "c_blocked_live", .name = "glob_files", .arguments_json = "{\"pattern\":\"*\"}" },
         .call_allocator = arena,
         .result_allocator = arena,

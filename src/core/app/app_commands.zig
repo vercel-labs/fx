@@ -1027,6 +1027,10 @@ pub fn Handlers(comptime App: type) type {
                 return;
             }
             closeFooterMenus(app);
+            if (app.auth.gatewayEndpointUnavailableText()) |text| {
+                try app.writeDomainNotice(.{ .topic = "usage", .tone = .@"error", .body = text }, true);
+                return;
+            }
             if (comptime @hasDecl(@TypeOf(app.input_runtime), "stashUsageDraft")) {
                 app.input_runtime.stashUsageDraft();
             }
@@ -1732,6 +1736,11 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandShowCredits(ctx: *anyopaque) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
+            // The cause is read where it was recorded and never carried in
+            // the lookup, so nothing is started.
+            if (app.auth.gatewayEndpointUnavailableText()) |text| {
+                return app.writeDomainNotice(.{ .topic = "credits", .tone = .@"error", .body = text }, true);
+            }
             // The lookup runs in a `std.Io` task so a slow Gateway or issuer
             // never holds the input loop; `collectCreditsFacts` writes its result.
             if (comptime @hasField(App, "credits_lookup") and !@import("builtin").single_threaded) {
@@ -1743,10 +1752,7 @@ pub fn Handlers(comptime App: type) type {
                     app.auth.credentialSource()
                 else
                     null,
-                .route = if (comptime @hasDecl(@TypeOf(app.auth), "gatewayRoute"))
-                    app.auth.gatewayRoute()
-                else
-                    .public,
+                .route = app.auth.gatewayRoute(),
                 .tenant = app.auth.gatewayTeam(),
             };
             var snapshot = app.creditsProvider().fetch(app.alloc, input);
@@ -2811,12 +2817,22 @@ const SurfaceOnlyApp = struct {};
 
 const CreditsCommandFakeApp = struct {
     const FakeAuth = struct {
+        unavailable_text: ?[]const u8 = null,
+
         fn apiKey(_: *const FakeAuth) ?[]const u8 {
             return "credential";
         }
 
         fn gatewayTeam(_: *const FakeAuth) ?[]const u8 {
             return "tenant";
+        }
+
+        fn gatewayRoute(_: *const FakeAuth) types.GatewayRoute {
+            return .public;
+        }
+
+        fn gatewayEndpointUnavailableText(self: *const FakeAuth) ?[]const u8 {
+            return self.unavailable_text;
         }
     };
 
@@ -3191,6 +3207,17 @@ test "credits command renders through the composed provider" {
     try std.testing.expectEqualStrings("credits", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
     try std.testing.expectEqualStrings("balance=10", app.notice_body.items);
+}
+
+test "credits in gateway endpoint mode with no credential says why and looks nothing up" {
+    var app = CreditsCommandFakeApp{ .alloc = std.testing.allocator, .auth = .{ .unavailable_text = "the key file is missing" } };
+    defer app.deinit();
+
+    try Handlers(CreditsCommandFakeApp).commandShowCredits(@ptrCast(&app));
+
+    try std.testing.expectEqual(@as(usize, 0), app.calls);
+    try std.testing.expectEqual(types.NoticeTone.@"error", app.notice_tone.?);
+    try std.testing.expectEqualStrings("the key file is missing", app.notice_body.items);
 }
 
 /// An app whose `/credits` lookup answers that the team has Token Pass, for

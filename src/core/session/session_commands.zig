@@ -180,6 +180,7 @@ fn postCommitResolutionError(
             .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .workspace_credential_source_overrides_endpoint,
             => {},
         }
     }

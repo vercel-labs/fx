@@ -172,6 +172,7 @@ pub fn collect(
     try appendMcpIssueChecks(&checks, alloc, mcp_issues);
     try appendAuthCheck(&checks, alloc, snapshot.auth, snapshot.provider, if (detailed.settings.providers) |*providers| providers else null);
     try appendHooksCheck(&checks, alloc, detailed.settings.experimental_hooks orelse false, snapshot.workspace_root, options.summarize_hooks);
+    if (snapshot.auth.active_source == .gateway_endpoint) try appendEndpointDetail(&checks, alloc, detailed.settings.gateway_endpoint);
     const selection = config_runtime.selectProviderModel(
         default_model,
         &detailed.settings,
@@ -359,6 +360,7 @@ fn causeRejectsLayer(cause: @FieldType(config_runtime.ConfigDiagnostic, "cause")
             .mod_provider_problem,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .workspace_credential_source_overrides_endpoint,
             => return false,
         }
     }
@@ -391,7 +393,11 @@ fn appendAuthCheck(
         }
     }
     if (auth.missingHelp(.cli)) |help| {
-        try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = loginCommand(provider) });
+        const fix = if (auth.required_source == .gateway_endpoint)
+            profile_paths.displayText("fix gateway_endpoint in ~/.fx/settings.json or the key file it names")
+        else
+            loginCommand(provider);
+        try checks.append(alloc, .{ .name = "auth", .status = .fail, .detail = help, .fix = fix });
         return;
     }
 
@@ -471,6 +477,18 @@ fn executableFile(path: []const u8) bool {
     if (stat.kind != .file) return false;
     std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{ .execute = true }) catch return false;
     return true;
+}
+
+/// Adds `; endpoint=<base>` to the auth check fx just appended.
+fn appendEndpointDetail(checks: *std.ArrayList(Check), alloc: Allocator, setting: config_runtime.GatewayEndpointSetting) !void {
+    const base = (try setting.base(alloc)) orelse return;
+    defer alloc.free(base);
+    const last = &checks.items[checks.items.len - 1];
+    if (!std.mem.eql(u8, last.name, "auth")) return;
+    const detail = try alloc.print("{s}; endpoint={s}", .{ last.detail, base });
+    if (last.owned_detail) |owned| alloc.free(owned);
+    last.detail = detail;
+    last.owned_detail = detail;
 }
 
 fn appendResolvedStartupCheck(

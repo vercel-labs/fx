@@ -17,6 +17,7 @@ const compactor = @import("../compactor/compactor.zig");
 const types = @import("../shared/types.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const settings_keys = @import("settings_keys.zig");
 const project_config = @import("../mcp/project_config.zig");
 const model_provider = @import("model_provider.zig");
@@ -58,6 +59,9 @@ pub const Settings = struct {
     provider: ?model_provider.ProviderId = null,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
+    /// The profile's top-level `gateway_endpoint` object. Never a parse
+    /// error of the layer: a bad object is this one source's failure.
+    gateway_endpoint: GatewayEndpointSetting = .absent,
     yolo_acknowledged: ?bool = null,
     max_agent_steps: ?usize = null,
     max_tool_result_bytes: ?usize = null,
@@ -258,6 +262,30 @@ pub const PermissionSourceViews = struct {
     }
 };
 
+pub const GatewayEndpointSetting = union(enum) {
+    absent,
+    valid: gateway_endpoint.Config,
+    invalid: gateway_endpoint.LoadError,
+
+    fn of(value: std.json.Value) GatewayEndpointSetting {
+        return if (gateway_endpoint.parse(value)) |config| .{ .valid = config } else |err| .{ .invalid = err };
+    }
+
+    /// The base URL its requests use, from the saved object and the
+    /// environment overrides, as the loader resolves it; null unless the
+    /// object parsed. The caller owns the result.
+    pub fn base(self: GatewayEndpointSetting, alloc: Allocator) !?[]u8 {
+        const config = switch (self) {
+            .valid => |config| config,
+            .absent, .invalid => return null,
+        };
+        var origin_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+        const endpoint = types.gateway_route.resolve(config.origin.copyTo(&origin_buf), gateway_endpoint.overrides()) catch return null;
+        var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+        return try alloc.dupe(u8, endpoint.base.copyTo(&base_buf));
+    }
+};
+
 pub const ConfigDiagnosticCause = enum {
     malformed_settings,
     settings_too_large,
@@ -279,6 +307,9 @@ pub const ConfigDiagnosticCause = enum {
     mod_provider_problem,
     unsupported_proxy,
     refused_gateway_base_url,
+    /// A workspace entry's `credential_source` applies in place of the
+    /// gateway endpoint the top level selects. The value is in `setting_key`.
+    workspace_credential_source_overrides_endpoint,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -289,7 +320,11 @@ pub const ConfigDiagnostic = struct {
     message: ?[]u8 = null,
 
     pub fn reportAtStartup(self: ConfigDiagnostic) bool {
-        return self.cause != .legacy_workspace_preferences and self.note() == null;
+        return switch (self.cause) {
+            // `fx status` says this one as `auth_note`; it is not a mistake.
+            .legacy_workspace_preferences, .workspace_credential_source_overrides_endpoint => false,
+            else => self.note() == null,
+        };
     }
 
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
@@ -667,6 +702,47 @@ fn formatModClashDiagnostic(
     }
     try out.writer.writeAll("; none loaded.");
     return out.toOwnedSlice();
+}
+
+/// The top-level `gateway_endpoint` object of the profile settings, read as
+/// `loadConfiguredProviders` reads `providers`: only the profile file, never a
+/// workspace entry or a project file. The rest of the settings never fail on
+/// it; a malformed object is this one source's error.
+pub fn loadGatewayEndpoint(alloc: Allocator) !gateway_endpoint.Config {
+    var paths = try discoverPaths(alloc, ".");
+    defer paths.deinit(alloc);
+    const bytes = (try readOptionalUserSettingsFile(alloc, paths)) orelse return error.GatewayEndpointNotConfigured;
+    defer alloc.free(bytes);
+    return gatewayEndpointFromSettings(alloc, bytes);
+}
+
+fn gatewayEndpointFromSettings(alloc: Allocator, bytes: []const u8) !gateway_endpoint.Config {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .duplicate_field_behavior = .@"error" }) catch |err|
+        return if (err == error.OutOfMemory) error.OutOfMemory else error.GatewayEndpointInvalid;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.GatewayEndpointInvalid;
+    const object = parsed.value.object.get("gateway_endpoint") orelse return error.GatewayEndpointNotConfigured;
+    return gateway_endpoint.parse(object);
+}
+
+test "the gateway endpoint comes from the profile's top level, and a bad one fails only itself" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectError(error.GatewayEndpointNotConfigured, gatewayEndpointFromSettings(alloc, "{}"));
+    try std.testing.expectError(error.GatewayEndpointNotConfigured, gatewayEndpointFromSettings(alloc,
+        \\{"workspaces":{"/w":{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787","key_file":"a.key"}}}}
+    ));
+    try std.testing.expectError(error.GatewayEndpointInvalid, gatewayEndpointFromSettings(alloc, "{\"gateway_endpoint\":3}"));
+    const config = try gatewayEndpointFromSettings(alloc,
+        \\{"gateway_endpoint":{"base_url":"http://127.0.0.1:8787","key_file":"a.key"}}
+    );
+    try std.testing.expectEqualStrings("a.key", config.key_file.slice());
+
+    // The settings layer ignores the object, malformed or not.
+    var settings = try parseSettingsJson(alloc,
+        \\{"permission_mode":"ask","gateway_endpoint":{"base_url":"http://localhost:1"}}
+    );
+    defer settings.deinit(alloc);
+    try std.testing.expectEqual(types.PermissionMode.ask, settings.permission_mode.?);
 }
 
 /// What to do when a saved session's custom connection changed or was
@@ -1111,6 +1187,9 @@ fn loadMergedSettingsDetailedWithOptionalHome(
                             additional_directory_sources = directories.sources;
                         }
                     }
+                    if (try endpointOverrideDiagnostic(alloc, settings.credential_source, workspace_value)) |diagnostic| {
+                        try diagnostics.append(alloc, diagnostic);
+                    }
                     try mergeDetailedSettingsLayer(
                         alloc,
                         &detailed_merge_state,
@@ -1354,14 +1433,27 @@ fn salvageProviderRouting(alloc: Allocator, settings: *Settings, sources: *Confi
         const field = value.object.get(key) orelse continue;
         routing_only.put(alloc, key, field) catch return error.OutOfMemory;
     }
+    // A selected gateway endpoint survives a mistyped sibling, so status
+    // reports it instead of automatic precedence. The object never fails
+    // the parse; it is stored as valid or invalid.
+    const endpoint_selected = if (value.object.get("credential_source")) |selected|
+        selected == .string and std.mem.eql(u8, selected.string, "gateway_endpoint")
+    else
+        false;
+    if (endpoint_selected and layer == .profile) {
+        routing_only.put(alloc, "credential_source", value.object.get("credential_source").?) catch return error.OutOfMemory;
+        if (value.object.get("gateway_endpoint")) |object| routing_only.put(alloc, "gateway_endpoint", object) catch return error.OutOfMemory;
+    }
     if (routing_only.count() == 0) return false;
     var salvaged = parseSettingsValueForLayer(alloc, .{ .object = routing_only }, layer, false) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidProviderRouting,
     };
     defer salvaged.deinit(alloc);
-    if (salvaged.provider == null and salvaged.providers == null and salvaged.models.isEmpty()) return false;
+    if (salvaged.provider == null and salvaged.providers == null and salvaged.models.isEmpty() and salvaged.credential_source == null) return false;
     updateConfigSources(sources, salvaged, source);
+    if (salvaged.credential_source) |selected| settings.credential_source = selected;
+    if (salvaged.gateway_endpoint != .absent) settings.gateway_endpoint = salvaged.gateway_endpoint;
     if (salvaged.providers) |registry| {
         if (settings.providers) |*old| old.deinit(alloc);
         settings.providers = registry;
@@ -1915,6 +2007,17 @@ fn mergeStartupStatusSettings(target: *StartupStatusSettings, incoming: *Startup
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
 }
 
+/// When the top level selects the gateway endpoint and a workspace entry
+/// names another `credential_source`, the entry wins, as it does for every
+/// source; this records that so `fx status` can say so. Null otherwise.
+fn endpointOverrideDiagnostic(alloc: Allocator, top_level: ?types.CredentialSource, entry: std.json.Value) !?ConfigDiagnostic {
+    if (top_level != .gateway_endpoint or entry != .object) return null;
+    const member = entry.object.get("credential_source") orelse return null;
+    if (member != .string or std.mem.eql(u8, member.string, "gateway_endpoint")) return null;
+    const shown = if (member.string.len <= 64) member.string else "a value fx cannot read";
+    return .{ .layer = .user, .cause = .workspace_credential_source_overrides_endpoint, .setting_key = try alloc.dupe(u8, shown) };
+}
+
 fn mergeWorkspaceOverridesFromValue(target: *Settings, alloc: Allocator, root_value: std.json.Value, workspace_root: []const u8) !void {
     if (root_value != .object) return error.InvalidSettingsShape;
 
@@ -2234,6 +2337,7 @@ fn parseSettingsValueForLayer(
     if (layer == .profile) {
         if (root.object.get("providers")) |value| settings.providers = try configured_provider.Registry.parse(alloc, value);
         if (root.object.get("shortcuts")) |value| try parseShortcutsSetting(alloc, &settings, value);
+        if (root.object.get("gateway_endpoint")) |value| settings.gateway_endpoint = .of(value);
     }
     if (layer != .project) try parseProfileOnlyFields(
         &settings,
@@ -2675,6 +2779,7 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) !void
     if (incoming.provider) |value| target.provider = value;
     if (incoming.permission_mode) |value| target.permission_mode = value;
     if (incoming.credential_source) |value| target.credential_source = value;
+    if (incoming.gateway_endpoint != .absent) target.gateway_endpoint = incoming.gateway_endpoint;
     if (incoming.yolo_acknowledged) |value| target.yolo_acknowledged = value;
     if (incoming.max_agent_steps) |value| target.max_agent_steps = value;
     if (incoming.max_tool_result_bytes) |value| target.max_tool_result_bytes = value;
@@ -5839,6 +5944,14 @@ test "the settings list gives the types, values, and bounds the settings parser 
         // shortcut tests check that, so the whole-file refusal below doesn't apply.
         if (key.kind == .shortcuts) continue;
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
+        // The gateway endpoint's own module checks its object, and a bad one
+        // makes only that credential source unavailable: the settings layer
+        // accepts any value, so a mistake there never drops other settings.
+        if (std.mem.eql(u8, key.name, "gateway_endpoint")) {
+            try expectSettingForTest(layer, key.name, "\"wrong\"", true);
+            try expectSettingForTest(layer, key.name, "{}", true);
+            continue;
+        }
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
             .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),
@@ -6423,4 +6536,73 @@ test "merged settings and mod providers stay bounded by max_providers" {
 test "sessionConnectionNotice includes installed mods for removed connections" {
     const notice = sessionConnectionNotice(error.ConfiguredProviderRemoved).?;
     try std.testing.expect(std.mem.find(u8, notice, "settings.json or an installed mod") != null);
+}
+
+test "the profile's gateway_endpoint object is stored as parsed, and a bad one fails only itself" {
+    var valid = try parseSettingsJsonForLayer(std.testing.allocator, "{\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"},\"effort\":\"high\"}", .profile);
+    defer valid.deinit(std.testing.allocator);
+    try std.testing.expect(valid.gateway_endpoint == .valid);
+    try std.testing.expect(valid.effort != null);
+
+    var invalid = try parseSettingsJsonForLayer(std.testing.allocator, "{\"gateway_endpoint\":{\"base_url\":\"ftp://x\",\"key_file\":\"a.key\"},\"effort\":\"high\"}", .profile);
+    defer invalid.deinit(std.testing.allocator);
+    try std.testing.expect(invalid.gateway_endpoint == .invalid);
+    try std.testing.expect(invalid.effort != null);
+
+    var absent = try parseSettingsJsonForLayer(std.testing.allocator, "{\"effort\":\"high\"}", .profile);
+    defer absent.deinit(std.testing.allocator);
+    try std.testing.expect(absent.gateway_endpoint == .absent);
+}
+
+test "a selected gateway endpoint survives a mistyped sibling, and a folder's own credential_source wins and is reported" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "home");
+    defer std.testing.allocator.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
+    defer std.testing.allocator.free(workspace_root);
+
+    // A mistyped sibling discards the layer, but the selected endpoint and
+    // its object are kept.
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"},\"max_agent_steps\":\"many\"}\n");
+    var salvaged = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer salvaged.deinit(std.testing.allocator);
+    try std.testing.expectEqual(types.CredentialSource.gateway_endpoint, salvaged.settings.credential_source.?);
+    try std.testing.expect(salvaged.settings.gateway_endpoint == .valid);
+
+    // A folder's own credential_source applies, as it does for every source,
+    // and the detailed load records it for `fx status`.
+    const overriding = try std.testing.allocator.print(
+        "{{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}},\"workspaces\":{{\"{s}\":{{\"credential_source\":\"fx_login\",\"collapse_tool_calls\":true}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(overriding);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", overriding);
+    var ordinary = try loadMergedSettingsFromHome(std.testing.allocator, home_root, workspace_root);
+    defer ordinary.deinit(std.testing.allocator);
+    try std.testing.expectEqual(types.CredentialSource.fx_login, ordinary.credential_source.?);
+    try std.testing.expectEqual(true, ordinary.collapse_tool_calls.?);
+    var detailed = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer detailed.deinit(std.testing.allocator);
+    try std.testing.expectEqual(types.CredentialSource.fx_login, detailed.settings.credential_source.?);
+    const reported = for (detailed.diagnostics) |diagnostic| {
+        if (diagnostic.cause == .workspace_credential_source_overrides_endpoint) break diagnostic;
+    } else return error.TestExpectedDiagnostic;
+    try std.testing.expectEqualStrings("fx_login", reported.setting_key.?);
+    try std.testing.expect(!reported.reportAtStartup());
+
+    // A folder that names the endpoint itself selects it, and there is
+    // nothing to report.
+    const naming = try std.testing.allocator.print(
+        "{{\"credential_source\":\"stored_key\",\"gateway_endpoint\":{{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}},\"workspaces\":{{\"{s}\":{{\"credential_source\":\"gateway_endpoint\"}}}}}}\n",
+        .{workspace_root},
+    );
+    defer std.testing.allocator.free(naming);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", naming);
+    var named = try loadMergedSettingsDetailedFromHome(std.testing.allocator, home_root, workspace_root);
+    defer named.deinit(std.testing.allocator);
+    try std.testing.expectEqual(types.CredentialSource.gateway_endpoint, named.settings.credential_source.?);
+    for (named.diagnostics) |diagnostic| try std.testing.expect(diagnostic.cause != .workspace_credential_source_overrides_endpoint);
 }

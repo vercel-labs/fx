@@ -2149,6 +2149,9 @@ pub const StatusSnapshot = struct {
     build_revision: []const u8 = "",
     auth: auth_runtime.StatusSnapshot = .{},
     auth_help: ?[]const u8 = null,
+    /// Present only in a folder whose own `credential_source` applies in
+    /// place of the gateway endpoint the top level selects.
+    auth_note: ?[]const u8 = null,
     mcp: ?McpLocalSnapshot = null,
     mcp_config_error: ?[]const u8 = null,
     mcp_config_warning: ?mcp_contract.ProfileConfigWarning = null,
@@ -2243,6 +2246,7 @@ pub const StatusSnapshot = struct {
             if (self.auth.refreshable()) try auth.writer.writeAll(" · refreshable");
             try rows.append(alloc, .{ .label = "Auth", .value = auth.written() });
             if (self.auth_help) |help| try rows.append(alloc, .{ .label = "Auth help", .value = try safeText(alloc, help) });
+            if (self.auth_note) |note| try rows.append(alloc, .{ .label = "Auth note", .value = try safeText(alloc, note) });
             if (self.auth.team) |team| try rows.append(alloc, .{ .label = "Team", .value = try safeText(alloc, team) });
         }
         try rows.append(alloc, .{ .label = "Permissions", .value = permissions.permissionModeDisplayLabel(self.permission_mode) });
@@ -2318,6 +2322,9 @@ pub const StatusSnapshot = struct {
         if (self.auth.expired) try out.writer.writeAll("[status] auth_expired=true\n");
         if (self.auth_help) |help| {
             try out.writer.print("[status] auth_help={f}\n", .{text_utils.terminalSafe(help)});
+        }
+        if (self.auth_note) |note| {
+            try out.writer.print("[status] auth_note={s}\n", .{note});
         }
         if (self.auth.team) |team| {
             try out.writer.print("[status] team={f}\n", .{text_utils.terminalSafe(team)});
@@ -2432,6 +2439,10 @@ pub const StatusSnapshot = struct {
         if (self.auth_help) |help| {
             try writer.writeAll(",\"auth_help\":");
             try text_utils.writeJsonCompact(help, writer);
+        }
+        if (self.auth_note) |note| {
+            try writer.writeAll(",\"auth_note\":");
+            try std.json.Stringify.value(note, .{}, writer);
         }
         if (self.auth.team) |team| {
             try writer.writeAll(",\"team\":");
@@ -2822,6 +2833,7 @@ pub const ModelListSnapshot = struct {
             .authenticated_credential_rejected => "Your Gateway credential was rejected; using the public model catalog.",
             .chatgpt_subscription => "Codex models require an authenticated Codex catalog.",
             .grok_subscription => "Grok models require an authenticated Grok catalog.",
+            .gateway_endpoint_unavailable => "The gateway endpoint is selected but unavailable; fx sent no catalog request.",
         };
     }
 };
@@ -7548,4 +7560,25 @@ test "ModAssetsView lists mod MCP servers after the other assets, in text and js
     }).render(alloc, .json);
     defer alloc.free(show_json);
     try std.testing.expect(std.mem.find(u8, show_json, "\"mcp\":[{\"name\":\"remote\",\"transport\":\"http\",\"command\":null,\"args\":[],\"url\":\"https://mcp.example.com/mcp\",\"variables\":[],\"headers\":[{\"name\":\"X-Static\",\"env\":null},{\"name\":\"X-Team\",\"env\":\"GLM_TEAM\"}]}]") != null);
+}
+
+test "status says a folder credential_source that overrides the gateway endpoint as auth_note" {
+    const snapshot = StatusSnapshot{
+        .model = "alpha",
+        .auth = .{ .active_source = .fx_login },
+        .auth_note = "This folder's credential_source (fx_login) applies here in place of the gateway endpoint selected in your fx settings.",
+        .permission_mode = .ask,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "[status] auth=fx login\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[status] auth_note=This folder's credential_source (fx_login) applies here in place of the gateway endpoint selected in your fx settings.\n") != null);
+    const json = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"auth\":\"fx login\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"auth_note\":\"This folder's credential_source (fx_login) applies here in place of the gateway endpoint selected in your fx settings.\"") != null);
 }

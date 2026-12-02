@@ -175,7 +175,8 @@ fn sendGatewayReview(
     }
 
     var chat_url_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
-    const chat_url = types.gateway_route.url(&config.route, .chat, config.chat_url, &chat_url_buf) catch {
+    const route = types.gateway_route.agreed(config.route, config.credential_source == .gateway_endpoint);
+    const chat_url = types.gateway_route.url(&route, .chat, config.chat_url, &chat_url_buf) catch {
         debug_trace.logf("permission", "event=auto_review_transport result=failed kind=sign_in reason=gateway_route_unavailable", .{});
         return .{ .failed = .{ .kind = .sign_in, .error_name = "gateway_route_unavailable" } };
     };
@@ -188,7 +189,7 @@ fn sendGatewayReview(
         model,
         single_transport_attempt,
         chat_url,
-        config.route == .endpoint,
+        route == .endpoint,
         payload,
         deadline,
         &delivery,
@@ -408,6 +409,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
     };
     return .{
         .review_turn = .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "openai/gpt-5",
             .pending_assistant = pending,
             .target_call_id = "call_1",
@@ -741,7 +743,7 @@ test "a gateway review goes to an endpoint route past the test hook, and nowhere
     const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
     var config: GatewayConfig = .{
         .api_key = "endpoint-key",
-        .credential_source = .ai_gateway_api_key,
+        .credential_source = .gateway_endpoint,
         .route = .unavailable,
         .chat_url = "https://ai-gateway.vercel.sh/v4/ai/language-model",
     };

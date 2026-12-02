@@ -12,15 +12,14 @@ pub const Identity = struct {
 };
 
 /// Derives a persistable, non-secret identity. Gateway sources use the selected
-/// credential slot; provider subscriptions require a stable account ID. The
-/// sources here are not bound to an address, so `route` does not change their
-/// identity.
+/// credential slot; provider subscriptions require a stable account ID. Only
+/// the gateway endpoint is bound to an address: its identity is the chat URL
+/// its requests connect to, and it has none without an endpoint route.
 pub fn derive(
     source: types.CredentialSource,
     account_id: ?[]const u8,
     route: types.GatewayRoute,
 ) ?Identity {
-    _ = route;
     var hash = Sha256.init(.{});
     hash.update("fx-credential-authority-v1\x00");
     hash.update(@tagName(source));
@@ -33,6 +32,15 @@ pub fn derive(
         .host_managed,
         .configured,
         => hash.update("\x00slot\x00"),
+        .gateway_endpoint => {
+            const endpoint = switch (route) {
+                .endpoint => |endpoint| endpoint,
+                .public, .unavailable => return null,
+            };
+            var chat_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+            hash.update("\x00endpoint\x00");
+            hash.update(endpoint.chat.copyTo(&chat_buf));
+        },
         .chatgpt_subscription,
         .grok_subscription,
         .google_subscription,
@@ -79,4 +87,23 @@ test "credential authority uses non-secret Gateway credential slots" {
     try std.testing.expect(derive(.vercel_oidc_token, null, .public) != null);
     try std.testing.expect(derive(.fx_login, null, .public) != null);
     try std.testing.expect(derive(.host_managed, null, .public) != null);
+}
+
+test "a gateway endpoint identity is its chat URL" {
+    const at = struct {
+        fn route(origin: []const u8, overrides: types.gateway_route.Overrides) !types.GatewayRoute {
+            return .{ .endpoint = try types.gateway_route.resolve(origin, overrides) };
+        }
+    };
+    const a = derive(.gateway_endpoint, null, try at.route("http://127.0.0.1:8787", .{})).?;
+    try std.testing.expect(a.eql(derive(.gateway_endpoint, "ignored", try at.route("http://127.0.0.1:8787/", .{})).?));
+    try std.testing.expect(!a.eql(derive(.gateway_endpoint, null, try at.route("http://127.0.0.1:8788", .{})).?));
+    // The same chat override: the same identity, whatever the saved address.
+    const chat = "http://127.0.0.1:9000/chat";
+    try std.testing.expect(derive(.gateway_endpoint, null, try at.route("http://127.0.0.1:1", .{ .chat_url = chat })).?.eql(
+        derive(.gateway_endpoint, null, try at.route("http://127.0.0.1:2", .{ .chat_url = chat, .base_url = "http://127.0.0.1:3" })).?,
+    ));
+    try std.testing.expect(derive(.gateway_endpoint, null, .unavailable) == null);
+    try std.testing.expect(derive(.gateway_endpoint, null, .public) == null);
+    try std.testing.expect(!a.eql(derive(.ai_gateway_api_key, null, try at.route("http://127.0.0.1:8787", .{})).?));
 }

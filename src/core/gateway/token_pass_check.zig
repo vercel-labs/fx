@@ -65,7 +65,8 @@ pub fn name(alloc: Allocator, source: credentials.Source, api_key: ?[]const u8, 
                 _ = token_pass.identity(&named.asked, .session_token, "", team);
             }
         },
-        .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => return null,
+        // fx does not know whose account the local gateway uses.
+        .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured, .gateway_endpoint => return null,
     }
     return named;
 }

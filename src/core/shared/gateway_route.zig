@@ -65,6 +65,26 @@ pub fn resolve(saved_origin: []const u8, overrides: Overrides) error{GatewayUrlT
     return .{ .base = base, .chat = chat };
 }
 
+/// Two routes name the same destination: the same tag, and for an endpoint
+/// the same base and chat URLs.
+pub fn eql(a: GatewayRoute, b: GatewayRoute) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    const a_endpoint = switch (a) {
+        .endpoint => |endpoint| endpoint,
+        .public, .unavailable => return true,
+    };
+    const b_endpoint = b.endpoint;
+    return std.mem.eql(u8, a_endpoint.base.bytes[0..a_endpoint.base.len], b_endpoint.base.bytes[0..b_endpoint.base.len]) and
+        std.mem.eql(u8, a_endpoint.chat.bytes[0..a_endpoint.chat.len], b_endpoint.chat.bytes[0..b_endpoint.chat.len]);
+}
+
+/// The last check before a request is sent: the source is the gateway
+/// endpoint exactly when the route is not `.public`. A request whose source
+/// and route disagree goes nowhere.
+pub fn agreed(route: GatewayRoute, endpoint_source: bool) GatewayRoute {
+    return if (endpoint_source == (route != .public)) route else .unavailable;
+}
+
 pub const Which = enum { base, chat };
 
 /// The URL one request uses. `.public` returns `today`, which the caller
@@ -145,4 +165,25 @@ test "url answers every route for both destinations" {
     try std.testing.expectEqualStrings("http://127.0.0.1:8787" ++ chat_path, chat);
     try std.testing.expect(@intFromPtr(chat.ptr) >= @intFromPtr(&buf) and
         @intFromPtr(chat.ptr) + chat.len <= @intFromPtr(&buf) + buf.len);
+}
+
+test "a source and a route that disagree send nothing" {
+    const endpoint: GatewayRoute = .{ .endpoint = try resolve("http://127.0.0.1:8787", .{}) };
+    try std.testing.expect(agreed(.public, false) == .public);
+    try std.testing.expect(agreed(endpoint, true) == .endpoint);
+    try std.testing.expect(agreed(.unavailable, true) == .unavailable);
+    try std.testing.expect(agreed(endpoint, false) == .unavailable);
+    try std.testing.expect(agreed(.public, true) == .unavailable);
+    try std.testing.expect(agreed(.unavailable, false) == .unavailable);
+}
+
+test "routes are equal only at the same destination" {
+    const a: GatewayRoute = .{ .endpoint = try resolve("http://127.0.0.1:8787", .{}) };
+    const b: GatewayRoute = .{ .endpoint = try resolve("http://127.0.0.1:8787/", .{}) };
+    const c: GatewayRoute = .{ .endpoint = try resolve("http://127.0.0.1:8788", .{}) };
+    try std.testing.expect(eql(a, b));
+    try std.testing.expect(!eql(a, c));
+    try std.testing.expect(!eql(a, .public));
+    try std.testing.expect(eql(.public, .public));
+    try std.testing.expect(!eql(.public, .unavailable));
 }

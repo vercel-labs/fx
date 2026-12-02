@@ -109,7 +109,7 @@ pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?u
 pub fn missingReason(auth: *const auth_runtime.Runtime) usage.Unavailable {
     const source = auth.credentialSource() orelse return .no_gateway_sign_in;
     return switch (source) {
-        .fx_login, .stored_key, .ai_gateway_api_key => .no_gateway_sign_in,
+        .fx_login, .stored_key, .ai_gateway_api_key, .gateway_endpoint => .no_gateway_sign_in,
         // Codex and Grok: the token expired; the next message renews it.
         .chatgpt_subscription, .grok_subscription => .refresh_needed,
         else => .unsupported_provider,
@@ -147,7 +147,16 @@ fn fromParts(
             .label = std.mem.print(label_buf, "{s} (fx login)", .{types.displayGatewayTeam(team_slug, team) orelse "no team"}) catch "fx login",
             .gateway = gateway,
         },
-        .stored_key, .ai_gateway_api_key => .{
+        // Only an endpoint route reaches here: the agreement check below.
+        .gateway_endpoint => if (gateway == .endpoint) .{
+            .scope = .api_key,
+            .bearer = bearer,
+            .team = null,
+            .subject = bearer,
+            .label = "API key (gateway endpoint)",
+            .gateway = gateway,
+        } else null,
+        .stored_key, .ai_gateway_api_key => if (gateway != .public) null else .{
             .scope = .api_key,
             .bearer = bearer,
             .team = null,
@@ -384,9 +393,20 @@ test "usage goes to the gateway its request names" {
 
 test "a selected gateway with no usable address reads no usage" {
     var buf: LabelBuffer = undefined;
-    try std.testing.expect(fromParts(.ai_gateway_api_key, .unavailable, "key", null, null, null, &buf) == null);
+    try std.testing.expect(fromParts(.gateway_endpoint, .unavailable, "key", null, null, null, &buf) == null);
     const endpoint: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
-    const mapped = fromParts(.ai_gateway_api_key, endpoint, "key", null, null, null, &buf).?;
+    const mapped = fromParts(.gateway_endpoint, endpoint, "key", null, null, null, &buf).?;
     var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("http://127.0.0.1:8787", mapped.gateway.endpoint.copyTo(&base_buf));
+}
+
+test "a gateway endpoint key reads usage from its own address under its own label" {
+    var buf: LabelBuffer = undefined;
+    const endpoint: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const mapped = fromParts(.gateway_endpoint, endpoint, "key", null, null, null, &buf).?;
+    try std.testing.expectEqualStrings("API key (gateway endpoint)", mapped.label);
+    try std.testing.expect(mapped.gateway == .endpoint);
+    // A source and route that disagree read nothing.
+    try std.testing.expect(fromParts(.gateway_endpoint, .public, "key", null, null, null, &buf) == null);
+    try std.testing.expect(fromParts(.ai_gateway_api_key, endpoint, "key", null, null, null, &buf) == null);
 }

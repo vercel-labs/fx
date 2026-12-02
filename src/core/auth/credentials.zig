@@ -20,6 +20,7 @@ const oauth_transport = @import("oauth_transport.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const secret = @import("secret.zig");
 const sign_in_trace = @import("sign_in_trace.zig");
+const gateway_endpoint_mod = @import("../gateway_endpoint/gateway_endpoint.zig");
 const types = @import("../shared/types.zig");
 
 pub const Source = types.CredentialSource;
@@ -47,10 +48,14 @@ pub const CatalogPublicOnly = union(enum) {
     authenticated_credential_rejected: Source,
     chatgpt_subscription,
     grok_subscription,
+    /// The gateway endpoint is selected and has no usable address or key.
+    /// Nothing is sent, not even an anonymous request.
+    gateway_endpoint_unavailable,
 
     fn credentialSource(self: CatalogPublicOnly) ?Source {
         return switch (self) {
             .no_credential => null,
+            .gateway_endpoint_unavailable => .gateway_endpoint,
             .fx_login_team_required, .fx_login_refresh_required => .fx_login,
             .credential_refresh_required => |source| source,
             .credential_refresh_failed => |source| source,
@@ -72,9 +77,11 @@ pub const CatalogAuthenticatedSource = enum {
     grok_subscription,
     gemini_api_key,
     google_subscription,
+    gateway_endpoint,
 
     fn credentialSource(self: CatalogAuthenticatedSource) Source {
         return switch (self) {
+            .gateway_endpoint => .gateway_endpoint,
             .vercel_oidc_token => .vercel_oidc_token,
             .ai_gateway_api_key => .ai_gateway_api_key,
             .fx_login => .fx_login,
@@ -120,7 +127,8 @@ pub const CatalogAccess = union(enum) {
     pub fn gatewayRoute(self: CatalogAccess) types.GatewayRoute {
         return switch (self) {
             .authenticated => |access| access.route,
-            .public_only, .host_managed => .public,
+            .public_only => |reason| if (reason == .gateway_endpoint_unavailable) .unavailable else .public,
+            .host_managed => .public,
         };
     }
 
@@ -139,11 +147,14 @@ pub const CatalogAccess = union(enum) {
     pub fn publicFallbackAfterRejection(self: CatalogAccess) ?CatalogAccess {
         return switch (self) {
             .public_only => null,
+            // A gateway endpoint that refuses its key ends the fetch: fx never
+            // falls back to the public catalog for it.
             .authenticated => |access| if (access.authority == .explicit or
                 access.source == .chatgpt_subscription or
                 access.source == .grok_subscription or
                 access.source == .gemini_api_key or
-                access.source == .google_subscription)
+                access.source == .google_subscription or
+                access.source == .gateway_endpoint)
                 null
             else
                 .{
@@ -260,6 +271,10 @@ pub fn catalogAccessForCredentialAndAccount(
         .google_subscription => .google_subscription,
         .host_managed => unreachable,
         .configured => return .{ .public_only = .no_credential },
+        .gateway_endpoint => switch (route) {
+            .endpoint => .gateway_endpoint,
+            .public, .unavailable => return .{ .public_only = .gateway_endpoint_unavailable },
+        },
         .fx_login => blk: {
             const team = team_context orelse
                 return .{ .public_only = .fx_login_team_required };
@@ -392,9 +407,12 @@ pub const Credential = struct {
 
     /// Where this credential's gateway requests go. The only place a route
     /// is derived from a credential.
+    /// The gateway endpoint without a resolved address is `.unavailable`, so
+    /// the one place a route is created fails closed.
     pub fn gatewayRoute(self: Credential) types.GatewayRoute {
-        _ = self;
-        return .public;
+        if (self.source != .gateway_endpoint) return .public;
+        const endpoint = self.gateway_endpoint orelse return .unavailable;
+        return .{ .endpoint = endpoint };
     }
 
     pub fn needsRefreshAt(self: Credential, now_ms: i64) bool {
@@ -580,6 +598,7 @@ fn missingExplicitResolution(source: Source) Resolution {
         .google_subscription,
         .host_managed,
         .configured,
+        .gateway_endpoint,
         => .{},
     };
 }
@@ -596,6 +615,7 @@ fn unavailableExplicitResolution(source: Source, err: anyerror) Resolution {
         .google_subscription,
         .host_managed,
         .configured,
+        .gateway_endpoint,
         => .{},
     };
     resolution.failure = .{ .source = source, .err = err };
@@ -646,6 +666,7 @@ fn loadPreferredSource(
         .gemini_api_key,
         .host_managed,
         .configured,
+        .gateway_endpoint,
         => loadSource(alloc, transport, secret_store, source),
     };
 }
@@ -666,7 +687,23 @@ pub fn loadSource(
         .gemini_api_key => loadGeminiApiKeyCredential(alloc),
         .google_subscription => loadGoogleCredential(alloc, transport, .if_needed),
         .host_managed, .configured => null,
+        .gateway_endpoint => try loadGatewayEndpointCredential(alloc),
     };
+}
+
+/// The saved gateway endpoint's address and key, read from the settings and
+/// the key file. Never null: a missing or bad part is its own error. No
+/// network call.
+fn loadGatewayEndpointCredential(alloc: std.mem.Allocator) !Credential {
+    if (comptime builtin.target.cpu.arch.isWasm()) return error.GatewayEndpointUnsupported;
+    const config = try @import("../config/config_runtime.zig").loadGatewayEndpoint(alloc);
+    var origin_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    const endpoint = types.gateway_route.resolve(
+        config.origin.copyTo(&origin_buf),
+        gateway_endpoint_mod.overrides(),
+    ) catch return error.GatewayEndpointBaseUrlInvalid;
+    const key = try gateway_endpoint_mod.loadKey(alloc, config);
+    return .{ .token = key, .source = .gateway_endpoint, .gateway_endpoint = endpoint };
 }
 
 pub fn sourceExists(
@@ -743,6 +780,8 @@ pub fn sourceExists(
             },
         },
         .host_managed, .configured => false,
+        // The same answer as `sourcePresence`.
+        .gateway_endpoint => gatewayEndpointPresent(),
     };
 }
 
@@ -774,7 +813,20 @@ pub fn sourcePresence(
             gemini_api_key.presence(),
         .google_subscription => if (!experiments.on(.google)) .missing else google_session.presence(),
         .host_managed, .configured => .missing,
+        .gateway_endpoint => if (gatewayEndpointPresent()) .present else .missing,
     };
+}
+
+/// A saved gateway endpoint whose object parses and whose key file passes
+/// the checks that need no read. The key itself is read only when the source
+/// is chosen. Reads the settings, so it allocates from the page allocator,
+/// as this probe has no allocator of its own.
+fn gatewayEndpointPresent() bool {
+    if (comptime builtin.target.cpu.arch.isWasm()) return false;
+    const alloc = std.heap.page_allocator;
+    const config = @import("../config/config_runtime.zig").loadGatewayEndpoint(alloc) catch return false;
+    gateway_endpoint_mod.checkKeyFile(alloc, config) catch return false;
+    return true;
 }
 
 /// Shared admission for reading a saved OAuth credential.
@@ -798,6 +850,7 @@ pub fn requireSignInStorage(source: Source) error{CredentialStorageUnavailable}!
         .gemini_api_key,
         .host_managed,
         .configured,
+        .gateway_endpoint,
         => {},
     }
 }
@@ -946,7 +999,7 @@ pub fn loadStoredSource(alloc: std.mem.Allocator, source: Source) !?Credential {
         .chatgpt_subscription => loadStoredChatGptCredential(alloc),
         .grok_subscription => loadStoredGrokCredential(alloc),
         .google_subscription => loadStoredGoogleCredential(alloc),
-        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured => null,
+        .vercel_oidc_token, .ai_gateway_api_key, .stored_key, .gemini_api_key, .host_managed, .configured, .gateway_endpoint => null,
     };
 }
 
@@ -1280,6 +1333,7 @@ pub fn sourceLabel(source: Source) []const u8 {
         .google_subscription => "Google AI Ultra plan",
         .host_managed => "host managed",
         .configured => "configured provider",
+        .gateway_endpoint => "gateway endpoint",
     };
 }
 
@@ -1292,6 +1346,7 @@ pub fn sourceRefreshable(source: Source) bool {
         .gemini_api_key,
         .host_managed,
         .configured,
+        .gateway_endpoint,
         => false,
     };
 }
@@ -2814,4 +2869,71 @@ test "google provider prefers plan login over GEMINI_API_KEY and never falls bac
         try std.testing.expect(res.credential == null);
         try std.testing.expect(res.failure == null);
     }
+}
+
+test "explicit authority keeps every field of the authenticated access, the route included" {
+    const route: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const access = catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "endpoint-key", "team_1", null, route);
+    const explicit = access.withExplicitAuthority();
+    try std.testing.expectEqual(CatalogAuthority.explicit, explicit.authenticated.authority);
+    try std.testing.expectEqualStrings("endpoint-key", explicit.authorizationCredential().?);
+    try std.testing.expectEqualStrings("team_1", explicit.teamContext().?);
+    var buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", explicit.gatewayRoute().endpoint.base.copyTo(&buf));
+    try std.testing.expect(explicit.publicFallbackAfterRejection() == null);
+}
+
+test "a credential's route is public for every source but the gateway endpoint, which fails closed" {
+    var token = "key".*;
+    var credential: Credential = .{ .token = &token, .source = .ai_gateway_api_key };
+    try std.testing.expect(credential.gatewayRoute() == .public);
+    credential.source = .gateway_endpoint;
+    try std.testing.expect(credential.gatewayRoute() == .unavailable);
+    credential.gateway_endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{});
+    try std.testing.expect(credential.gatewayRoute() == .endpoint);
+    var copy = try credential.clone(std.testing.allocator);
+    defer copy.deinit(std.testing.allocator);
+    var buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", copy.gatewayRoute().endpoint.base.copyTo(&buf));
+    // Catalog access follows: an endpoint key with no address is public-only and named.
+    credential.gateway_endpoint = null;
+    try std.testing.expectEqual(CatalogPublicOnlyReason.gateway_endpoint_unavailable, catalogAccessAt(credential, 0).publicOnlyReason().?);
+    try std.testing.expectEqual(Source.gateway_endpoint, catalogAccessAt(credential, 0).credentialSource().?);
+}
+
+test "a gateway endpoint the gateway refuses never falls back to the public catalog" {
+    const route: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const access = catalogAccessForCredential(.gateway_endpoint, "endpoint-key", null, route);
+    try std.testing.expect(access == .authenticated);
+    try std.testing.expect(access.publicFallbackAfterRejection() == null);
+}
+
+test "the gateway endpoint source loads its key and address from the settings and the key file, or says which part is missing" {
+    if (comptime !@import("../gateway_endpoint/key_file.zig").supported) return error.SkipZigTest;
+    // Opened for iteration, so that setPermissions can change its mode on
+    // Linux, where a path-only handle cannot.
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    var map = std.process.Environ.Map.init(std.testing.allocator);
+    defer map.deinit();
+    try map.put("HOME", home);
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+
+    try std.testing.expectError(error.GatewayEndpointNotConfigured, loadSource(std.testing.allocator, undefined, host.unavailable_secret_store, .gateway_endpoint));
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = ".fx/settings.json", .data = "{\"credential_source\":\"gateway_endpoint\",\"gateway_endpoint\":{\"base_url\":\"http://127.0.0.1:8787\",\"key_file\":\"a.key\"}}" });
+    try std.testing.expectError(error.GatewayEndpointKeyFileMissing, loadSource(std.testing.allocator, undefined, host.unavailable_secret_store, .gateway_endpoint));
+
+    const key_file = try tmp.dir.createFile(io_mod.getIo(), ".fx/a.key", .{ .permissions = std.Io.File.Permissions.fromMode(0o600) });
+    try key_file.writeStreamingAll(io_mod.getIo(), "vck_loaded\n");
+    key_file.close(io_mod.getIo());
+    var credential = (try loadSource(std.testing.allocator, undefined, host.unavailable_secret_store, .gateway_endpoint)).?;
+    defer credential.deinit(std.testing.allocator);
+    try std.testing.expectEqual(Source.gateway_endpoint, credential.source);
+    try std.testing.expectEqualStrings("vck_loaded", credential.token);
+    try std.testing.expect(credential.gatewayRoute() == .endpoint);
 }

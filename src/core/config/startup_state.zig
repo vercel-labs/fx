@@ -12,6 +12,7 @@ const config_runtime = @import("config_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
 const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_provider = @import("model_provider.zig");
@@ -165,8 +166,28 @@ pub const StartupState = struct {
         return credential.token;
     }
 
+    /// The startup credential is the gateway endpoint, or none loaded and
+    /// the gateway endpoint is the saved or failed source. Nothing in this
+    /// mode goes to the public gateway.
+    pub fn gatewayEndpointMode(self: *const StartupState) bool {
+        if (self.auth_mode == .host_managed or self.provider != .gateway) return false;
+        if (self.credential) |credential| return credential.source == .gateway_endpoint;
+        if (self.credential_load_failure) |failure| if (failure.source == .gateway_endpoint) return true;
+        return self.credential_source_preference == .gateway_endpoint;
+    }
+
+    /// What fx says instead of sending, when the gateway endpoint is the
+    /// mode and no credential loaded: the recorded failure's text, or the
+    /// general text that the gateway endpoint is selected but unavailable.
+    pub fn gatewayEndpointUnavailableText(self: *const StartupState) ?[]const u8 {
+        if (self.credential != null or !self.gatewayEndpointMode()) return null;
+        const failure = self.credential_load_failure orelse return gateway_endpoint.unavailableText();
+        return gateway_endpoint.failureText(failure.err) orelse gateway_endpoint.unavailableText();
+    }
+
     pub fn modelCatalogAccess(self: *const StartupState) credentials.CatalogAccess {
         if (self.auth_mode == .host_managed) return .host_managed;
+        if (self.gatewayEndpointUnavailableText() != null) return .{ .public_only = .gateway_endpoint_unavailable };
         const access = credentials.catalogAccessAt(self.credential, io_mod.milliTimestamp());
         return if (self.credential_source_preference == null)
             access
@@ -299,6 +320,9 @@ pub const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
+    /// Set when this folder's own `credential_source` applies in place of the
+    /// gateway endpoint the top level selects.
+    auth_note: ?[]u8 = null,
     provider: model_provider.ProviderId = .gateway,
     selected_model: []const u8,
     owned_selected_model: ?[]u8 = null,
@@ -317,6 +341,7 @@ pub const StartupStatus = struct {
     pub fn deinit(self: *StartupStatus, alloc: Allocator) void {
         alloc.free(self.workspace_root);
         if (self.provider_endpoint) |endpoint| alloc.free(endpoint);
+        if (self.auth_note) |note| alloc.free(note);
         if (self.owned_selected_model) |model| alloc.free(model);
         self.auth.deinit(alloc);
         if (self.config_diagnostics.len > 0) {
@@ -530,9 +555,20 @@ pub fn loadStartupStatusWithAuthMode(
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
+    const endpoint_selected = configured_selection.provider == .gateway and settings.credential_source == .gateway_endpoint;
+    const provider_endpoint: ?[]u8 = if (definitions.get(configured_selection.provider.label())) |definition|
+        try alloc.dupe(u8, definition.base_url)
+    else if (endpoint_selected)
+        try settings.gateway_endpoint.base(alloc)
+    else
+        null;
+    errdefer if (provider_endpoint) |endpoint| alloc.free(endpoint);
+    const auth_note = try endpointOverrideNote(alloc, detailed.diagnostics);
+    errdefer if (auth_note) |note| alloc.free(note);
     const result = StartupStatus{
         .workspace_root = workspace_root,
-        .provider_endpoint = if (definitions.get(configured_selection.provider.label())) |definition| try alloc.dupe(u8, definition.base_url) else null,
+        .provider_endpoint = provider_endpoint,
+        .auth_note = auth_note,
         .provider = configured_selection.provider,
         .selected_model = selected_model.value,
         .owned_selected_model = selected_model.owned,
@@ -549,6 +585,14 @@ pub fn loadStartupStatusWithAuthMode(
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
     return result;
+}
+
+fn endpointOverrideNote(alloc: Allocator, diagnostics: []const config_runtime.ConfigDiagnostic) !?[]u8 {
+    for (diagnostics) |diagnostic| {
+        if (diagnostic.cause != .workspace_credential_source_overrides_endpoint) continue;
+        return try alloc.print("This folder's credential_source ({s}) applies here in place of the gateway endpoint selected in your fx settings.", .{diagnostic.setting_key orelse ""});
+    }
+    return null;
 }
 
 pub fn applyWorkspaceLaunch(
@@ -591,7 +635,7 @@ fn keychainReadDeferrable(
     const source = preferred orelse return !env_credential_present;
     return switch (source) {
         .fx_login, .stored_key => true,
-        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured => false,
+        .vercel_oidc_token, .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .google_subscription, .host_managed, .configured, .gateway_endpoint => false,
     };
 }
 

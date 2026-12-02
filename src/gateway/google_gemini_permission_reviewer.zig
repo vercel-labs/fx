@@ -93,6 +93,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
     };
     return .{
         .review_turn = .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "gemini-4-hydrogen",
             .pending_assistant = pending,
             .target_call_id = "call_review",

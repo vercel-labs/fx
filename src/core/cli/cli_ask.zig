@@ -1989,7 +1989,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.* = http_pool.HttpPool.init(alloc);
             scope.gateway_pool = pool;
             cfg.provider_set.useGatewayHttpPool(pool);
-            if (startup.provider == .gateway) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
+            // A gateway on this machine needs no warming.
+            if (startup.provider == .gateway and !startup.gatewayEndpointMode()) pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
 
@@ -3195,6 +3196,7 @@ const TestReviewTurn = struct {
 
     fn context(self: *const TestReviewTurn) permission_auto_classifier.ReviewTurnContext {
         return .{
+            .credential = .{ .direct = .{ .route = .public } },
             .model = "openai/gpt-5",
             .pending_assistant = .{ .role = .assistant, .tool_calls = &self.tool_calls },
             .target_call_id = self.tool_calls[0].id,
@@ -6455,6 +6457,7 @@ test "CLI prompt projection configures web search then blocks native execution" 
 
     const execute = deps.execute_tool_call;
     const execution = try execute(deps.ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = arena,
         .result_allocator = arena,
         .call = .{
@@ -9931,6 +9934,7 @@ test "fx ask JSON names a toolbox run by the tool it ran, with that tool's field
     );
     defer alloc.free(arguments);
     captureToolExecutionError(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = alloc,
         .result_allocator = alloc,
         .call = .{ .id = "toolbox-shell", .name = "toolbox", .arguments_json = arguments },
@@ -9974,6 +9978,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
     ctx.output_mode = .json;
 
     captureToolExecutionError(&ctx, .{
+        .credential = .{ .direct = .{ .route = .public } },
         .call_allocator = alloc,
         .result_allocator = alloc,
         .call = .{
@@ -10174,6 +10179,7 @@ test "fx ask JSON captures parallel tool results without corrupting records" {
                 var arena_state = std.heap.ArenaAllocator.init(alloc);
                 const arena = arena_state.allocator();
                 _ = executeToolCallAuthorized(@ptrCast(self.ctx), .{
+                    .credential = .{ .direct = .{ .route = .public } },
                     .call_allocator = arena,
                     .result_allocator = arena,
                     .call = .{
@@ -10855,6 +10861,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
 
             try deps.push_text(deps.ctx, .{ .assistant_source = "One question first." });
             _ = try executeToolCallAuthorized(@ptrCast(&ctx), .{
+                .credential = .{ .direct = .{ .route = .public } },
                 .call_allocator = arena,
                 .result_allocator = arena,
                 .call = call,
