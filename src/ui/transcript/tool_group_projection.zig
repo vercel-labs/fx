@@ -8853,6 +8853,11 @@ const ShortTextScan = struct {
     /// Here-documents whose bodies start on the next line.
     here_docs: std.ArrayList(HereDoc) = .empty,
     here_document: bool = false,
+    /// The bytes of the last run of line continuations that `escape`
+    /// dropped, for `atWordStart`. A `\` and newline that end a comment or a
+    /// here-document line are no continuation and never land here.
+    joined_from: usize = 0,
+    joined_until: usize = 0,
 
     const HereDoc = struct { delimiter: []const u8, strip_tabs: bool };
     const Error = std.mem.Allocator.Error;
@@ -9051,22 +9056,30 @@ const ShortTextScan = struct {
     /// quotes nothing, so both drop out.
     fn escape(self: *ShortTextScan, keep: bool) Error!void {
         const next = self.index + 1;
-        if (next < self.command.len and self.command[next] != '\n') try self.emit(keep, self.command[self.index .. next + 1]);
+        if (next < self.command.len and self.command[next] == '\n') {
+            if (self.index != self.joined_until) self.joined_from = self.index;
+            self.joined_until = next + 1;
+        } else if (next < self.command.len) {
+            try self.emit(keep, self.command[self.index .. next + 1]);
+        }
         self.index = @min(next + 1, self.command.len);
     }
 
     /// `$(( ... ))`, whose `<<` is a shift, not a here-document. Its line
     /// continuations drop out, as `escape` drops them, so the text it keeps
-    /// reads `$((` with no bytes between.
+    /// reads `$((` with no bytes between. Any other `\` keeps the byte it
+    /// quotes, so `\\` and a newline stay an escaped `\` and a newline.
     fn arithmetic(self: *ShortTextScan, keep: bool) Error!void {
         var piece_start = self.index;
         var depth: usize = 0;
         while (self.index < self.command.len) {
             const byte = self.command[self.index];
-            if (byte == '\\' and self.index + 1 < self.command.len and self.command[self.index + 1] == '\n') {
-                try self.emit(keep, self.command[piece_start..self.index]);
+            if (byte == '\\' and self.index + 1 < self.command.len) {
+                if (self.command[self.index + 1] == '\n') {
+                    try self.emit(keep, self.command[piece_start..self.index]);
+                    piece_start = self.index + 2;
+                }
                 self.index += 2;
-                piece_start = self.index;
                 continue;
             }
             self.index += 1;
@@ -9141,11 +9154,12 @@ const ShortTextScan = struct {
     }
 
     /// Whether a word starts at the scan's byte, so a `#` there opens a
-    /// comment. A line continuation before it joins it to the word before,
-    /// so `a\<newline>#b` is the word `a#b`.
+    /// comment. A line continuation that `escape` dropped just before it
+    /// joins it to the word before, so `a\<newline>#b` is the word `a#b`.
+    /// A `\` that ends a comment or a here-document line joins nothing.
     fn atWordStart(self: *const ShortTextScan) bool {
-        const before = command_lex.byteBeforeContinuations(self.command, self.index);
-        return before == 0 or std.mem.findScalar(u8, " \t\n;&|()<>", before) != null;
+        const at = if (self.index == self.joined_until) self.joined_from else self.index;
+        return at == 0 or std.mem.findScalar(u8, " \t\n;&|()<>", self.command[at - 1]) != null;
     }
 
     /// Whether the `(` at the scan follows a word with no space, as a zsh
@@ -16599,6 +16613,28 @@ test "a line continuation joins the bytes around it in a short command" {
         const plain = try shortCommand(a, pair[1]);
         try std.testing.expectEqualStrings(plain orelse "(none)", joined orelse "(none)");
     }
+}
+
+test "a backslash that ends a comment or a here-document line joins no lines in a short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // A comment and a here-document line run to their newline as written,
+    // so a `\` at their end is a plain byte, and the `#` on the next line
+    // starts another comment: only `echo` and `cat` run.
+    try std.testing.expect(try shortCommand(a, "echo hi # comment\\\n# second; ls -la") == null);
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<'EOF\\'\nhi\nEOF\\\n# comment; ls -la")).?);
+}
+
+test "an escaped backslash before a newline in arithmetic stays in the short command" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `\\` is an escaped `\`, so the newline after it is no continuation, and
+    // the quotes around it stay balanced.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $(( $(printf \"\\\\\n\" | wc -c) ))\nls -la")).?);
+    // A continuation inside the arithmetic still drops out.
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "echo $((1 <<\\\n 2))\nls -la")).?);
 }
 
 test "a here-document closes only on a line that is its delimiter, carriage return and all" {

@@ -199,12 +199,12 @@ pub fn tokenize_argv(alloc: std.mem.Allocator, command: []const u8) !Argv {
                 continue;
             }
 
-            if (redirection_operator_len(command, i)) |op_len| {
+            if (redirection_operator(command, i)) |op| {
                 if (token_active) try finish_token(alloc, &tokens, &value, command, token_start, i, token_quoted);
-                try append_operator_token(alloc, &tokens, command, i, i + op_len, command[i .. i + op_len]);
+                try append_operator_token(alloc, &tokens, command, i, i + op.len, op.value);
                 token_active = false;
                 token_quoted = false;
-                i += op_len;
+                i += op.len;
                 continue;
             }
 
@@ -307,20 +307,22 @@ fn append_operator_token(
     });
 }
 
-fn redirection_operator_len(input: []const u8, start: usize) ?usize {
-    const ch = input[start];
-    if (ch == '&' and start + 1 < input.len and input[start + 1] == '>') {
-        if (start + 2 < input.len and input[start + 2] == '>') return 3;
-        return 2;
-    }
-    if (ch == '<') {
-        if (start + 2 < input.len and input[start + 1] == '<' and input[start + 2] == '<') return 3;
-        if (start + 1 < input.len and (input[start + 1] == '<' or input[start + 1] == '&' or input[start + 1] == '>')) return 2;
-        return 1;
-    }
-    if (ch == '>') {
-        if (start + 1 < input.len and (input[start + 1] == '>' or input[start + 1] == '|' or input[start + 1] == '&')) return 2;
-        return 1;
+/// A redirection operator at `start`: how many bytes it spans, with the
+/// line continuations between its bytes, and its value without them.
+const RedirectionOperator = struct { len: usize, value: []const u8 };
+
+/// The redirection operators, each before any that starts it.
+const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
+
+fn redirection_operator(input: []const u8, start: usize) ?RedirectionOperator {
+    for (redirection_operators) |operator| {
+        var at = start;
+        for (operator, 0..) |byte, n| {
+            // The shell removes each `\` and newline first, so `>\<newline>&` is `>&`.
+            if (n > 0) at = skipLineContinuations(input, at);
+            if (at >= input.len or input[at] != byte) break;
+            at += 1;
+        } else return .{ .len = at - start, .value = operator };
     }
     return null;
 }
@@ -690,6 +692,35 @@ test "operators split by a line continuation read as the shell reads them" {
     try std.testing.expectEqualStrings("||", argv.tokens[1].value);
     try std.testing.expectEqualStrings("|\\\n|", argv.tokens[1].raw);
     try std.testing.expectEqualStrings("&&", argv.tokens[4].value);
+}
+
+test "a redirection split by a line continuation is one operator token" {
+    const alloc = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "echo a >\\\n&2", "echo a >& 2" },
+        .{ "printf x >\\\n| out", "printf x >| out" },
+        .{ "echo a >\\\n>out", "echo a >> out" },
+        .{ "echo a &\\\n>out", "echo a &> out" },
+        .{ "echo a &\\\n>\\\n>out", "echo a &>> out" },
+        .{ "cat <\\\n<EOF", "cat << EOF" },
+        .{ "cat <\\\n<\\\n<hi", "cat <<< hi" },
+        .{ "cat <\\\n&0", "cat <& 0" },
+        .{ "cat <\\\n>f", "cat <> f" },
+    }) |case| {
+        var argv = try tokenize_argv(alloc, case[0]);
+        defer argv.deinit(alloc);
+        var values: std.ArrayList(u8) = .empty;
+        defer values.deinit(alloc);
+        for (argv.tokens, 0..) |token, n| {
+            if (n > 0) try values.append(alloc, ' ');
+            try values.appendSlice(alloc, token.value);
+        }
+        try std.testing.expectEqualStrings(case[1], values.items);
+    }
+    var argv = try tokenize_argv(alloc, "echo a >\\\n&2");
+    defer argv.deinit(alloc);
+    // The token's raw text keeps the bytes the shell read, continuation and all.
+    try std.testing.expectEqualStrings(">\\\n&", argv.tokens[2].raw);
 }
 
 test "pipe_segments reports unbalanced quotes" {
