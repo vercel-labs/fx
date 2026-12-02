@@ -1506,6 +1506,44 @@ print('{{}}')""",
         self.assertEqual(str(probe), opt_line.split()[-1])
         self.assertFalse(self.paths.profile_use_base_bitcode.exists())
 
+    def test_startup_exemption_rejects_non_object_attributes_json(self) -> None:
+        profdata = self.write_executable(
+            "bad-attr-profdata",
+            """import pathlib,sys
+args = sys.argv[1:]
+output = pathlib.Path(args[args.index('-o') + 1])
+if args[0] == 'show':
+    output.write_text('  fx;startup.cold:\\n    Hash: 0x1\\n    Counters: 1\\n    Block counts: [1]\\n')
+else:
+    output.write_bytes(b'merged')""",
+        )
+        opt = self.write_executable(
+            "bad-attr-opt",
+            """import pathlib,sys
+pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'BC\\xc0\\xdeprobe')""",
+        )
+        for payload in ("null", "[]", "42"):
+            with self.subTest(payload=payload):
+                ir_size = self.write_executable(
+                    f"bad-attr-ir-size-{payload.strip('[]') or 'list'}",
+                    f"""import pathlib,sys
+pathlib.Path(sys.argv[-1]).write_text({payload!r})
+print('{{}}')""",
+                )
+                paths = PipelinePaths.create(self.root / f"run-bad-attr-{payload.strip('[]') or 'list'}")
+                toolchain = dataclasses.replace(self.toolchain, llvm_profdata=profdata, opt=opt, ir_size=ir_size)
+                paths.bitcode.write_bytes(b"same bitcode")
+                paths.merged_profile.write_bytes(b"production profile")
+                paths.startup_profiles.mkdir(parents=True)
+                (paths.startup_profiles / "direct-help.profdata").write_bytes(b"startup")
+                with self.assertRaisesRegex(PgsoError, "non-object JSON"):
+                    exempt_cold_startup_functions(
+                        toolchain,
+                        paths,
+                        sha256_file(paths.bitcode),
+                        ("direct-help",),
+                    )
+
     def test_startup_exemption_fails_when_a_startup_profile_is_missing(self) -> None:
         self.paths.bitcode.write_bytes(b"same bitcode")
         self.paths.merged_profile.write_bytes(b"production profile")
