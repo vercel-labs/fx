@@ -183,6 +183,18 @@ pub const DailyLimitChoice = enum {
     cancel,
 };
 
+/// The person's answer to a resumed request's question, such as the crash
+/// loop's (`recovery.resumeQuestionText`).
+pub const ResumeRetryChoice = enum {
+    /// Send the request again.
+    retry,
+    /// End the turn as cancelled.
+    cancel,
+    /// Nobody can answer now. fx closes the request as SIGTERM's close does,
+    /// so the turn keeps it, with its question, for a later resume.
+    unanswered,
+};
+
 pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
@@ -409,6 +421,10 @@ pub const AgentRuntimeDeps = struct {
     /// Asks the user what to do when a provider's daily limit is reached, and
     /// blocks until they answer. Only the TUI sets it.
     ask_daily_limit: ?*const fn (ctx: *anyopaque, model: []const u8, offer_api_key: bool) anyerror!DailyLimitChoice = null,
+    /// Asks the person `question` before a resumed request goes out again,
+    /// and blocks until they answer, as fx acp asks its client. Null: the
+    /// host's continue flag answers, as the TUI's Enter does.
+    ask_resume_retry: ?*const fn (ctx: *anyopaque, question: []const u8) anyerror!ResumeRetryChoice = null,
     /// The provider and model a waiting request continues with, taken once
     /// from the worker's own copy so the worker thread never touches the
     /// view's strings. Null: the request keeps the job's model.

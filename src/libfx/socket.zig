@@ -94,6 +94,7 @@ pub const PersonHooks = struct {
     stored_sign_in_resumed: Field("stored_sign_in_resumed") = null,
     restore_failed_prompt: Field("restore_failed_prompt") = null,
     withdraw_accepted_input: Field("withdraw_accepted_input") = null,
+    ask_resume_retry: Field("ask_resume_retry") = null,
 };
 
 pub const SteeringHooks = struct {
@@ -209,6 +210,7 @@ pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
         .stored_sign_in_resumed = opts.person.stored_sign_in_resumed,
         .restore_failed_prompt = opts.person.restore_failed_prompt,
         .withdraw_accepted_input = opts.person.withdraw_accepted_input,
+        .ask_resume_retry = opts.person.ask_resume_retry,
         .wait_for_handoff_mail = opts.steering.wait_for_handoff_mail,
         .turn_ends_by_explicit_cancel = opts.steering.turn_ends_by_explicit_cancel,
         .stop_steering_detached_commands = opts.steering.stop_steering_detached_commands,

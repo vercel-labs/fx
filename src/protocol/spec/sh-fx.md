@@ -749,6 +749,12 @@ Four keys add fx's details to standard ACP messages. Each has a capability of th
 | `truncated` | The output was larger than fx keeps in the call's text; the saved output holds all of it |
 | `outputFile`, `stdoutFile`, `stderrFile` | The names under which fx saved the whole output, and each stream, in the session's own store. They are names, not paths |
 
+#### A resumed request that crashed fx twice
+
+A `session/prompt` with `sh.fx/continueRecovery` resumes the turn that an earlier fx process left interrupted. When that turn's model request was on the wire as fx died twice, fx asks before it sends the request again, as fx's terminal app does. It sends the session's main client an `elicitation/create` request whose `message` is `fx asks: This request crashed fx twice`, as for fx's other questions, and whose form has one field, `choice`, with the values `Retry` and `Cancel`. Retry sends the request. Cancel, any other answer, and a `session/cancel` end the prompt with `cancelled`.
+
+fx asks only a client that lists `elicitation.form`. With no such client, the prompt fails at once with `-32602`, "This request crashed fx twice. Resume it from a client that takes questions (elicitation.form), or send a new prompt.", and the turn stays interrupted with its request. When the asked client leaves before it answers, fx keeps the request with its question, and the next `continueRecovery` asks again.
+
 ### Keys a client sends
 
 fx reads three keys from any client, with no capability: `sh.fx/alwaysLoaded` on an MCP server the client supplies, `sh.fx/profileMcpServers` in the params of `session/new`, and `sh.fx/terminalUi` in the params of `initialize`. A client that doesn't know them doesn't send them.

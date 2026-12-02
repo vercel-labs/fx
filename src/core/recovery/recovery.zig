@@ -318,7 +318,7 @@ fn onStart(state: *State, start: Start, now_ms: u64) Plan {
         .fast = start.fast,
         .retry_budget_ms = start.retry_budget_ms,
     };
-    if (start.stale) return askUser(state, .stale, now_ms);
+    if (resumeQuestion(start)) |need| return askUser(state, need, now_ms);
     return .{ .save = encode(state, now_ms), .send = .{} };
 }
 
@@ -334,19 +334,53 @@ fn resumeFrom(state: *State, saved: State, start: Start, now_ms: u64) Plan {
     state.started_ms = now_ms;
     state.retry_budget_ms = start.retry_budget_ms;
     state.first_failure_ms = null;
-    const abrupt = saved.phase == .sending and !saved.flags.clean_exit;
+    state.abrupt_deaths = deathsCounted(saved);
     state.flags.clean_exit = false;
-    if (abrupt) state.abrupt_deaths +|= 1;
-    if (start.stale) return askUser(state, .stale, now_ms);
-    if (state.abrupt_deaths >= crash_loop_after) return askUser(state, .crash_loop, now_ms);
-    if (saved.phase == .need_user) {
-        // decode guarantees a need for need_user; resending is the safe fallback.
-        if (saved.need) |need| return askUser(state, need, now_ms);
-    }
+    if (savedQuestion(saved, start)) |need| return askUser(state, need, now_ms);
     if (start.continues) return sendPlanned(state, now_ms);
     state.retry_label = .resuming;
     return sendNow(state, now_ms, .{});
 }
+
+/// The question that starting `start` asks before any send, or null when it
+/// sends at once. A host that cannot ask the person now reads it before it
+/// starts a resumed request, and `onStart` decides by it, so the two never
+/// differ.
+pub fn resumeQuestion(start: Start) ?Status.Need {
+    if (start.resume_from) |bytes| {
+        if (decode(bytes)) |saved| return savedQuestion(saved, start);
+    }
+    return if (start.stale) .stale else null;
+}
+
+/// The saved deaths, plus one when the record shows an abrupt death with a
+/// send in flight.
+fn deathsCounted(saved: State) u8 {
+    const abrupt = saved.phase == .sending and !saved.flags.clean_exit;
+    return if (abrupt) saved.abrupt_deaths +| 1 else saved.abrupt_deaths;
+}
+
+fn savedQuestion(saved: State, start: Start) ?Status.Need {
+    if (start.stale) return .stale;
+    if (deathsCounted(saved) >= crash_loop_after) return .crash_loop;
+    // decode guarantees a need for need_user; resending is the safe fallback.
+    if (saved.phase == .need_user) return saved.need;
+    return null;
+}
+
+/// The question a resumed request asks, without the keys the TUI names, for
+/// a host that offers its own answers (fx acp's Retry and Cancel). Null for
+/// a question that is not about resuming.
+pub fn resumeQuestionText(need: Status.Need) ?[]const u8 {
+    return switch (need) {
+        .crash_loop => crash_loop_question,
+        .stale => stale_question,
+        else => null,
+    };
+}
+
+const crash_loop_question = "This request crashed fx twice";
+const stale_question = "Interrupted more than a day ago";
 
 /// The first byte clears any recovery status, so a retry warning never sits
 /// over a streaming answer (`tests/tla/recovery/Recovery.tla` StatusHonest).
@@ -851,12 +885,12 @@ fn needStatus(need: Status.Need) Status {
         ),
         .crash_loop => needOf(
             need,
-            "This request crashed fx twice · Enter to retry, Esc to cancel",
+            crash_loop_question ++ " · Enter to retry, Esc to cancel",
             "Crashed fx twice · Enter retries, Esc cancels",
         ),
         .stale => needOf(
             need,
-            "Interrupted more than a day ago · Enter to resume, Esc to cancel",
+            stale_question ++ " · Enter to resume, Esc to cancel",
             "Over a day old · Enter resumes, Esc cancels",
         ),
     };
@@ -1723,6 +1757,40 @@ test "two abrupt deaths with a send in flight ask once" {
     const resumed = step(&state, .user_continue, 900);
     try testing.expect(resumed.send != null);
     try testing.expectEqual(@as(u8, 0), state.abrupt_deaths);
+}
+
+test "resumeQuestion names the question start asks for every kind of saved record, and null when start sends" {
+    var state: State = .{};
+    const in_flight = startNew(&state, 0, false).save.?;
+    state = .{};
+    const resumed_once = step(&state, .{ .start = .{ .resume_from = in_flight } }, 10).save.?;
+    state = .{};
+    _ = startNew(&state, 0, false);
+    const closed = step(&state, .closing, 100).save.?;
+    state = .{};
+    _ = startNew(&state, 0, false);
+    const waiting_for_user = blockTimes(&state, content_filter_resends + 1, 1_000).save.?;
+
+    const starts = [_]Start{
+        .{},
+        .{ .stale = true },
+        .{ .resume_from = in_flight },
+        .{ .resume_from = resumed_once },
+        .{ .resume_from = resumed_once, .stale = true },
+        .{ .resume_from = closed },
+        .{ .resume_from = closed, .continues = true },
+        .{ .resume_from = waiting_for_user },
+    };
+    const expected = [_]?Status.Need{ null, .stale, null, .crash_loop, .stale, null, null, .content_filter };
+    for (starts, expected) |start, need| {
+        var fresh: State = .{};
+        const plan = step(&fresh, .{ .start = start }, 20);
+        const asked: ?Status.Need = if (plan.send == null) plan.status.?.need else null;
+        try testing.expectEqual(need, asked);
+        try testing.expectEqual(need, resumeQuestion(start));
+    }
+    try testing.expectEqualStrings("This request crashed fx twice", resumeQuestionText(.crash_loop).?);
+    try testing.expect(resumeQuestionText(.quota) == null);
 }
 
 test "a death while waiting is not a crash loop" {
