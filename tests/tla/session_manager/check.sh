@@ -37,7 +37,7 @@ if [ -z "$java" ]; then
     exit 2
 fi
 
-all="SessionLog TurnLifecycle WriterLock ResumeSnapshot Fork ForkChildren Subagents Catalog Lifecycle Wiring MoveSideFiles V1Conversion PromptImages"
+all="SessionLog TurnLifecycle WriterLock ResumeSnapshot Fork ForkChildren Subagents Catalog Lifecycle Wiring MoveSideFiles V1Conversion PromptImages StorageSocket"
 specs="${*:-$all}"
 # A new private folder per run for TLC state, so nothing planted in the temp
 # folder can redirect it. TLC prints to the terminal, so it is removed.
@@ -75,4 +75,31 @@ for spec in $specs; do
         fi
     done
 done
+
+# StorageSocket plants one storage defect per rule. Each mutant config must
+# break the rule it names, and its -others config, which checks every other
+# rule, must pass: the defect breaks only that rule.
+case " $specs " in
+*" StorageSocket "*)
+    echo "== StorageSocket (planted bugs)"
+    # shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
+    . ../lib/tlc.sh
+    # This script's arguments name specs, not configs: run every check.
+    # shellcheck disable=SC2119
+    if ! tlc_verdicts <<'EOF'; then
+StorageSocket StorageSocket-mutant-sync_acks_early AckedSurvive -deadlock
+StorageSocket StorageSocket-mutant-sync_acks_early-others - -deadlock
+StorageSocket StorageSocket-mutant-rename_not_atomic RenameWhole -deadlock
+StorageSocket StorageSocket-mutant-rename_not_atomic-others - -deadlock
+StorageSocket StorageSocket-mutant-unlock_before_sync LockHeldAcrossWrite -deadlock
+StorageSocket StorageSocket-mutant-unlock_before_sync-others - -deadlock
+StorageSocket StorageSocket-mutant-cut_is_noop OpenIsClean -deadlock
+StorageSocket StorageSocket-mutant-cut_is_noop-others - -deadlock
+StorageSocket StorageSocket-mutant-write_buffered NoLossWithoutCrash -deadlock
+StorageSocket StorageSocket-mutant-write_buffered-others - -deadlock
+EOF
+        status=1
+    fi
+    ;;
+esac
 exit "$status"

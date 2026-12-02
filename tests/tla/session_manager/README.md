@@ -77,8 +77,19 @@ to report the matching invariant or action property as violated. The first
 | `ForkChildren.tla` | `/fork` taking copies of the source's subagents (D97) | Only children made by the fork point are offered; each copy is its child's log up to the fork point, a turn open there ended as cancelled; the fork names only copies on disk and has all of them or none; the source and its children are never written | `OnlyEligible`, `CopyAtPoint`, `CopyClosed`, `RegisteredExist`, `AllOrNone`, property `ForkLeavesSources` |
 | `Subagents.tla` | Children, persistent work, a start that fails, cancel, parent crash and repair (L2) | Every work item ends in a known state; one unfinished work item per child; `lost` only without a log; no orphan child logs | `OneOpenWork`, `FinishClosesOpenWork`, `NoOrphanChild`, `NoIndeterminate`, property `LostMeansNoLog` |
 | `Catalog.tla` | index.jsonl, list self-heal, delete, rebuild (L3) | list never returns a missing session; a deleted id never comes back; rebuild is exact | `ListedAreLive`, `NoResurrection`, `IndexNamesPublished`, property `RebuildIsExact` |
+| `StorageSocket.tla` | What the format half asks of its storage, before it moves behind a socket that the host fills (L0) | A reported line or index replace survives a machine crash; the index name shows the old or the new file whole; a process writes and syncs only while it alone holds the lock; open leaves the file ending where the writer writes, every line whole; with no machine crash, no finished write is lost | `AckedSurvive`, `RenameWhole`, `LockHeldAcrossWrite`, `OpenIsClean`, `NoLossWithoutCrash` |
 
 Every spec also checks `TypeOK` where one is defined.
+
+`StorageSocket.tla` models a socket that has not landed: today the format
+half calls `storage.zig` directly, and those calls are its `Bug = "none"`
+config. It plants one storage defect per rule in its own configs, not in
+`mutants.py`: a sync that returns before the bytes are durable, a rename that
+copies, an unlock with lines still unsynced, a `setLength` that does not cut,
+and a write kept in a process buffer. `check.sh StorageSocket` requires each
+`StorageSocket-mutant-<bug>.cfg` to break its rule and each
+`StorageSocket-mutant-<bug>-others.cfg`, which checks every other rule, to
+pass.
 
 **What the `PowerLoss` action means.** It models a machine crash: the OS
 goes down without flushing the page cache, and only synced bytes survive.
