@@ -3674,12 +3674,13 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = ctx.session;
     try ctx.host.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.session.workspace_root,
         .access_scope = ctx.session.workspace.access.scope(ctx.session.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        // The mode now, as the TUI's note reads it (`src/core/app/app_agent_runtime.zig`), so a
+        // change made during the turn shows in the next request.
+        .permission_mode = acpSnapshotRootPermissionMode(raw_ctx),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -8752,7 +8753,7 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("ACP registry context 1", AcpContextRegistryFixture.static_context.?);
     try std.testing.expectEqual(@as(usize, 1), AcpContextRegistryFixture.transient_calls);
     try std.testing.expectEqual(
-        PermissionMode.auto,
+        PermissionMode.ask,
         AcpContextRegistryFixture.transient_permission_mode orelse return error.TestExpectedEqual,
     );
 

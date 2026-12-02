@@ -4794,8 +4794,8 @@ describe("acp: model-independent", () => {
       // Each direction starts in one mode, changes it while the turn's second request is held,
       // then lets the second write_file run. The first write runs or asks in the starting mode.
       const directions = [
-        { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt", startNote: "yolo", changedNote: "ask" },
-        { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt", startNote: "ask", changedNote: "yolo" },
+        { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt", startNote: "yolo", changedMode: "permission mode is ask." },
+        { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt", startNote: "ask", changedMode: "permission mode is full access;" },
       ] as const;
       // Reads the client's lines until `done` holds. Only a read answers a permission question.
       const readUntil = async (client: AcpClient, label: string, done: () => boolean) => {
@@ -4838,10 +4838,12 @@ describe("acp: model-independent", () => {
           expect(asked).toEqual([...direction.asked]);
           expect(existsSync(join(root.workspace, "mid-one.txt"))).toBe(direction.written === "mid-one.txt");
           expect(existsSync(join(root.workspace, "mid-two.txt"))).toBe(direction.written === "mid-two.txt");
-          // The runtime note names the mode in force: the start mode in the request sent before
-          // the change, and the changed mode in the request that follows the second call.
+          // The runtime note names the start mode in the request sent before the change. The
+          // changed mode reaches the model in the request after the second call, as a context
+          // update the TUI sends too; the request before the change does not have it.
           expectPermissionModeContext(gateway.requests[1]!.body, direction.startNote);
-          expectPermissionModeContext(gateway.requests[2]!.body, direction.changedNote);
+          expect(gateway.requests[1]!.body).not.toContain(direction.changedMode);
+          expect(gateway.requests[2]!.body).toContain(direction.changedMode);
           expect(client.stderr).toBe("");
         } finally {
           heldSecond.resolve(finalText("MID_TURN_MODE_CLEANUP"));
