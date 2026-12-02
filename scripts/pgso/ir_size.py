@@ -190,7 +190,7 @@ COLD_MEMOP_INTRINSICS = {
 P = C.c_void_p
 STRUCT, ARRAY, INTEGER, POINTER = 10, 11, 8, 12
 FLOATS = (1, 2, 3)
-INTERNAL_LINKAGE, PRIVATE_LINKAGE = 8, 9
+EXTERNAL_LINKAGE, INTERNAL_LINKAGE, PRIVATE_LINKAGE = 0, 8, 9
 FUNCTION_INDEX = 0xFFFFFFFF
 GET_ELEMENT_PTR = 29
 PTR_TO_INT, INT_TO_PTR = 39, 40
@@ -398,6 +398,8 @@ class Llvm:
         self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
         self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
         self.FunctionCallConv = f("LLVMGetFunctionCallConv", C.c_uint, P)
+        self.GetNamedIFunc = f("LLVMGetNamedGlobalIFunc", P, P, C.c_char_p, C.c_size_t)
+        self.DeleteFunction = f("LLVMDeleteFunction", None, P)
 
     def _fn(self, name, res, *args):
         fn = getattr(self.lib, name)
@@ -562,7 +564,14 @@ def sparse_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> 
                 user = llvm.GetUser(use)
                 if not llvm.IsACallInst(user):
                     raise _Skip("non-call use")
-                if not llvm.name(llvm.CalledValue(user)).startswith("llvm.memcpy.p0.p0."):
+                callee = llvm.CalledValue(user)
+                if (
+                    not llvm.IsAIntrinsic(user)
+                    or not callee
+                    or not llvm.IsAFunction(callee)
+                    or not llvm.name(callee).startswith("llvm.memcpy.p0.p0.")
+                    or llvm.NumArgOperands(user) != 4
+                ):
                     raise _Skip("non-copy call use")
                 if llvm.GetOperand(user, 1) != glob or llvm.GetOperand(user, 0) == glob:
                     raise _Skip("constant is not only the copy source")
@@ -2110,15 +2119,28 @@ def cold_memops(
         raw_name = libc_name.encode()
         existing = llvm.GetNamedFunction(mod, raw_name)
         if existing:
-            if llvm.GlobalValueType(existing) != fn_type or llvm.FunctionCallConv(existing) != 0:
+            if (
+                not llvm.IsDeclaration(existing)
+                or llvm.GetLinkage(existing) != EXTERNAL_LINKAGE
+                or llvm.FunctionCallConv(existing) != 0
+                or llvm.GlobalValueType(existing) != fn_type
+            ):
                 libc_targets[libc_name] = None
                 return None
             target_fn = existing
-        elif llvm.GetNamedAlias(mod, raw_name, len(raw_name)) or llvm.GetNamedGlobal(mod, raw_name):
+        elif (
+            llvm.GetNamedGlobal(mod, raw_name)
+            or llvm.GetNamedAlias(mod, raw_name, len(raw_name))
+            or llvm.GetNamedIFunc(mod, raw_name, len(raw_name))
+        ):
             libc_targets[libc_name] = None
             return None
         else:
             target_fn = llvm.AddFunction(mod, raw_name, fn_type)
+            if llvm.name(target_fn) != libc_name:
+                llvm.DeleteFunction(target_fn)
+                libc_targets[libc_name] = None
+                return None
         libc_targets[libc_name] = (target_fn, fn_type)
         return libc_targets[libc_name]
 
