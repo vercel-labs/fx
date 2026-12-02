@@ -5560,6 +5560,120 @@ test "a session/load replays every kind of saved item with the same bytes for ea
     }
 }
 
+/// `out` with `replacements` made and each ISO 8601 time shown as `<time>`.
+/// The caller frees the result.
+fn infoLinesForTest(alloc: Allocator, out: []const u8, replacements: []const [2][]const u8) ![]u8 {
+    var text = try alloc.dupe(u8, out);
+    errdefer alloc.free(text);
+    for (replacements) |pair| {
+        const next = try std.mem.replaceOwned(u8, alloc, text, pair[0], pair[1]);
+        alloc.free(text);
+        text = next;
+    }
+    var shown: std.ArrayList(u8) = .empty;
+    errdefer shown.deinit(alloc);
+    var index: usize = 0;
+    while (index < text.len) {
+        // A time such as 2026-12-02T10:04:44.123Z.
+        if (index + 20 <= text.len and std.ascii.isDigit(text[index]) and text[index + 4] == '-' and text[index + 10] == 'T') {
+            if (std.mem.findScalarPos(u8, text, index, 'Z')) |end| if (end - index <= 24) {
+                try shown.appendSlice(alloc, "<time>");
+                index = end + 1;
+                continue;
+            };
+        }
+        try shown.append(alloc, text[index]);
+        index += 1;
+    }
+    alloc.free(text);
+    return shown.toOwnedSlice(alloc);
+}
+
+// Pins the bytes a client gets for a new session's config options and modes,
+// and for a turn's session info and usage updates, for a client that lists
+// `sh.fx/permissionMode` and for a plain one. The expected bytes are the ones
+// fx sent before the writers moved to `src/protocol/libfx/session_info.zig`.
+test "a session's info, usage and config options reach each kind of client with the same bytes" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Client = struct { rich: bool, expected: []const u8 };
+    const clients = [_]Client{
+        .{ .rich = true, .expected =
+        \\{"jsonrpc":"2.0","id":1,"result":{"sessionId":"<sid>","configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes","_meta":{"sh.fx/permissionMode":"ask"}},{"value":"inspect","name":"Inspect","description":"Inspect a workspace","_meta":{"sh.fx/permissionMode":"ask"}}]},{"id":"effort","name":"Reasoning Effort","description":"Controls how much the model thinks before responding","category":"thought_level","type":"select","currentValue":"auto","options":[{"value":"auto","name":"default"},{"value":"low","name":"low"},{"value":"high","name":"high"}]},{"id":"fast","name":"Fast Mode","description":"Uses the model's fast lane","category":"model_config","type":"select","currentValue":"false","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"session_info_update","title":"Untitled session","updatedAt":"<time>"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"usage_update","used":4096,"size":200000}}}
+        ++ "\n" },
+        .{ .rich = false, .expected =
+        \\{"jsonrpc":"2.0","id":1,"result":{"sessionId":"<sid>","configOptions":[{"id":"provider","name":"Provider","category":"model_config","type":"select","currentValue":"gateway","options":[{"value":"gateway","name":"Vercel AI Gateway"},{"value":"codex","name":"Codex subscription"},{"value":"grok","name":"Grok subscription"}]},{"id":"model","name":"Model","category":"model","type":"select","currentValue":"test/model","options":[{"value":"test/model","name":"test/model"}]},{"id":"mode","name":"Session Mode","description":"Controls how the agent requests permission","category":"mode","type":"select","currentValue":"inspect","options":[{"value":"review","name":"Review","description":"Review changes"},{"value":"inspect","name":"Inspect","description":"Inspect a workspace"}]},{"id":"effort","name":"Reasoning Effort","description":"Controls how much the model thinks before responding","category":"thought_level","type":"select","currentValue":"auto","options":[{"value":"auto","name":"default"},{"value":"low","name":"low"},{"value":"high","name":"high"}]},{"id":"fast","name":"Fast Mode","description":"Uses the model's fast lane","category":"model_config","type":"select","currentValue":"false","options":[{"value":"false","name":"off"},{"value":"true","name":"on"}]}],"modes":{"currentModeId":"inspect","availableModes":[{"id":"review","name":"Review","description":"Review changes"},{"id":"inspect","name":"Inspect","description":"Inspect a workspace"}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"available_commands_update","availableCommands":[]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"session_info_update","title":"Untitled session","updatedAt":"<time>"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"<sid>","update":{"sessionUpdate":"usage_update","used":4096,"size":200000}}}
+        ++ "\n" },
+    };
+    for (clients) |client| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+        defer alloc.free(home_path);
+        const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace_path);
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-new.jsonl", .{ .read = true });
+        defer capture.close(io_mod.getIo());
+        var test_host = server.testHost(arena);
+        defer test_host.deinit();
+        var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+        defer state.deinit();
+        state.host.cfg.auth_mode = .host_managed;
+        state.credential_source = .host_managed;
+        state.host.cfg.allow_acp_mcp = false;
+        state.host.cfg.home_override = home_path;
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+        if (client.rich) state.extensions = sh_fx.Set.initMany(&.{.permission_mode});
+        // A model with a context window, two effort levels and a fast lane, so the usage
+        // update is sent and the effort and fast options are listed.
+        const StandIn = struct {
+            fn capabilities(_: []const u8) model_capabilities.Capabilities {
+                return .{
+                    .context_window = 200_000,
+                    .reasoning_efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
+                        types.ReasoningEffort.literal("low"),
+                        types.ReasoningEffort.literal("high"),
+                    }),
+                    .supports_fast_mode = true,
+                };
+            }
+        };
+        state.host.cfg.provider_set.gateway.fallback_model_capabilities_fn = StandIn.capabilities;
+
+        var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = "{\"mcpServers\":[]}" };
+        try handleNewSession(&state, arena, &new_msg);
+        const session = server.firstSession(&state).?;
+        session.context_used.store(4096, .release);
+        try sendTurnSessionInfoUpdate(session, alloc, true);
+        try sendTurnSessionUsageUpdate(session, session.model, session.provider, alloc);
+        try capture.sync(io_mod.getIo());
+
+        var read_back = try tmp.dir.openFile(io_mod.getIo(), "acp-new.jsonl", .{});
+        defer read_back.close(io_mod.getIo());
+        const out = try io_mod.readFileToEnd(alloc, &read_back, 256 * 1024);
+        defer alloc.free(out);
+        const shown = try infoLinesForTest(alloc, out, &.{
+            .{ session.session_id, "<sid>" },
+            .{ workspace_path, "<workspace>" },
+            .{ home_path, "<home>" },
+        });
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(client.expected, shown);
+    }
+}
+
 test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
