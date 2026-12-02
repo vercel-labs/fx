@@ -5956,7 +5956,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             permission_mode,
             &active.usage,
             input_id,
-        ) catch |err| .{
+        ) catch |err| if (err == error.Cancelled) .{ .stop_reason = .cancelled } else .{
             .rpc_error = .{
                 .code = ErrorCode.internal_error,
                 // A storage fault is named (D29); the wasm host keeps the error name.

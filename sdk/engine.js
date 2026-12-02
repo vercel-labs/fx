@@ -266,6 +266,8 @@ const imageWindowLimits = Symbol.for("libfx.imageWindow");
 // Marks an error the core answered a request with, as opposed to one from a
 // core that stopped answering.
 export const coreAnswered = Symbol.for("libfx.coreAnswered");
+// The host refused a prompt because its turn was cancelled before the prompt was sent.
+class CancelledBeforePrompt extends Error {}
 
 /**
  * Another writer took over the session after this agent loaded it. A
@@ -1662,7 +1664,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   const send = (message) => {
     if (closing) throw new Error("fx agent is closing");
     emit("acp.send", { message });
-    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new Error("Cancelled");
+    if (message.method === "session/prompt" && activeTurn?.cancelled) throw new CancelledBeforePrompt("Cancelled");
     runtime.write(`${JSON.stringify(message)}\n`);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
@@ -2538,7 +2540,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           terminalError = reportJournalFailure();
           throw terminalError;
         }
-        if (cancelled && error.message === "Cancelled") return { stopReason: "cancelled" };
+        if (cancelled && error instanceof CancelledBeforePrompt) return { stopReason: "cancelled" };
         terminalError = error;
         throw terminalError;
       })
