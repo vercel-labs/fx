@@ -4,7 +4,7 @@
 (* against AcpPromptDelivery. TraceLog and the constants come from the     *)
 (* generated AcpPromptDeliveryObs module. Each element names one action of *)
 (* the model and, where the driver observed it, every prompt's answer so   *)
-(* far and what the running turn's model request held.                     *)
+(* far, what the running turn's model request held, and the turn's phase.  *)
 (*                                                                         *)
 (* NotDone is a sentinel: TLC reporting it violated means every            *)
 (* observation matched a step of the model. Exhausting the search without *)
@@ -30,6 +30,7 @@ StepFor(o) ==
 Checked(o) ==
     /\ o.checkAnswers => answers' = o.answers
     /\ o.checkCtx => (running' /\ cur'.ctx = o.ctx)
+    /\ o.checkPhase => (running' /\ phase' = o.phase)
 
 TraceInit == /\ i = 0
              /\ Init

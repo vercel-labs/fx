@@ -1,7 +1,7 @@
 // TLC trace validation: turns one observed run into the generated
 // AcpPromptDeliveryObs module and asks TLC whether it is a behavior of
 // tests/tla/acp/AcpPromptDelivery.tla, through AcpPromptDeliveryTrace.tla.
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runTlc, sha256Text, writeJson } from "./tlc";
 
@@ -16,6 +16,9 @@ export type Observation = {
   answers: Record<string, Answer>;
   checkCtx: boolean;
   ctx: string[];
+  /// The running turn's phase after the step, where the driver observed it.
+  checkPhase?: boolean;
+  phase?: string;
   detail?: unknown;
 };
 
@@ -29,7 +32,7 @@ export function obsModule(observations: Observation[], bounds: Bounds): string {
   const answers = (record: Record<string, Answer>) =>
     `[${bounds.msgs.map((m) => `${m} |-> ${answer(record[m] ?? NO_ANSWER)}`).join(", ")}]`;
   const record = (o: Observation) =>
-    `[act |-> ${tla(o.act)}, msg |-> ${tla(o.msg)}, checkAnswers |-> ${bool(o.checkAnswers)}, answers |-> ${answers(o.answers)}, checkCtx |-> ${bool(o.checkCtx)}, ctx |-> {${o.ctx.map(tla).join(", ")}}]`;
+    `[act |-> ${tla(o.act)}, msg |-> ${tla(o.msg)}, checkAnswers |-> ${bool(o.checkAnswers)}, answers |-> ${answers(o.answers)}, checkCtx |-> ${bool(o.checkCtx)}, ctx |-> {${o.ctx.map(tla).join(", ")}}, checkPhase |-> ${bool(o.checkPhase ?? false)}, phase |-> ${tla(o.phase ?? "")}]`;
   return [
     "---------------------- MODULE AcpPromptDeliveryObs ----------------------",
     "(* Generated from one observed fx acp run. *)",
@@ -61,7 +64,42 @@ const TRACE_CFG = [
   "",
 ].join("\n");
 
+// The model's Today semantics (Rules = FALSE) let a steer wait while the reply
+// streams. A run the rules reject is replayed there with the rules' invariants:
+// the one the replay violates names the rule fx broke, as
+// AcpPromptDeliveryToday-interrupt does for NoSteerWaitsOnReply.
+const DIAGNOSE_CFG = [
+  "CONSTANTS",
+  "    Rules = FALSE",
+  "    Msgs <- TMsgs",
+  "    MaxTools <- TMaxTools",
+  "    MaxCancels <- TMaxCancels",
+  "    AllowClose <- TAllowClose",
+  "INIT TraceInit",
+  "NEXT TraceNext",
+  "INVARIANTS",
+  "    NoSteerWaitsOnReply",
+  "    AtMostOnce",
+  "    NothingLost",
+  "    DeliveryValues",
+  "    AbsorbedAfterRequest",
+  "    QueuedInOrder",
+  "CHECK_DEADLOCK FALSE",
+  "",
+].join("\n");
+
 export type Verdict = "ACCEPTED" | "REJECTED" | "TOOL_ERROR";
+
+/// For a rejected run: the rules property its replay under the Today semantics
+/// violates, or null when that replay violates none.
+async function diagnose(dir: string): Promise<string | null> {
+  const diagDir = join(dir, "diagnose");
+  mkdirSync(diagDir, { recursive: true });
+  writeFileSync(join(diagDir, "AcpPromptDeliveryObs.tla"), readFileSync(join(dir, "AcpPromptDeliveryObs.tla"), "utf8"));
+  writeFileSync(join(diagDir, "AcpPromptDeliveryDiagnose.cfg"), DIAGNOSE_CFG);
+  const run = await runTlc(diagDir, "AcpPromptDeliveryTrace.tla", "AcpPromptDeliveryDiagnose.cfg", ["AcpPromptDelivery.tla", "AcpPromptDeliveryTrace.tla"]);
+  return run.exitCode === 12 ? run.violated : null;
+}
 
 export async function validate(observations: Observation[], dir: string, bounds: Bounds) {
   mkdirSync(dir, { recursive: true });
@@ -89,7 +127,7 @@ export async function validate(observations: Observation[], dir: string, bounds:
     matched,
     length: observations.length,
     bounds,
-    firstDivergence: verdict === "REJECTED" ? { step: matched + 1, observation: observations[matched] ?? null } : null,
+    firstDivergence: verdict === "REJECTED" ? { step: matched + 1, observation: observations[matched] ?? null, violates: await diagnose(dir) } : null,
     tlc: { exitCode: run.exitCode, violated: run.violated, finalIndex, depth: run.depth, durationMs: run.durationMs },
     obs_sha256: sha256Text(obs),
   };
