@@ -83,6 +83,17 @@ class MoveEngineFolderTests(unittest.TestCase):
             (repo / "src/core/agent/x.zig").read_text(encoding="utf-8"),
         )
 
+    def test_an_import_the_move_does_not_touch_keeps_its_text(self) -> None:
+        # A path longer than it needs to be still names the same file; a move
+        # that moves neither end leaves it as it is.
+        files = {**RECOVERY, "src/core/config/startup.zig": 'const provider = @import("../config/provider.zig");\n', "src/core/config/provider.zig": ""}
+        repo = make_repo(self.root, files)
+        code, out, err = run_tool(repo, *MOVE)
+        self.assertEqual(0, code, err)
+        self.assertEqual('const provider = @import("../config/provider.zig");\n', (repo / "src/core/config/startup.zig").read_text(encoding="utf-8"))
+        self.assertIn("moved 2 files from src/core/recovery/", out)
+        self.assertIn("rewrote imports in 3 files", out)
+
     def test_git_log_follow_finds_a_moved_file_from_before_the_move(self) -> None:
         repo = make_repo(self.root, RECOVERY)
         self.assertEqual(0, run_tool(repo, *MOVE)[0])

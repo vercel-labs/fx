@@ -159,8 +159,9 @@ def resolve(source: str, name: str) -> str:
 
 def rewrite_imports(text: str, source_old: str, source_new: str, mapping: Mapping) -> str:
     """`text` of the file that moves from `source_old` to `source_new`, with
-    each import of a file that exists after the move written from its new
-    place. An import of nothing stays as it is."""
+    each import that the move touches written from the importer's new place:
+    an import of a moved file, an import a moved file makes, and an import of
+    an old path under a moved folder. Any other import stays as it is."""
     if "@import" not in text:
         return text
     lines = text.split("\n")
@@ -176,8 +177,13 @@ def rewrite_imports(text: str, source_old: str, source_new: str, mapping: Mappin
         name = string_value(match.group(1))
         if not name.endswith(".zig"):
             continue
-        target = mapping.moved(resolve(source_old, name))
+        resolved = resolve(source_old, name)
+        target = mapping.moved(resolved)
         if target not in mapping.after:
+            continue
+        # Neither end moves: the import stays as written, even when a
+        # shorter path names the same file.
+        if source_new == source_old and target == resolved:
             continue
         wanted = relative_import(source_new, target)
         if wanted == name:
@@ -422,7 +428,7 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
     for item in moves:
         count = sum(1 for path in to_move if path.startswith(item.old + "/"))
         if count:
-            print(f"moved {count} files from {item.old}/ to {item.new}/")
+            print(f"moved {count} {'file' if count == 1 else 'files'} from {item.old}/ to {item.new}/")
     for path in kept:
         print(f"kept on the host: {path}")
     if import_texts:
