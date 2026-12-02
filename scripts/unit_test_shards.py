@@ -37,7 +37,7 @@ import re
 import sys
 from collections import defaultdict
 
-from scripts.check_libfx_boundary import import_paths
+from scripts.zig_imports import import_paths
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
@@ -310,7 +310,7 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
             reachable.add(current.relative_to(src_resolved).as_posix())
         except ValueError:
             continue
-        # The same reader as the libfx boundary check, so space, comments, and
+        # The reader every repository script uses, so space, comments, and
         # zig fmt's trailing comma inside the call never hide an import.
         for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
             if not rel.endswith(".zig"):
