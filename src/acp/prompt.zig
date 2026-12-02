@@ -9674,6 +9674,94 @@ test "an audience member gets each update in the owner's bytes, and turn progres
     try std.testing.expectEqual(follower_before, follower_wire.bytes.items.len);
 }
 
+/// `bytes` with each 32-digit hex message id replaced by `<id>`, since fx picks them at random.
+/// The caller frees the result.
+fn withMessageIdsHidden(alloc: Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < bytes.len) {
+        var end = index;
+        while (end < bytes.len and std.ascii.isHex(bytes[end]) and !std.ascii.isUpper(bytes[end])) end += 1;
+        if (end - index == 32) {
+            try out.appendSlice(alloc, "<id>");
+            index = end;
+        } else if (end > index) {
+            try out.appendSlice(alloc, bytes[index..end]);
+            index = end;
+        } else {
+            try out.append(alloc, bytes[index]);
+            index += 1;
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+// Pins the bytes each client of a shared session gets for a turn's text, a
+// tool call and a notice: the owner lists `sh.fx/toolCall` and
+// `sh.fx/commandResult` and shows notices, the follower lists nothing. The
+// expected bytes are the ones fx sent before the turn's sends went through
+// `src/protocol/libfx/sink.zig`.
+test "two clients of a session get the same bytes for a turn's text, tool call and notice" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .tool_call, .command_result });
+    const session = server.firstSession(&state).?;
+    // The main client's record copies its settings when the session opens, before this test sets them.
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1" };
+    defer ctx.deinitPublishedToolCalls();
+
+    try ctx.sendAgentText(ctx.assistantMessageId(), "Reading the file.");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const call_id = try ctx.sendToolCallPending(arena_state.allocator(), .{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" });
+    try ctx.sendToolCallCompletedWithCommandResult(call_id, "one line", null);
+    const notice = (try ctx.noticeParams(.info, "Heads up.")).?;
+    defer alloc.free(notice);
+    deliverNotice(&ctx, notice, "Heads up.", .shared, "test notice");
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const follower_bytes = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Reading the file."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"},"_meta":{"sh.fx/toolCall":{"internal":false}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"one line"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"notice","severity":"info","title":"Heads up."}}}
+    ++ "\n", owner);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Reading the file."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call","toolCallId":"call_1","name":"read_file","title":"Reading","kind":"read","status":"pending","rawInput":{"path":"a.txt"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"tool_call_update","toolCallId":"call_1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"one line"}}]}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Heads up."}}}}
+    ++ "\n", follower_bytes);
+}
+
 test "an audience member whose write fails is dropped, and the owner still gets the update" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
