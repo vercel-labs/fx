@@ -855,7 +855,9 @@ fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    return saved.model;
+    // A parse of text also takes an array of numbers as its bytes.
+    const model = saved.model orelse return null;
+    return if (std.unicode.utf8ValidateSlice(model)) model else null;
 }
 
 /// The totals a `set usage` value holds. A newer fx's extra fields are
@@ -8469,9 +8471,13 @@ fn blobRefOf(data: []const u8) ?[]const u8 {
 }
 
 /// A `compacted` line's data. A field this fx doesn't know is refused, as
-/// the replay has always done. Strings are in `a` or `data`.
+/// the replay has always done, and so is a summary that is not UTF-8.
+/// Strings are in `a` or `data`.
 fn decodeCompacted(a: Allocator, data: []const u8) !CompactedData {
-    return json_decode.parseFromSliceLeaky(CompactedData, a, data, .{});
+    const compacted = try json_decode.parseFromSliceLeaky(CompactedData, a, data, .{});
+    // A parse of text also takes an array of numbers as its bytes.
+    if (!std.unicode.utf8ValidateSlice(compacted.summary)) return error.InvalidSessionFormat;
+    return compacted;
 }
 
 const CompactedData = struct {
@@ -8802,6 +8808,8 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             "\"\"",
             "\"\\ud800\"",
             // Arrays of numbers, which fx never writes: no text is read from them.
+            "{\"model\":[255]}",
+            "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}",
             "[255]",
             "[27,91,50,74]",
             "[101,110]",
