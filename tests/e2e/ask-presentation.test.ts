@@ -870,6 +870,44 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY stdout names a session's interact and stop by the session's program also when they send a null or empty command",
+    async () => {
+      // Strict-schema models send null, "" or "null" for the fields an action
+      // does not use, and the shell tool drops them before it runs, so these
+      // calls act on the session as the ones above do.
+      const secret = "FAKEVALUE" + "1234567890".repeat(5);
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
+        fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
+        fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
+        fakeGatewayFinalText("The sleep is stopped."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Start a sleep, then stop it."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 40,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const rows = scrollback
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /^[●├└] /.test(line));
+      expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 3 calls"]);
+      expect(scrollback).not.toContain("FAKEVALUE");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "ask in a terminal stream error after a partial line keeps the committed text once",
     async () => {
       const root = createRoot();

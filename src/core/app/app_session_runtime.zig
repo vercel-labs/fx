@@ -4738,24 +4738,15 @@ pub fn Runtime(comptime App: type) type {
                     return self.app.historicalToolActivityKind(agents.screenAgentOf(self.app), call);
                 }
 
-                /// Terminal-session actions (interact, stop) carry no command
-                /// argument; restore their full launch command from the recorded
-                /// session label so resumed rows reclip to the live width.
-                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
+                /// Names the row of a saved call that acts on a terminal
+                /// session, such as an interact or a stop, by the session's
+                /// full launch command from its recorded label, so resumed
+                /// rows reclip to the live width; `label` is the verb the
+                /// finished row puts first.
+                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall, label: []const u8) void {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
-                    const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        self.app.toolRegistry(agents.screenAgentOf(self.app)),
-                        call,
-                    ) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical session action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    } orelse return;
                     const reflow = historicalSessionReflow(scratch, self.labels, call) orelse {
                         debug_trace.logf(
                             "session",
@@ -4800,8 +4791,8 @@ pub fn Runtime(comptime App: type) type {
                                 .{ entry_id, @errorName(err) },
                             );
                         },
-                        .unnamed => {},
-                        .no_command => try self.attachSessionCommandDisplay(entry_id, call),
+                        .session => |label| self.attachSessionCommandDisplay(entry_id, call, label),
+                        .none, .unnamed => {},
                     }
                 }
 
@@ -5114,8 +5105,10 @@ pub fn Runtime(comptime App: type) type {
         /// Records the launch command of a completed `run` call whose result
         /// still owns a live session, so later interact/stop calls naming that
         /// session render the command instead of the raw session id. Calls
-        /// without a command argument, or whose result names no session,
-        /// return without recording.
+        /// that run no command, or whose result names no session, return
+        /// without recording: an interact or a stop can carry a `command` the
+        /// tool drops, such as a strict-schema model's "null", and that must
+        /// not rename the session.
         fn recordHistoricalSessionLabel(
             app: *App,
             labels: *HistoricalSessionLabels,
@@ -5126,6 +5119,7 @@ pub fn Runtime(comptime App: type) type {
             defer mem_utils.deinit_arena(scratch_state);
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
+            if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
             const command = tool_args.optionalStringArg(args, "command") orelse return;
             const output = if (result.output.len > 0)
                 result.output
