@@ -144,11 +144,12 @@ pub const Store = struct {
         return io_mod.readFileToEnd(alloc, &file, max_bytes);
     }
 
-    /// Opens a stored artifact, following a link as before. A FIFO or other
-    /// non-regular file is refused without a wait, as a corrupt store, the same
-    /// answer `contains` gives for such an entry.
+    /// Opens a stored artifact without following a link. A symlink, a FIFO, or
+    /// another non-regular file is refused without a wait, as a corrupt store,
+    /// the same answer `contains` and `reconcile` give for such an entry, so a
+    /// link swapped in after `contains` never opens a file outside the store.
     fn openArtifactFile(path: []const u8) !std.Io.File {
-        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .no_follow) catch |err| switch (err) {
             error.FileNotFound => return error.ArtifactNotFound,
             error.DurablePathUnsafe => return error.CorruptArtifactStore,
             else => return err,
@@ -201,7 +202,7 @@ pub const Store = struct {
                 else => return error.CorruptArtifactStore,
             }
             try validateHandle(entry.name);
-            const stat = try dir.statFile(io_mod.getIo(), entry.name, .{});
+            const stat = try dir.statFile(io_mod.getIo(), entry.name, .{ .follow_symlinks = false });
             if (stat.kind != .file) return error.CorruptArtifactStore;
             used_bytes = checkedAdd(used_bytes, stat.size) catch return error.ArtifactQuotaExceeded;
             file_count += 1;
@@ -454,6 +455,26 @@ test "FXC-2762: a regular artifact opens through the regular-file helper" {
     var buffer: [32]u8 = undefined;
     const len = try file.readPositionalAll(io_mod.getIo(), &buffer, 0);
     try std.testing.expectEqualStrings("artifact body", buffer[0..len]);
+}
+
+test "FXC-2788: a symlink artifact is refused as a corrupt store, and its target is never opened" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "outside.bin", .data = "outside body" });
+    tmp.dir.symLink(io_mod.getIo(), "outside.bin", "artifact-live-link.bin", .{ .is_directory = false }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    try tmp.dir.symLink(io_mod.getIo(), "missing.bin", "artifact-dangling-link.bin", .{ .is_directory = false });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    for ([_][]const u8{ "artifact-live-link.bin", "artifact-dangling-link.bin" }) |name| {
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, name });
+        defer alloc.free(path);
+        try std.testing.expectError(error.CorruptArtifactStore, Store.openArtifactFile(path));
+    }
 }
 
 test "web_fetch binary artifact write is byte exact" {

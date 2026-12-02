@@ -23,15 +23,17 @@ const std = @import("std");
 /// speak another one, and is refused with a reason rather than misread.
 pub const protocol_version: u32 = 1;
 
-/// The requests a state can hold at once.
-pub const max_slots = 16;
+/// The requests a state can hold at once, in any stage: one for each
+/// connection the bridge serves (`mcp_call_bridge.zig` `max_connections`).
+pub const max_entries = 64;
 
 /// How long a request may wait for a shell call to follow its command.
 pub const follow_wait_ms: u32 = 120_000;
 
-/// Requests held at once, abandoned ones included, unless the shell asks for
-/// fewer.
-pub const default_capacity: u8 = 8;
+/// Calls in flight at once, unless the shell asks for fewer. Each holds its
+/// result in memory until its reply is written; an allowed request past it
+/// waits in the queue (`Stage.queued`).
+pub const default_capacity: u8 = 16;
 
 /// The bridge's own registration and the shell calls it serves at once. The
 /// bridge refuses a shell call past it (`mcp_call_bridge.zig` `register`).
@@ -55,10 +57,16 @@ pub const RequestId = enum(u64) {
 pub const Stage = enum {
     /// The permission check is deciding.
     authorizing,
+    /// Allowed, it waits for one of `capacity` calls in flight, first in
+    /// first out.
+    queued,
     /// The MCP call is running.
     calling,
     /// The reply is being written.
     replying,
+    /// A short answer is being written: a denial, or a refusal after a wait
+    /// that ran out or an end that let the request go. It holds no result.
+    answering,
     /// The client or its owner left while the check was deciding; the shell
     /// still owes its answer.
     abandoned_auth,
@@ -70,10 +78,15 @@ pub const Stage = enum {
 pub const Decision = enum { allow, deny };
 pub const Delivery = enum { delivered, lost };
 
-/// How an MCP call ended. A cancelled call ends `failed`.
-pub const Outcome = enum { ok, tool_error, failed };
+/// How an MCP call ended. A cancelled call ends `failed`. `busy`: the call
+/// waited its full time for room on its MCP server, which already ran its
+/// most calls, and never reached it.
+pub const Outcome = enum { ok, tool_error, failed, busy };
 
-pub const ReplyOutcome = enum { ok, tool_error, failed, denied };
+/// `busy`: the request waited its full time for room, in the queue or on its
+/// server. `ended`: its command, its follower's turn, or the session ended
+/// while it waited in the queue.
+pub const ReplyOutcome = enum { ok, tool_error, failed, denied, busy, ended };
 
 /// Why a request was not admitted, in the order the checks run.
 pub const Refusal = enum { closed, unauthorized, unsupported_version, not_followed, busy };
@@ -102,17 +115,21 @@ pub const Entry = struct {
 
 pub const State = struct {
     open: bool = false,
-    /// Fewer than `max_slots` only when the shell asks; the model uses 2.
+    /// Calls in flight at once (`inFlight`).
     capacity: u8 = default_capacity,
+    /// Requests held at once, in any stage. A request past it is refused
+    /// `busy`. Fewer than `max_entries` only when the shell asks.
+    entry_limit: u8 = max_entries,
     owners: [max_owners]?Owner = @splat(null),
     /// The id the next admitted request takes.
     next: u64 = 0,
-    slots: [max_slots]?Entry = @splat(null),
+    slots: [max_entries]?Entry = @splat(null),
 
-    /// The zero state of a process whose bridge holds `capacity` requests.
-    pub fn init(capacity: u8) State {
-        std.debug.assert(capacity >= 1 and capacity <= max_slots);
-        return .{ .capacity = capacity };
+    /// The zero state of a process whose bridge runs `capacity` calls at once
+    /// and holds `entry_limit` requests.
+    pub fn init(capacity: u8, entry_limit: u8) State {
+        std.debug.assert(capacity >= 1 and capacity <= entry_limit and entry_limit <= max_entries);
+        return .{ .capacity = capacity, .entry_limit = entry_limit };
     }
 };
 
@@ -137,6 +154,8 @@ pub const Event = union(enum) {
     reply_done: struct { id: RequestId, delivery: Delivery },
     /// The client's connection closed.
     client_gone: RequestId,
+    /// A request waited its full time for room (the shell's deadline).
+    queue_timeout: RequestId,
 };
 
 pub const Work = struct {
@@ -161,8 +180,8 @@ pub const Effect = union(enum) {
     log: struct { id: RequestId, drop: Drop },
 };
 
-/// At most one effect per held request, on a stop or an owner's end.
-pub const max_effects = max_slots;
+/// At most one effect per request the state holds, on a stop or an owner's end.
+pub const max_effects = max_entries;
 
 pub const Output = struct {
     state: State,
@@ -192,6 +211,7 @@ pub fn step(state: State, event: Event) Output {
         .call_finished => |finished| onCallFinished(state, finished.id, finished.outcome),
         .reply_done => |done| onReplyDone(state, done.id, done.delivery),
         .client_gone => |id| onClientGone(state, id),
+        .queue_timeout => |id| onQueueTimeout(state, id),
     };
 }
 
@@ -279,7 +299,7 @@ fn refusal(state: State, owner: ?OwnerId, version: u32) ?Refusal {
     if (owner == null) return .unauthorized;
     if (version != protocol_version) return .unsupported_version;
     if (!isFollowed(state, owner.?)) return .not_followed;
-    if (held(state) >= state.capacity) return .busy;
+    if (entryCount(state) >= state.entry_limit) return .busy;
     return null;
 }
 
@@ -297,23 +317,24 @@ fn onRequest(state: State, token: Token, version: u32) Output {
     return out;
 }
 
+/// An allowed request joins the queue, and runs at once only when it is
+/// first and a call fits.
 fn onAuthorized(state: State, id: RequestId, decision: Decision) Output {
     const index = slotOf(state, id) orelse return logged(state, id, .stale);
-    const entry = state.slots[index].?;
     var out: Output = .{ .state = state };
-    switch (entry.stage) {
+    switch (state.slots[index].?.stage) {
         .authorizing => switch (decision) {
             .allow => {
-                out.state.slots[index].?.stage = .calling;
-                out.push(.{ .call = .{ .id = id, .owner = entry.owner } });
+                out.state.slots[index].?.stage = .queued;
+                promote(&out);
             },
             .deny => {
-                out.state.slots[index].?.stage = .replying;
+                out.state.slots[index].?.stage = .answering;
                 out.push(.{ .reply = .{ .id = id, .outcome = .denied } });
             },
         },
         .abandoned_auth => out.state.slots[index] = null,
-        .calling, .replying, .abandoned_call => return logged(state, id, .stale),
+        .queued, .calling, .replying, .answering, .abandoned_call => return logged(state, id, .stale),
     }
     return out;
 }
@@ -323,32 +344,93 @@ fn onCallFinished(state: State, id: RequestId, outcome: Outcome) Output {
     var out: Output = .{ .state = state };
     switch (state.slots[index].?.stage) {
         .calling => {
+            const reply: ReplyOutcome = switch (outcome) {
+                .ok => .ok,
+                .tool_error => .tool_error,
+                .failed => .failed,
+                .busy => .busy,
+            };
             out.state.slots[index].?.stage = .replying;
-            out.push(.{ .reply = .{ .id = id, .outcome = replyOutcome(outcome) } });
+            out.push(.{ .reply = .{ .id = id, .outcome = reply } });
         },
         .abandoned_call => {
             out.state.slots[index] = null;
-            if (outcome != .failed) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });
+            if (outcome == .ok or outcome == .tool_error) out.push(.{ .log = .{ .id = id, .drop = .result_dropped } });
+            promote(&out);
         },
-        .authorizing, .replying, .abandoned_auth => return logged(state, id, .stale),
+        .authorizing, .queued, .replying, .answering, .abandoned_auth => return logged(state, id, .stale),
     }
     return out;
 }
 
 fn onReplyDone(state: State, id: RequestId, delivery: Delivery) Output {
     const index = slotOf(state, id) orelse return logged(state, id, .stale);
-    if (state.slots[index].?.stage != .replying) return logged(state, id, .stale);
+    switch (state.slots[index].?.stage) {
+        .replying, .answering => {},
+        else => return logged(state, id, .stale),
+    }
     var out: Output = .{ .state = state };
     out.state.slots[index] = null;
     if (delivery == .lost) out.push(.{ .log = .{ .id = id, .drop = .reply_lost } });
+    promote(&out);
     return out;
 }
 
+/// A request that waits for room ran nothing, so it just leaves.
 fn onClientGone(state: State, id: RequestId) Output {
     const index = slotOf(state, id) orelse return quiet(state);
     var out: Output = .{ .state = state };
-    letGo(&out, index);
+    switch (state.slots[index].?.stage) {
+        .queued => out.state.slots[index] = null,
+        else => letGo(&out, index),
+    }
     return out;
+}
+
+fn onQueueTimeout(state: State, id: RequestId) Output {
+    const index = slotOf(state, id) orelse return logged(state, id, .stale);
+    if (state.slots[index].?.stage != .queued) return logged(state, id, .stale);
+    var out: Output = .{ .state = state };
+    out.state.slots[index].?.stage = .answering;
+    out.push(.{ .reply = .{ .id = id, .outcome = .busy } });
+    return out;
+}
+
+/// Starts the queued requests that fit, lowest id first, so no request is
+/// passed and no room idles while one waits (`tests/tla/mcp_call/spec/McpCall.tla`
+/// FifoPromotion, WorkConserving).
+fn promote(out: *Output) void {
+    while (inFlight(out.state) < out.state.capacity) {
+        const index = firstQueued(out.state) orelse return;
+        const entry = &out.state.slots[index].?;
+        entry.stage = .calling;
+        out.push(.{ .call = .{ .id = entry.id, .owner = entry.owner } });
+    }
+}
+
+/// Calls whose results may be in memory: running, replying, or let go but
+/// still running.
+fn inFlight(state: State) usize {
+    var count: usize = 0;
+    for (state.slots) |slot| {
+        const entry = slot orelse continue;
+        switch (entry.stage) {
+            .calling, .replying, .abandoned_call => count += 1,
+            else => {},
+        }
+    }
+    return count;
+}
+
+fn firstQueued(state: State) ?usize {
+    var first: ?usize = null;
+    for (state.slots, 0..) |slot, index| {
+        const entry = slot orelse continue;
+        if (entry.stage != .queued) continue;
+        if (first) |current| if (@backingInt(state.slots[current].?.id) < @backingInt(entry.id)) continue;
+        first = index;
+    }
+    return first;
 }
 
 /// Lets go of the work in flight of `owner`'s requests, or of every request.
@@ -361,7 +443,8 @@ fn abandonWhere(out: *Output, owner: ?OwnerId) void {
 }
 
 /// A waiting prompt is withdrawn and a running call cancelled. The request
-/// keeps its slot until the shell reports that its work ended.
+/// keeps its entry until the shell reports that its work ended. A request
+/// that waits for room ran nothing, and its client hears that it ended.
 fn letGo(out: *Output, index: usize) void {
     const entry = &out.state.slots[index].?;
     switch (entry.stage) {
@@ -373,16 +456,12 @@ fn letGo(out: *Output, index: usize) void {
             entry.stage = .abandoned_call;
             out.push(.{ .cancel = entry.id });
         },
-        .replying, .abandoned_auth, .abandoned_call => {},
+        .queued => {
+            entry.stage = .answering;
+            out.push(.{ .reply = .{ .id = entry.id, .outcome = .ended } });
+        },
+        .replying, .answering, .abandoned_auth, .abandoned_call => {},
     }
-}
-
-fn replyOutcome(outcome: Outcome) ReplyOutcome {
-    return switch (outcome) {
-        .ok => .ok,
-        .tool_error => .tool_error,
-        .failed => .failed,
-    };
 }
 
 /// The owner whose token this is. Every registered token is compared in
@@ -410,7 +489,13 @@ fn slotOf(state: State, id: RequestId) ?usize {
     return null;
 }
 
-fn held(state: State) usize {
+/// Request `id`'s stage, or null once the state no longer holds it.
+pub fn stageOf(state: State, id: RequestId) ?Stage {
+    const index = slotOf(state, id) orelse return null;
+    return state.slots[index].?.stage;
+}
+
+fn entryCount(state: State) usize {
     var count: usize = 0;
     for (state.slots) |slot| {
         if (slot != null) count += 1;
@@ -418,7 +503,7 @@ fn held(state: State) usize {
     return count;
 }
 
-/// A free slot; the caller has checked `held(state) < state.capacity`.
+/// A free slot; the caller has checked `entryCount(state) < state.entry_limit`.
 fn freeSlot(state: State) usize {
     for (state.slots, 0..) |slot, index| {
         if (slot == null) return index;
@@ -433,7 +518,7 @@ pub const Abstract = struct {
     next: u64,
     owners_buffer: [max_owners]Owner = undefined,
     owners_len: usize = 0,
-    entries_buffer: [max_slots]Entry = undefined,
+    entries_buffer: [max_entries]Entry = undefined,
     entries_len: usize = 0,
 
     pub fn owners(self: *const Abstract) []const Owner {
@@ -496,7 +581,7 @@ fn single(out: Output) Effect {
 }
 
 test "a request is admitted only with a token in force and the supported version" {
-    const closed = State.init(2);
+    const closed = State.init(2, 2);
     try testing.expectEqual(Effect{ .refuse = .closed }, single(step(closed, .{ .request = .{ .token = main_token, .version = 1 } })));
 
     const open = run(closed, &.{.{ .started = main_token }});
@@ -516,7 +601,7 @@ test "a request is admitted only with a token in force and the supported version
 }
 
 test "a full owner table leaves a new owner out, and its requests are refused" {
-    var state = run(State.init(2), &.{.{ .started = main_token }});
+    var state = run(State.init(2, 2), &.{.{ .started = main_token }});
     var n: u32 = 1;
     while (n < max_owners) : (n += 1) {
         var token: Token = @splat(0);
@@ -532,7 +617,7 @@ test "a full owner table leaves a new owner out, and its requests are refused" {
 }
 
 test "a call starts only after the permission check allows it, once per request" {
-    const waiting = run(State.init(2), &.{ .{ .started = main_token }, .{ .request = .{ .token = main_token, .version = 1 } } });
+    const waiting = run(State.init(2, 2), &.{ .{ .started = main_token }, .{ .request = .{ .token = main_token, .version = 1 } } });
     const allowed = step(waiting, .{ .authorized = .{ .id = rid(0), .decision = .allow } });
     try testing.expectEqual(Effect{ .call = .{ .id = rid(0), .owner = .main } }, single(allowed));
     // A second answer is stale: it is logged and starts nothing.
@@ -545,7 +630,7 @@ test "a call starts only after the permission check allows it, once per request"
 }
 
 test "a subagent's requests act for it, and its end lets them go" {
-    const two = run(State.init(2), &.{
+    const two = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .owner_added = .{ .owner = child, .token = child_token } },
         .{ .owner_followed = child },
@@ -562,7 +647,7 @@ test "a subagent's requests act for it, and its end lets them go" {
 }
 
 test "stopping lets work go, but each request keeps its slot until its work ends" {
-    const busy = run(State.init(2), &.{
+    const busy = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
@@ -581,7 +666,7 @@ test "stopping lets work go, but each request keeps its slot until its work ends
 }
 
 test "a result whose client is gone is dropped and logged, and so is a reply that was lost" {
-    const calling = run(State.init(2), &.{
+    const calling = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .authorized = .{ .id = rid(0), .decision = .allow } },
@@ -597,7 +682,7 @@ test "a result whose client is gone is dropped and logged, and so is a reply tha
 }
 
 test "abstract lists registrations by owner and entries by id" {
-    const state = run(State.init(3), &.{
+    const state = run(State.init(3, 3), &.{
         .{ .started = main_token },
         .{ .request = .{ .token = main_token, .version = 1 } },
         .{ .request = .{ .token = main_token, .version = 1 } },
@@ -630,28 +715,36 @@ fn randomEvent(random: std.Random) Event {
         7 => .{ .reply_done = .{ .id = any_id, .delivery = if (random.boolean()) .delivered else .lost } },
         8 => .{ .owner_followed = child },
         9 => .{ .owner_unfollowed = .{ .owner = child, .cancel = random.boolean() } },
+        10 => .{ .queue_timeout = any_id },
         else => .{ .client_gone = any_id },
     };
 }
 
-test "seeded random event sequences keep the bounds and run at most one call per request" {
+test "seeded random event sequences keep the bounds, the queue's order, and one call per request" {
     var prng = std.Random.DefaultPrng.init(20261029);
     const random = prng.random();
-    for (0..200) |_| {
-        var state = State.init(2);
+    for (0..400) |_| {
+        var state = State.init(2, 4);
         var called: [64]bool = @splat(false);
-        for (0..60) |_| {
+        for (0..80) |_| {
             const before = state;
             const event = randomEvent(random);
             const out = step(state, event);
             state = out.state;
-            try testing.expect(held(state) <= state.capacity);
-            try testing.expect(out.len <= state.capacity);
+            try testing.expect(entryCount(state) <= state.entry_limit);
+            try testing.expect(inFlight(state) <= state.capacity);
+            try testing.expect(out.len <= state.entry_limit);
+            if (firstQueued(state) != null) try testing.expectEqual(@as(usize, state.capacity), inFlight(state));
             for (out.effects()) |effect| switch (effect) {
                 .call => |work| {
-                    // Only an allow for a request waiting on it starts a call.
-                    try testing.expect(event == .authorized and event.authorized.decision == .allow);
-                    try testing.expectEqual(Stage.authorizing, before.slots[slotOf(before, work.id).?].?.stage);
+                    const was = before.slots[slotOf(before, work.id).?].?.stage;
+                    switch (was) {
+                        .queued => {},
+                        .authorizing => try testing.expect(event == .authorized and event.authorized.decision == .allow and event.authorized.id == work.id),
+                        else => return error.TestUnexpectedResult,
+                    }
+                    // No queued request with a lower id is passed.
+                    if (firstQueued(state)) |index| try testing.expect(@backingInt(state.slots[index].?.id) > @backingInt(work.id));
                     const n: usize = @intCast(@backingInt(work.id));
                     try testing.expect(!called[n]);
                     called[n] = true;
@@ -662,21 +755,103 @@ test "seeded random event sequences keep the bounds and run at most one call per
             for (state.slots) |slot| {
                 const entry = slot orelse continue;
                 try testing.expect(@backingInt(entry.id) < state.next);
-                if (entry.stage == .authorizing or entry.stage == .calling) try testing.expect(ownerSlot(state, entry.owner) != null);
+                switch (entry.stage) {
+                    .authorizing, .calling, .queued => try testing.expect(ownerSlot(state, entry.owner) != null),
+                    else => {},
+                }
             }
         }
     }
 }
 
+test "an allowed request past the calls in flight waits its turn, first in first out, and runs when one ends" {
+    const three = run(State.init(1, 4), &.{
+        .{ .started = main_token },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .authorized = .{ .id = rid(0), .decision = .allow } },
+    });
+    // The later allows queue, and nothing is refused.
+    try testing.expectEqual(@as(usize, 0), step(three, .{ .authorized = .{ .id = rid(2), .decision = .allow } }).len);
+    const queued = run(three, &.{ .{ .authorized = .{ .id = rid(2), .decision = .allow } }, .{ .authorized = .{ .id = rid(1), .decision = .allow } } });
+    try testing.expectEqual(Stage.queued, queued.slots[slotOf(queued, rid(1)).?].?.stage);
+    try testing.expectEqual(Stage.queued, queued.slots[slotOf(queued, rid(2)).?].?.stage);
+    // A reply that holds a result keeps its room until it is written; then
+    // the lowest id runs, though it was allowed last.
+    const replying = step(queued, .{ .call_finished = .{ .id = rid(0), .outcome = .ok } });
+    try testing.expectEqual(Effect{ .reply = .{ .id = rid(0), .outcome = .ok } }, single(replying));
+    const next = step(replying.state, .{ .reply_done = .{ .id = rid(0), .delivery = .delivered } });
+    try testing.expectEqual(Effect{ .call = .{ .id = rid(1), .owner = .main } }, single(next));
+    try testing.expectEqual(Stage.queued, next.state.slots[slotOf(next.state, rid(2)).?].?.stage);
+}
+
+test "a prompt and a short answer hold no room, so requests waiting for their checks never make a call wait" {
+    const prompts = run(State.init(1, 4), &.{
+        .{ .started = main_token },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .authorized = .{ .id = rid(0), .decision = .deny } },
+    });
+    // A denial being written and a prompt still deciding take no room.
+    try testing.expectEqual(Effect{ .call = .{ .id = rid(2), .owner = .main } }, single(step(prompts, .{ .authorized = .{ .id = rid(2), .decision = .allow } })));
+    // Only the entry limit refuses a request.
+    const full = run(prompts, &.{.{ .request = .{ .token = main_token, .version = 1 } }});
+    try testing.expectEqual(Effect{ .refuse = .busy }, single(step(full, .{ .request = .{ .token = main_token, .version = 1 } })));
+}
+
+test "a request that waits for room runs nothing when its client leaves, its wait runs out, or its command ends" {
+    const waiting = run(State.init(1, 4), &.{
+        .{ .started = main_token },
+        .{ .owner_added = .{ .owner = child, .token = child_token } },
+        .{ .owner_followed = child },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .request = .{ .token = child_token, .version = 1 } },
+        .{ .authorized = .{ .id = rid(0), .decision = .allow } },
+        .{ .authorized = .{ .id = rid(1), .decision = .allow } },
+    });
+    try testing.expectEqual(Stage.queued, waiting.slots[slotOf(waiting, rid(1)).?].?.stage);
+    const gone = step(waiting, .{ .client_gone = rid(1) });
+    try testing.expectEqual(@as(usize, 0), gone.len);
+    try testing.expectEqual(@as(?usize, null), slotOf(gone.state, rid(1)));
+
+    const timed_out = step(waiting, .{ .queue_timeout = rid(1) });
+    try testing.expectEqual(Effect{ .reply = .{ .id = rid(1), .outcome = .busy } }, single(timed_out));
+    // Its answer holds no room, and a late deadline is stale.
+    try testing.expectEqual(Effect{ .log = .{ .id = rid(1), .drop = .stale } }, single(step(timed_out.state, .{ .queue_timeout = rid(1) })));
+    try testing.expectEqual(Effect{ .log = .{ .id = rid(0), .drop = .stale } }, single(step(waiting, .{ .queue_timeout = rid(0) })));
+
+    const ended = step(waiting, .{ .owner_removed = child });
+    try testing.expectEqual(Effect{ .reply = .{ .id = rid(1), .outcome = .ended } }, single(ended));
+    try testing.expectEqual(Stage.answering, ended.state.slots[slotOf(ended.state, rid(1)).?].?.stage);
+}
+
+test "a call that found no room on its server replies busy, ran nothing, and frees its room" {
+    const two = run(State.init(1, 4), &.{
+        .{ .started = main_token },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .request = .{ .token = main_token, .version = 1 } },
+        .{ .authorized = .{ .id = rid(0), .decision = .allow } },
+        .{ .authorized = .{ .id = rid(1), .decision = .allow } },
+    });
+    const busy = step(two, .{ .call_finished = .{ .id = rid(0), .outcome = .busy } });
+    try testing.expectEqual(Effect{ .reply = .{ .id = rid(0), .outcome = .busy } }, single(busy));
+    try testing.expectEqual(Effect{ .call = .{ .id = rid(1), .owner = .main } }, single(step(busy.state, .{ .reply_done = .{ .id = rid(0), .delivery = .delivered } })));
+    // Let go first, it had no result to drop, so nothing is logged.
+    const left = run(two, &.{.{ .client_gone = rid(0) }});
+    try testing.expectEqual(Effect{ .call = .{ .id = rid(1), .owner = .main } }, single(step(left, .{ .call_finished = .{ .id = rid(0), .outcome = .busy } })));
+}
+
 test "an unfollowed owner's request is refused not_followed and is admitted after owner_followed" {
-    const added = run(State.init(2), &.{
+    const added = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .owner_added = .{ .owner = child, .token = child_token } },
     });
     const refused = step(added, .{ .request = .{ .token = child_token, .version = 1 } });
     try testing.expectEqual(Effect{ .refuse = .not_followed }, single(refused));
     try testing.expectEqual(@as(u64, 0), refused.state.next);
-    try testing.expectEqual(@as(usize, 0), held(refused.state));
+    try testing.expectEqual(@as(usize, 0), entryCount(refused.state));
 
     try testing.expectEqual(@as(usize, 0), step(refused.state, .{ .owner_followed = .main }).len);
     try testing.expectEqual(@as(usize, 0), step(refused.state, .{ .owner_followed = @fromBackingInt(99) }).len);
@@ -690,7 +865,7 @@ test "an unfollowed owner's request is refused not_followed and is admitted afte
 }
 
 test "the refusal order checks version before not_followed and not_followed before busy" {
-    const full = run(State.init(2), &.{
+    const full = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .owner_added = .{ .owner = child, .token = child_token } },
         .{ .request = .{ .token = main_token, .version = 1 } },
@@ -703,7 +878,7 @@ test "the refusal order checks version before not_followed and not_followed befo
 }
 
 test "owner_unfollowed without cancel keeps running work and the token" {
-    const calling = run(State.init(2), &.{
+    const calling = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .owner_added = .{ .owner = child, .token = child_token } },
         .{ .owner_followed = child },
@@ -721,7 +896,7 @@ test "owner_unfollowed without cancel keeps running work and the token" {
 }
 
 test "owner_unfollowed with cancel lets work go and keeps the token" {
-    const active = run(State.init(2), &.{
+    const active = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .owner_added = .{ .owner = child, .token = child_token } },
         .{ .owner_followed = child },
@@ -745,7 +920,7 @@ test "owner_unfollowed with cancel lets work go and keeps the token" {
 }
 
 test "owner_removed still ends a followed owner" {
-    const calling = run(State.init(2), &.{
+    const calling = run(State.init(2, 2), &.{
         .{ .started = main_token },
         .{ .owner_added = .{ .owner = child, .token = child_token } },
         .{ .owner_followed = child },

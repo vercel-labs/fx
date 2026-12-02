@@ -736,6 +736,10 @@ pub const Runtime = struct {
         return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
     }
 
+    pub fn terminalActionFlushDue(self: *const Runtime, now_ms: i64, timeout_ms: i64) bool {
+        return self.terminal_action_decoder.flushDue(now_ms, timeout_ms);
+    }
+
     pub fn flushTerminalAction(
         self: *Runtime,
         now_ms: i64,

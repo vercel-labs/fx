@@ -1115,6 +1115,8 @@ const api_tests = struct {
         {
             var page = try m.list(gpa, .all, null, 10);
             defer page.deinit();
+            try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(id, page.items[0].id);
             try testing.expectEqual(@as(u64, 1), page.items[0].turns);
         }
 
@@ -1637,6 +1639,8 @@ const api_tests = struct {
         // The list shows the original times, not the time of the conversion (D20).
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings("1786460757753-v1", listed.items[0].id);
         try testing.expectEqual(@as(u64, 1000), listed.items[0].created_ms);
         try testing.expectEqual(@as(u64, 3000), listed.items[0].updated_ms);
     }
@@ -1788,6 +1792,8 @@ const api_tests = struct {
         r.release();
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(first.created_ms, listed.items[0].created_ms);
         try testing.expectEqual(first.updated_ms, listed.items[0].updated_ms);
 
@@ -1835,6 +1841,8 @@ const api_tests = struct {
         _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
         try testing.expect(listed.items[0].updated_ms > before);
@@ -1980,6 +1988,7 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
     }
 
@@ -2088,6 +2097,8 @@ const api_tests = struct {
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
+            try testing.expectEqual(@as(usize, 1), listed.items.len);
+            try testing.expectEqualStrings(empty, listed.items[0].id);
             try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
             try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
         }
@@ -2109,6 +2120,8 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         // The turn ran until the close interrupted it.
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expect(listed.items[0].updated_ms > running.updated_ms);
         try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
 

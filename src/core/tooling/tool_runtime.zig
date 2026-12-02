@@ -1358,7 +1358,7 @@ fn runBridgeCall(
     };
     if (row) |value| value.finish(arena, if (cancel.load(.acquire)) .cancelled else switch (outcome.status) {
         .ok => .completed,
-        .tool_error, .failed => .failed,
+        .tool_error, .failed, .busy => .failed,
     });
     return outcome;
 }
@@ -1428,6 +1428,11 @@ const BridgeCallRow = struct {
     }
 };
 
+/// The first pause before a call whose MCP server had no room goes again.
+/// Each pause doubles, up to `max_server_room_pause_ms`.
+const server_room_pause_ms: u32 = 250;
+const max_server_room_pause_ms: u32 = 2000;
+
 fn callBridgeTool(
     ctx: Context,
     arena: Allocator,
@@ -1437,26 +1442,79 @@ fn callBridgeTool(
     allowed: @FieldType(mcp_call_capability.Authorization, "allow"),
     cancel: *std.atomic.Value(bool),
 ) anyerror!mcp_call_capability.CallOutcome {
+    return callBridgeToolWithin(ctx, arena, request_id, tool, arguments_json, allowed, cancel, mcp_call_capability.roomWaitMs());
+}
+
+/// A bridge call that waits up to `wait_ms` for room on its MCP server. A
+/// server that already runs as many calls as its engine takes at once
+/// refuses a call before it is sent, so the call goes again after a pause,
+/// until it is sent, its cancel is set, or the wait runs out: then it ends
+/// `busy`, having run nothing.
+fn callBridgeToolWithin(
+    ctx: Context,
+    arena: Allocator,
+    request_id: []const u8,
+    tool: []const u8,
+    arguments_json: []const u8,
+    allowed: @FieldType(mcp_call_capability.Authorization, "allow"),
+    cancel: *std.atomic.Value(bool),
+    wait_ms: u32,
+) anyerror!mcp_call_capability.CallOutcome {
     const runtime = ctx.mcp_ctx orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
     const call_tool = ctx.mcp_call_tool orelse return .{ .status = .failed, .bytes = "MCP is not available in this session." };
-    const result = (call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
-        .observer = ctx.observer,
-        .call_id = request_id,
-        .expected_binding = allowed.binding,
-        .cancel_flag = cancel,
-        .input_responder = ctx.mcp_input_responder,
-        .access = ctx.mcp_access,
-        .view = .as_sent,
-    }) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        return .{ .status = .failed, .bytes = try arena.print("The MCP call to {f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) };
-    }) orelse return .{ .status = .failed, .bytes = try arena.print("No MCP tool named {f} is available.", .{text_utils.terminalSafe(tool)}) };
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var pause_ms = server_room_pause_ms;
+    const answer = while (true) {
+        break call_tool(runtime, arena, tool, arguments_json, mcp_call_capability.max_result_bytes, .{
+            .observer = ctx.observer,
+            .call_id = request_id,
+            .expected_binding = allowed.binding,
+            .cancel_flag = cancel,
+            .input_responder = ctx.mcp_input_responder,
+            .access = ctx.mcp_access,
+            .view = .as_sent,
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.ServerFull => {
+                const waited = io_mod.awakeMilliTimestamp() - started_ms;
+                if (waited >= wait_ms) {
+                    debug_trace.logf("mcp-call", "request={s} found no room on its MCP server for {d} ms; nothing ran", .{ request_id, waited });
+                    var text: std.Io.Writer.Allocating = .init(arena);
+                    try text.writer.print("The MCP server of {f} already runs as many calls as it takes at once, and this call waited ", .{text_utils.terminalSafe(tool)});
+                    try mcp_call_capability.formatWait(wait_ms, &text.writer);
+                    try text.writer.writeAll(" for room. Nothing ran; run it again when its other calls finish.");
+                    return .{ .status = .busy, .bytes = text.written() };
+                }
+                if (!pauseUnlessCancelled(@min(pause_ms, @as(u64, @intCast(@as(i64, wait_ms) - waited))), cancel)) {
+                    return .{ .status = .failed, .bytes = "The call was cancelled while it waited for room on its MCP server. Nothing ran." };
+                }
+                pause_ms = @min(pause_ms * 2, max_server_room_pause_ms);
+                continue;
+            },
+            else => return .{ .status = .failed, .bytes = try arena.print("The MCP call to {f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) },
+        };
+    };
+    const result = answer orelse return .{ .status = .failed, .bytes = try arena.print("No MCP tool named {f} is available.", .{text_utils.terminalSafe(tool)}) };
     // The `as_sent` view's output is the command's data, not an envelope.
     return switch (result.status) {
         .success => .{ .status = .ok, .bytes = result.model_output },
         .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
     };
+}
+
+/// Sleeps `ms`, in short steps so that a cancel ends it soon. Returns false
+/// when `cancel` is set. The MCP runtime announces no room on a full server,
+/// so a call that waits for it pauses.
+fn pauseUnlessCancelled(ms: u64, cancel: *std.atomic.Value(bool)) bool {
+    var left = ms;
+    while (left > 0) {
+        if (cancel.load(.acquire)) return false;
+        const step_ms: u64 = @min(left, 50);
+        io_mod.sleep(step_ms * std.time.ns_per_ms);
+        left -= step_ms;
+    }
+    return !cancel.load(.acquire);
 }
 
 /// The most search pages one `list` reads: 2,000 tools.
@@ -1542,6 +1600,35 @@ test "a bridge call asks for the result as the server sent it, not the model's v
     const outcome = try callBridgeTool(runtime.context(), arena, "call-1", "mcp_fs_read", "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expectEqual(@as(?tool_mcp_runtime.ResultView, .as_sent), seen);
+}
+
+test "a bridge call its MCP server has no room for goes again once there is room, and ends busy when its wait runs out" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var cancel: std.atomic.Value(bool) = .init(false);
+
+    // Full twice, then room: the third send runs, and nothing else.
+    var full_twice: McpFixture.FullContext = .{ .full_sends = 2 };
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&full_twice), .mcp_call_tool = McpFixture.callWhenRoom };
+    defer runtime.deinit(std.testing.allocator);
+    const ran = try callBridgeToolWithin(runtime.context(), arena, "fx-mcp-call-1", "mcp_fs_read", "{}", .{}, &cancel, 10_000);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, ran.status);
+    try std.testing.expectEqual(@as(usize, 3), full_twice.sends);
+
+    // Full for the whole wait: busy, with the wait it met, and nothing ran.
+    var always: McpFixture.FullContext = .{ .full_sends = std.math.maxInt(usize) };
+    var full_runtime = TestRuntime{ .mcp_ctx = @ptrCast(&always), .mcp_call_tool = McpFixture.callWhenRoom };
+    defer full_runtime.deinit(std.testing.allocator);
+    const busy = try callBridgeToolWithin(full_runtime.context(), arena, "fx-mcp-call-2", "mcp_fs_read", "{}", .{}, &cancel, 600);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.busy, busy.status);
+    try std.testing.expect(std.mem.find(u8, busy.bytes, "waited 600 ms for room. Nothing ran") != null);
+    try std.testing.expect(always.sends >= 2 and always.sends <= 4);
+
+    // A cancel ends the wait at once.
+    cancel.store(true, .release);
+    const cancelled = try callBridgeToolWithin(full_runtime.context(), arena, "fx-mcp-call-3", "mcp_fs_read", "{}", .{}, &cancel, 60_000);
+    try std.testing.expectEqual(mcp_call_capability.CallStatus.failed, cancelled.status);
 }
 
 test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
@@ -7891,6 +7978,19 @@ const McpFixture = struct {
         ctx.calls += 1;
         ctx.captured = scope.captured;
         ctx.expected_runtime_generation = options.expected_runtime_generation;
+        return .{ .model_output = try arena.dupe(u8, "mcp ok") };
+    }
+
+    /// A server that has no room for its first `full_sends` sends.
+    const FullContext = struct {
+        full_sends: usize,
+        sends: usize = 0,
+    };
+
+    fn callWhenRoom(raw_ctx: *anyopaque, arena: Allocator, _: []const u8, _: []const u8, _: usize, _: tool_mcp_runtime.CallOptions) anyerror!?tool_mcp_runtime.CallResult {
+        const ctx: *FullContext = @ptrCast(@alignCast(raw_ctx));
+        ctx.sends += 1;
+        if (ctx.sends <= ctx.full_sends) return error.ServerFull;
         return .{ .model_output = try arena.dupe(u8, "mcp ok") };
     }
 

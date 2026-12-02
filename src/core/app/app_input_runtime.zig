@@ -121,7 +121,8 @@ const ExplicitModelSelectionParse = union(enum) {
 
 fn parseExplicitModelSelection(input: []const u8) ExplicitModelSelectionParse {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
-    if (!std.ascii.startsWithIgnoreCase(trimmed, "/model")) return .none;
+    // The router runs only the lowercase command, so only it switches here.
+    if (!std.mem.startsWith(u8, trimmed, "/model")) return .none;
     if (trimmed.len == "/model".len) return .none;
     if (trimmed["/model".len] != ' ' and trimmed["/model".len] != '\t') return .none;
 
@@ -857,14 +858,19 @@ pub fn Runtime(comptime App: type) type {
             return replay_byte;
         }
 
+        /// Ends an escape sequence that has had no bytes for its timeout, such
+        /// as a lone Esc. Bytes that wait unread mean fx was slow to read, not
+        /// that the sequence stopped, so it waits and the next read may finish
+        /// it: an arrow key's tail then stays an arrow key, not Esc and text.
+        pub fn flushQuietTerminalAction(app: *App, now: i64, timeout_ms: i64) input_action.TerminalInputIngress {
+            if (app.terminal_input_runtime.terminalActionFlushDue(now, timeout_ms) and terminalInputWaiting(app)) return .{};
+            return app.terminal_input_runtime.flushTerminalAction(now, timeout_ms, terminalPasteActive(app));
+        }
+
         pub fn flushPendingEscape(app: *App, agent: *AppAgent, input_escape_timeout_ms: i64) !void {
             const now = io_mod.milliTimestamp();
             try expireTerminalInputGestures(app, agent, now);
-            const ingress = app.terminal_input_runtime.flushTerminalAction(
-                now,
-                input_escape_timeout_ms,
-                terminalPasteActive(app),
-            );
+            const ingress = flushQuietTerminalAction(app, now, input_escape_timeout_ms);
             if (ingress.event) |event| {
                 app_upgrade_runtime.Runtime(App).noteUserInput(app, now);
                 switch (event) {
@@ -7526,6 +7532,14 @@ test "explicit model selection parser accepts complete picker syntax" {
     try std.testing.expect(selection.has_fast_mode_token);
 }
 
+test "explicit model selection parser reads only the lowercase command the router runs" {
+    const Tag = std.meta.Tag(ExplicitModelSelectionParse);
+    for ([_][]const u8{ "/MODEL acme/thinker high", "/Model acme/thinker high fast", "  /mODEL acme/thinker auto normal" }) |input| {
+        try std.testing.expectEqual(Tag.none, std.meta.activeTag(parseExplicitModelSelection(input)));
+    }
+    try std.testing.expectEqual(Tag.selection, std.meta.activeTag(parseExplicitModelSelection("/model acme/thinker high")));
+}
+
 test "explicit model selection semantic validation uses resolved capabilities" {
     const high_efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("high")};
     const xhigh_efforts = [_]types.ReasoningEffort{types.ReasoningEffort.literal("xhigh")};
@@ -12933,6 +12947,31 @@ test "app_input_runtime bare Escape disarms pending Ctrl-C exit" {
     try Runtime(RoutingFakeApp).handleByte(&app, 3, RoutingFakeApp.input_byte_limit, 100);
     try std.testing.expect(app.input_runtime.gestures.ctrlCExitArmed());
     try std.testing.expect(!app.should_exit);
+}
+
+test "app_input_runtime keeps a timed-out escape while terminal bytes wait, so its tail finishes the key" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    app.terminal_input_runtime.terminal_action_decoder.started_ms = io_mod.milliTimestamp() - 31;
+    app.terminal_input_waiting = true;
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 30);
+    try std.testing.expect(app.terminal_input_runtime.hasPendingTerminalAction());
+
+    // The tail that waited unread is `[A`, so the three bytes are one Up key.
+    app.terminal_input_waiting = false;
+    try Runtime(RoutingFakeApp).handleByte(&app, '[', RoutingFakeApp.input_byte_limit, 100);
+    try Runtime(RoutingFakeApp).handleByte(&app, 'A', RoutingFakeApp.input_byte_limit, 100);
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
+    try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+
+    // With nothing waiting, the same timeout ends a lone Esc.
+    try Runtime(RoutingFakeApp).handleByte(&app, 0x1b, RoutingFakeApp.input_byte_limit, 100);
+    app.terminal_input_runtime.terminal_action_decoder.started_ms = io_mod.milliTimestamp() - 31;
+    try Runtime(RoutingFakeApp).flushPendingEscape(&app, (&app).agent(), 30);
+    try std.testing.expect(!app.terminal_input_runtime.hasPendingTerminalAction());
 }
 
 test "app_input_runtime ctrl+j and ctrl+k navigate visible composer pickers" {

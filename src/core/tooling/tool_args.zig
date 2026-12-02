@@ -128,10 +128,12 @@ pub const ArgsDecoder = struct {
     const Error = std.mem.Allocator.Error || error{InvalidArguments};
 
     /// The parsed arguments, which must be an object; the caller deinits them.
-    /// Any parse error, out of memory included, reads as invalid JSON.
+    /// A parse error reads as invalid JSON; running out of memory is error.OutOfMemory.
     pub fn parse(self: *ArgsDecoder, args_json: []const u8) Error!std.json.Parsed(std.json.Value) {
-        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, args_json, .{}) catch
-            return self.fail("{s} arguments must be valid JSON", .{self.tool});
+        var parsed = std.json.parseFromSlice(std.json.Value, self.alloc, args_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("{s} arguments must be valid JSON", .{self.tool}),
+        };
         errdefer parsed.deinit();
         if (parsed.value != .object) return self.fail("{s} arguments must be an object", .{self.tool});
         return parsed;
@@ -440,4 +442,18 @@ fn decodeRequiredPathAllocation(alloc: std.mem.Allocator) !void {
 
 test "ArgsDecoder keeps allocation failures as errors and leaks nothing" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeRequiredPathAllocation, .{});
+}
+
+test "FXC-2206: ArgsDecoder.parse returns OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    var decoder: ArgsDecoder = .{ .alloc = once.allocator(), .tool = "demo_tool" };
+    try std.testing.expectError(error.OutOfMemory, decoder.parse("{\"path\":\"a.txt\"}"));
+    try std.testing.expect(once.induced);
+    try std.testing.expectEqual(null, decoder.failure);
+
+    var bad: ArgsDecoder = .{ .alloc = std.testing.allocator, .tool = "demo_tool" };
+    try std.testing.expectError(error.InvalidArguments, bad.parse("{"));
+    const failure = try bad.takeFailure(error.InvalidArguments);
+    defer std.testing.allocator.free(failure);
+    try std.testing.expectEqualStrings("demo_tool arguments must be valid JSON", failure);
 }
