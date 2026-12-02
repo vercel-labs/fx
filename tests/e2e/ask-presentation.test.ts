@@ -1003,9 +1003,13 @@ describe("fx ask presentation", () => {
       const held = heldFakeGatewayFinalText();
       const gateway = startFakeGateway([() => held.response]);
       gateways.push(gateway);
+      // The terminal's own `^C` echo lands at the cursor, in a cell fx thinks
+      // is blank, and stays there (FXC-2858). This test is about fx's rows, so
+      // the terminal does not echo the key.
+      const fx = [FX_BIN, "ask", "--auto", "--no-save", "Cancel mid line."].map(shellQuote).join(" ");
       const session = await TmuxSession.create({
         isolated: true,
-        cmd: terminalCommand(["ask", "--auto", "--no-save", "Cancel mid line."]),
+        cmd: `/bin/sh -c ${shellQuote(`stty -echoctl; exec ${fx}`)}`,
         cwd: root.workspace,
         env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
         width: 120,
@@ -1014,7 +1018,8 @@ describe("fx ask presentation", () => {
       });
       sessions.push(session);
       held.send("Streaming **bold");
-      await session.waitForText("Streaming bold", TIMEOUT);
+      // The open bold run waits for its close, so only the word before it shows.
+      await session.waitForText("Streaming", TIMEOUT);
       await session.sendKeys("C-c");
       await session.waitForText("Streaming **bold", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
@@ -1118,10 +1123,11 @@ describe("fx ask presentation", () => {
       const root = createRoot();
       const prompt = "Stream the formatted reply.";
       const calibration = "Calibration **bold** line.\n\n";
-      const streamedLine = "Streaming **bold";
-      const streamedRest = " words** and `code` here.\n\n| a | b |";
+      const openRun = "Streaming **bold";
+      const closedRun = " words** and";
+      const streamedRest = " `code` here.\n\n| a | b |";
       const ending = "\n|---|---|\n| 1 | 2 |\n\nDone.\n";
-      const fullReply = `${calibration}${streamedLine}${streamedRest}${ending}`;
+      const fullReply = `${calibration}${openRun}${closedRun}${streamedRest}${ending}`;
       const boldSgr = /\x1b\[(?:[0-9;]*;)?1(?:;[0-9;]*)?m/;
       const sgrBeforeBold = (row: string) =>
         row.slice(0, row.indexOf("bold")).match(/(?:\x1b\[[0-9;]*m)+$/)?.[0] ?? "";
@@ -1151,8 +1157,16 @@ describe("fx ask presentation", () => {
       const { session, stderrPath } = await startAsk(heldGateway, "streamed");
       held.send(calibration);
       await session.waitForText("Calibration bold line.", TIMEOUT);
-      held.send(streamedLine);
-      await session.waitForText("Streaming bold", 5_000);
+      held.send(openRun);
+      // An open bold run waits for its close, so no raw marker or unstyled word shows.
+      await session.waitForText("Streaming", 5_000);
+      await Bun.sleep(300);
+      const plainOpen = await session.captureFullScrollback();
+      expect(plainOpen).not.toContain("**");
+      expect(plainOpen.split("\n").some((row) => row.includes("Streaming bold"))).toBe(false);
+
+      held.send(closedRun);
+      await session.waitForText("Streaming bold words", 5_000);
 
       const escapedMid = await session.captureFullScrollbackEscapes();
       const plainMid = await session.captureFullScrollback();

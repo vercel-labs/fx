@@ -2528,7 +2528,7 @@ fn countRowsContaining(h: *Harness, needle: []const u8) !usize {
     return count;
 }
 
-test "a provisional tail draws its open bold run formatted before the line ends" {
+test "a provisional tail draws an open bold run only once it closes, formatted before the line ends" {
     var h = try Harness.init(std.testing.allocator, 40, 24, 4);
     defer h.deinit();
     try h.shell.initViewport(&h.metrics, 1);
@@ -2540,6 +2540,15 @@ test "a provisional tail draws its open bold run formatted before the line ends"
     try processor.push(h.alloc, "Streaming **bold", &committed);
     try std.testing.expectEqual(@as(usize, 0), committed.items.len);
 
+    try applyProvisionalTail(&h, &processor);
+    try h.renderTranscriptFrame();
+    try h.flush();
+    // The run is still open, so its words wait.
+    const open_row = try findRowContaining(&h, "Streaming");
+    try expectRowTrimmedEquals(&h, open_row, "  Streaming");
+
+    try processor.push(h.alloc, "** run", &committed);
+    try std.testing.expectEqual(@as(usize, 0), committed.items.len);
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
@@ -2566,7 +2575,7 @@ test "a cancelled tail freezes into the same bold row it showed" {
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    try processor.push(h.alloc, "Streaming **bold", &committed);
+    try processor.push(h.alloc, "Streaming **bold** run", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2601,7 +2610,9 @@ test "an open line with control bytes draws the row its committed line draws" {
     defer open_processor.deinit(open.alloc);
     var open_committed: std.ArrayList(u8) = .empty;
     defer open_committed.deinit(open.alloc);
-    try open_processor.push(open.alloc, line, &open_committed);
+    // The space after the last word shows that word ends, so the open line
+    // draws all of it.
+    try open_processor.push(open.alloc, line ++ " ", &open_committed);
     try applyProvisionalTail(&open, &open_processor);
     try open.renderTranscriptFrame();
     try open.flush();
@@ -2686,7 +2697,9 @@ test "a long open tail never enters native history and its line commits once" {
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
     try h.flush();
-    _ = try findRowContaining(&h, "TAIL_END");
+    // The tail draws every word but the last, which can still grow.
+    _ = try findRowContaining(&h, "victor whiskey xray yankee zulu");
+    try std.testing.expectEqual(@as(usize, 0), try countRowsContaining(&h, "TAIL_END"));
     try std.testing.expectEqual(early_rows, h.shell.transcriptCommitDiagnostic().history_visual_offset);
 
     try processor.push(alloc, "\n", &committed);
@@ -2737,7 +2750,8 @@ test "a provisional tail continues the committed text of its turn without a seco
     try processor.push(h.alloc, "Committed line\nsecond line\n", &committed);
     _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
     committed.clearRetainingCapacity();
-    try processor.push(h.alloc, "third words", &committed);
+    // The last word can still grow, so the tail draws the two before it.
+    try processor.push(h.alloc, "third words more", &committed);
 
     try applyProvisionalTail(&h, &processor);
     try h.renderTranscriptFrame();
@@ -2767,7 +2781,8 @@ test "a provisional tail keeps the blank rows its committed text ends with" {
         defer committed.deinit(h.alloc);
         try processor.push(h.alloc, "First paragraph", &committed);
         try processor.push(h.alloc, case.gap, &committed);
-        try processor.push(h.alloc, "Second", &committed);
+        // The space ends the word, so the tail draws it.
+        try processor.push(h.alloc, "Second ", &committed);
         _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
         committed.clearRetainingCapacity();
 
@@ -2778,7 +2793,7 @@ test "a provisional tail keeps the blank rows its committed text ends with" {
         const open_row = try findRowContaining(&h, "Second");
         try std.testing.expectEqual(first_row + 1 + case.blank_rows, open_row);
 
-        try processor.push(h.alloc, " paragraph\n", &committed);
+        try processor.push(h.alloc, "paragraph\n", &committed);
         _ = try h.shell.streamAssistantChunk(h.alloc, &h.metrics, committed.items);
         try h.renderTranscriptFrame();
         try h.flush();
@@ -2803,7 +2818,8 @@ test "a provisional tail after a user prompt keeps the footer gap of its committ
     defer processor.deinit(h.alloc);
     var committed: std.ArrayList(u8) = .empty;
     defer committed.deinit(h.alloc);
-    try processor.push(h.alloc, "Tail answer", &committed);
+    // The space ends the last word, so the tail draws both words.
+    try processor.push(h.alloc, "Tail answer ", &committed);
     try applyProvisionalTail(&h, &processor);
 
     h.frame_redraw = true;

@@ -3453,8 +3453,9 @@ describe("effect-aware command permissions", () => {
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(
         (body) => body.includes("Start and wait.")
-          // The first words after a wait, then a reply that never ends.
-          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED" }])
+          // The first words after a wait, then a reply that never ends. The
+          // line ends, so its last word shows.
+          ? heldSse(Bun.sleep(HOLD_MS), [{ type: "text-delta", id: "answer_1", delta: "FIRST_WORDS_ARRIVED\n" }])
           : sse([{ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 3 }, outputTokens: { total: 1 } } }]),
         { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
       );
