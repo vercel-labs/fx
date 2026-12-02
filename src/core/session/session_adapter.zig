@@ -2524,6 +2524,10 @@ pub const Session = struct {
             defer self.mutex.unlock(io_mod.getIo());
             self.supersedeOpenTurn("failed_turn") catch |err| debug_trace.logf("session", "event=sessions_v2_stale_turn_kept session={s} err={s}", .{ self.id(), @errorName(err) });
         }
+        // The closer marks the turns of registered sessions through their
+        // handles, so this one leaves the registry before its handle closes.
+        unregisterOpenTurn(self);
+        if (builtin.is_test) if (test_handle_closing) |hook| hook();
         self.host.detach();
         self.handle.close() catch |err| debug_trace.logf("session", "event=sessions_v2_close_failed session={s} err={s}", .{ self.id(), @errorName(err) });
         if (self.root) traceWiring("Close", self.id(), "", self.store.pid);
@@ -2554,6 +2558,8 @@ pub const Session = struct {
     }
 
     fn destroyInner(self: *Session) void {
+        // A no-op after `close` or `dropImport`; it covers an adapter freed
+        // on an error path before either ran.
         unregisterOpenTurn(self);
         const alloc = self.alloc;
         if (self.capability) |*capability| capability.deinit();
@@ -4196,6 +4202,9 @@ pub const Session = struct {
     /// Lets go of an import, published or not. A published one is opened
     /// again as any session is.
     fn dropImport(self: *Session) void {
+        // Before the handle goes, as in `close`.
+        unregisterOpenTurn(self);
+        if (builtin.is_test) if (test_handle_closing) |hook| hook();
         self.host.detach();
         self.handle.release();
         self.destroyInner();
@@ -10433,6 +10442,32 @@ test "closing an open turn marks it once, and the turn stays open and commits" {
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), closing_type));
     try s.commitTurn(assistantTurn("work", "done"), types.ConversationLanguage.default());
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), closing_type));
+}
+
+test "a session leaves the closer's registry before its handle closes" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    try s.appendProgress(.{ .text = @constCast("work") }, .{}, .{});
+    // The closer runs as the handle starts to close, as on SIGTERM, and finds
+    // no turn of this session to mark.
+    const Closer = struct {
+        var marked: ?usize = null;
+
+        fn run() void {
+            marked = closeOpenTurns();
+        }
+    };
+    Closer.marked = null;
+    test_handle_closing = Closer.run;
+    defer test_handle_closing = null;
+    s.close();
+    try testing.expectEqual(@as(?usize, 0), Closer.marked);
+    try testing.expectEqual(@as(usize, 0), try countItems(t.store.manager, id, closing_type));
 }
 
 test "closing skips a session whose write lock is held, within the close bound" {
@@ -20917,6 +20952,10 @@ test "input records held before turn 1 publish with turn 1" {
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+
+/// Tests only: runs in `Session.close` and `dropImport` as the handle is about
+/// to close, where the closer on another thread can run.
+var test_handle_closing: if (builtin.is_test) ?*const fn () void else void = if (builtin.is_test) null else {};
 
 test "eb03: recordInputAccepted assigns ids across reopen without reading old records and stays unique before turn 1" {
     var t: TestHome = undefined;
