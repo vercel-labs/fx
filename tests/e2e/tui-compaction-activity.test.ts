@@ -61,6 +61,20 @@ const COMPACTION_CALL_LINE = /^  (?:[A-Z][a-z]{2} \d{1,2} )?\d{2}:\d{2}:\d{2} ·
 function withoutCompactionCallLines(full: string): string {
   return full.replace(COMPACTION_CALL_LINE, "");
 }
+// A manual compaction on an OpenAI or Anthropic model, as this one is, first
+// notes in the transcript that their saved thinking can drop. It stays there
+// by design; nothing else may speak of compaction. It wraps at any width.
+const THINKING_NOTE = new RegExp(
+  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press Esc to cancel.`
+    .split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("(?:\\s|\\x1b\\[[0-9;]*m)+"),
+  "g",
+);
+function withoutThinkingNote(text: string): string {
+  return text.replace(THINKING_NOTE, "");
+}
+function thinkingNotes(text: string): number {
+  return text.match(THINKING_NOTE)?.length ?? 0;
+}
 
 type Trigger = "manual" | "auto" | "overflow" | "ordinary";
 type Outcome = "success" | "cancel" | "empty" | "provider-error";
@@ -283,12 +297,13 @@ async function fixture(trigger: Trigger, outcome: Outcome = "success", longResum
 
 /// Compaction leaves nothing in the transcript but one `Context compacted`
 /// line for each compaction that succeeded on this screen.
-async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>, root: string, label: string, compacted = 0) {
+async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>, root: string, label: string, compacted = 0, notes = 0) {
   const inline = await terminal.captureFullScrollbackEscapes();
   writeFileSync(join(root, `${label}.scrollback.ansi`), inline);
   expect(inline.length).toBeGreaterThan(0);
   expect(compactedSeconds(inline)).toHaveLength(compacted);
-  expect(withoutCompactedLines(inline)).not.toMatch(COMPACTION_OUTPUT);
+  expect(thinkingNotes(inline)).toBe(notes);
+  expect(withoutThinkingNote(withoutCompactedLines(inline))).not.toMatch(COMPACTION_OUTPUT);
   await terminal.sendKeys("C-o");
   await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
   await terminal.sendKeys("End");
@@ -296,7 +311,7 @@ async function assertCompactionQuiet(terminal: InstanceType<typeof TmuxSession>,
   writeFileSync(join(root, `${label}.full-transcript.txt`), full);
   // The full transcript shows one page, which may not reach the line.
   expect(compactedSeconds(full).length).toBeLessThanOrEqual(compacted);
-  expect(withoutCompactedLines(withoutCompactionCallLines(full))).not.toMatch(COMPACTION_OUTPUT);
+  expect(withoutThinkingNote(withoutCompactedLines(withoutCompactionCallLines(full)))).not.toMatch(COMPACTION_OUTPUT);
   await terminal.sendKeys("C-o");
   await terminal.waitForComposer(5000);
 }
@@ -498,7 +513,7 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         if (trigger === "manual") {
           await terminal.sendKeys("C-o");
           await terminal.waitForText("esc close · pgup/pgdn scroll", 5000);
-          expect(await terminal.capturePane()).not.toMatch(COMPACTION_OUTPUT);
+          expect(withoutThinkingNote(await terminal.capturePane())).not.toMatch(COMPACTION_OUTPUT);
           await terminal.sendKeys("C-o");
           await terminal.waitForText(ACTIVITY, 5000);
           await terminal.resizeWindow(52, 24);
@@ -530,7 +545,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 10_000);
         expect(f.counts()).toEqual({ ...before, ordinary: before.ordinary + 1 });
         expect(f.lastRequest()).toContain("INTERNAL_HANDOFF_4e12");
-        await assertCompactionQuiet(terminal, f.root, "completed", 1);
+        // Only the manual compaction notes the saved thinking first.
+        await assertCompactionQuiet(terminal, f.root, "completed", 1, trigger === "manual" ? 1 : 0);
         await f.close();
         f.phase("reopen");
         const reopened = await f.launch();
@@ -789,6 +805,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         await until(() => f.counts().summaries > 0, "summary boundary");
         if (outcome !== "provider-error") {
           await assertLive(terminal);
+          // The note is up while the summary runs, so Esc can still cancel it.
+          await terminal.waitForPane((pane) => thinkingNotes(pane) === 1 && ACTIVITY.test(pane), 5000);
           expect(f.durable()).toBe(0);
           if (outcome === "cancel") {
             await terminal.sendInterruptEscapePair(10_000);
@@ -805,8 +823,8 @@ describe.skipIf(!tmuxAvailable())("tui: compaction activity", () => {
         const afterFailure = f.counts();
         if (outcome === "cancel") f.summaryHold.dispose();
         await terminal.sendKeys("Escape");
-        await terminal.waitForPane((pane) => !/compact/i.test(pane) && hasEmptyComposer(pane), 5000);
-        await assertCompactionQuiet(terminal, f.root, "failed");
+        await terminal.waitForPane((pane) => !/compact/i.test(withoutThinkingNote(pane)) && hasEmptyComposer(pane), 5000);
+        await assertCompactionQuiet(terminal, f.root, "failed", 0, 1);
         f.phase("followup");
         await terminal.sendText("Recover with another request.");
         await terminal.waitForPane((pane) => pane.includes(FOLLOWUP) && hasEmptyComposer(pane) && turnSettled(pane), 10_000);

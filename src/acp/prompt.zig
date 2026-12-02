@@ -1851,6 +1851,20 @@ fn manualCompactFailureMessage(err: anyerror) []const u8 {
     };
 }
 
+/// Sent before anything of the compaction runs, so the client's stop, which
+/// sends `session/cancel`, still cancels it with nothing lost. A client that
+/// set `session.notices` gets an `info` Session Notice; any other gets agent
+/// text inside the `/compact` prompt. The model never reads it.
+fn sendManualCompactionNote(arena: Allocator, ctx: *AcpContext, route: agent_stream_provider.Provider, model: []const u8) void {
+    const note = agent_runtime.manualCompactionNote(arena, route, model, .stop_prompt) catch |err| {
+        debug_trace.logf("acp", "manual compaction note not built: {s}", .{@errorName(err)});
+        return;
+    } orelse return;
+    const sent = if (ctx.state.client_notices) ctx.sendNotice(.info, note) else ctx.sendAgentText(ctx.operationalMessageId(), note);
+    // A closed client or no memory drops the note; the compaction still answers its prompt.
+    sent catch |err| debug_trace.logf("acp", "dropped the manual compaction note: bytes={d}: {s}", .{ note.len, @errorName(err) });
+}
+
 fn handleManualCompact(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1904,6 +1918,7 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
+    sendManualCompactionNote(arena, &ctx, deps.agent_stream_provider, session.model);
     const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
     var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);

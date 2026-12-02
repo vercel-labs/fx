@@ -61,6 +61,7 @@ pub fn bundle(raw: ?*anyopaque, definition: *const definitions.Definition) provi
             .build_request_fn = buildRequest,
             .project_replay_fn = chat_completions.project_replay,
             .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+            .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
         },
         .model_catalog = chat_completions.declared_model_catalog_provider(own),
     };

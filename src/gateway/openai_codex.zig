@@ -47,6 +47,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // Codex sends its replies' encrypted reasoning back, and GPT-6 and later
     // keep it only after the exact messages it was written after.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+    .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
 };
 
 fn validateModel(model: []const u8) !void {
@@ -474,6 +475,12 @@ test "OpenAI Codex replies bind their reasoning from GPT-6 on, and Codex writes 
     try std.testing.expect(agent_stream_provider.bindsReasoning("gpt-6.1-sol"));
     try std.testing.expect(!agent_stream_provider.bindsReasoning("gpt-5.4-mini"));
     try std.testing.expect(agent_stream_provider.providerCompaction("gpt-6.1-sol") == null);
+}
+
+test "every model Codex sign-in serves is OpenAI's" {
+    for ([_][]const u8{ "gpt-6.1-sol", "gpt-5.4-mini", "gpt-5.3-codex", "codex-mini-latest" }) |model| {
+        try std.testing.expect(agent_stream_provider.fromOpenAIOrAnthropic(model));
+    }
 }
 
 test "OpenAI Codex request uses Responses input and converts AI SDK tool schemas" {

@@ -3911,6 +3911,11 @@ pub fn Runtime(comptime App: type) type {
                 app.shell.render_requests.request(.footer);
                 return;
             }
+            if (interrupt_rt.cancelScheduledCompaction(app, agent)) {
+                if (comptime @hasDecl(App, "playCancelSound")) app.playCancelSound();
+                _ = disarmEscapeClear(app);
+                return;
+            }
             if (interrupt_rt.dismissCompactionFeedback(app, agent)) {
                 _ = disarmEscapeClear(app);
                 return;

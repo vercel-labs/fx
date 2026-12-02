@@ -26,6 +26,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .build_request_fn = buildRequest,
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
     };
 }
 
