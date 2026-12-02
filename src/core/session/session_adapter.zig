@@ -8875,6 +8875,46 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
     });
 }
 
+test "a turn_continued marker's crash count reads as fx wrote it or as none on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzContinuedCrashes, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "{}",
+            // As fx writes it, with and without `extends`, and ones a newer
+            // fx or a damaged log could hold.
+            "{\"crashes\":2}",
+            "{\"extends\":true,\"crashes\":1}",
+            "{\"crashes\":255}",
+            "{\"crashes\":256}",
+            "{\"crashes\":18446744073709551616}",
+            "{\"crashes\":-1}",
+            "{\"crashes\":1.5}",
+            "{\"crashes\":\"2\"}",
+            "{\"crashes\":2,\"future\":true}",
+            "[]",
+        }) ++ @import("fuzz_corpus").continued_crashes.*),
+    });
+}
+
+test "every saved input of the continued_crashes fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").continued_crashes);
+}
+
+/// Reads the bytes as a `turn_continued` marker's data, as replay does: any
+/// count it reads, the marker fx writes for that count reads back the same.
+fn fuzzContinuedCrashes(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [512]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const crashes = continuedCrashes(a, buffer[0..len]);
+    for ([_]bool{ false, true }) |extends| {
+        const marker = try Session.continuedItem(a, extends, crashes);
+        try std.testing.expectEqual(crashes, continuedCrashes(a, marker.item.data));
+    }
+}
+
 test "every saved input of the session_conversation_piece fuzz target starts with the length of the bytes it holds" {
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_conversation_piece);
 }
