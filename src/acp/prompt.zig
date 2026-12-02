@@ -5100,8 +5100,9 @@ fn pushWorkerEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void
         .command_output_complete => |lifecycle_id| try pushCommandOutputComplete(raw_ctx, lifecycle_id),
         .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
         .turn_phase_update => |update| {
-            // A steer cuts a streaming reply short, as in the fx CLI, but
-            // waits once the model streams a tool call's arguments.
+            // A steer cuts the model request short, as in the fx CLI, from
+            // the `thinking` that provider admission sends before the first
+            // byte, but waits once the model streams a tool call's arguments.
             server.noteSteeringPhase(ctx.session, update.step_id, switch (update.phase) {
                 .thinking, .generating => .reply,
                 .running, .waiting_for_subagent => .tools,

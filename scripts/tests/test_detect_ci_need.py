@@ -79,6 +79,7 @@ class DetectCiNeedTests(unittest.TestCase):
         subagent: bool = False,
         managed_execution: bool = False,
         acp: bool = False,
+        turns: bool = False,
         **env: str,
     ) -> str:
         code, outputs, text = self.detect(**env)
@@ -91,6 +92,7 @@ class DetectCiNeedTests(unittest.TestCase):
                 "subagent": str(subagent).lower(),
                 "managed_execution": str(managed_execution).lower(),
                 "acp": str(acp).lower(),
+                "turns": str(turns).lower(),
             },
             outputs,
             text,
@@ -107,6 +109,7 @@ class DetectCiNeedTests(unittest.TestCase):
         subagent: bool = False,
         managed_execution: bool = False,
         acp: bool = False,
+        turns: bool = False,
     ) -> None:
         for path in paths:
             with self.subTest(path=path):
@@ -119,6 +122,7 @@ class DetectCiNeedTests(unittest.TestCase):
                     subagent=subagent,
                     managed_execution=managed_execution,
                     acp=acp,
+                    turns=turns,
                 )
                 self.assertIn(path, text)
                 self.base = self.git("rev-parse", "HEAD")
@@ -128,7 +132,6 @@ class DetectCiNeedTests(unittest.TestCase):
         self.write("docs/x.md", "note\n")
         self.write("src/ui/foo.zig", "pub fn draw() void {}\n")
         self.write("src/ui/composer.zig", "pub fn draw() void {}\n")
-        self.write("src/core/agent/loop.zig", "pub fn run() void {}\n")
         self.write("src/wasm_term_main.zig", "pub fn main() void {}\n")
         self.write("tests/e2e/composer.test.ts", "test\n")
         self.write("tests/e2e/fixtures/fake-gateway.ts", "export {};\n")
@@ -139,20 +142,53 @@ class DetectCiNeedTests(unittest.TestCase):
 
     def test_libfx_paths_need_only_the_libfx_check(self) -> None:
         self.commit_each((
-            "sdk/durable.js",
-            "sdk/tests/test-durable.mjs",
             "tests/tla/sdk/DurableSession.tla",
             "tests/tla/drivers/drive.mjs",
             "tests/tla/drivers/session-process.mjs",
             "tests/tla/drivers/sdk/ui-order.ts",
             "tests/tla/drivers/sdk/recovery-process.mjs",
-            "src/napi_core_main.zig",
-            "src/napi_fetch_state.zig",
-            "src/wasm_core_main.zig",
             "src/core/hosts/host.zig",
             "src/core/session_manager/api.zig",
             "scripts/sdk-model-check.sh",
         ), libfx=True, mcp=False)
+
+    def test_libfx_code_a_turn_runs_through_needs_the_libfx_and_turn_checks(self) -> None:
+        self.commit_each((
+            "sdk/durable.js",
+            "sdk/tests/test-durable.mjs",
+            "src/napi_core_main.zig",
+            "src/napi_fetch_state.zig",
+            "src/wasm_core_main.zig",
+        ), libfx=True, mcp=False, turns=True)
+
+    def test_turn_paths_need_only_the_turn_check(self) -> None:
+        self.commit_each((
+            "src/libfx/lib.zig",
+            "src/core/agent/loop.zig",
+            "src/core/agent/runtime/turn_event.zig",
+            "tests/tla/agent_runtime/TurnEvents.tla",
+            "tests/tla/agent_runtime/TurnEventsTrace.tla",
+            "tests/tla/agent_runtime/TurnEventsRules.tla",
+            "tests/tla/agent_runtime/TurnRules.tla",
+            "tests/tla/agent_runtime/MCTurnEvents.tla",
+            "tests/tla/agent_runtime/turn-events.cfg",
+            "tests/tla/agent_runtime/turn-events-mutation-late-event.cfg",
+            "tests/tla/drivers/agent_runtime/turn_events.ts",
+            "tests/tla/drivers/agent_runtime/turn_events_sdk.mjs",
+        ), libfx=False, mcp=False, turns=True)
+
+    def test_the_turn_driver_acp_client_needs_the_acp_and_turn_checks(self) -> None:
+        self.commit_each((
+            "tests/tla/drivers/acp/turn_events/harness.ts",
+        ), libfx=False, mcp=False, acp=True, turns=True)
+
+    def test_other_agent_runtime_models_need_no_turn_check(self) -> None:
+        self.write("tests/tla/agent_runtime/EmptyReply.tla", "---- MODULE EmptyReply ----\n")
+        self.write("tests/tla/agent_runtime/check.sh", "#!/bin/sh\n")
+        self.write("tests/tla/drivers/agent_runtime/driver.ts", "export {};\n")
+        self.commit("head")
+
+        self.assert_needs(libfx=False, mcp=False, turns=False)
 
     def test_mcp_paths_need_only_the_mcp_check(self) -> None:
         self.commit_each((
@@ -202,7 +238,7 @@ class DetectCiNeedTests(unittest.TestCase):
     def test_acp_sessions_file_needs_libfx_and_acp_but_not_mcp(self) -> None:
         self.commit_each((
             "src/acp/sessions.zig",
-        ), libfx=True, mcp=False, acp=True)
+        ), libfx=True, mcp=False, acp=True, turns=True)
 
     def test_files_that_only_call_into_the_mcp_host_need_no_mcp_check(self) -> None:
         self.write("src/main.zig", "pub fn main() void {}\n")
@@ -249,8 +285,6 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/core/subagent/managed_owner.zig",
             "src/core/subagent/tool_host.zig",
             "src/core/session/session_adapter.zig",
-            "src/core/agent/worker_runtime.zig",
-            "src/core/agent/runtime/parallel_execution.zig",
             "tests/tla/subagent/StopMessage.tla",
             "tests/tla/subagent/check.sh",
             "tests/tla/session/SessionWrite.tla",
@@ -261,6 +295,12 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/session/write.test.ts",
             "tests/tla/drivers/session/live.test.ts",
         ), libfx=False, mcp=False, subagent=True)
+
+    def test_agent_files_the_subagent_models_check_need_the_subagent_and_turn_checks(self) -> None:
+        self.commit_each((
+            "src/core/agent/worker_runtime.zig",
+            "src/core/agent/runtime/parallel_execution.zig",
+        ), libfx=False, mcp=False, subagent=True, turns=True)
 
     def test_managed_execution_paths_need_only_that_check(self) -> None:
         self.commit_each((
@@ -293,7 +333,7 @@ class DetectCiNeedTests(unittest.TestCase):
         self.write("src/core/agent/runtime/orchestrator.zig", "pub fn run() void {}\n")
         self.commit("head")
 
-        self.assert_needs(libfx=False, mcp=False, subagent=False)
+        self.assert_needs(libfx=False, mcp=False, subagent=False, turns=True)
 
     def test_transcript_window_paths_need_only_that_check(self) -> None:
         self.commit_each((
@@ -318,7 +358,7 @@ class DetectCiNeedTests(unittest.TestCase):
         self.commit_each((
             "src/acp/server.zig",
             "src/acp/libfx_steering.zig",
-        ), libfx=True, mcp=False, acp=True)
+        ), libfx=True, mcp=False, acp=True, turns=True)
 
     def test_protocol_code_needs_the_libfx_and_acp_checks(self) -> None:
         self.commit_each((
@@ -349,6 +389,7 @@ class DetectCiNeedTests(unittest.TestCase):
             subagent=True,
             managed_execution=True,
             acp=True,
+            turns=True,
         )
         self.commit_each(
             ("tests/tla/drivers/graph.mjs",),
@@ -365,7 +406,7 @@ class DetectCiNeedTests(unittest.TestCase):
             ".github/workflows/ci.yml",
             "scripts/detect-ci-need.sh",
             "scripts/ci-diff-base.sh",
-        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True)
+        ), libfx=True, mcp=True, transcript_window=True, subagent=True, managed_execution=True, acp=True, turns=True)
 
     def test_mcp_driver_folders_do_not_need_the_libfx_check(self) -> None:
         self.write("tests/tla/drivers/mcp/scenarios/u01-wire.mjs", "export {};\n")
@@ -384,7 +425,7 @@ class DetectCiNeedTests(unittest.TestCase):
         self.git("rm", "-q", "src/mcp/engine.zig")
         self.commit("head")
 
-        text = self.assert_needs(libfx=True, mcp=True, acp=True)
+        text = self.assert_needs(libfx=True, mcp=True, acp=True, turns=True)
         self.assertIn("src/acp/server.zig", text)
         self.assertIn("src/mcp/engine.zig", text)
 
@@ -396,6 +437,7 @@ class DetectCiNeedTests(unittest.TestCase):
             subagent=True,
             managed_execution=True,
             acp=True,
+            turns=True,
             CI_NEED_REQUESTED="push to main",
         )
         self.assertIn("push to main", text)

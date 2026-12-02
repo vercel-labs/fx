@@ -1,0 +1,61 @@
+{
+  "about": "Planted bugs for Sockets.tla. Each one is a single guarded branch selected by the Bug constant, so it changes one line of one action (or one definition) and nothing else. Each config sets Bug to its id, and TLC must violate exactly the named property. expect is the invariant name, or temporal for the one temporal property.",
+  "spec": [
+    {
+      "id": "start_provider",
+      "config": "sockets-mutation-empty-at-start.cfg",
+      "breaks": "A provider tool is on before the host turns anything on.",
+      "change": "InitProviders == {}  becomes  InitProviders == Providers (only when Bug is start_provider)",
+      "expect": "EmptyAtStart"
+    },
+    {
+      "id": "builtin_tool",
+      "config": "sockets-mutation-only-host-tools.cfg",
+      "breaks": "libfx ships a tool the host never registered, and it runs.",
+      "change": "BuiltinSet == {}  becomes  BuiltinSet == {\"t2\"} (only when Bug is builtin_tool)",
+      "expect": "OnlyHostTools"
+    },
+    {
+      "id": "run_unanswered",
+      "config": "sockets-mutation-ask-without-policy.cfg",
+      "breaks": "A call runs while the host has not answered it, with no policy set.",
+      "change": "RunTool guard gains the disjunct (Bug = \"run_unanswered\" /\\ answer[c] = \"none\")",
+      "expect": "AskWithoutPolicy"
+    },
+    {
+      "id": "sdk_answers_no",
+      "config": "sockets-mutation-sdk-answers-no.cfg",
+      "breaks": "The SDK may answer no when the app set no policy.",
+      "change": "HostAnswers loses the clause (isSdk /\\ policy = \"none\") => a = SdkAnswer (kept unless Bug is sdk_answers_no)",
+      "expect": "SdkAnswersYes"
+    },
+    {
+      "id": "no_unknown_error",
+      "config": "sockets-mutation-unregistered-no-error.cfg",
+      "breaks": "A call to a name the host did not register never ends with the tool error.",
+      "change": "ToolError guard loses the disjunct c \\in unknownCall (kept unless Bug is no_unknown_error)",
+      "expect": "temporal"
+    },
+    {
+      "id": "offer_all",
+      "config": "sockets-mutation-provider-offered.cfg",
+      "breaks": "The model is offered every provider tool, whether the host turned it on or not.",
+      "change": "ModelCalls offers providerOn  becomes  offers Providers (only when Bug is offer_all)",
+      "expect": "ProviderToolsOffUntilOn"
+    },
+    {
+      "id": "own_effect",
+      "config": "sockets-mutation-own-effect.cfg",
+      "breaks": "libfx writes a file itself when it reports a tool error.",
+      "change": "ToolError adds [kind |-> \"file\", by |-> \"libfx\"] to effects (only when Bug is own_effect)",
+      "expect": "NoOwnEffects"
+    },
+    {
+      "id": "run_after_off",
+      "config": "sockets-mutation-power-off-runs.cfg",
+      "breaks": "A call that the host answered yes runs after power is off.",
+      "change": "RunTool guard  power = \"on\"  becomes  (power = \"on\" \\/ Bug = \"run_after_off\")",
+      "expect": "PowerOffStops"
+    }
+  ]
+}
