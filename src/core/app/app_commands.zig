@@ -59,7 +59,7 @@ const test_builtin_skills = if (@import("builtin").is_test)
 else
     struct {};
 const test_mcp_contract = if (@import("builtin").is_test)
-    @import("../mcp/mcp_contract.zig")
+    @import("../../libfx/lib.zig").mcp_contract
 else
     struct {};
 const test_mcp_config = if (@import("builtin").is_test)

@@ -57,12 +57,12 @@ const token_pass_check = @import("../gateway/token_pass_check.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("../slash_commands/cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
-const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
-const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
+const mcp_elicitation_interaction = @import("../../libfx/lib.zig").mcp_elicitation_interaction;
+const mcp_elicitation = @import("../../libfx/lib.zig").mcp_elicitation;
+const mcp_access_policy = @import("../../libfx/lib.zig").mcp_access_policy;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
+const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
@@ -843,7 +843,7 @@ const AskContext = struct {
     context_enabled: bool = true,
     /// The ask's MCP servers; null when none are configured.
     mcp_host: ?*mcp_host.Host = null,
-    mcp_elicitation_capabilities: @import("../mcp/elicitation.zig").Capabilities = .{},
+    mcp_elicitation_capabilities: @import("../../libfx/lib.zig").mcp_elicitation.Capabilities = .{},
     failed: bool = false,
     /// Set when a write of the answer to stdout failed, or found its reader
     /// gone, as `head` leaves it. The stream drops the write's error, so the
@@ -1563,7 +1563,7 @@ fn askElicitationCapabilities(
     output_mode: OutputMode,
     stdin_is_tty: bool,
     stderr_is_tty: bool,
-) @import("../mcp/elicitation.zig").Capabilities {
+) @import("../../libfx/lib.zig").mcp_elicitation.Capabilities {
     if (!output_mode.isTerminal() or !stdin_is_tty or !stderr_is_tty) return .{};
     return .{ .form = true, .url = true };
 }

@@ -86,7 +86,7 @@ TUI_BOUND = (
     "src/core/permissions/approval_prompt.zig",
 )
 # Areas whose host imports all go through lib.zig.
-CLOSED_AREAS: tuple[str, ...] = ("compactor", "skills")
+CLOSED_AREAS: tuple[str, ...] = ("compactor", "skills", "MCP core")
 HOST_BASELINE = "scripts/libfx-host-baseline.txt"
 
 # zig fmt may split the call over lines, with a comma after the path.

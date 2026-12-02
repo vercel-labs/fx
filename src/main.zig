@@ -109,7 +109,7 @@ const debug_trace = @import("core/shared/debug_trace.zig");
 const display_width = @import("core/shared/display_width.zig");
 const file_index_mod = @import("core/workspace/file_index.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
-const mcp_access_policy = @import("core/mcp/access_policy.zig");
+const mcp_access_policy = @import("libfx/lib.zig").mcp_access_policy;
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
@@ -6051,7 +6051,7 @@ test {
     _ = @import("core/mcp_host/mcp_call_client.zig");
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/login_words.zig");
-    _ = @import("core/mcp/tool_lookup.zig");
+    _ = @import("libfx/lib.zig").mcp_tool_lookup;
     _ = @import("core/recovery/recovery.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/rex_rename/rex_rename.zig");
@@ -6274,12 +6274,12 @@ test {
     _ = @import("core/permissions/auto_classifier.zig");
     _ = @import("core/permissions/review_record.zig");
     _ = @import("core/permissions/command_admission.zig");
-    _ = @import("core/mcp/tool_result.zig");
-    _ = @import("core/mcp/tool_search.zig");
-    _ = @import("core/mcp/http_config.zig");
-    _ = @import("core/mcp/project_config.zig");
+    _ = @import("libfx/lib.zig").mcp_tool_result;
+    _ = @import("libfx/lib.zig").mcp_tool_search;
+    _ = @import("libfx/lib.zig").http_config;
+    _ = @import("libfx/lib.zig").mcp_project_config;
     _ = @import("acp/mcp_servers.zig");
-    _ = @import("core/mcp/elicitation_interaction.zig");
+    _ = @import("libfx/lib.zig").mcp_elicitation_interaction;
     _ = @import("core/config/model_capabilities.zig");
     _ = @import("core/output/output_contracts.zig");
     _ = @import("core/output/session_list_text.zig");
@@ -7008,7 +7008,7 @@ test "the per-step refresh of an MCP tool takes the rules of the mode of the age
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -7105,7 +7105,7 @@ test "one catalog adapter: with no MCP host the TUI's toolbox search says what A
 test "one catalog adapter: a subagent whose MCP view the servers changed under hears why in the TUI too" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
 
     var f: Fixture = undefined;
     try f.init();
@@ -7145,7 +7145,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
 test "one catalog adapter: a search keeps the limits its caller narrowed in the TUI too" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -7181,7 +7181,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -7224,7 +7224,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
 test "one catalog adapter: a context asks the host there is when an operation runs, and gives it back" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -8668,7 +8668,7 @@ test "a turn that starts on screen during a pending handoff lets the hidden agen
     // its session change still has rows to hand off.
     app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
     defer app.main_agent.session_persistence.pending_live_session_policy = null;
-    app.main_agent.session_persistence.pending_live_session_wait = .{ .geometry = @import("core/mcp/operation_control.zig").monotonicMillis(io_mod.getIo()) };
+    app.main_agent.session_persistence.pending_live_session_wait = .{ .geometry = @import("libfx/lib.zig").mcp_operation_control.monotonicMillis(io_mod.getIo()) };
     defer app.main_agent.session_persistence.pending_live_session_wait = null;
     app.shell.pending_session_scrollback_handoff = test_pending_handoff;
     defer app.shell.pending_session_scrollback_handoff = null;
@@ -10311,7 +10311,7 @@ test "a crash report does not wait on a busy subagent host while the subagent's 
 test "a crash report does not wait for a real MCP host to read the saved logins" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");

@@ -110,6 +110,17 @@ pub const skill_contract = @import("../core/skills/skill_contract.zig");
 pub const skill_loading = @import("../core/skills/skill_loading.zig");
 pub const skill_invocation = @import("../core/skills/skill_invocation.zig");
 pub const skill_commands = @import("../core/skills/skill_commands.zig");
+pub const mcp_access_policy = @import("../core/mcp/access_policy.zig");
+pub const mcp_elicitation = @import("../core/mcp/elicitation.zig");
+pub const mcp_elicitation_interaction = @import("../core/mcp/elicitation_interaction.zig");
+pub const mcp_health = @import("../core/mcp/health.zig");
+pub const mcp_contract = @import("../core/mcp/mcp_contract.zig");
+pub const mcp_operation_control = @import("../core/mcp/operation_control.zig");
+pub const mcp_project_config = @import("../core/mcp/project_config.zig");
+pub const mcp_tool_lookup = @import("../core/mcp/tool_lookup.zig");
+pub const mcp_tool_result = @import("../core/mcp/tool_result.zig");
+pub const mcp_tool_search = @import("../core/mcp/tool_search.zig");
+pub const mcp_workspace_config = @import("../core/mcp/workspace_config.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

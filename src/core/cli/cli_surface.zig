@@ -70,9 +70,9 @@ else
     struct {};
 const context_contract = @import("../workspace/context_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
-const mcp_health = @import("../mcp/health.zig");
-const project_config = @import("../mcp/project_config.zig");
+const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
+const mcp_health = @import("../../libfx/lib.zig").mcp_health;
+const project_config = @import("../../libfx/lib.zig").mcp_project_config;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
