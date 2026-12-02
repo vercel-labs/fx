@@ -3315,6 +3315,31 @@ pub const Session = struct {
         text: []const u8,
         images: []const types.ImageAttachment,
     ) !u64 {
+        return self.writeAcceptedInput(text, images, &.{});
+    }
+
+    /// Replaces the accepted inputs `old_ids` with one accepted input for
+    /// `text`, the joined text of the prompt that runs them, and returns its
+    /// id. One log write holds `input_accepted` first and then
+    /// `input_withdrawn` for each old id. A crash can still end the write
+    /// after any whole line, because the write loops on a short write and the
+    /// reader cuts a torn last line, so the new record comes first: every
+    /// prefix keeps the text accepted, and at worst the old inputs are
+    /// reported again (`tests/tla/session/AcceptedInput.tla` MergeGroup).
+    /// Allocates no returned memory.
+    pub fn replaceAcceptedInputs(self: *Session, text: []const u8, old_ids: []const u64) !u64 {
+        if (old_ids.len == 0) return error.InvalidArgument;
+        return self.writeAcceptedInput(text, &.{}, old_ids);
+    }
+
+    /// Writes `input_accepted` for `text` and `images`, then `input_withdrawn`
+    /// for each of `withdrawn_ids`, in one log write, and returns the new id.
+    fn writeAcceptedInput(
+        self: *Session,
+        text: []const u8,
+        images: []const types.ImageAttachment,
+        withdrawn_ids: []const u64,
+    ) !u64 {
         if (comptime !durable_sessions_enabled) return 0;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
@@ -3330,33 +3355,28 @@ pub const Session = struct {
         defer arena.deinit();
         const a = arena.allocator();
         const image_refs = try buildAcceptedImageRefs(a, images);
+        const events = try a.alloc(sm.Event, 1 + withdrawn_ids.len);
+        for (withdrawn_ids, events[1..]) |old_id, *event| event.* = .{ .input_withdrawn = .{ .id = old_id } };
 
+        var ref_buf: [128]u8 = undefined;
+        var hash: sm.BlobHash = undefined;
+        events[0] = .{ .input_accepted = .{ .id = input_id, .text = text, .images = image_refs } };
         if (text.len > max_inline_piece_bytes) {
             if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
-            if (self.handle.putBlob(text)) |hash| {
-                var ref_buf: [128]u8 = undefined;
+            if (self.handle.putBlob(text)) |stored| {
+                hash = stored;
                 var w = std.Io.Writer.fixed(&ref_buf);
                 try w.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, &hash });
-                const refs = [_][]const u8{&hash};
-                _ = try self.write(&.{.{ .input_accepted = .{
-                    .id = input_id,
-                    .text = w.buffered(),
-                    .blobs = &refs,
-                    .images = image_refs,
-                } }});
-                self.next_input_id = input_id +| 1;
-                return input_id;
+                const refs = try a.alloc([]const u8, 1);
+                refs[0] = &hash;
+                events[0] = .{ .input_accepted = .{ .id = input_id, .text = w.buffered(), .blobs = refs, .images = image_refs } };
             } else |err| switch (err) {
                 // Before turn 1, the session is held in memory without a blobs directory.
                 error.InvalidTransition => {},
                 else => return err,
             }
         }
-        _ = try self.write(&.{.{ .input_accepted = .{
-            .id = input_id,
-            .text = text,
-            .images = image_refs,
-        } }});
+        _ = try self.write(events);
         self.next_input_id = input_id +| 1;
         return input_id;
     }
@@ -19055,6 +19075,55 @@ test "pendingAcceptedInputs returns accepted minus delivered minus withdrawn in 
     try testing.expectEqualSlices(u64, &.{id4}, second.ids);
     try testing.expectEqual(@as(usize, 1), second.texts.len);
     try testing.expectEqualStrings("pending two", second.texts[0]);
+}
+
+test "replaceAcceptedInputs accepts the joined text before it withdraws the old ids, in one write" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var recorder = WriteBatchRecorder{ .alloc = testing.allocator };
+    recorder.install();
+    defer recorder.uninstall();
+
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .acp, testSeed(&model));
+    defer s.close();
+    // The session is on disk from its first turn on.
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("initial turn") },
+        .assistant = @constCast("initial reply"),
+    } }, types.ConversationLanguage.default());
+
+    const first = try s.recordInputAccepted("first steer");
+    const second = try s.recordInputAccepted("second steer");
+    try testing.expectError(error.InvalidArgument, s.replaceAcceptedInputs("nothing to replace", &.{}));
+
+    const before_batches = recorder.batches.items.len;
+    const joined = try s.replaceAcceptedInputs("first steer\nsecond steer", &.{ first, second });
+    try testing.expectEqual(before_batches + 1, recorder.batches.items.len);
+    const entries = recorder.batches.items[before_batches].entries;
+    try testing.expectEqual(@as(usize, 3), entries.len);
+    try testing.expectEqual(.input_accepted, entries[0].kind);
+    try testing.expectEqual(@as(?u64, joined), entries[0].input_id);
+    try testing.expectEqual(.input_withdrawn, entries[1].kind);
+    try testing.expectEqual(@as(?u64, first), entries[1].input_id);
+    try testing.expectEqual(.input_withdrawn, entries[2].kind);
+    try testing.expectEqual(@as(?u64, second), entries[2].input_id);
+    try testing.expect(joined > second);
+
+    var pending = try s.pendingAcceptedInputs(testing.allocator);
+    defer pending.deinit(testing.allocator);
+    try testing.expectEqualSlices(u64, &.{joined}, pending.ids);
+    try testing.expectEqualStrings("first steer\nsecond steer", pending.texts[0]);
+
+    // The turn that runs the joined prompt delivers the new record, and nothing stays pending.
+    try s.commitTurn(.{ .assistant = .{
+        .user = .{ .text = @constCast("first steer\nsecond steer"), .input_id = joined },
+        .assistant = @constCast("ok"),
+    } }, types.ConversationLanguage.default());
+    var after = try s.pendingAcceptedInputs(testing.allocator);
+    defer after.deinit(testing.allocator);
+    try testing.expectEqual(@as(usize, 0), after.ids.len);
 }
 
 test "accepted input ids continue after session reopen" {

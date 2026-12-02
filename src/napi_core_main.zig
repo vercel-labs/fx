@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const acp_server = @import("acp/server.zig");
 const transport = @import("acp/transport.zig");
+const frame_writer = @import("protocol/libfx/writer.zig");
 const libfx = @import("libfx/lib.zig");
 const gateway_provider = libfx.gateway_provider;
 const provider_set = libfx.provider_set;
@@ -795,7 +796,7 @@ const Runtime = struct {
                 .host_attachments = self.attachments.store(),
             },
             transport.Reader.initCallback(self, Runtime.readInput),
-            transport.Writer.initCallback(self, Runtime.writeOutput),
+            frame_writer.Writer.initCallback(self, Runtime.writeOutput),
         ) catch {
             self.exit_code.store(1, .seq_cst);
         };

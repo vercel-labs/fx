@@ -194,6 +194,24 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([], found)
 
+    def test_a_root_may_import_the_protocol_libfx_folder_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/napi_core_main.zig": 'const frame_writer = @import("protocol/libfx/writer.zig");\n',
+                "src/protocol/libfx/writer.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_a_root_may_not_import_the_rest_of_the_protocol_directly(self) -> None:
+        found = self.direct(
+            {
+                "src/napi_core_main.zig": 'const types = @import("protocol/acp/types.zig");\n',
+                "src/protocol/acp/types.zig": "",
+            }
+        )
+        self.assertEqual([("src/napi_core_main.zig", "src/protocol/acp/types.zig")], [(d.root, d.target) for d in found])
+
     def test_non_path_imports_and_the_napi_fetch_state_file_pass(self) -> None:
         found = self.direct(
             {

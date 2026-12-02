@@ -129,7 +129,7 @@ const shell_process_properties = [_]model_tool_schema.Property{
 pub const toolbox = ToolSpec{
     .name = "toolbox",
     // Opening and searching are fx's own work; a run shows as the tool it
-    // runs (`src/acp/tool_call_presentation.zig` shownCall).
+    // runs (`src/protocol/libfx/tool_call_presentation.zig` shownCall).
     .internal = true,
     .description = toolbox_description,
     .model_schema = .{

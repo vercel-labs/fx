@@ -9,7 +9,7 @@
 const std = @import("std");
 const io_mod = @import("../../core/shared/io.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const prompt_test_controls = @import("../prompt_test_controls.zig");
+const prompt_test_controls = @import("../../protocol/libfx/prompt_test_controls.zig");
 
 const Allocator = std.mem.Allocator;
 

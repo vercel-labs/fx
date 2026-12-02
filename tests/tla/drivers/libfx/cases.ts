@@ -24,15 +24,13 @@ export const ACP_CASE_NAMES = ["acp-auto-read", "acp-auto-missing", "acp-ask-wri
 export const EXPECT: Record<string, Expect> = {
   "sdk-registered": {
     today: "ACCEPTED",
-    design: "REJECTED",
-    designNames: ["AskWithoutPolicy"],
-    note: "auto mode: the host's tool runs with no question and no policy",
+    design: "ACCEPTED",
+    note: "libfx asks the host before the tool runs; the SDK answers allow once when the app gives no onPermission",
   },
   "sdk-registered-onpermission": {
     today: "ACCEPTED",
-    design: "REJECTED",
-    designNames: ["AskWithoutPolicy"],
-    note: "the SDK never asks in auto mode, so onPermission is never called",
+    design: "ACCEPTED",
+    note: "libfx asks the host, and the app's onPermission answers allow_once",
   },
   "sdk-unregistered": { today: "ACCEPTED", design: "ACCEPTED", note: "the call ends with the tool error and never runs" },
   "sdk-builtin": { today: "ACCEPTED", design: "ACCEPTED", note: "libfx ships no tool: a built-in name with no registration is a tool error" },
@@ -43,15 +41,61 @@ export const EXPECT: Record<string, Expect> = {
   },
   "acp-auto-read": {
     today: "ACCEPTED",
-    design: "REJECTED",
-    designNames: ["AskWithoutPolicy"],
-    note: "read_file needs no approval, so fx runs it in auto mode with no question",
+    design: "ACCEPTED",
+    note: "fx's auto mode is its policy, so read_file runs with no question; the trace carries the policy op",
   },
   "acp-auto-missing": { today: "ACCEPTED", design: "ACCEPTED", note: "an unknown tool name ends with fx's tool error" },
   "acp-ask-write-allow": { today: "ACCEPTED", design: "ACCEPTED", note: "ask mode asks, the client says yes, then the write runs" },
   "acp-ask-write-reject": { today: "ACCEPTED", design: "ACCEPTED", note: "ask mode asks, the client says no, the write never runs" },
   "acp-full-access-write": { today: "ACCEPTED", design: "ACCEPTED", note: "full access is the host's policy, so the write runs with no question" },
 };
+
+// The ops a case's trace must contain before the trace is checked: each case
+// made its call, and fx answered it. A trace that lacks one fails the case, so
+// a run in which the gateway sent no tool call cannot pass by an empty trace.
+// A field left out matches any value.
+export type Need = { op: Op["op"]; name?: string; ans?: string; ekind?: string; eby?: string };
+
+export const NEEDS: Record<string, Need[]> = {
+  "sdk-registered": [
+    { op: "call", name: "lookup" },
+    { op: "ask" },
+    { op: "answer", ans: "yes" },
+    { op: "run", ekind: "file", eby: "hostTool" },
+  ],
+  "sdk-registered-onpermission": [
+    { op: "call", name: "lookup" },
+    { op: "ask" },
+    { op: "answer", ans: "yes" },
+    { op: "run", ekind: "file", eby: "hostTool" },
+  ],
+  "sdk-unregistered": [{ op: "call", name: "missing" }, { op: "error" }],
+  "sdk-provider": [{ op: "call", name: "web_search" }, { op: "run", ekind: "network", eby: "hostPower" }],
+  "sdk-builtin": [{ op: "call", name: "read_file" }, { op: "error" }],
+  "acp-auto-read": [{ op: "call", name: "read_file" }, { op: "run" }],
+  "acp-auto-missing": [{ op: "call", name: "missing_tool" }, { op: "error" }],
+  "acp-ask-write-allow": [
+    { op: "call", name: "write_file" },
+    { op: "ask" },
+    { op: "answer", ans: "yes" },
+    { op: "run", ekind: "file", eby: "hostTool" },
+  ],
+  "acp-ask-write-reject": [{ op: "call", name: "write_file" }, { op: "ask" }, { op: "answer", ans: "no" }, { op: "error" }],
+  "acp-full-access-write": [{ op: "call", name: "write_file" }, { op: "run", ekind: "file", eby: "hostTool" }],
+};
+
+// The needs a trace does not meet, as text. An empty list means the case made its calls.
+export function missingNeeds(trace: Trace, needs: Need[]): string[] {
+  const matches = (op: Op, need: Need) =>
+    op.op === need.op &&
+    (need.name === undefined || op.name === need.name) &&
+    (need.ans === undefined || op.ans === need.ans) &&
+    (need.ekind === undefined || op.ekind === need.ekind) &&
+    (need.eby === undefined || op.eby === need.eby);
+  return needs
+    .filter((need) => !trace.ops.some((op) => matches(op, need)))
+    .map((need) => JSON.stringify(need));
+}
 
 // A planted mutant of the driver's view of a real trace. The design config
 // must reject it, and name one of `expect`. Some mutants break more than one
@@ -121,19 +165,20 @@ export const MUTANTS: Mutant[] = [
       return { ops: next, trace };
     },
   },
-  // X87 (a real SDK run that fails SdkAnswersYes) is not reached on this tree.
-  // The SDK cannot reach ask mode: it has no permission-mode option and never
-  // sends session/set_mode, and sdk-registered-onpermission shows zero calls to
-  // onPermission. X87 is reached only after F12 gives the SDK a mode. This
-  // mutant checks the rule itself, from the driver's view; it is not the SDK.
+  // X87 (the SDK answering cancelled when the app gave no onPermission) was
+  // closed by F13: the SDK now answers allow_once. This mutant still checks
+  // the rule from the driver's view, with an SDK that refuses; no real SDK run
+  // produces that answer now.
   {
     id: "sdk-answers-no",
     base: "sdk-registered",
     breaks: "With no policy, the SDK answers no, and the call ends with the tool error.",
     expect: ["SdkAnswersYes"],
     apply: (ops, trace) => {
+      // The base run may already carry the SDK's allow-once question; this
+      // mutant asks no instead, and the call ends with the tool error.
       const next: Op[] = [];
-      for (const op of ops) {
+      for (const op of ops.filter((entry) => entry.op !== "ask" && entry.op !== "answer")) {
         if (op.op === "run") {
           next.push({ op: "ask", id: op.id }, { op: "answer", id: op.id, ans: "no" }, { op: "error", id: op.id });
         } else next.push(op);
