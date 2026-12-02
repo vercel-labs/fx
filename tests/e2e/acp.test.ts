@@ -6763,6 +6763,32 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an ACP turn keeps a Hangul reply when the request has an invalid word before an English clause",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-invalid-word-language-");
+      const hangul = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+      const gateway = startFakeGateway([finalText(hangul)]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, { session: { notices: {} } });
+
+        const turn = await noticeTurn(client, "Bunu 1and Korece yaz. The lockfile is broken again.");
+        expect(turn.stopReason).toBe("end_turn");
+        expect(turn.notices).toEqual([]);
+        expect(turn.messages.map((message) => message.text).join("")).toBe(hangul);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-ending-language-");

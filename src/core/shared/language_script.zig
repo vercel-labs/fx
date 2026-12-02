@@ -265,8 +265,49 @@ fn classify_codepoint(counts: *Counts, codepoint: u21) void {
 pub fn is_latin_codepoint(codepoint: u21) bool {
     return (codepoint >= 'A' and codepoint <= 'Z') or
         (codepoint >= 'a' and codepoint <= 'z') or
-        (codepoint >= 0x00C0 and codepoint <= 0x024F) or
+        (codepoint >= 0x00C0 and codepoint <= 0x024F and codepoint != 0x00D7 and codepoint != 0x00F7) or
         (codepoint >= 0x1E00 and codepoint <= 0x1EFF);
+}
+
+/// Whether a word of the prose satisfies `matches`. Prose is what `ProseFilter`
+/// keeps: text outside code spans, quotations, and brackets. A word is a run of
+/// ASCII letters and apostrophes between other characters, with its leading and
+/// trailing apostrophes left out.
+pub fn prose_word_matches(text: []const u8, matches: *const fn ([]const u8) bool) bool {
+    var filter: ProseFilter = .{};
+    var word_start: ?usize = null;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == '`') {
+            var run_end = index + 1;
+            while (run_end < text.len and text[run_end] == '`') : (run_end += 1) {}
+            _ = filter.backticks(run_end - index);
+            if (end_word(text, &word_start, index, matches)) return true;
+            index = run_end;
+            continue;
+        }
+        const width: usize = std.unicode.utf8ByteSequenceLength(text[index]) catch 1;
+        const end = @min(index + width, text.len);
+        const codepoint = display_width.decodeUtf8Sequence(text[index..end]) catch 0xFFFD;
+        if (filter.place(codepoint) == .prose and is_word_character(codepoint)) {
+            if (word_start == null) word_start = index;
+        } else if (end_word(text, &word_start, index, matches)) {
+            return true;
+        }
+        index = end;
+    }
+    return end_word(text, &word_start, text.len, matches);
+}
+
+fn end_word(text: []const u8, word_start: *?usize, end: usize, matches: *const fn ([]const u8) bool) bool {
+    const start = word_start.* orelse return false;
+    word_start.* = null;
+    const word = std.mem.trim(u8, text[start..end], "'");
+    return word.len > 0 and matches(word);
+}
+
+fn is_word_character(codepoint: u21) bool {
+    return codepoint == '\'' or (codepoint < 0x80 and std.ascii.isAlphabetic(@intCast(codepoint)));
 }
 
 fn is_cyrillic_codepoint(codepoint: u21) bool {
@@ -365,6 +406,26 @@ test "language script prose profile excludes code identifiers and quoted data" {
     const non_latin = profile_non_latin_prose(chinese_with_identifiers);
     try std.testing.expectEqual(Script.han, non_latin.script.?);
     try std.testing.expect(non_latin.dominant_letters >= 8);
+}
+
+fn is_test_word(word: []const u8) bool {
+    return std.mem.eql(u8, word, "the") or std.mem.eql(u8, word, "don't");
+}
+
+test "language script prose word matcher reads words of the prose only" {
+    try std.testing.expect(prose_word_matches("我会先检查 the 锁文件", &is_test_word));
+    try std.testing.expect(prose_word_matches("1the", &is_test_word));
+    try std.testing.expect(prose_word_matches("'the'", &is_test_word));
+    try std.testing.expect(prose_word_matches("it don't", &is_test_word));
+    try std.testing.expect(!prose_word_matches("`the` (the) \"the\"", &is_test_word));
+    try std.testing.expect(!prose_word_matches("theory and 中文", &is_test_word));
+}
+
+test "language script does not count the multiplication and division signs as Latin letters" {
+    try std.testing.expect(!is_latin_codepoint(0x00D7));
+    try std.testing.expect(!is_latin_codepoint(0x00F7));
+    try std.testing.expect(is_latin_codepoint(0x00C0));
+    try std.testing.expectEqual(@as(?Script, null), profile("×÷×÷×").script);
 }
 
 test "language script prose profile closes a code span only at a backtick run of the same length" {
