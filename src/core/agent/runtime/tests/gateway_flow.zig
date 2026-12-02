@@ -5524,6 +5524,14 @@ fn resumedCheckpoint(job: QueuedPrompt, assistant: []const u8, tool_state: sessi
     };
 }
 
+/// The record a request leaves while it waits for its user to fix the
+/// account, which a resume asks again before it resends.
+fn quotaWaitRecord() recovery.Record {
+    var probe: recovery.State = .{};
+    _ = recovery.step(&probe, .{ .start = .{} }, 1_000);
+    return recovery.step(&probe, .{ .failed = .{ .kind = .quota } }, 1_500).save.?;
+}
+
 test "a cancel while a resumed request asks before it resends keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_WHILE_ASKED"};
@@ -5532,15 +5540,16 @@ test "a cancel while a resumed request asks before it resends keeps the text its
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var fixture = PromptFixture{};
-        // The resume is a day old, so the request asks first, and the
-        // person cancels at the question, or steering does.
+        // The request was waiting for its user to fix the account, so the
+        // resume asks again first, and the person cancels at the question,
+        // or steering does.
         hooks.cancel_on_need_user = &fixture.cancel_flag;
         if (steered) {
             hooks.immediate_steering_messages = &steering;
             hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
         }
         var job = fixture.job();
-        job.recovery_resume = .{ .stale = true };
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
         job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
         var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..0]);
         defer gateway.deinit();
