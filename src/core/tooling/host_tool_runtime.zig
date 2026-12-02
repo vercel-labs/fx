@@ -137,6 +137,8 @@ pub const Runtime = struct {
                 .host_concurrent = !writes,
                 .host_idempotent = idempotent,
                 .executor_kind = .host,
+                // The host runs this tool, so libfx asks the host before each call.
+                .requires_approval = true,
                 .activity_kind = .command,
                 .action_label = "Running",
                 .completed_action_label = "Ran",

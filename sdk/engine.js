@@ -1641,6 +1641,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     args: ["acp"],
     env: agentEnvironment(options),
     hostToolExecutor: executeHostTool,
+    permissionAnswerer: answerPermissionQuestion,
     journalFlush: () => journalSettled(),
     onTransportChunk(byteLength) {
       const turn = activeTurn;
@@ -1772,16 +1773,35 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     void handleControlMessage(message).catch((error) => runtime.abort(error));
   });
+  // With no onPermission the SDK allows the call once, so the tool runs as it
+  // did before libfx asked. A question with no allow option gets no answer.
+  function allowOnceOptionId(params) {
+    const option = Array.isArray(params?.options) ? params.options.find((entry) => entry?.kind === "allow_once") : undefined;
+    return typeof option?.optionId === "string" ? option.optionId : null;
+  }
+  function offersOption(params, optionId) {
+    return typeof optionId === "string" && Array.isArray(params?.options) && params.options.some((entry) => entry?.optionId === optionId);
+  }
+  // The one place that answers a permission question, for the native transport
+  // and for the WebAssembly core. A stale turn gets no answer.
+  async function answerPermissionQuestion(params) {
+    const turn = activeTurn;
+    if (!isCurrentTurn(turn)) return null;
+    emit("permission.request", { request: params });
+    if (!isCurrentTurn(turn)) return null;
+    let optionId = null;
+    // An onPermission that throws or returns nothing refuses the call.
+    try { optionId = options.onPermission ? await options.onPermission(params) : allowOnceOptionId(params); } catch {}
+    // The core waits for an answer it can read, so an option the question does not offer refuses the call.
+    if (!offersOption(params, optionId)) optionId = null;
+    if (!isCurrentTurn(turn)) return null;
+    emit("permission.resolve", { optionId });
+    return optionId;
+  }
   async function handleControlMessage(message) {
     if (message.method === "session/request_permission") {
       const turn = activeTurn;
-      if (!isCurrentTurn(turn)) return;
-      emit("permission.request", { request: message.params });
-      if (!isCurrentTurn(turn)) return;
-      let optionId = null;
-      try { optionId = await options.onPermission?.(message.params); } catch {}
-      if (!isCurrentTurn(turn)) return;
-      emit("permission.resolve", { optionId });
+      const optionId = await answerPermissionQuestion(message.params);
       if (!isCurrentTurn(turn)) return;
       send({ jsonrpc: "2.0", id: message.id, result: optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } } });
       return;
