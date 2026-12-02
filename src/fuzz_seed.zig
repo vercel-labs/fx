@@ -45,8 +45,8 @@ fn startsWithLength(input: []const u8) bool {
 /// The most bytes of a saved input that a failure shows.
 const max_preview_bytes: usize = 80;
 
-/// The first `max_preview_bytes` of `input`, for a failure message.
-fn preview(input: []const u8) Preview {
+/// The first `max_preview_bytes` of `input`, escaped as `Preview` shows it, for a failure message.
+pub fn preview(input: []const u8) Preview {
     return .{ .bytes = input[0..@min(input.len, max_preview_bytes)] };
 }
 
