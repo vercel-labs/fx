@@ -48,6 +48,9 @@ const InlinePickerSuppression = union(enum) {
 
 pub const model_picker_speed_options = [_][]const u8{ "normal", "fast", "ultrafast" };
 
+/// `/copy` and its picker read at most this many of the newest replies.
+pub const max_copy_replies = 3;
+
 /// The composer text that opens the effort column for the current model.
 pub const effort_prefix = "/effort ";
 
@@ -149,8 +152,8 @@ pub const State = struct {
     copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_cached: bool = false,
-    copy_snapshot_lengths: [3]usize = @splat(0),
-    copy_snapshot_hashes: [3]u64 = @splat(0),
+    copy_snapshot_lengths: [max_copy_replies]usize = @splat(0),
+    copy_snapshot_hashes: [max_copy_replies]u64 = @splat(0),
     copy_snapshot_count: ?usize = null,
     copy_snapshot_agent: usize = 0,
     copy_snapshot_stale: bool = false,
@@ -367,14 +370,15 @@ pub const State = struct {
         const items = editor.input.items;
         const trim_start = leadingWhitespaceLen(items);
         const trimmed = items[trim_start..];
-        if (trimmed.len >= effort_prefix.len and std.ascii.eqlIgnoreCase(trimmed[0..effort_prefix.len], effort_prefix)) return .{
+        // The router runs only the lowercase commands, so only they open these pickers.
+        if (std.mem.startsWith(u8, trimmed, effort_prefix)) return .{
             .stage = .effort,
             .command = .effort,
             .query = trimmed[effort_prefix.len..],
             .token_start = trim_start + effort_prefix.len,
         };
         const prefix = "/model ";
-        if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
+        if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
 
         switch (self.model_picker_stage) {
             .model => return .{
@@ -609,13 +613,13 @@ fn suppressionAfterEdit(
 pub fn isBareModelCommandAtCursor(editor: *const editor_state.State) bool {
     if (editor.cursor != editor.input.items.len) return false;
     const trimmed = std.mem.trimStart(u8, editor.input.items, " \t");
-    return std.ascii.eqlIgnoreCase(trimmed, "/model");
+    return std.mem.eql(u8, trimmed, "/model");
 }
 
 pub fn isBareEffortCommandAtCursor(editor: *const editor_state.State) bool {
     if (editor.cursor != editor.input.items.len) return false;
     const trimmed = std.mem.trimStart(u8, editor.input.items, " \t");
-    return std.ascii.eqlIgnoreCase(trimmed, effort_prefix[0 .. effort_prefix.len - 1]);
+    return std.mem.eql(u8, trimmed, effort_prefix[0 .. effort_prefix.len - 1]);
 }
 
 /// Copies the options `query` keeps into `out`, in order, as every fx menu
@@ -702,7 +706,7 @@ fn findInlineSlashQuery(items: []const u8, cursor: usize) ?InlineSlashQuery {
 
 fn modelPickerTokenStart(trimmed: []const u8, model: []const u8, stage: ModelPickerStage) ?usize {
     const prefix = "/model ";
-    if (trimmed.len < prefix.len or !std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return null;
+    if (!std.mem.startsWith(u8, trimmed, prefix)) return null;
     if (model.len == 0) return null;
 
     const after_prefix = trimmed[prefix.len..];
@@ -721,8 +725,7 @@ fn modelPickerTokenStart(trimmed: []const u8, model: []const u8, stage: ModelPic
 
 fn providerPickerPrefixLen(trimmed: []const u8) ?usize {
     for (provider_picker_prefixes) |prefix| {
-        if (trimmed.len < prefix.len) continue;
-        if (std.ascii.eqlIgnoreCase(trimmed[0..prefix.len], prefix)) return prefix.len;
+        if (std.mem.startsWith(u8, trimmed, prefix)) return prefix.len;
     }
     return null;
 }
@@ -863,6 +866,37 @@ test "copy picker opens only for the lowercase command that runs" {
     }
     try editor.setText(alloc, "/copy all");
     try std.testing.expectEqualStrings("all", state.activeCopyPickerQuery(&editor).?.query);
+}
+
+test "model, effort, and provider pickers open only for the lowercase commands that run" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/MODEL ", "/Model gpt", "/EFFORT ", "/Effort high", "/PROVIDER ", "/Login " }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(state.activeModelPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeProviderPickerQuery(&editor) == null);
+        try std.testing.expect(!state.isModelShapedInput(&editor));
+    }
+    for ([_][]const u8{ "/MODEL", "/Model", "/EFFORT", "/Effort" }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(!isBareModelCommandAtCursor(&editor));
+        try std.testing.expect(!isBareEffortCommandAtCursor(&editor));
+    }
+    try editor.setText(alloc, "/model");
+    try std.testing.expect(isBareModelCommandAtCursor(&editor));
+    try editor.setText(alloc, "/effort");
+    try std.testing.expect(isBareEffortCommandAtCursor(&editor));
+    try editor.setText(alloc, "/login ");
+    try std.testing.expect(state.activeProviderPickerQuery(&editor) != null);
+
+    try state.beginModelPickerFlow(alloc, "openai/gpt-5", 2, false, false, .effort);
+    try editor.setText(alloc, "/MODEL openai/gpt-5 ");
+    try std.testing.expect(state.activeModelPickerQuery(&editor) == null);
+    try editor.setText(alloc, "/model openai/gpt-5 ");
+    try std.testing.expectEqual(ModelPickerStage.effort, state.activeModelPickerQuery(&editor).?.stage);
 }
 
 test "copy history recall suppresses its picker until edit" {

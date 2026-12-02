@@ -1940,8 +1940,9 @@ pub fn Runtime(comptime App: type) type {
                         const picker = &app.input_runtime.picker;
                         const picker_open = completion_rt.hasCopyQuery(app);
                         // A typed name, or a row moved to in the open picker, names a target of
-                        // the picker's replies. A bare /copy after a dismissed picker names none.
-                        const names_target = query.query.len > 0 or (picker_open and picker.copy_completion_moved);
+                        // the picker's replies. A bare /copy after a dismissed picker names none,
+                        // and neither do spaces after it, as the router trims them.
+                        const names_target = std.mem.trim(u8, query.query, " \t").len > 0 or (picker_open and picker.copy_completion_moved);
                         if (names_target and completion_rt.copyPickerStale(app, agent)) {
                             debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
                             picker.revealStaleCopyPicker();
