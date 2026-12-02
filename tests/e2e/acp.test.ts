@@ -4835,6 +4835,59 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a PreModelRequest hook sees a permission mode changed during a turn in its input",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-model-hook-mode-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(root.workspace, "note.txt"), "MODEL_HOOK_NOTE\n");
+      const record = join(root.root, "model-hook-inputs.jsonl");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreModelRequest: [{ hooks: [{ type: "command", command: `cat >> '${record}'; echo >> '${record}'` }] }],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const heldFirst = deferred<Response>();
+      const gateway = startFakeGateway([
+        () => heldFirst.promise,
+        finalText("MODEL_HOOK_DONE"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "full-access" }, 4);
+        sendPrompt(client, 5, "Read note.txt, then answer.");
+        await waitForCondition("the turn's first Gateway request", () => gateway.requests.length === 1, TIMEOUT);
+        const changed = (await client.request("session/set_mode", { modeId: "ask" }, 6)) as any;
+        expect(changed.error).toBeUndefined();
+        heldFirst.resolve(fakeGatewayToolCall("read_mid", "read_file", { path: "note.txt" }));
+        const answer = await readResponse(client, 5);
+        expect(answer.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const inputs = readFileSync(record, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line));
+        expect(inputs.map((input) => input.hook_event_name)).toEqual(["PreModelRequest", "PreModelRequest"]);
+        expect(inputs.map((input) => input.permission_mode)).toEqual(["full-access", "ask"]);
+        expect(client.stderr).toBe("");
+      } finally {
+        heldFirst.resolve(finalText("MODEL_HOOK_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "a PreToolUse hook sees a permission mode changed during a turn in its input",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-mode-");
