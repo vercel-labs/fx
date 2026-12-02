@@ -25,6 +25,30 @@ fn joinsLines(input: []const u8, i: usize) bool {
     return i + 1 < input.len and input[i] == '\\' and input[i + 1] == '\n';
 }
 
+/// `text` without the blanks, newlines, and line continuations at its ends,
+/// which run no command. In a segment that `terminal_exit_segment` cut, a `\`
+/// and a newline at the end are a line continuation: after an escaped `\`,
+/// the newline would end the segment.
+fn trimCommandText(text: []const u8) []const u8 {
+    var start: usize = 0;
+    var end = text.len;
+    while (start < end) {
+        if (joinsLines(text[0..end], start)) {
+            start += 2;
+        } else if (is_whitespace(text[start])) {
+            start += 1;
+        } else break;
+    }
+    while (end > start) {
+        if (end - start >= 2 and joinsLines(text, end - 2)) {
+            end -= 2;
+        } else if (is_whitespace(text[end - 1])) {
+            end -= 1;
+        } else break;
+    }
+    return text[start..end];
+}
+
 pub const Token = struct {
     text: []const u8,
     start: usize,
@@ -175,9 +199,9 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
 }
 
 /// Returns the deterministic final command segment for default sh list
-/// semantics. Quotes, substitutions, and `#` comments are read as the shell
-/// reads them, as in `word_end`, so an operator inside one ends no segment.
-/// Returns null when a quote or substitution is never closed.
+/// semantics. Quotes, substitutions, `#` comments, and line continuations are
+/// read as the shell reads them, as in `word_end`, so an operator inside one
+/// ends no segment. Returns null when a quote or substitution is never closed.
 pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
@@ -204,12 +228,15 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
         switch (ch) {
             '&' => return null,
             '|' => {
-                if (i + 1 < command.len and command[i + 1] == '|') return null;
+                // The shell joins `|`, a line continuation, and `|` into `||`.
+                var next = i + 1;
+                while (joinsLines(command, next)) next += 2;
+                if (next < command.len and command[next] == '|') return null;
                 last_segment = null;
                 segment_start = i + 1;
             },
             ';', '\n' => {
-                const ended = std.mem.trim(u8, command[segment_start .. comment_start orelse i], whitespace);
+                const ended = trimCommandText(command[segment_start .. comment_start orelse i]);
                 if (ended.len > 0) last_segment = ended;
                 comment_start = null;
                 segment_start = i + 1;
@@ -224,7 +251,7 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
         i = pieceEnd(command, i, .word, 0) orelse return null;
     }
 
-    const segment = std.mem.trim(u8, command[segment_start .. comment_start orelse command.len], whitespace);
+    const segment = trimCommandText(command[segment_start .. comment_start orelse command.len]);
     return if (segment.len > 0) segment else last_segment;
 }
 
@@ -614,6 +641,35 @@ test "terminal segment keeps the last command before trailing comments and blank
 
 test "terminal segment refuses a command that ends in a backslash" {
     try std.testing.expect(terminal_exit_segment("grep foo bar\\") == null);
+}
+
+test "terminal segment reads a line of only a line continuation as blank" {
+    // The shell removes each `\` and newline pair before it reads the
+    // command, so the pair runs no command and is not part of one.
+    for ([_][]const u8{
+        "diff a b\n\\\n# note",
+        "diff a b\n\\\n",
+        "diff a b;\\\n# note",
+        "diff a b \\\n",
+        "diff a b \\\n# note",
+    }) |command| {
+        try std.testing.expectEqualStrings("diff a b", terminal_exit_segment(command).?);
+    }
+    for ([_][]const u8{ "diff a b | \\\n", "diff a b | \\\n# note", "\\\n", " \\\n\\\n " }) |command| {
+        try std.testing.expect(terminal_exit_segment(command) == null);
+    }
+    // Inside a command, a continuation stays, and an escaped `\` before a
+    // newline is not one.
+    try std.testing.expectEqualStrings("diff a \\\n b", terminal_exit_segment("diff a \\\n b").?);
+    try std.testing.expectEqualStrings("echo a\\\\", terminal_exit_segment("echo a\\\\\n").?);
+}
+
+test "terminal segment reads a short circuit split by a line continuation" {
+    // `|`, a `\` and a newline, then `|` is `||` to the shell.
+    try std.testing.expect(terminal_exit_segment("false |\\\n| grep foo") == null);
+    try std.testing.expect(terminal_exit_segment("false |\\\n\\\n| grep foo") == null);
+    // One pipe split across lines still names the command after it.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("false |\\\n grep foo").?);
 }
 
 test "a backslash before a newline joins the start of a substitution" {
