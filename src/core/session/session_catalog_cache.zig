@@ -361,6 +361,9 @@ fn saveRows(alloc: Allocator, dir: ?io_mod.VerifiedDir, rows: []const Row, previ
     if (io_mod.getenv("FX_TEST_FAIL_ON_DURABLE_MUTATION")) |value| {
         if (std.mem.eql(u8, value, "1")) return;
     }
+    // A profile with no v1 sessions gets no file: there is nothing to say,
+    // and a listing on a profile it does not own must leave it alone.
+    if (rows.len == 0 and previous == null) return;
     const bytes = encodeRows(alloc, rows) catch |err| {
         debug_trace.logf("core", "session catalog cache not written err={s}", .{@errorName(err)});
         return;
