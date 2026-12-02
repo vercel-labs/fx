@@ -882,6 +882,24 @@ test "command notes skip a command after a two-byte redirection with no target" 
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>&2; rm -rf /tmp/x").?);
 }
 
+test "command notes skip a command after a redirection the shell rejects, and keep a pipe split by a newline" {
+    // sh, dash, bash, and zsh run no command for any of these.
+    for ([_][]const u8{
+        "CI=a>&\nrm -rf /tmp/x",
+        "CI=a>\nrm -rf /tmp/x",
+        "CI=a>&>out rm -rf /tmp/x",
+        "CI=a>>>out rm -rf /tmp/x",
+        "CI=a><out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    for ([_][]const u8{ "grep foo >", "diff a b ># comment\ngrep foo", "diff a b >); grep foo", "CI=a>\n grep foo" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // A pipe at the end of a line still hands its exit to the next command.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("diff a b |\ngrep foo", 1, "").?);
+}
+
 test "command risk note sees a removal after a skipped word with a substitution" {
     for ([_][]const u8{
         "CI=$(echo a); rm -rf /tmp/x",
