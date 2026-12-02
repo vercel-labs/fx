@@ -4085,6 +4085,58 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     );
   }
 
+  // A request that waits for its retry when fx dies keeps its place: the reopen sends it
+  // again on its own and says which attempt resumes it (`tests/tla/recovery/Recovery.tla`
+  // ResumesAfterClose). fx acp's continueRecovery shows the same status line (acp.test.ts).
+  test(
+    "a request killed while it waits for a retry resumes on reopen and says which attempt resumes it",
+    async () => {
+      const finalText = "Resumed after the retry wait.";
+      const resumed: HoldState = { started: false, cancelled: false };
+      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui("fx-tui-resume-retry-wait-", [
+        () => retryAfterUnavailable(60),
+        () => heldGatewayResponse(resumed, [], [
+          { type: "text-delta", id: "answer_1", delta: finalText },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+      ]);
+      await session!.sendText("Answer after the wait.");
+      await session!.waitForText("next try in", TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(1);
+      await session!.kill();
+      session = null;
+      const resumedStderr = join(root!, "resumed-stderr.log");
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: join(root!, "workspace"),
+        width: 100,
+        height: 32,
+        stderrPath: resumedStderr,
+        env: {
+          HOME: join(root!, "home"),
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: MODEL,
+        },
+      });
+      // The status row shows the saved request's next attempt while the resumed send waits for
+      // its reply; the transcript keeps only the resume notice.
+      await waitForCondition(() => resumed.started, "resumed request");
+      await session.waitForText("Resuming the interrupted request · attempt 2", TIMEOUT);
+      resumed.release?.();
+      await session.waitForText(finalText, TIMEOUT);
+      expect(queuedGateway.requests).toHaveLength(2);
+      expect(readFileSync(resumedStderr, "utf8")).toBe("");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT * 2,
+  );
+
   // fx often sees a closed window as its terminal hanging up before SIGHUP
   // reaches it. This fx starts with SIGHUP blocked, so the hang-up is all it
   // sees, and the window must still close as SIGHUP closes it.

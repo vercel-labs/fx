@@ -5534,6 +5534,79 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP continueRecovery after a crash in a retry's wait resumes the request where it was, as the TUI's reopen does",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-resume-retry-wait-");
+      const prompt = "ACP retry-wait prompt";
+      let waited = false;
+      const gateway = startDynamicFakeGateway(async () => {
+        if (!waited) {
+          waited = true;
+          return retryAfterUnavailable(60);
+        }
+        return finalText("ACP_RESUMED_AFTER_WAIT");
+      });
+      let client: AcpClient | null = null;
+      try {
+        const proc = nodeSpawn(FX_BIN, ["acp"], {
+          cwd: root.workspace,
+          env: { ...process.env, ...fakeGatewayEnv(root, gateway), NO_COLOR: "1" },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        client = new AcpClient(proc);
+        const sessionId = await startAutoSession(client);
+        sendPrompt(client, 40, prompt);
+        // The request waits a minute for its retry.
+        for (;;) {
+          const message = await client.readLine() as any;
+          const recovery = message.params?.update?._meta?.["sh.fx/modelResponseRecovery"];
+          if (recovery?.state === "waiting") break;
+        }
+        expect(gateway.requests).toHaveLength(1);
+        const exited = client.waitForExit();
+        proc.kill("SIGKILL");
+        await exited;
+        expect(proc.signalCode).toBe("SIGKILL");
+
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 10);
+        const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+        expect(loaded.error).toBeUndefined();
+        client.send({
+          jsonrpc: "2.0",
+          id: 12,
+          method: "session/prompt",
+          params: { sessionId, prompt: [], _meta: { "sh.fx/continueRecovery": true } },
+        });
+        const messages: any[] = [];
+        let resumed: any = null;
+        while (resumed === null) {
+          const message = await client.readLine() as any;
+          if (message.id === 12) resumed = message;
+          else messages.push(message);
+        }
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        // The status line the TUI shows on reopen, in the same words
+        // (tui-gateway-stream-lifecycle.test.ts).
+        const statuses = messages
+          .map((message) => message.params?.update?._meta?.["sh.fx/modelResponseRecovery"])
+          .filter((recovery) => recovery?.message !== undefined)
+          .map((recovery) => recovery.message as string);
+        expect(statuses).toContain("Resuming the interrupted request · attempt 2");
+        expect(occurrenceCount(JSON.stringify(messages), "ACP_RESUMED_AFTER_WAIT")).toBeGreaterThan(0);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
       const root = createIsolatedRoot("fx-acp-continue-save-fails-");
