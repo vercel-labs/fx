@@ -127,8 +127,11 @@ Pruned(left, q) == {d \in left : InQ(q, d)}
 \* which is the end of kept work (a kept turn, or the queued prompts a last input end leaves,
 \* which still run). A turn nobody kept was cancelled by the last leave (LeaveOwn). The queue
 \* clause is implied (IdleQueueEmpty) and kept so the close reads as its rule.
+\* The step only decides the close (closing; close_decided in src/acp/server.zig, set in the
+\* hold of keepIfLastHolder's final look): CloseStarts closes the session in a later step, as
+\* releaseMembershipAt calls closeSession after the decision.
 CloseIfLast(x) ==
-  IF x.members = <<>> /\ x.turn = "idle" /\ x.queue = <<>> THEN [x EXCEPT !.sess = FALSE] ELSE x
+  IF x.members = <<>> /\ x.turn = "idle" /\ x.queue = <<>> THEN [x EXCEPT !.closing = TRUE] ELSE x
 
 \* The two mutants of the last holder's close act on a standing their leaver read before the
 \* leave (ReadStanding), as two clients that end at once can.
@@ -161,14 +164,20 @@ Init ==
          askOpen |-> FALSE, askTo |-> "none", askEnd |-> "none",
          procAlive |-> TRUE, crashed |-> FALSE, modeSetBy |-> "none",
          joinsLeft |-> 2, promptsLeft |-> 3, asksLeft |-> 2,
-         saw |-> [c \in Clients |-> "none"], pend |-> FALSE, held |-> {}]
+         saw |-> [c \in Clients |-> "none"], pend |-> FALSE, held |-> {},
+         closing |-> FALSE, joinedClosing |-> FALSE]
 
 \* A client joins the open session. A join never changes the queue. The mutant
 \* joinWithdraws empties the queue, and the left work in it, when a client joins a
-\* session with no member.
+\* session with no member. A join never finds a session whose close was decided
+\* (joinSession reads close_decided in its audience hold and answers -32002); the mutant
+\* joinWhileClosing is fx before that mark, where a client joined between the last
+\* holder's decision and the close.
 Join(c) ==
   /\ s.procAlive /\ s.sess /\ c \notin Mem(s) /\ c \notin s.held /\ s.conn[c] /\ s.joinsLeft > 0
+  /\ (~s.closing \/ Mutant = "joinWhileClosing")
   /\ s' = [s EXCEPT !.members = Append(s.members, c),
+                    !.joinedClosing = s.joinedClosing \/ s.closing,
                     !.owner = IF Design = "A" /\ s.members = <<>> THEN c ELSE s.owner,
                     !.queue = IF Mutant = "joinWithdraws" /\ s.members = <<>> THEN <<>> ELSE s.queue,
                     !.lastLeft = IF Mutant = "joinWithdraws" /\ s.members = <<>> THEN {} ELSE s.lastLeft,
@@ -330,13 +339,25 @@ SetMode(c) ==
   /\ (c = Main(s) \/ Mutant = "modeAny")
   /\ s' = [s EXCEPT !.modeSetBy = c]
 
+\* The close that the last holder decided (closeSession in src/acp/server.zig): the session
+\* closes, every member it has is dropped (closeMembers), and its turn, its queued prompts
+\* and its open question end. Without the join that the mark refuses, it has no member, turn
+\* or queue here.
+CloseStarts ==
+  /\ s.procAlive /\ s.closing
+  /\ s' = [s EXCEPT !.closing = FALSE, !.sess = FALSE, !.members = <<>>,
+                    !.owner = IF Design = "A" THEN "none" ELSE s.owner,
+                    !.turn = "idle", !.turnSender = "none", !.turnKeep = FALSE,
+                    !.queue = <<>>, !.lastLeft = {}, !.askOpen = FALSE, !.askTo = "none",
+                    !.askEnd = IF s.askOpen THEN "denied" ELSE s.askEnd]
+
 \* The process crashes. Its memory and its connections are gone (Class all only).
 Crash ==
   /\ Class = "all" /\ s.procAlive /\ ~s.crashed
   /\ s' = [s EXCEPT !.procAlive = FALSE, !.crashed = TRUE, !.members = <<>>,
                     !.sess = FALSE, !.owner = "none", !.conn = [c \in Clients |-> FALSE],
                     !.turn = "idle", !.turnSender = "none", !.queue = <<>>, !.lastLeft = {},
-                    !.askOpen = FALSE, !.askTo = "none", !.held = {}]
+                    !.askOpen = FALSE, !.askTo = "none", !.held = {}, !.closing = FALSE]
 
 \* Stdin has ended, no member, no turn, no session: the process exits.
 ProcExit ==
@@ -356,6 +377,7 @@ Next ==
   \/ AskPerm
   \/ \E c \in Clients : Answer(c)
   \/ TurnFinish
+  \/ CloseStarts
   \/ \E c \in Clients : CancelTurn(c)
   \/ \E c \in Clients : ReadStanding(c)
   \/ \E c \in Clients : LetGo(c)
@@ -364,7 +386,7 @@ Next ==
   \/ ProcExit
   \/ ExitEarly
 
-Fairness == WF_s(TurnFinish) /\ WF_s(ProcExit) /\ WF_s(\E c \in Clients : Answer(c))
+Fairness == WF_s(TurnFinish) /\ WF_s(CloseStarts) /\ WF_s(ProcExit) /\ WF_s(\E c \in Clients : Answer(c))
 
 Spec == Init /\ [][Next]_s /\ Fairness
 
@@ -377,7 +399,15 @@ SessionFreedWhenIdle == (~s.sess) => (s.members = <<>> /\ s.turn = "idle" /\ s.q
 \* The last holder of a shared session closes it: an open session always has a member, or
 \* left work that runs or waits. Its turn has ended when it closes (NoDanglingClient). Its
 \* other half, that a session with a member left stays open, is StaysOpenWhileMember.
-LastHolderCloses == (s.sess /\ s.members = <<>>) => (s.turn = "running" \/ s.queue # <<>>)
+\* A session whose close was decided is closing (CloseStarts closes it).
+LastHolderCloses == (s.sess /\ ~s.closing /\ s.members = <<>>) => (s.turn = "running" \/ s.queue # <<>>)
+
+\* No client joins a session whose close was decided: a join comes before the decision, and the
+\* closer sees the member, or after it, and is refused (close_decided and joinSession in
+\* src/acp/server.zig and src/acp/sessions.zig). The mutant joinWhileClosing breaks it, and also
+\* LastKeepQueueRuns: a client that joined in the window and left its queued prompts as kept work
+\* loses them to the close the last holder decided.
+NoJoinWhileClosing == ~s.joinedClosing
 
 \* A queued prompt waits only behind a running turn: a turn's end starts the next one.
 IdleQueueEmpty == s.turn = "idle" => s.queue = <<>>

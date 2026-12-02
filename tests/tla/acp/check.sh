@@ -368,6 +368,9 @@ AcpSessionStaysOpen mutant-b-keep-carries-kept-others -
 AcpSessionStaysOpen mutant-b-keep-carries-unkept LastInputEndKeepsKeptTurn
 AcpSessionStaysOpen mutant-b-keep-carries-unkept-others -
 AcpSessionStaysOpen mutant-b-stale-holders LastHolderCloses
+AcpSessionStaysOpen mutant-b-join-while-closing NoJoinWhileClosing
+AcpSessionStaysOpen mutant-b-join-while-closing-keep LastKeepQueueRuns
+AcpSessionStaysOpen mutant-b-join-while-closing-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

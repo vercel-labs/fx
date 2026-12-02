@@ -411,6 +411,10 @@ pub const ActiveSessionState = struct {
     holders: usize = 0,
     /// Set when the session closes. A closed session is freed by its last holder. Under `audience_mutex`.
     closed: bool = false,
+    /// Set in the same hold of `audience_mutex` as the decision to close the session: the last holder's
+    /// (`keepIfLastHolder`), the last member's close (`leaveWithInput`), or the close's start. A join that
+    /// finds it set is refused (`joinSession`), so no client joins a session whose close has begun.
+    close_decided: bool = false,
     /// The turns running in this session, or null when none runs.
     prompt: ?*ActivePrompt = null,
     /// `&own_workspace`, or the launch workspace for the one session of the
@@ -2463,7 +2467,7 @@ pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: Fol
     // A client that joins before the one step below is a member when the leave decides, so the leaver's
     // input is withdrawn for it (`leave_window_hook` lets a test join there).
     if (comptime builtin.is_test) if (leave_window_hook) |hook| hook(session);
-    const remains = leaveWithInput(member, session, leave, .others_remain, true, &taken);
+    const remains = leaveWithInput(member, session, leave, .others_remain, true, leave == .closed, &taken);
     finishFollowerWithdrawal(member, session, &taken, leave);
     return remains;
 }
@@ -2491,6 +2495,9 @@ fn leaveWithInput(
     leave: FollowerLeave,
     rule: LeaveInputRule,
     mark_ended: bool,
+    /// The caller closes the session when no member remains (`handleCloseSession`), so that answer is the
+    /// decision to close.
+    close_when_last: bool,
     taken: *prompt_line.Drained,
 ) bool {
     lockLine(session);
@@ -2511,6 +2518,7 @@ fn leaveWithInput(
         if (listed) |record| markInputEndedLocked(record);
     }
     const remains = removeMemberLocked(session, member.connection_id);
+    if (close_when_last and !remains) session.close_decided = true;
     // The line goes first: the audience's unlock may write the list of clients.
     session.waiting_prompts.unlock();
     line_held = false;
@@ -2664,7 +2672,7 @@ fn detachFollowerAt(state: *ServerState, index: usize, leave: FollowerLeave) voi
         const alloc = membership.member.alloc;
         var taken: prompt_line.Drained = .{};
         defer taken.deinit(alloc);
-        _ = leaveWithInput(membership.member, membership.session, leave, .close_or_others_remain, false, &taken);
+        _ = leaveWithInput(membership.member, membership.session, leave, .close_or_others_remain, false, false, &taken);
         finishFollowerWithdrawal(membership.member, membership.session, &taken, leave);
     }
     releaseMembershipAt(state, index, leave);
@@ -2690,7 +2698,7 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// close stops all work, as every last close does (LastCloseEndsQueuedWork).
 fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
     const membership = state.memberships.items[index];
-    if (!keepIfLastHolder(state, index, .not_last)) return;
+    if (!keepIfLastHolder(state, index, .not_last, leave != .left)) return;
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
         // Each call takes the line lock first, with no other lock of the session held. The stdio
@@ -2706,8 +2714,9 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
         // A client that joined during the wait keeps the session: this holder only lets go of it, and
         // that client's leave closes it later (`tests/tla/acp/AcpSessionStaysOpen.tla`
         // StaysOpenWhileMember, mutant-b-wait-no-recheck).
-        if (!keepIfLastHolder(state, index, .joined_during_wait)) return;
+        if (!keepIfLastHolder(state, index, .joined_during_wait, true)) return;
     }
+    prompt_test_controls.noteCloseDecided();
     closeSession(state, membership.session);
 }
 
@@ -2736,10 +2745,12 @@ const HolderLook = enum { not_last, joined_during_wait };
 /// So of two holders that let go at once, the second sees the first one's hold gone and closes the
 /// session (`tests/tla/acp/AcpSessionStaysOpen.tla` LastHolderCloses, mutant-b-stale-holders). The
 /// caller holds no other lock of the session.
-fn keepIfLastHolder(state: *ServerState, index: usize, look: HolderLook) bool {
+fn keepIfLastHolder(state: *ServerState, index: usize, look: HolderLook, decides: bool) bool {
     const session = state.memberships.items[index].session;
     var audience = lockAudience(session);
     if (lastHolderOfEmptyLocked(session)) {
+        // A true answer that the caller closes on is the decision: from here no client joins.
+        if (decides) session.close_decided = true;
         audience.unlock();
         return true;
     }
@@ -8180,6 +8191,8 @@ fn handleCancel(session: *ActiveSessionState, notify_client: bool) void {
 /// hold end. Callers run it before they stop the turn, so no request starts work on
 /// the session in between. A second call finds nothing left to do.
 fn startClose(state: *ServerState, session: *ActiveSessionState) void {
+    // A close that no decision above marked, such as fx acp's end of a session it leads, marks it here.
+    markCloseDecided(session);
     beginClose(session);
     if (comptime follow_supported) {
         {
@@ -8195,6 +8208,25 @@ fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+fn markCloseDecided(session: *ActiveSessionState) void {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    session.close_decided = true;
+}
+
+/// Whether the session's close was decided, so a join is refused. Takes `audience_mutex`.
+pub fn closeDecided(session: *ActiveSessionState) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    return session.close_decided;
+}
+
+/// The error a client gets when it joins a session whose close has begun. Once the close ends, a load
+/// opens the session from its log.
+pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
+    return jsonrpc.sessionNotFound("Session is closing; load it again", session_id);
+}
+
 /// Whether the session's close has begun (`beginClose`). Takes the line lock.
 fn closeBegun(session: *ActiveSessionState) bool {
     lockLine(session);
