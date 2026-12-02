@@ -8,13 +8,14 @@ const runtime_profile = @import("../core/hosts/runtime_profile.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const connection = @import("connection.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const steering_limits = @import("../core/shared/steering_limits.zig");
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
 
-pub const max_message_bytes: usize = 64 * 1024;
-pub const max_messages: usize = 64;
-pub const max_queued_bytes: usize = 1024 * 1024;
+pub const max_message_bytes: usize = steering_limits.max_message_bytes;
+pub const max_messages: usize = steering_limits.max_messages;
+pub const max_queued_bytes: usize = steering_limits.max_queued_bytes;
 
 const max_input_id_bytes: usize = 128;
 
