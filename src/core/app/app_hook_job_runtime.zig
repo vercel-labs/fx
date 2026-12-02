@@ -175,9 +175,10 @@ pub const State = struct {
     }
 
     /// Whether a running job is one Esc can stop. Only such a job counts as an active operation, so Esc and Ctrl-C keep
-    /// their normal meaning during `/hook list` and `/hook trust`.
+    /// their normal meaning during `/hook list` and `/hook trust`. A job that has finished is not, as for `cancel`.
     pub fn cancelable(self: *const State) bool {
         const job = self.job orelse return false;
+        if (job.done.load(.acquire)) return false;
         return job.cancelable;
     }
 
@@ -343,6 +344,8 @@ test "Esc does not cancel a /hook test that already finished, so its result keep
     try state.start(home, home, false, &test_words);
     const output = try waitFinished(&state);
     try testing.expect(!output.cancelled);
+    // Esc does not count the finished job as active work, so it arms no "esc again to interrupt".
+    try testing.expect(!state.cancelable());
     try testing.expect(!state.cancel());
     try testing.expect(!state.finished().?.cancelled);
     try testing.expect(std.mem.find(u8, state.finished().?.out, "Ran 1 hook") != null);
