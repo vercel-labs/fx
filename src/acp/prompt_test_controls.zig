@@ -174,10 +174,46 @@ pub fn noteTurnWaiting() void {
 pub var subagent_host_takes: ?*std.atomic.Value(usize) = null;
 pub var subagent_host_gate: ?*Gate = null;
 
-pub fn noteSubagentHostTaken() void {
+pub fn noteSubagentHostTaken(host: *const anyopaque, close_begun: bool) void {
     if (comptime builtin.is_test) {
         if (subagent_host_takes) |count| _ = count.fetchAdd(1, .seq_cst);
+        if (subagent_host_in_hand.load(.seq_cst) == @intFromPtr(host)) {
+            if (subagent_host_taken_in_hand) |count| _ = count.fetchAdd(1, .seq_cst);
+        }
+        if (!close_begun) {
+            if (subagent_host_open_stops) |count| _ = count.fetchAdd(1, .seq_cst);
+        }
         if (subagent_host_gate) |gate| gate.parkFirst();
+    }
+}
+
+/// Set by a unit test. A reader that has the session's subagent host in hand outside the audience lock,
+/// such as a reload's `reuseOpenSession`, records it in `subagent_host_in_hand` and parks on
+/// `subagent_host_in_hand_gate` (`parkFirst`) before it uses the host. A stop takes the host in one hold
+/// (`stopSubagentHost`), so it never parks here. A stopper that then takes the same host adds one to `subagent_host_taken_in_hand`:
+/// the reader would use the host the stopper frees. A stop of a host before the session's close began
+/// adds one to `subagent_host_open_stops`. Null, or 0, outside a test.
+pub var subagent_host_in_hand = std.atomic.Value(usize).init(0);
+pub var subagent_host_in_hand_gate: ?*Gate = null;
+pub var subagent_host_taken_in_hand: ?*std.atomic.Value(usize) = null;
+pub var subagent_host_open_stops: ?*std.atomic.Value(usize) = null;
+
+/// Set by a unit test. The last holder that decided to close a session parks on `close_decided_gate`
+/// (`parkFirst`) before its close starts (`releaseMembershipAt`). Null outside a test.
+pub var close_decided_gate: ?*Gate = null;
+
+pub fn noteCloseDecided() void {
+    if (comptime builtin.is_test) {
+        if (close_decided_gate) |gate| gate.parkFirst();
+    }
+}
+
+pub fn noteSubagentHostInHand(host: *const anyopaque) void {
+    if (comptime builtin.is_test) {
+        if (subagent_host_in_hand_gate) |gate| {
+            subagent_host_in_hand.store(@intFromPtr(host), .seq_cst);
+            gate.parkFirst();
+        }
     }
 }
 

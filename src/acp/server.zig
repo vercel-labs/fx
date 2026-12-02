@@ -411,6 +411,10 @@ pub const ActiveSessionState = struct {
     holders: usize = 0,
     /// Set when the session closes. A closed session is freed by its last holder. Under `audience_mutex`.
     closed: bool = false,
+    /// Set in the same hold of `audience_mutex` as the decision to close the session: the last holder's
+    /// (`keepIfLastHolder`), the last member's close (`leaveWithInput`), or the close's start. A join that
+    /// finds it set is refused (`joinSession`), so no client joins a session whose close has begun.
+    close_decided: bool = false,
     /// The turns running in this session, or null when none runs.
     prompt: ?*ActivePrompt = null,
     /// `&own_workspace`, or the launch workspace for the one session of the
@@ -790,15 +794,14 @@ pub const ServerState = struct {
             if (!endsSession(membership)) continue;
             reapSessionPrompt(membership.session, true);
         }
-        // A subagent inside a command uses the host's managed executions until it stops, so the
-        // subagents stop first, as in `fx ask`. The host ends its runtimes only after every session
-        // has closed, when `closeAllSessions` no longer waits for a subagent.
-        for (self.memberships.items) |membership| {
-            if (!endsSession(membership)) continue;
-            disableSubagentHost(membership.session);
-        }
-        if (self.host.cfg.allowsNativeTools()) self.terminal_client.deinit();
+        // A session's subagents stop only in its close (`closeSession`), after the close began and its
+        // turn was reaped. A look here is not a close: a client can join the session after it, and
+        // then this end only lets go, so the session keeps its subagent host for that client. A
+        // subagent inside a command uses the process host's managed executions until it stops, and
+        // the process host ends them only after every session has closed. The terminals end after
+        // the closes, which stop the subagents that may still run in one.
         closeAllSessions(self);
+        if (self.host.cfg.allowsNativeTools()) self.terminal_client.deinit();
         self.memberships.deinit(self.alloc);
         if (self.session_listing) |*listing| listing.deinit(self.alloc);
         self.launch.deinit(self.alloc);
@@ -2470,7 +2473,7 @@ pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: Fol
     // A client that joins before the one step below is a member when the leave decides, so the leaver's
     // input is withdrawn for it (`leave_window_hook` lets a test join there).
     if (comptime builtin.is_test) if (leave_window_hook) |hook| hook(session);
-    const remains = leaveWithInput(member, session, leave, .others_remain, true, &taken);
+    const remains = leaveWithInput(member, session, leave, .others_remain, true, leave == .closed, &taken);
     finishFollowerWithdrawal(member, session, &taken, leave);
     return remains;
 }
@@ -2498,6 +2501,9 @@ fn leaveWithInput(
     leave: FollowerLeave,
     rule: LeaveInputRule,
     mark_ended: bool,
+    /// The caller closes the session when no member remains (`handleCloseSession`), so that answer is the
+    /// decision to close.
+    close_when_last: bool,
     taken: *prompt_line.Drained,
 ) bool {
     lockLine(session);
@@ -2518,6 +2524,7 @@ fn leaveWithInput(
         if (listed) |record| markInputEndedLocked(record);
     }
     const remains = removeMemberLocked(session, member.connection_id);
+    if (close_when_last and !remains) session.close_decided = true;
     // The line goes first: the audience's unlock may write the list of clients.
     session.waiting_prompts.unlock();
     line_held = false;
@@ -2671,7 +2678,7 @@ fn detachFollowerAt(state: *ServerState, index: usize, leave: FollowerLeave) voi
         const alloc = membership.member.alloc;
         var taken: prompt_line.Drained = .{};
         defer taken.deinit(alloc);
-        _ = leaveWithInput(membership.member, membership.session, leave, .close_or_others_remain, false, &taken);
+        _ = leaveWithInput(membership.member, membership.session, leave, .close_or_others_remain, false, false, &taken);
         finishFollowerWithdrawal(membership.member, membership.session, &taken, leave);
     }
     releaseMembershipAt(state, index, leave);
@@ -2697,7 +2704,7 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// close stops all work, as every last close does (LastCloseEndsQueuedWork).
 fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
     const membership = state.memberships.items[index];
-    if (!keepIfLastHolder(state, index, .not_last)) return;
+    if (!keepIfLastHolder(state, index, .not_last, leave != .left)) return;
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
         // Each call takes the line lock first, with no other lock of the session held. The stdio
@@ -2713,8 +2720,9 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
         // A client that joined during the wait keeps the session: this holder only lets go of it, and
         // that client's leave closes it later (`tests/tla/acp/AcpSessionStaysOpen.tla`
         // StaysOpenWhileMember, mutant-b-wait-no-recheck).
-        if (!keepIfLastHolder(state, index, .joined_during_wait)) return;
+        if (!keepIfLastHolder(state, index, .joined_during_wait, true)) return;
     }
+    prompt_test_controls.noteCloseDecided();
     closeSession(state, membership.session);
 }
 
@@ -2743,10 +2751,12 @@ const HolderLook = enum { not_last, joined_during_wait };
 /// So of two holders that let go at once, the second sees the first one's hold gone and closes the
 /// session (`tests/tla/acp/AcpSessionStaysOpen.tla` LastHolderCloses, mutant-b-stale-holders). The
 /// caller holds no other lock of the session.
-fn keepIfLastHolder(state: *ServerState, index: usize, look: HolderLook) bool {
+fn keepIfLastHolder(state: *ServerState, index: usize, look: HolderLook, decides: bool) bool {
     const session = state.memberships.items[index].session;
     var audience = lockAudience(session);
     if (lastHolderOfEmptyLocked(session)) {
+        // A true answer that the caller closes on is the decision: from here no client joins.
+        if (decides) session.close_decided = true;
         audience.unlock();
         return true;
     }
@@ -2870,9 +2880,7 @@ fn closeMembers(session: *ActiveSessionState) void {
 /// many: every other session keeps its subagents. Call this before
 /// `closeSession`.
 pub fn stopSubagentsForSwitch(session: *ActiveSessionState) void {
-    // libfx's kernel starts no subagent, so its build leaves the tree out.
-    if (comptime !build_options.libfx_kernel) if (session.subagent_host) |host| host.closeTree();
-    disableSubagentHost(session);
+    stopSubagentHost(session, .close_tree);
     dropQueuedMail(session, "session_switch");
 }
 
@@ -3202,6 +3210,17 @@ fn resolveSubagentAuthority(
 /// children leave the session in one hold of `audience_mutex`, taken alone, so only
 /// the first caller stops them, outside the lock, and the other finds none.
 pub fn disableSubagentHost(session: *ActiveSessionState) void {
+    stopSubagentHost(session, .keep_tree);
+}
+
+/// Whether a stop closes the subagent tree before it joins the host: a close or a switch ends the
+/// children's work as cancelled (`stopSubagentsForSwitch`).
+const TreeStop = enum { keep_tree, close_tree };
+
+/// Takes the host and its children from the session in one hold of `audience_mutex`, then stops what it
+/// took outside the lock. Every caller that stops a session's host comes here, so no caller holds the
+/// host outside that hold, and the one that takes it is the only one that uses it after.
+fn stopSubagentHost(session: *ActiveSessionState, tree: TreeStop) void {
     // The host is never created when native tools are off, so libfx's kernel has nothing to free.
     if (comptime build_options.libfx_kernel) return;
     const host, const children = taken: {
@@ -3214,7 +3233,8 @@ pub fn disableSubagentHost(session: *ActiveSessionState) void {
         break :taken .{ host, children };
     };
     if (host) |stopped| {
-        prompt_test_controls.noteSubagentHostTaken();
+        prompt_test_controls.noteSubagentHostTaken(stopped, if (comptime builtin.is_test) closeBegun(session) else true);
+        if (tree == .close_tree) stopped.closeTree();
         stopped.deinit();
     }
     if (children) |owned| {
@@ -8177,6 +8197,8 @@ fn handleCancel(session: *ActiveSessionState, notify_client: bool) void {
 /// hold end. Callers run it before they stop the turn, so no request starts work on
 /// the session in between. A second call finds nothing left to do.
 fn startClose(state: *ServerState, session: *ActiveSessionState) void {
+    // A close that no decision above marked, such as fx acp's end of a session it leads, marks it here.
+    markCloseDecided(session);
     beginClose(session);
     if (comptime follow_supported) {
         {
@@ -8192,6 +8214,32 @@ fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+fn markCloseDecided(session: *ActiveSessionState) void {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    session.close_decided = true;
+}
+
+/// Whether the session's close was decided, so a join is refused. Takes `audience_mutex`.
+pub fn closeDecided(session: *ActiveSessionState) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    return session.close_decided;
+}
+
+/// The error a client gets when it joins a session whose close has begun. Once the close ends, a load
+/// opens the session from its log.
+pub fn closingSessionRefused(session_id: []const u8) jsonrpc.RpcError {
+    return jsonrpc.sessionNotFound("Session is closing; load it again", session_id);
+}
+
+/// Whether the session's close has begun (`beginClose`). Takes the line lock.
+fn closeBegun(session: *ActiveSessionState) bool {
+    lockLine(session);
+    defer session.waiting_prompts.unlock();
+    return session.waiting_prompts.closing;
+}
+
 fn beginClose(session: *ActiveSessionState) void {
     lockLine(session);
     defer session.waiting_prompts.unlock();
