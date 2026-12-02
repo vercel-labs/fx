@@ -50,6 +50,27 @@ class CheckUnusedImportsTests(unittest.TestCase):
         )
         self.assertEqual(unused(source), ["host"])
 
+    def test_continue_names_a_label_too(self) -> None:
+        source = (
+            'const outer = @import("outer.zig");\n'
+            "fn f() void {\n"
+            "    outer: while (true) {\n"
+            "        continue :outer;\n"
+            "    }\n"
+            "}\n"
+        )
+        self.assertEqual(unused(source), ["outer"])
+
+    def test_a_length_with_a_sentinel_is_a_use(self) -> None:
+        self.assertEqual(unused('const max_len = @import("limits.zig").max_len;\nvar buf: [max_len:0]u8 = undefined;\n'), [])
+
+    def test_an_escaped_quote_does_not_end_a_string(self) -> None:
+        source = 'const io = @import("io.zig");\nconst text = "say \\" io.read() \\"";\n'
+        self.assertEqual(unused(source), ["io"])
+
+    def test_an_import_whose_value_goes_on_is_not_checked(self) -> None:
+        self.assertEqual(unused('const v = @import("a.zig").f();\n'), [])
+
     def test_a_quoted_name_and_a_range_end_are_uses(self) -> None:
         self.assertEqual(unused('const n = @import("n.zig");\nconst x = @"n".value;\n'), [])
         self.assertEqual(unused('const n = @import("n.zig");\nfn f() void {\n    for (0..n) |_| {}\n}\n'), [])

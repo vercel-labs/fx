@@ -14,9 +14,12 @@ import, and neither counts: a field or a label (`name:`), and a member or an
 enum literal (`.name`). Zig lets no parameter, capture, or local reuse a
 top-level name, so no other token can share it.
 
-A `pub` import is not checked, because another file may use it. An import
-inside a function or a test is not checked either, because Zig already
-refuses an unused local constant.
+Only that one form is checked. A `pub` import is skipped, because another
+file may use it. So is an import inside a function, a test, or a struct, an
+import with a type (`const name: T = @import(...)`), and an import whose
+value goes on past its `.field`s, such as `@import("a").f()` or
+`if (c) struct {} else @import("a")`. Zig already refuses an unused local
+constant.
 
 Run from the repository root: python3 -m scripts.check_unused_imports
 """
@@ -127,6 +130,9 @@ def is_use(toks: list[Token], i: int) -> bool:
     if i > 1 and toks[i - 1].text == ":" and toks[i - 2].text in ("break", "continue"):
         # `break :name` names a label.
         return False
+    if i > 0 and toks[i - 1].text == "[":
+        # `[name:0]u8` is an array length with a sentinel.
+        return True
     # `name:` declares a field or a label.
     return not (i + 1 < len(toks) and toks[i + 1].text == ":")
 
