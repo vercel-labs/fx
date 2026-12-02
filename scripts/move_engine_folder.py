@@ -21,7 +21,8 @@ A move of OLD to NEW, both folders under src/:
 5. drops OLD and its ! lines from scripts/libfx-folder-pending.txt, the
    allow-list of scripts/check_libfx_folder.py;
 6. renames the moved files' entries in src/unit_test_files.zig, the list
-   that scripts/unit_test_shards.py writes, and adds no other file;
+   that scripts/unit_test_shards.py writes, each on its own line, and adds
+   no other file;
 7. runs zig fmt on the Zig files it changed;
 8. reads the graph again and fails unless it is the old graph with every path
    moved: the graph check. A move adds and removes no import;
@@ -285,11 +286,12 @@ def moved_unit_test_list(text: str, mapping: Mapping) -> str:
     """src/unit_test_files.zig with the entries of moved files renamed. CI
     writes the list again before each shard, so the copy in git may miss
     newer test files, and the move adds none of them."""
-    entries = [name for name in IMPORT_LINE.findall(text)]
-    moved = {mapping.moved(f"src/{name}").removeprefix("src/") for name in entries}
-    if moved == set(entries):
-        return text
-    return unit_test_shards.imports_text({name.removesuffix(".zig"): 1 for name in moved})
+    def rename(match: re.Match[str]) -> str:
+        name = mapping.moved(f"src/{match.group(1)}").removeprefix("src/")
+        return f'    _ = @import("{name}");'
+
+    # Each entry keeps its line, so the move's diff holds only the renames.
+    return IMPORT_LINE.sub(rename, text)
 
 
 def zig_sources(files: Iterable[str]) -> list[str]:
