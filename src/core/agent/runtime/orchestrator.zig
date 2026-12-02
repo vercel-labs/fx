@@ -980,11 +980,11 @@ const EarlierRun = struct {
     fn init(job: QueuedPrompt) EarlierRun {
         // A turn that continues a yielded one sends the request the yield
         // stopped, so the recovery module shows no retry for it.
-        const resumed: ?types.RecoveryResume = if (job.recovery_resume) |record|
-            .{ .record = record.record, .crashes = record.crashes, .continues = job.continuation == .yielded }
+        const resumed: ?types.RecoveryResume = if (job.resumed.request) |record|
+            .{ .record = record.record, .crashes = record.crashes, .continues = job.resumed.stop == .yielded }
         else
             null;
-        return .{ .checkpoint = job.recovery_checkpoint, .resumed = resumed, .shown = job.recovery_source_already_presented };
+        return .{ .checkpoint = job.resumed.checkpoint, .resumed = resumed, .shown = job.resumed.source_presented };
     }
 
     /// The checkpoint the first step restores, unless steering took its
@@ -6128,7 +6128,7 @@ fn discardCompletionProse(
 /// opposed to a turn that continues a yielded one. A resume's prompt is the
 /// resume prompt, so the prompt tells a yielded resume apart.
 fn isResumedRequest(job: QueuedPrompt) bool {
-    return job.recovery_resume != null and (job.continuation == null or session_runtime.isResumePrompt(job.prompt));
+    return job.resumed.request != null and (job.resumed.stop == null or session_runtime.isResumePrompt(job.prompt));
 }
 
 /// The history this turn's requests send: a resumed request leaves out the
@@ -7390,7 +7390,7 @@ fn restorePromptAfterTerminalFailure(
     config: Config,
 ) void {
     if (config.origin != .root) return;
-    if (job.recovery_checkpoint != null) return;
+    if (job.resumed.checkpoint != null) return;
     const restore = deps.restore_failed_prompt orelse return;
     const prompt = std.mem.trim(u8, job.prompt, " \t\r\n");
     if (prompt.len == 0) return;
@@ -7629,7 +7629,7 @@ pub fn processAgentPrompt(
     defer finalization.deinit();
 
     var observed_error: ?anyerror = null;
-    if (deps.observer) |observer| observer.beginTurn(job.prompt, job.recovery_checkpoint != null);
+    if (deps.observer) |observer| observer.beginTurn(job.prompt, job.resumed.checkpoint != null);
     // A subagent's turn is recorded for `/trace`, which says which subagent
     // each `subagent_id` in its tool and network records belongs to.
     const traced_subagent_id: u64 = if (effective_config.origin == .subagent) effective_config.subagent_id else 0;
@@ -7888,7 +7888,7 @@ fn toolboxMenu(
     context_window: ?u32,
     turn_notes: *std.ArrayList(ChatMessage),
 ) !?[]const u8 {
-    const attempt = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+    const attempt = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
     // A recovered turn keeps what its first attempt saved.
     if (attempt) |execution| {
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
@@ -8185,7 +8185,7 @@ fn processQueuedPromptInner(
     var prompt_context: ?[]const u8 = null;
     if (comptime !host_target.is_wasm) {
         const person_prompt = config.origin == .root and job.author == .user and job.mail == .none and
-            job.recovery_checkpoint == null and job.recovery_resume == null;
+            job.resumed.checkpoint == null and job.resumed.request == null;
         if (person_prompt) {
             const applied = turn_hooks.userPromptSubmit(arena, job.prompt);
             if (applied.blocked_notice) |notice| {
@@ -8202,7 +8202,7 @@ fn processQueuedPromptInner(
         }
     }
 
-    if (job.recovery_checkpoint) |checkpoint| {
+    if (job.resumed.checkpoint) |checkpoint| {
         try session_runtime.appendExecutionMemoryChatMessages(
             arena,
             &within_turn_suffix,
@@ -8235,7 +8235,7 @@ fn processQueuedPromptInner(
     var earlier_run = EarlierRun.init(job);
 
     // A resumed turn's images must still be the ones its earlier run sent.
-    if (job.recovery_checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+    if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
         verify: while (true) {
             var verified = image_attachments.loadVerifiedSnapshot(
                 std.heap.c_allocator,
@@ -8403,7 +8403,7 @@ fn processQueuedPromptInner(
     // turn keeps what its first attempt saved.
     if (deps.agent_stream_provider.effortUpdates(job.model)) {
         if (request_capabilities.reasoning_efforts.len == 0) try traceUnsentEffortState(arena, job.model, resumed_history);
-        const saved = if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null;
+        const saved = if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null;
         if (saved != null and saved.?.turn_effort != null) {
             finalization.turn_effort = saved.?.turn_effort;
             finalization.effort_update = saved.?.effort_update;
@@ -8429,7 +8429,7 @@ fn processQueuedPromptInner(
     // any tool acts.
     const fresh = !job.delivery.isSteering();
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .begin);
-    if (fresh and !resumed_request and job.recovery_checkpoint == null) {
+    if (fresh and !resumed_request and job.resumed.checkpoint == null) {
         persistPromptAtStart(deps, finalization, job, within_turn_suffix.items);
     }
     if (deps.start_workspace_capture) |start| start(deps.ctx, fresh, .capture);
@@ -9731,8 +9731,8 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
     // again after a restart: it trusts the user's earlier request, never the
     // report, and none when the user has asked nothing yet.
     for ([_]?types.RecoveryResume{ null, .{} }) |resumed| {
-        job.recovery_resume = resumed;
-        job.continuation = if (resumed != null) .yielded else null;
+        job.resumed.request = resumed;
+        job.resumed.stop = if (resumed != null) .yielded else null;
         job.history = @constCast(&history);
         const opened = try turnRootUserContext(arena, root, job);
         try std.testing.expect(std.mem.find(u8, opened, "current_request: read the README only") != null);
@@ -9761,8 +9761,8 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
         .assistant = @constCast("started a helper"),
         .execution = .{ .tool_steps = &steps },
     } }};
-    job.recovery_resume = null;
-    job.continuation = null;
+    job.resumed.request = null;
+    job.resumed.stop = null;
     job.history = @constCast(&answered);
     const after_answer = try turnRootUserContext(arena, root, job);
     try std.testing.expect(std.mem.find(u8, after_answer, "current_request: read the README only") != null);
@@ -9941,7 +9941,7 @@ fn processQueuedPromptLoop(
         &remind_sources,
         registry.instruction_files,
         job.history,
-        if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
     );
     // Notes the gate queued during a step; they join the turn at the next
     // step boundary.
@@ -10024,7 +10024,7 @@ fn processQueuedPromptLoop(
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
     const selected_fast_mode = model_capabilities.requestsFastMode(config.fast_mode, config.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
-    const selection_changed = if (job.recovery_checkpoint) |checkpoint|
+    const selection_changed = if (job.resumed.checkpoint) |checkpoint|
         recoverySelectionChanged(
             checkpoint,
             job.provider,
@@ -10034,7 +10034,7 @@ fn processQueuedPromptLoop(
         )
     else
         false;
-    if (job.recovery_checkpoint) |checkpoint| {
+    if (job.resumed.checkpoint) |checkpoint| {
         if (shouldRejectRecoveryAuthority(
             checkpoint,
             job.credential_source,
@@ -10045,7 +10045,7 @@ fn processQueuedPromptLoop(
     }
     const route_fast_mode = if (selection_changed)
         selected_fast_mode
-    else if (job.recovery_checkpoint) |checkpoint|
+    else if (job.resumed.checkpoint) |checkpoint|
         checkpoint.fast_mode
     else
         selected_fast_mode;
@@ -10057,7 +10057,7 @@ fn processQueuedPromptLoop(
     var attachment_dimensions: image_attachments.AttachmentDimensionCache = .empty;
     const response_language_expectation = if (config.enforce_response_language and
         config.origin == .root and
-        job.recovery_checkpoint == null)
+        job.resumed.checkpoint == null)
         response_language.infer_expectation(job.prompt)
     else
         null;
@@ -10085,7 +10085,7 @@ fn processQueuedPromptLoop(
     var runtime_context = try runtime_context_state.State.init(
         arena,
         job.history,
-        if (job.recovery_checkpoint) |checkpoint| checkpoint.execution else null,
+        if (job.resumed.checkpoint) |checkpoint| checkpoint.execution else null,
     );
     finalization.captured_runtime_context = runtime_context.captured;
     debug_trace.logf("context", "runtime context saved_copy={} known_update={}", .{ runtime_context.frozen != null, runtime_context.known_update != null });
@@ -10266,7 +10266,7 @@ fn processQueuedPromptLoop(
                     checkpoint.assistant_source,
                     earlier_run.shown,
                 );
-                if (!job.recovery_source_already_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+                if (!job.resumed.source_presented) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
                 try finishCommonAssistantTerminal(
                     deps,
                     finalization,

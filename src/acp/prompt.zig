@@ -2423,12 +2423,14 @@ pub fn handlePromptWithInputId(
             .omissions = prompt_input.omissions,
             .omission_summary = prompt_input.omission_summary,
         },
-        .recovery_checkpoint = recovery_checkpoint,
-        .continuation = continued_turn,
-        .recovery_resume = recovery_resume,
-        // An ACP client keeps what the turn sent before it stopped; an engine
-        // in a new process says it holds none of it.
-        .recovery_source_already_presented = recovery_checkpoint != null and !prompt_input.fresh_output,
+        .resumed = .{
+            .checkpoint = recovery_checkpoint,
+            .request = recovery_resume,
+            .stop = continued_turn,
+            // An ACP client keeps what the turn sent before it stopped; an
+            // engine in a new process says it holds none of it.
+            .source_presented = recovery_checkpoint != null and !prompt_input.fresh_output,
+        },
     };
     sign_in.apply(&job);
 
@@ -4703,8 +4705,8 @@ fn runReportTurns(
         job.attached_files = .{};
         job.history = history;
         job.unversioned_history_count = session.session_rt.unversionedHistoryEnd();
-        job.recovery_checkpoint = null;
-        job.recovery_source_already_presented = false;
+        // A report's turn is a new turn: it resumes nothing of the first one.
+        job.resumed = .{};
         debug_trace.eventf("mailbox", "acp_next_turn", .{}, "author={s} call_id={s}", .{ @tagName(next.author), call_id });
         const report_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, deps, null, .{
             .view = state.lifecycle_view,

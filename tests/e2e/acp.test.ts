@@ -4386,6 +4386,86 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  test(
+    "ACP continueRecovery that messages a subagent runs the report's turn as a new turn, with nothing of the resume",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-continue-report-fresh-");
+      const prompt = "ACP stopped turn that a report follows";
+      const notice = "Resuming from unexpected session interruption.";
+      const callId = "acp_continued_child";
+      let stoppedSends = 0;
+      let reportTurns = 0;
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Report follows");
+        if (acpLatestUserIsReport(body)) {
+          reportTurns += 1;
+          return finalText("ACP_REPORT_TURN_DONE");
+        }
+        if (body.includes(callId)) return finalText("ACP_CONTINUED_DONE");
+        if (body.includes(notice)) {
+          return fakeGatewayToolCall(callId, "subagent", {
+            request: { action: "message", agent: "worker", message: "Say hi." },
+          });
+        }
+        // The stopped turn: fx dies while its first request is out.
+        if (body.includes(prompt)) {
+          stoppedSends += 1;
+          return new Promise<Response>(() => {});
+        }
+        return finalText("ACP_CHILD_DONE");
+      });
+      let client: AcpClient | null = null;
+      try {
+        // `fx ask` saves the request's record, then dies, so the continuation resumes that request.
+        const ask = nodeSpawn(FX_BIN, ["ask", prompt], {
+          cwd: root.workspace,
+          env: fxChildEnv({ ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", NO_COLOR: "1" }),
+          stdio: ["ignore", "ignore", "ignore"],
+        });
+        const askExited = new Promise<void>((resolve) => ask.once("exit", () => resolve()));
+        await waitForCondition("the first send", () => stoppedSends === 1, TIMEOUT);
+        ask.kill("SIGKILL");
+        await askExited;
+        const sessionId = savedSessionIds(root.home)[0]!;
+        client = await loadAcpSession(root, gateway, sessionId);
+        await client.request("session/set_mode", { modeId: "auto" }, 12);
+        client.send({
+          jsonrpc: "2.0",
+          id: 13,
+          method: "session/prompt",
+          params: { prompt: [], _meta: { fx: { continueRecovery: true } } },
+        });
+        const messages: any[] = [];
+        let response: any = null;
+        while (!response) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 13) response = message;
+          else messages.push(message);
+        }
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("end_turn");
+        expect(reportTurns).toBe(1);
+
+        // The report's turn starts once fx shows the report on the call.
+        const reportShown = messages.findLastIndex((message) =>
+          message.params?.update?.sessionUpdate === "tool_call_update" && message.params.update.toolCallId === callId
+        );
+        expect(reportShown).toBeGreaterThan(0);
+        const reportTurn = messages.slice(reportShown + 1);
+        expect(reportTurn.some((message) => JSON.stringify(message).includes("ACP_REPORT_TURN_DONE"))).toBe(true);
+        // A new turn resumes nothing: no recovery status and no resume text.
+        expect(reportTurn.filter((message) => message.params?.update?._meta?.fx?.modelResponseRecovery)).toEqual([]);
+        expect(reportTurn.filter((message) => JSON.stringify(message).includes("Resuming"))).toEqual([]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
   // Starts an fx session over ACP, sends `prompt`, and kills fx with SIGKILL
   // once the gateway has `requests` more requests, as a crash stops the turn.
   async function crashAcpTurn(

@@ -1462,8 +1462,8 @@ test "a turn that continues a yielded one sends the user's own message, not the 
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var job = fixture.job();
-    job.recovery_resume = .{};
-    job.continuation = .yielded;
+    job.resumed.request = .{};
+    job.resumed.stop = .yielded;
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -1482,7 +1482,7 @@ test "a resumed request that continues no yielded turn sends the resume note" {
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var job = fixture.job();
-    job.recovery_resume = .{};
+    job.resumed.request = .{};
 
     try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -1499,7 +1499,7 @@ test "a resumed request at the crash-loop guard sends nothing and ends the turn 
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var job = fixture.job();
-    job.recovery_resume = .{ .crashes = recovery.crash_loop_after };
+    job.resumed.request = .{ .crashes = recovery.crash_loop_after };
 
     try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
 
@@ -1527,8 +1527,8 @@ test "a turn that continues a yielded resume projects the stopped turn without i
     var continued = continued_fixture.job();
     continued.prompt = @constCast(session_runtime.resumed_request_prompt);
     continued.history = history[0..];
-    continued.recovery_resume = .{};
-    continued.continuation = .yielded;
+    continued.resumed.request = .{};
+    continued.resumed.stop = .yielded;
     try runFakePrompt(&continued_gateway, &continued_hooks, continued_fixture.config(), continued);
 
     var resumed_gateway = FakeGateway.init(alloc, &completions);
@@ -1539,7 +1539,7 @@ test "a turn that continues a yielded resume projects the stopped turn without i
     var resumed = resumed_fixture.job();
     resumed.prompt = @constCast(session_runtime.resumed_request_prompt);
     resumed.history = history[0..];
-    resumed.recovery_resume = .{};
+    resumed.resumed.request = .{};
     try runFakePrompt(&resumed_gateway, &resumed_hooks, resumed_fixture.config(), resumed);
 
     try std.testing.expectEqual(@as(usize, 1), continued_gateway.request_bodies.items.len);
@@ -1557,8 +1557,8 @@ test "a stopped continuation sends the user's prompt, its steps, and the resume 
     defer hooks.deinit();
     var fixture = PromptFixture{};
     var job = fixture.job();
-    job.recovery_resume = .{};
-    job.continuation = .interrupted;
+    job.resumed.request = .{};
+    job.resumed.stop = .interrupted;
     var calls = [_]types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{}" }};
     var results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call_1"),
@@ -1570,7 +1570,7 @@ test "a stopped continuation sends the user's prompt, its steps, and the resume 
     }};
     var steps = [_]types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
     var steering = [_]types.PersistedSteering{.{ .text = @constCast(continuation.resume_notice), .after_tool_step_count = steps.len }};
-    job.recovery_checkpoint = .{
+    job.resumed.checkpoint = .{
         .turn_id = 1,
         .user = .{ .text = @constCast("user prompt") },
         .assistant_source = @constCast(""),
@@ -4340,7 +4340,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer recovered_hooks.deinit();
     var recovered = fixture.job();
     recovered.prompt = @constCast("Use $requested-workflow.");
-    recovered.recovery_checkpoint = restored;
+    recovered.resumed.checkpoint = restored;
     try runFakePrompt(&recovered_gateway, &recovered_hooks, config, recovered);
     try std.testing.expectEqual(@as(usize, 1), recovered_gateway.request_bodies.items.len);
     const recovered_body = recovered_gateway.request_bodies.items[0];
@@ -4368,7 +4368,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer older_hooks.deinit();
     var older_job = fixture.job();
     older_job.prompt = @constCast("Use $requested-workflow.");
-    older_job.recovery_checkpoint = older;
+    older_job.resumed.checkpoint = older;
     try runFakePrompt(&older_gateway, &older_hooks, config, older_job);
     const older_body = older_gateway.request_bodies.items[0];
     try std.testing.expectEqualStrings(sent_users.items[0], (try userMessageTexts(arena, older_body)).items[0]);
