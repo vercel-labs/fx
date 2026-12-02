@@ -26202,6 +26202,53 @@ test("ACP cuts a tool result in a session in another folder to the size that fol
   }
 }, 45000);
 
+test("ACP leaves the project context out of a session in another folder when that folder's .fx.json turns it off", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-context-");
+  try {
+    writeFileSync(join(root.external, "AGENTS.md"), "FOLDER_CONTEXT_MARKER_7Q2\n");
+    // The folder's instructions reach the model while its context is on.
+    const shown = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
+    expect(shown.requests[0]!.includes("FOLDER_CONTEXT_MARKER_7Q2")).toBe(true);
+
+    writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ context: false }));
+    const hidden = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
+    expect(hidden.stopReason).toBe("end_turn");
+    expect(hidden.requests[0]!.includes("FOLDER_CONTEXT_MARKER_7Q2")).toBe(false);
+  } finally {
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
+// ACP sessions don't apply gateway provider routing (`fx acp` has no
+// `--provider-order`, `src/builtins/commands.zig` agentRunOptions), so a
+// folder's `provider_order` and `provider_strict` reach no request of a session,
+// while `fx ask` in the same folder sends them.
+test("ACP sends no provider routing for a folder whose .fx.json sets provider_order, while fx ask there does", async () => {
+  const root = createIsolatedRoot("fx-acp-folder-routing-");
+  const askGateway = startFakeGateway([finalText("Done.")]);
+  try {
+    writeFileSync(join(root.external, ".fx.json"), JSON.stringify({ provider_order: ["azure"], provider_strict: true }));
+    const routing = (body: string) => JSON.parse(body).providerOptions?.gateway ?? {};
+
+    // Not spawnSync: the fake gateway answers on this process's event loop.
+    const ask = nodeSpawn(FX_BIN, ["ask", "Hello."], {
+      cwd: root.external,
+      env: fxChildEnv({ ...fakeGatewayEnv(root, askGateway), FX_SOUND: "0" }),
+      stdio: "ignore",
+    });
+    expect(await new Promise<number | null>((resolve) => ask.on("close", resolve))).toBe(0);
+    expect(routing(askGateway.requests[0]!.body).only).toEqual(["azure"]);
+
+    const run = await sessionInOtherFolder(root, [finalText("Done.")], "Hello.");
+    expect(run.stopReason).toBe("end_turn");
+    expect(routing(run.requests[0]!).only).toBeUndefined();
+    expect(routing(run.requests[0]!).order).toBeUndefined();
+  } finally {
+    askGateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 45000);
+
 test("ACP answers a failed first request with refusal and leaves the prompt out of the next request", async () => {
   const run = await stepLimitedSession(
     2,
