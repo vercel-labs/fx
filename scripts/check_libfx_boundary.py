@@ -13,6 +13,14 @@ string escapes, and an import in a comment does not. It prints each import
 that crosses into a banned folder, with the chain of imports that reaches it
 from an entry point.
 
+The two roots reach the engine only through src/libfx/lib.zig, the front door.
+Each root may import directly only lib.zig, the files under src/acp/ (until L24
+puts the ACP server behind lib.zig), its own JavaScript host transports
+(src/gateway/host_*, src/gateway/js_host_* and src/core/hosts/js_host_*) and
+src/napi_fetch_state.zig. Any other path that a root imports directly fails the
+check, even when the file is not in a banned folder. Imports that are not paths,
+such as std or node_api, do not count.
+
 Run from the repository root: python3 -m scripts.check_libfx_boundary
 """
 
@@ -27,6 +35,14 @@ from pathlib import Path
 
 ROOTS = ("src/wasm_core_main.zig", "src/napi_core_main.zig")
 BANNED = ("src/ui/", "src/core/app/", "src/core/cli/")
+LIB = "src/libfx/lib.zig"
+DIRECT_FILES = (LIB, "src/napi_fetch_state.zig")
+DIRECT_PREFIXES = (
+    "src/acp/",
+    "src/gateway/host_",
+    "src/gateway/js_host_",
+    "src/core/hosts/js_host_",
+)
 
 # zig fmt may split the call over lines, with a comma after the path.
 IMPORT = re.compile(r'@import\(\s*"((?:[^"\\]|\\.)*)"\s*,?\s*\)')
@@ -42,6 +58,15 @@ class Crossing:
     line: int
     target: str
     chain: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DirectImport:
+    """One import a libfx root makes of a file it may not import directly."""
+
+    root: str
+    line: int
+    target: str
 
 
 def code_of(line: str) -> str:
@@ -113,6 +138,20 @@ def crossings(repo: Path, roots: tuple[str, ...] = ROOTS, banned: tuple[str, ...
     return found
 
 
+def is_direct_allowed(target: str) -> bool:
+    return target in DIRECT_FILES or target.startswith(DIRECT_PREFIXES)
+
+
+def direct_imports(repo: Path, roots: tuple[str, ...] = ROOTS) -> list[DirectImport]:
+    """Every import a root makes directly of a file it may only reach through lib.zig."""
+    return [
+        DirectImport(root, line, target)
+        for root in roots
+        for line, target in imports_of(repo, root)
+        if not is_direct_allowed(target)
+    ]
+
+
 def chain_to(parent: dict[str, str | None], path: str) -> tuple[str, ...]:
     """The imports from an entry point down to `path`, entry point first."""
     chain = []
@@ -128,15 +167,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", type=Path, default=Path("."), help="repository root (default: .)")
     args = parser.parse_args(argv)
     found = crossings(args.repo)
-    if not found:
+    direct = direct_imports(args.repo)
+    if not found and not direct:
         return 0
-    print(
-        f"libfx ({', '.join(ROOTS)}) may not import {', '.join(BANNED)}, even through other files:",
-        file=sys.stderr,
-    )
-    for crossing in found:
-        print(f"  {crossing.source}:{crossing.line} imports {crossing.target}", file=sys.stderr)
-        print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
+    if found:
+        print(
+            f"libfx ({', '.join(ROOTS)}) may not import {', '.join(BANNED)}, even through other files:",
+            file=sys.stderr,
+        )
+        for crossing in found:
+            print(f"  {crossing.source}:{crossing.line} imports {crossing.target}", file=sys.stderr)
+            print(f"    reached by {' -> '.join(crossing.chain)}", file=sys.stderr)
+    if direct:
+        print(f"libfx's roots reach the engine only through {LIB}:", file=sys.stderr)
+        for breach in direct:
+            print(
+                f"  {breach.root}:{breach.line} imports {breach.target} directly; reach it through {LIB}",
+                file=sys.stderr,
+            )
     return 1
 
 

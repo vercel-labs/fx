@@ -36,6 +36,32 @@ pub const Socket = deps.AgentRuntimeDeps;
 /// append-only log per session.
 pub const Store = session_adapter.Store;
 
+// Engine modules the libfx roots use today; later slices replace them with the API names above.
+pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
+pub const provider_set = @import("../core/gateway/provider_set.zig");
+pub const stream_provider = @import("../core/agent/stream_provider.zig");
+pub const agent_steps = @import("../core/config/agent_steps.zig");
+pub const context_contract = @import("../core/workspace/context_contract.zig");
+pub const host = @import("../core/hosts/host.zig");
+pub const secret = @import("../core/auth/secret.zig");
+pub const host_attachments = @import("../core/hosts/host_attachments.zig");
+pub const agent_checkpoint = @import("../core/agent/runtime/checkpoint.zig");
+pub const io_mod = @import("../core/shared/io.zig");
+pub const http_config = @import("../core/mcp/http_config.zig");
+pub const openai_codex = @import("../gateway/openai_codex.zig");
+pub const google_gemini = @import("../gateway/google_gemini.zig");
+pub const configured_provider = @import("../core/config/configured_provider.zig");
+pub const provider_catalog = @import("../core/auth/provider_catalog.zig");
+pub const model_provider = @import("../core/config/model_provider.zig");
+pub const oauth_transport = @import("../core/auth/oauth_transport.zig");
+pub const builtin_gateway = @import("../builtins/gateway.zig");
+pub const builtin_modes = @import("../builtins/modes.zig");
+pub const model_catalog = @import("../core/gateway/model_catalog.zig");
+pub const output_contracts = @import("../core/output/output_contracts.zig");
+pub const vercel_model_policy = @import("../gateway/vercel_model_policy.zig");
+// The wasm root's panic handler: it installs this as its own `panic`.
+pub const wasm_panic = @import("../core/hosts/wasm_panic.zig");
+
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
     std.testing.refAllDecls(Turn);

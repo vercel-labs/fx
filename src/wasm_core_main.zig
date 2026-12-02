@@ -1,29 +1,30 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const acp_server = @import("acp/server.zig");
+const libfx = @import("libfx/lib.zig");
 const js_host_stream_provider = @import("gateway/js_host_stream_provider.zig");
 const host_openai_codex = @import("gateway/host_openai_codex.zig");
-const openai_codex = @import("gateway/openai_codex.zig");
+const openai_codex = libfx.openai_codex;
 const host_xai_grok = @import("gateway/host_xai_grok.zig");
 const host_google_gemini = @import("gateway/host_google_gemini.zig");
-const google_gemini = @import("gateway/google_gemini.zig");
+const google_gemini = libfx.google_gemini;
 const host_chat_completions = @import("gateway/host_chat_completions.zig");
-const model_provider = @import("core/config/model_provider.zig");
-const context_contract = @import("core/workspace/context_contract.zig");
-const gateway_provider = @import("core/gateway/gateway_provider.zig");
-const provider_set = @import("core/gateway/provider_set.zig");
-const agent_steps = @import("core/config/agent_steps.zig");
-const host = @import("core/hosts/host.zig");
+const model_provider = libfx.model_provider;
+const context_contract = libfx.context_contract;
+const gateway_provider = libfx.gateway_provider;
+const provider_set = libfx.provider_set;
+const agent_steps = libfx.agent_steps;
+const host = libfx.host;
 const js_host_attachments = @import("core/hosts/js_host_attachments.zig");
-const io_mod = @import("core/shared/io.zig");
-const model_catalog = @import("core/gateway/model_catalog.zig");
+const io_mod = libfx.io_mod;
+const model_catalog = libfx.model_catalog;
 const js_host_model_catalog = @import("gateway/js_host_model_catalog.zig");
-const oauth_transport = @import("core/auth/oauth_transport.zig");
-const output_contracts = @import("core/output/output_contracts.zig");
-const builtin_gateway = @import("builtins/gateway.zig");
-const provider_catalog = @import("core/auth/provider_catalog.zig");
-const vercel_model_policy = @import("gateway/vercel_model_policy.zig");
-const builtin_modes = @import("builtins/modes.zig");
+const oauth_transport = libfx.oauth_transport;
+const output_contracts = libfx.output_contracts;
+const builtin_gateway = libfx.builtin_gateway;
+const provider_catalog = libfx.provider_catalog;
+const vercel_model_policy = libfx.vercel_model_policy;
+const builtin_modes = libfx.builtin_modes;
 
 const Allocator = std.mem.Allocator;
 
@@ -36,7 +37,7 @@ comptime {
     }
 }
 
-pub const panic = @import("core/hosts/wasm_panic.zig").panic;
+pub const panic = libfx.wasm_panic.panic;
 
 pub fn main(init: std.process.Init) !void {
     io_mod.setIo(init.io);
