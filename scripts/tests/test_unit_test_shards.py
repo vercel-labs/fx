@@ -748,6 +748,25 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig"}, reachable)
 
+    def test_an_import_with_an_escape_out_of_unicode_range_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const u = @import("\\u{110000}.zig");\nconst n = @import("\\u{110000}");\nconst b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_following_imports_is_linear_on_unclosed_quotes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", '"\\' * 50_000 + '\nconst b = @import("b.zig");\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            start = time.perf_counter()
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+            elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
     def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
         # Each input is one line of 50,000 unclosed quote pairs. A pattern that
         # retries from every quote in the line takes seconds, so one generous
