@@ -3832,9 +3832,9 @@ fn compactText(a: Allocator, raw: []const u8, buffer: []u8) Allocator.Error!?Com
         else => return null,
     };
     var counted: std.Io.Writer.Discarding = .init(&.{});
-    std.json.Stringify.value(value, .{}, &counted.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &counted.writer) catch return error.OutOfMemory;
     var held: std.Io.Writer = .fixed(buffer);
-    std.json.Stringify.value(value, .{}, &held) catch |err| switch (err) {
+    text_utils.writeJsonCompact(value, &held) catch |err| switch (err) {
         error.WriteFailed => {}, // `buffer` is full: the rest is only counted
     };
     return .{ .head = held.buffered(), .len = @intCast(counted.fullCount()) };

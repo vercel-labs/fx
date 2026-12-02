@@ -197,7 +197,7 @@ pub fn scalarAlloc(alloc: std.mem.Allocator, value: []const u8) ![]u8 {
 pub fn writeJsonScalar(alloc: std.mem.Allocator, writer: *std.Io.Writer, value: []const u8) !void {
     const encoded = try scalarAlloc(alloc, value);
     defer alloc.free(encoded);
-    try std.json.Stringify.value(encoded, .{}, writer);
+    try text_utils.writeJsonCompact(encoded, writer);
 }
 
 /// `value` as it was before `writeScalar` encoded it, for text that leaves

@@ -1111,7 +1111,7 @@ fn projected_read_tool_result_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = request }, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -1211,7 +1211,7 @@ fn projectLegacyTerminalExecArguments(
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(run, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(run, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -1577,7 +1577,7 @@ fn project_subagent_result_content(
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(compact, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(compact, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -2013,7 +2013,7 @@ fn normalized_terminal_request_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(args, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(args, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -2050,7 +2050,7 @@ fn normalized_subagent_request_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = request }, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
@@ -816,7 +817,7 @@ const SnapshotFileReader = struct {
 /// Cached header dimensions of immutable snapshots, keyed by snapshot digest.
 /// File size is checked again on each request. Keys are owned by the allocator
 /// passed alongside the cache.
-pub const AttachmentDimensionCache = std.StringHashMapUnmanaged(?image_data.Dimensions);
+pub const AttachmentDimensionCache = collections.StringArrayMap(?image_data.Dimensions);
 
 /// Pixel size of an attachment, or null when it cannot be read. Unreadable
 /// snapshots are reported where the request loads them.
@@ -1089,7 +1090,7 @@ pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types
 fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
     // Quoted, because a home folder can hold spaces or brackets.
     try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
-    try std.json.Stringify.value(path, .{}, writer);
+    try text_utils.writeJsonCompact(path, writer);
     try writer.writeAll(".]");
 }
 

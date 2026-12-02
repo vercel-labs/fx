@@ -14,6 +14,8 @@
 //! and the `stop` flag end it the same way, and the engine's deinit stops
 //! every server it still runs.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const child_wait = @import("../shared/child_wait.zig");
@@ -189,7 +191,7 @@ const Owner = struct {
     /// Readers add one from their own threads, so `configs_mutex` guards
     /// every look and change; the owner loop reads under it too, since a put
     /// may rehash and move the entries.
-    configs: std.array_hash_map.String(OwnedConfig) = .empty,
+    configs: collections.StringArrayMap(OwnedConfig) = .empty,
     configs_mutex: std.Io.Mutex = .init,
     /// The engine's configs, in slot order: one entry per key the owner runs,
     /// each with its own arena. A key's entry goes when its last client
@@ -1397,7 +1399,7 @@ fn requestsJson(a: Allocator, requests: []const mcp.mrtr.Request) []const u8 {
     // The whole request, so the session reads back what the server wrote: its
     // key, kind, params, and request object.
     var out: std.Io.Writer.Allocating = .init(a);
-    std.json.Stringify.value(requests, .{}, &out.writer) catch return "[]";
+    text_utils.writeJsonCompact(requests, &out.writer) catch return "[]";
     return out.written();
 }
 

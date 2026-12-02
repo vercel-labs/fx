@@ -623,7 +623,7 @@ fn denseVisionProviderResult(alloc: Allocator) ![]u8 {
         try out.writer.print("\"visible item {d}\"", .{index});
     }
     try out.writer.writeAll("],\"details\":[]},{\"image_id\":2,\"status\":\"ok\",\"summary\":");
-    try std.json.Stringify.value(long_summary, .{}, &out.writer);
+    try text_utils.writeJsonCompact(long_summary, &out.writer);
     try out.writer.writeAll(",\"visible_text\":[],\"details\":[]}]}");
     return out.toOwnedSlice();
 }

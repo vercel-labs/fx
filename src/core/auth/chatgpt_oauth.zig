@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const jwt_claims = @import("jwt_claims.zig");
 const credentials = @import("credentials.zig");
 const browser_callback = @import("browser_callback.zig");
@@ -437,9 +438,9 @@ fn refreshSession(
     var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
     try body.writer.writeAll("{\"client_id\":");
-    try std.json.Stringify.value(client_id, .{}, &body.writer);
+    try text_utils.writeJsonCompact(client_id, &body.writer);
     try body.writer.writeAll(",\"grant_type\":\"refresh_token\",\"refresh_token\":");
-    try std.json.Stringify.value(session.refresh_token, .{}, &body.writer);
+    try text_utils.writeJsonCompact(session.refresh_token, &body.writer);
     try body.writer.writeByte('}');
     // The request has its whole budget from a fresh stamp, so another fx
     // waits for this one however slowly the issuer answers.

@@ -2,6 +2,7 @@
 //! `key=value` format, and set or unset the plain preferences in the profile.
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -791,7 +792,7 @@ pub fn effectiveEntries(
     set: []const settings_entries.Entry,
 ) ![]settings_entries.Entry {
     var out: std.ArrayList(settings_entries.Entry) = .empty;
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     for (set) |entry| {
         if (seen.contains(entry.key)) continue;
         try seen.put(arena, entry.key, {});

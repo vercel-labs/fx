@@ -1371,7 +1371,7 @@ test "request image notices keep clipped source references as JSON text" {
     }
 
     var writer: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(output, .{}, &writer.writer);
+    try text_utils.writeJsonCompact(output, &writer.writer);
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, writer.written(), .{});
     try std.testing.expect(parsed.value == .string);
     try std.testing.expectEqualStrings(output, parsed.value.string);

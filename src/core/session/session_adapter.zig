@@ -35,6 +35,7 @@
 //! - `tests/tla/session_manager/rollout/pr-1116/PR1116Terminal.tla`: hosted terminal state
 
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const sm = @import("session_manager");
@@ -1713,10 +1714,10 @@ const BlobHost = struct {
     pending: std.ArrayList(Hash) = .empty,
     /// A moved session's old side-file names, as `{folder}/{name}`, to their
     /// blobs (D47). Set while the session opens; read-only after.
-    moved: std.StringHashMapUnmanaged(Hash) = .empty,
+    moved: collections.StringArrayMap(Hash) = .empty,
     /// The compactor's records by name (D50), loaded on open and kept
     /// since; `mutex` guards them.
-    records: std.array_hash_map.String(Hash) = .empty,
+    records: collections.StringArrayMap(Hash) = .empty,
     /// Records kept since the last `compaction_records` line, which the
     /// next one lists.
     records_added: std.ArrayList(Hash) = .empty,
@@ -1851,11 +1852,11 @@ const BlobHost = struct {
         host.mutex.lockUncancelable(io);
         defer host.mutex.unlock(io);
         if (host.records_generation == host.records_written) return null;
-        var map: std.array_hash_map.String([]const u8) = .empty;
+        var map: collections.StringArrayMap([]const u8) = .empty;
         try map.ensureTotalCapacity(a, host.records.count());
         for (host.records.keys(), host.records.values()) |name, *hash| map.putAssumeCapacity(name, try a.dupe(u8, hash));
         var json: std.Io.Writer.Allocating = .init(a);
-        std.json.Stringify.value(std.json.ArrayHashMap([]const u8){ .map = map }, .{}, &json.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(map, &json.writer) catch return error.OutOfMemory;
         return .{ .map_json = json.written(), .added = try a.dupe(Hash, host.records_added.items), .generation = host.records_generation };
     }
 
@@ -2039,7 +2040,7 @@ pub const Session = struct {
     /// Prompt images saved as blobs (D89), digest to blob path, both owned.
     /// The store deletes no blob of a live session, so an entry stays true,
     /// and every copy of a turn the host passes encodes its images alike.
-    prompt_blobs: std.array_hash_map.String([]u8) = .empty,
+    prompt_blobs: collections.StringArrayMap([]u8) = .empty,
     /// The workspace captures of the current capture turn and of the ended
     /// one waiting for its commit, each with its token, in the order saved
     /// (D98). Each turn's stay until its `commitTurnWithCaptures` lands or
@@ -3299,7 +3300,7 @@ pub const Session = struct {
     fn appendRecoveryItems(self: *Session, a: Allocator, items: *std.ArrayList(sm.Event), record: types.RecoveryRecordWrite) !void {
         const bytes: []u8 = switch (record) {
             .keep => return,
-            .save => |value| try a.print("{{\"record\":\"{x}\"}}", .{&value.record}),
+            .save => |value| try recoveryRecordData(a, value.record),
             .clear => try a.dupe(u8, "{\"record\":null}"),
         };
         try items.append(a, .{ .item = try self.itemAs(a, recovery_type, bytes) });
@@ -4138,7 +4139,7 @@ pub const Session = struct {
         refs[0] = hash_copy;
         return .{
             .type = item_type,
-            .data = try a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash_copy }),
+            .data = try blobRefData(a, hash_copy),
             .blobs = refs,
         };
     }
@@ -4615,12 +4616,9 @@ pub const Session = struct {
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
                         const data = try src.pieceData(arena, piece);
-                        const taken = std.json.parseFromSliceLeaky(ChildReportData, arena, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => {
-                                debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
-                                continue;
-                            },
+                        const taken = (try decodeChildReport(arena, data)) orelse {
+                            debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
+                            continue;
                         };
                         try lines.append(arena, .{ .taken = .{ .child = taken.child, .work_id = taken.work_id } });
                     },
@@ -4934,12 +4932,12 @@ fn sideFileLines(a: Allocator, handle: sm.Session, side: *io_mod.VerifiedDir, fo
     }
     bodies.shrinkRetainingCapacity(kept);
     try putBodies(handle, bodies.items);
-    var moved: std.array_hash_map.String([]const u8) = .empty;
+    var moved: collections.StringArrayMap([]const u8) = .empty;
     try moved.ensureTotalCapacity(a, bodies.items.len + stored.len);
     for (bodies.items) |body| moved.putAssumeCapacity(body.key, try a.dupe(u8, &body.hash));
     for (stored) |body| moved.putAssumeCapacity(body.key, try a.dupe(u8, &(try handle.putBlob(body.bytes))));
     var map_json: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(std.json.ArrayHashMap([]const u8){ .map = moved }, .{}, &map_json.writer);
+    try text_utils.writeJsonCompact(moved, &map_json.writer);
     const map_hash = try a.dupe(u8, &(try handle.putBlob(map_json.written())));
 
     var events: std.ArrayList(sm.Event) = .empty;
@@ -7859,6 +7857,16 @@ const child_report_type = "child_report";
 
 const ChildReportData = struct { child: []const u8, work_id: []const u8 };
 
+/// The subagent and work a `child_report` item's data names, or null when
+/// it cannot be read. A newer fx's extra fields are ignored. Strings are in
+/// `a`.
+fn decodeChildReport(a: Allocator, data: []const u8) Allocator.Error!?ChildReportData {
+    return std.json.parseFromSliceLeaky(ChildReportData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
 /// The `child_report` item's data for `event`, or null when the piece
 /// carries no subagent report.
 fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]u8 {
@@ -7877,7 +7885,7 @@ fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]
 /// The `author` item's data: `{"by":"child"}`.
 fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(a);
-    try std.json.Stringify.value(.{ .by = author }, .{}, &out.writer);
+    try text_utils.writeJsonCompact(.{ .by = author }, &out.writer);
     return out.written();
 }
 
@@ -7958,6 +7966,12 @@ fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
     };
     return if (parsed.@"try" > 1) parsed.@"try" else null;
 }
+/// A `recovery` item's data for a saved record, in the form
+/// `parseRecoveryRecord` reads. Owned by `a`.
+fn recoveryRecordData(a: Allocator, record: [32]u8) ![]u8 {
+    return a.print("{{\"record\":\"{x}\"}}", .{&record});
+}
+
 /// The bytes of a `recovery` piece's record; null for a cleared one or one
 /// that does not parse, which the recovery module treats as no record.
 fn parseRecoveryRecord(data: []const u8) ?[32]u8 {
@@ -8002,7 +8016,7 @@ fn encodeBridgeCall(a: Allocator, record: types.BridgeCallRecord) ![]u8 {
     if (!types.validBridgeCallRecord(record)) return error.InvalidBridgeCall;
     var out: std.Io.Writer.Allocating = .init(a);
     errdefer out.deinit();
-    try std.json.Stringify.value(record, .{}, &out.writer);
+    try text_utils.writeJsonCompact(record, &out.writer);
     return try out.toOwnedSlice();
 }
 
@@ -8371,6 +8385,27 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
+/// What a `file_review` item's data holds: rows that pass the checks a
+/// tool result's rows do, or why it holds none, as the name of the parse
+/// error or the failed check.
+const FileReviewData = union(enum) {
+    review: FileReview,
+    invalid: []const u8,
+};
+
+/// The rows a `file_review` item's data holds. A newer fx's extra fields
+/// are ignored. Strings are in `a` or `data`.
+fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewData {
+    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = @errorName(err) },
+    };
+    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
+        return .{ .invalid = @errorName(err) };
+    };
+    return .{ .review = review };
+}
+
 /// Gives a replayed edit the rows its `file_review` item holds. A review
 /// that cannot be read, or matches no edit of the turn, is dropped and the
 /// edit keeps its preview.
@@ -8382,16 +8417,12 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
             return;
         },
     };
-    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, @errorName(err) });
+    const review = switch (try decodeFileReview(a, data)) {
+        .review => |value| value,
+        .invalid => |reason| {
+            debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, reason });
             return;
         },
-    };
-    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, @errorName(err) });
-        return;
     };
     if (!try builder.attachReviewLines(review.call_id, review.lifecycle_id, review.rows)) {
         debug_trace.logf("session", "event=sessions_v2_file_review_unmatched session={s} call_id={s} dropped=file_review", .{ src.id, review.call_id });
@@ -8401,6 +8432,12 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
 pub const unfinished_tool_output = continuation_rule.unfinished_call_output;
 const blob_ref_key = "$blob";
 const blob_ref_prefix = "{\"" ++ blob_ref_key ++ "\":\"";
+
+/// A large piece's data in the log: a reference to the blob that holds its
+/// bytes, in the form `blobRefOf` reads. Owned by `a`.
+fn blobRefData(a: Allocator, hash: []const u8) ![]u8 {
+    return a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash });
+}
 
 /// The blob a large piece's data refers to (`itemAs`), or null for a piece
 /// held inline. Borrows from `data`.
@@ -8608,6 +8645,38 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"try\":4294967296}",
             "{\"try\":true}",
             "[]",
+            // Who wrote a message (`author`), as v2 writes it, one a newer
+            // fx could write, and ones fx reads as a subagent's.
+            "{\"by\":\"user\"}",
+            "{\"by\":\"parent\"}",
+            "{\"by\":\"someone_new\"}",
+            "{\"by\":\"user\",\"by\":\"parent\"}",
+            "{\"by\":\"\\u0075ser\"}",
+            // A request's recovery record, in upper case, cleared, and one
+            // that is not hex.
+            "{\"record\":\"abababababababababababababababababababababababababababababababab\"}",
+            "{\"record\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}",
+            "{\"record\":null}",
+            "{\"record\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}",
+            // A bridge call's record, one with an outcome this fx doesn't
+            // know, and one with a name to refuse.
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"github.search\",\"outcome\":\"completed\"}",
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\",\"outcome\":\"teleported\"}",
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\\u001b[2J\",\"outcome\":\"failed\"}",
+            // A cancelled command (D100), with a newer fx's extra field.
+            "{\"call_id\":\"call-cmd\",\"future\":1}",
+            // An edit's review rows, and ones to refuse.
+            "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}]}",
+            "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}",
+            "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"text\":\"\\ud800\"}]}",
+            // A continued turn's marker, and one fx reads as not extending.
+            "{\"extends\":true}",
+            "{\"extends\":\"yes\"}",
+            // A subagent report the history took.
+            "{\"child\":\"child-1\",\"work_id\":\"work-1\"}",
+            // A large piece's blob reference, and one a byte short.
+            "{\"$blob\":\"abababababababababababababababababababababababababababababababab\"}",
+            "{\"$blob\":\"abababababababababababababababababababababababababababababababa\"}",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
     });
 }
@@ -8653,6 +8722,36 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |try_number| {
         try std.testing.expect(try_number > 1);
     }
+    const a = arena_state.allocator();
+    const data = buffer[0..len];
+    // An author item names a person only in JSON that reads; anything
+    // else is a subagent's.
+    if (try decodeAuthor(a, data) != .child) try std.testing.expect(try std.json.validate(a, data));
+    // A recovery record reads back the same from the form fx writes.
+    if (parseRecoveryRecord(data)) |record| {
+        try std.testing.expectEqual(record, parseRecoveryRecord(try recoveryRecordData(a, record)).?);
+    }
+    // A bridge call's record is one fx may show and could save again.
+    if (try decodeBridgeCall(a, data)) |record| {
+        try std.testing.expect(types.validBridgeCallRecord(record));
+        _ = try encodeBridgeCall(a, record);
+    }
+    // A cancelled command (D100) names one call, within the identity limit.
+    if (try decodeCancelledCommand(a, data)) |call_id| {
+        try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
+    }
+    // An edit's review rows pass the checks a tool result's rows do, and a
+    // review fx refuses says why.
+    switch (try decodeFileReview(a, data)) {
+        .review => |review| try session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows),
+        .invalid => |reason| try std.testing.expect(reason.len > 0),
+    }
+    // A continued turn's marker extends it, and a subagent's report is
+    // taken, only in JSON that reads.
+    if (try continuedExtends(a, data)) try std.testing.expect(try std.json.validate(a, data));
+    if (try decodeChildReport(a, data) != null) try std.testing.expect(try std.json.validate(a, data));
+    // A blob reference is exactly the form a large piece's data takes.
+    if (blobRefOf(data)) |hash| try std.testing.expectEqualStrings(data, try blobRefData(a, hash));
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
@@ -8783,7 +8882,7 @@ const WireUser = struct {
 fn jsonValue(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -9145,10 +9244,11 @@ test "a child opens under the id its parent names, and its parent folds its line
         try testing.expectEqualStrings("test-model", restored.preferences.?.model);
         try testing.expectEqual(@as(usize, 1), restored.history.len);
     }
-    // Children stay out of the session list.
+    // Children stay out of the session list, and the parent is what is left.
     var page = try t.store.manager.list(alloc, .all, null, 10);
     defer page.deinit();
     try testing.expectEqual(@as(usize, 1), page.items.len);
+    try testing.expectEqualStrings(parent.id(), page.items[0].id);
 }
 
 test "capture retention's catalog lists a child beside its parent (D98)" {
@@ -9420,6 +9520,47 @@ test "an author item a reader cannot read never counts as the user's" {
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"someone_new\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "not json"));
     try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child));
+}
+
+test "a recovery item and a blob reference read back from the form fx writes, and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record: [32]u8 = @splat(0xab);
+    const written = try recoveryRecordData(a, record);
+    try testing.expectEqualStrings("{\"record\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\"}", written);
+    try testing.expectEqual(record, parseRecoveryRecord(written).?);
+    try testing.expectEqual(@as(?[32]u8, null), parseRecoveryRecord("{\"record\":null}"));
+    try testing.expectEqual(@as(?[32]u8, null), parseRecoveryRecord(written[0 .. written.len - 1]));
+    const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expectEqualStrings(hash, blobRefOf(try blobRefData(a, hash)).?);
+    try testing.expectEqual(@as(?[]const u8, null), blobRefOf("{\"$blob\":\"" ++ hash[1..] ++ "\"}"));
+}
+
+test "a file review item reads as its checked rows, and one fx refuses says why" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = try decodeFileReview(a, "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}],\"future\":1}");
+    try testing.expectEqualStrings("call-edit", read.review.call_id);
+    try testing.expectEqual(@as(usize, 1), read.review.rows.len);
+    try testing.expectEqualStrings("x = 1", read.review.rows[0].text);
+    // An empty call id fails its check; bytes that are not JSON fail to parse.
+    const unnamed = try decodeFileReview(a, "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}");
+    try testing.expect(unnamed == .invalid and unnamed.invalid.len > 0);
+    const garbled = try decodeFileReview(a, "not json");
+    try testing.expect(garbled == .invalid and garbled.invalid.len > 0);
+}
+
+test "a child report item names its subagent and work, and one fx cannot read is null" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const report = (try decodeChildReport(a, "{\"child\":\"child-1\",\"work_id\":\"work-1\",\"future\":1}")).?;
+    try testing.expectEqualStrings("child-1", report.child);
+    try testing.expectEqualStrings("work-1", report.work_id);
+    try testing.expectEqual(@as(?ChildReportData, null), try decodeChildReport(a, "{\"child\":\"child-1\"}"));
+    try testing.expectEqual(@as(?ChildReportData, null), try decodeChildReport(a, "[]"));
 }
 
 test "a running tool call is saved once, and resume answers it as possibly run" {
@@ -16811,12 +16952,12 @@ const V1Home = struct {
 
     /// Every file under `folder` of v1's `id`, by its path there, with its
     /// bytes. The arena's.
-    fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !std.array_hash_map.String([]const u8) {
+    fn tree(v1: *V1Home, id: []const u8, folder: []const u8) !collections.StringArrayMap([]const u8) {
         const io = io_mod.getIo();
         const a = v1.arena.allocator();
         var dir = try v1.t.tmp.dir.openDir(io, try std.Io.Dir.path.join(a, &.{ ".fx", "sessions", id, folder }), .{ .iterate = true });
         defer dir.close(io);
-        var files: std.array_hash_map.String([]const u8) = .empty;
+        var files: collections.StringArrayMap([]const u8) = .empty;
         var walker = try dir.walk(a);
         defer walker.deinit();
         while (try walker.next(io)) |entry| if (entry.kind == .file) {

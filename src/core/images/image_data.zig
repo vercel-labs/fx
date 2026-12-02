@@ -161,7 +161,7 @@ pub const strict_image_count: usize = 20;
 
 pub fn writeHostImageRecoveryNotice(writer: *std.Io.Writer, source_ref: []const u8, max_dimension: u32) std.Io.Writer.Error!void {
     try writer.writeAll("Host source reference: ");
-    try std.json.Stringify.value(source_ref, .{}, writer);
+    try text_utils.writeJsonCompact(source_ref, writer);
     try writer.print(". Use an available host-provided tool that accepts this reference to make a new copy at most {d} pixels per side and 5 MiB encoded, then return the copy as image data. If no suitable host tool or source is available, ask the user for a smaller image.]\n", .{max_dimension});
 }
 

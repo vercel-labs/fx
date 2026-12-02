@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("text_utils.zig");
 const build_options = @import("build_options");
 const io_mod = @import("io.zig");
 const profile_paths = @import("profile_paths.zig");
@@ -285,7 +286,7 @@ fn writeRedactedJsonValuePreview(
                             try writer.writeAll("...");
                             break;
                         }
-                        try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                        try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                         try writer.writeByte(':');
                         try writeRedactedJsonValuePreview(writer, entry.value_ptr.*, depth + 1, key_policy);
                         written += 1;

@@ -156,7 +156,7 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     const arguments_json = if (arguments_value) |value| arguments: {
         var out: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer out.deinit();
-        std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
         break :arguments try out.toOwnedSlice();
     } else try ctx.allocator.dupe(u8, "{}");
     errdefer ctx.allocator.free(arguments_json);
@@ -437,10 +437,10 @@ fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *c
 
 fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8) std.Io.Writer.Error!void {
     try w.writeAll(if (location != null) "{\"location\":" else "{\"name\":");
-    try std.json.Stringify.value(location orelse input.target, .{}, w);
+    try text_utils.writeJsonCompact(location orelse input.target, w);
     if (input.resource) |resource| {
         try w.writeAll(",\"resource\":");
-        try std.json.Stringify.value(resource, .{}, w);
+        try text_utils.writeJsonCompact(resource, w);
     }
     if (input.offset) |offset| try w.print(",\"offset\":{d}", .{offset});
     try w.writeByte('}');
@@ -541,7 +541,7 @@ fn withBuiltins(alloc: Allocator, arena: Allocator, result: []const u8, matches:
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    std.json.Stringify.value(parsed, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(parsed, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
