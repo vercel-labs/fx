@@ -516,7 +516,7 @@ inline fn packWords(comptime t: CompiledTemplate, args: anytype) [t.word_count]u
     return words;
 }
 
-pub inline fn logf(comptime scope: []const u8, comptime fmt: []const u8, args: anytype) void {
+pub fn logf(comptime scope: []const u8, comptime fmt: []const u8, args: anytype) void {
     if (comptime !trace_compiled_in) return;
     if (comptime compilePackedTemplate(scope, null, fmt, @TypeOf(args))) |t| {
         const words = packWords(t, args);
@@ -544,7 +544,7 @@ pub fn logfDynamic(scope: []const u8, comptime fmt: []const u8, args: anytype) v
     line.end();
 }
 
-pub inline fn eventf(comptime scope: []const u8, comptime event: []const u8, ctx: TraceContext, comptime fmt: []const u8, args: anytype) void {
+pub fn eventf(comptime scope: []const u8, comptime event: []const u8, ctx: TraceContext, comptime fmt: []const u8, args: anytype) void {
     if (comptime !trace_compiled_in) return;
     if (comptime compilePackedTemplate(scope, event, fmt, @TypeOf(args))) |t| {
         const words = packWords(t, args);
