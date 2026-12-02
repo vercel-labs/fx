@@ -2684,17 +2684,15 @@ fn takeToolCallRecords(ctx: *AskContext, alloc: Allocator) ![]ToolCallRecord {
 }
 
 fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(askSocketCore(ctx), askSocketConfig(ctx), askSocketOptions(ctx));
+}
+
+fn askSocketCore(ctx: *AskContext) libfx.socket.Core {
+    const captures_workspace = ctx.workspaceCaptureContext() != null;
     return .{
         .ctx = @ptrCast(ctx),
-        .agent_stream_provider = ctx.agentStreamProvider(),
-        .render_assistant_text = ctx.output_mode.isTerminal(),
-        .tool_registry = ctx.toolRegistry(),
-        .context_registry = ctx.deps.context_registry,
-        .context_enabled = ctx.context_enabled,
-        .image_folder_rules = true,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
-        .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
@@ -2704,34 +2702,57 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
-        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
-        .resolve_command_placement = resolveCommandPlacement,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolActionCompleted,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
         .execute_tool_call = executeToolCallAuthorized,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .propagate_history_turn = propagateHistoryTurn,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
-        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
-        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
-        .session_log_turns = ctx.v2 != null,
-        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
-        .record_usage = if (ctx.v2 != null) recordUsage else null,
-        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
-        .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
-        .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
-        .propagate_grant = propagateGrant,
         .emit_event = emitEvent,
-        .begin_route_recovery_request = beginRouteRecoveryRequest,
         .refresh_gateway_credential = refreshGatewayCredential,
+        .format_tool_execution_error = formatToolExecutionError,
+        .propagate_grant = propagateGrant,
+        .start_workspace_capture = if (captures_workspace) startWorkspaceCapture else null,
+        .reach_workspace = if (captures_workspace) reachWorkspace else null,
         .available_model_capabilities = availableModelCapabilities,
         .resolve_model_capabilities = resolveModelCapabilities,
-        .model_catalog_failure = modelCatalogFailure,
-        .format_tool_execution_error = formatToolExecutionError,
-        .record_tool_call_rejected = recordToolCallRejected,
-        .record_tool_call_failed = recordToolCallFailed,
+    };
+}
+
+fn askSocketConfig(ctx: *AskContext) libfx.socket.SocketConfig {
+    return .{
+        .agent_stream_provider = ctx.agentStreamProvider(),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.deps.context_registry,
+        .context_enabled = ctx.context_enabled,
+    };
+}
+
+fn askSocketOptions(ctx: *AskContext) libfx.socket.HostOptions {
+    const saves = ctx.v2 != null;
+    return .{
+        .store = if (saves) .{ .session_log = .{
+            .append_turn_piece = appendTurnPiece,
+            .save_recovery_record = saveRecoveryRecord,
+            .record_usage = recordUsage,
+            .save_prompt_images = savePromptImages,
+        } } else .none,
+        .images_by_path = true,
+        .catalog_failure = modelCatalogFailure,
+        .route_recovery_status = if (saves) saveRouteRecoveryStatus else null,
+        .terminals = releaseAgentTerminalLease,
+        .reports = .{
+            .record_tool_call_rejected = recordToolCallRejected,
+            .record_tool_call_failed = recordToolCallFailed,
+            .begin_route_recovery_request = beginRouteRecoveryRequest,
+        },
+        .presentation = .{
+            .render_assistant_text = ctx.output_mode.isTerminal(),
+            .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+            .resolve_command_placement = resolveCommandPlacement,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolActionCompleted,
+            .describe_tool_action_denied = describeToolActionDenied,
+        },
     };
 }
 
@@ -11242,11 +11263,11 @@ test "fx ask's socket is the shared builder's, field for field, for text and JSO
     try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(text_socket, agentRuntimeDeps(&ctx)));
     const without_session = agentRuntimeDeps(&ctx);
 
-    var store = try session_adapter.Store.open(alloc, home);
-    defer store.deinit(alloc);
+    // `ctx.deinit` frees the store, after the session closes below.
+    ctx.v2_store = try session_adapter.Store.open(alloc, home);
     var permission_state = try ctx.session.snapshotPermissionState(alloc);
     defer permission_state.deinit(alloc);
-    const v2 = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+    const v2 = try session_adapter.Session.create(alloc, &ctx.v2_store.?, workspace, .ask, .{
         .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
         .language = ctx.session.languageSnapshot(),
         .permission_state = permission_state,
@@ -11261,6 +11282,16 @@ test "fx ask's socket is the shared builder's, field for field, for text and JSO
     // The comparison sees the session log.
     ctx.output_mode = .json;
     try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_session, agentRuntimeDeps(&ctx)));
+    const without_capture = agentRuntimeDeps(&ctx);
+
+    // A run that captures the workspace for its session.
+    ctx.workspace_capture = true;
+    try std.testing.expect(ctx.workspaceCaptureContext() != null);
+    try expectAskSocketIsBuilders(&ctx);
+    ctx.output_mode = .terminal;
+    try expectAskSocketIsBuilders(&ctx);
+    ctx.output_mode = .json;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_capture, agentRuntimeDeps(&ctx)));
 }
 
 const RefusedStderr = struct {
