@@ -2918,7 +2918,7 @@ fn enableSubagentHostV2(active: *ActiveSessionState, v2: *session_adapter.Sessio
     active.subagent_host = subagent_tool_host.Runtime.create(
         alloc,
         children,
-        .{ .context = active, .resolve_fn = resolveSubagentAuthority },
+        .{ .context = active, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = acpParentPermissionMode },
         .{ .context = active, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
@@ -3022,6 +3022,31 @@ pub fn takeReportCall(session: *ActiveSessionState) ?ReportCall {
     defer session.report_mutex.unlock(io_mod.getIo());
     if (session.report_calls.items.len == 0) return null;
     return session.report_calls.orderedRemove(0);
+}
+
+/// The permission mode `session` works in now. `applySessionMode` writes it under `subagent_authority_mutex`,
+/// so this read takes that lock and holds nothing else.
+pub fn liveSessionPermissionMode(host: *Host, session: *ActiveSessionState) types.PermissionMode {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return session.permission_mode;
+}
+
+/// The mode id `session` works in now, read under the same lock. The ids are string literals in the built-in
+/// mode table, so the slice stays valid after the lock is released.
+pub fn liveSessionModeId(host: *Host, session: *ActiveSessionState) []const u8 {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return session.mode;
+}
+
+/// The authority resolver's parent mode for `parent_id`: the root session's live mode. A child with no mode of
+/// its own or from its profile follows it on each tool call, as a TUI child follows its root
+/// (`src/core/app/app_session_runtime.zig` subagentParentPermissionMode).
+fn acpParentPermissionMode(raw: ?*anyopaque, _: Allocator, parent_id: []const u8) ?types.PermissionMode {
+    const active: *ActiveSessionState = @ptrCast(@alignCast(raw.?));
+    if (!std.mem.eql(u8, active.session_id, parent_id)) return null;
+    return liveSessionPermissionMode(sessionHost(active), active);
 }
 
 fn resolveSubagentAuthority(

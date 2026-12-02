@@ -3,7 +3,8 @@
 # verdict.
 #
 # AcpPermissionModes: the ACP permission-mode contract, which matches the CLI's
-# /permissions. AcpSpeed: the per-session Standard, Fast, and Ultrafast speed
+# /permissions, and a mode change made during a turn, which applies to the turn's
+# next action. AcpSpeed: the per-session Standard, Fast, and Ultrafast speed
 # contract. AcpSessionTarget: how a request that names a session is answered,
 # under ACP v1's error rules, in fx acp and in libfx's minimal kernel (the
 # SDK's _sh.fx/* methods). AcpSystemPrompt: the client's systemPrompt on session/new,
@@ -178,6 +179,9 @@ status=0
 {
 cat <<'EOF'
 MCAcpPermissionModes MCAcpPermissionModes -
+# permission-modes-mutant-turn-start plants a turn that enforces its actions with the mode it started
+# with; ActionUsesModeInForce must catch it.
+MCAcpPermissionModes permission-modes-mutant-turn-start ActionUsesModeInForce
 # AcpNotices: what a client with and without ACP v1 Session Notices gets for
 # each kind of text fx emits about a turn, and for the text of each cause that
 # ends a turn. MCAcpNotices must pass; Before is fx before the rule, the two
