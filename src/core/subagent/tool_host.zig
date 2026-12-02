@@ -1346,6 +1346,14 @@ pub const Runtime = struct {
         return !self.anyWorking();
     }
 
+    /// Whether a work this host started has not begun its turn on its
+    /// subagent's worker and its end is not saved yet
+    /// (`managed_owner.Owner.startInFlight`). An upgrade's restart waits
+    /// for it.
+    pub fn startInFlight(self: *Runtime) bool {
+        return self.managed.startInFlight();
+    }
+
     /// Whether a message from the parent waits for `child_id` to start its
     /// next work.
     pub fn hasWaitingMessage(self: *Runtime, child_id: []const u8) bool {
@@ -4458,6 +4466,12 @@ const MailboxFixture = struct {
     /// refuses its message, as the app's does once fx waits to restart for
     /// an upgrade (`startPost`, `src/core/app/app_agents_runtime.zig`).
     refuses_for_restart: bool = false,
+    /// With `refuses_for_restart`, the refusal reaches the slot only once its
+    /// cancel is set, as when fx's quit begins after the main loop refused
+    /// the run and before its slot thread saw it. `refusing` counts the runs
+    /// that wait so.
+    refuses_once_cancelled: bool = false,
+    refusing: std.atomic.Value(usize) = .init(0),
     /// While set, a cancelled run stays in its turn until `release`, so a
     /// stop meets a turn that is still winding down. It waits at most 10 s: a
     /// run that was never released fails and sets `linger_timed_out`, which the
@@ -4574,7 +4588,13 @@ const MailboxFixture = struct {
         // (`startPost`, `src/core/app/app_agents_runtime.zig`): a cancel that is
         // already set answers no, so no turn begins.
         if (turn.isHosted() and !turn.hostedTurnBegins()) return error.Cancelled;
-        if (self.refuses_for_restart) return error.ReceiverRestarting;
+        if (self.refuses_for_restart) {
+            if (self.refuses_once_cancelled) {
+                _ = self.refusing.fetchAdd(1, .seq_cst);
+                while (!cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            }
+            return error.ReceiverRestarting;
+        }
         const worker = turn.workerRuntime();
         // Counted once its turn has begun, so a test that waits for the run
         // can message it. A run that takes no steering is a turn past its
@@ -5996,6 +6016,47 @@ test "a work whose turn the child's worker refuses for fx's restart tells its pa
     // fx restarts before main reads the report, as it does once every turn
     // has stopped. The next host posts it again from the log, with the same
     // cause, and not as a failure whose reason is lost.
+    var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children2.deinit();
+    var fixture2 = MailboxFixture{};
+    defer fixture2.deinit();
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime2.deinit();
+    runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
+    runtime2.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
+    try std.testing.expect(std.mem.find(u8, fixture2.reports.items[0], refused) != null);
+}
+
+// The restart's exit can come between the main loop's refusal of the run and
+// the slot thread's end of the work: the quit's teardown then sets the cancel
+// before the slot sees the refusal. The work still ends as the refusal, and
+// main hears the restart's cause after the relaunch, not the quit's.
+test "a start the child's worker refused for fx's restart keeps that cause when fx's quit begins before its end is saved" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const refused = "failed The subagent could not start the work your message made: fx is restarting for an upgrade. It never ran. Send the message again if it is still needed.";
+    {
+        var hosted_worker = worker_runtime.WorkerRuntime{};
+        defer hosted_worker.deinit(alloc);
+        var fixture = MailboxFixture{ .refuses_for_restart = true, .refuses_once_cancelled = true, .hosted = &hosted_worker };
+        defer fixture.deinit();
+        const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "start" } }, "call-1", null);
+        for (0..5000) |_| {
+            if (fixture.refusing.load(.seq_cst) > 0) break;
+            io_mod.sleep(std.time.ns_per_ms);
+        } else return error.Timeout;
+        runtime.noteQuitting();
+        runtime.deinit();
+        try std.testing.expectEqual(@as(usize, 0), fixture.begun.load(.seq_cst));
+    }
+
     var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
     defer children2.deinit();
     var fixture2 = MailboxFixture{};

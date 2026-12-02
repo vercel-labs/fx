@@ -31,8 +31,13 @@
 (* loop starts later (Begin), maybe after Ctrl+G asked. The stop request   *)
 (* is one fact that every worker reads, also one that comes to exist after *)
 (* the ask (WorkerRuntime.restart_phase); planted defect copied_ask, fx    *)
-(* before, copied it into the workers the app listed at the ask. While the *)
-(* restart waits, no subagent takes a message                              *)
+(* before, copied it into the workers the app listed at the ask. Until a   *)
+(* started work's turn begins its start is in flight, and no exit leaves   *)
+(* it behind: the worker it reaches refuses it while the restart waits,    *)
+(* and its parent hears that cause, not the quit's (NoStartLostAtExit,     *)
+(* app_agents_runtime.zig anyStartInFlight); planted defect               *)
+(* exit_skips_start, fx before, read only the workers and the hand-offs.   *)
+(* While the restart waits, no subagent takes a message                    *)
 (* (tool_host.zig admitManagedWork). While a message waits, for the        *)
 (* subagent on screen too (app_agents_runtime.zig queuedWorkElsewhere),    *)
 (* Ctrl+G asks no turn to stop and waits for idle (CtrlGBusy), and neither *)
@@ -57,7 +62,7 @@ Bugs == {"none", "stop_at_boundary", "hold_ignores_flag",
          "subagents_not_asked", "cancel_skips_subagents", "auto_ignores_draft",
          "screen_mail_ignored", "admits_during_wait", "queue_skips_wait",
          "ctrlg_no_recheck", "steer_skips_ask", "recheck_skips_unregistered",
-         "copied_ask"}
+         "copied_ask", "exit_skips_start"}
 
 ASSUME /\ Subagents \subseteq Agents
        /\ Unopened \subseteq Subagents
@@ -289,6 +294,13 @@ Register(s) ==
 \* or ends, and fx does not exit, while a message is in flight.
 NoMessageInFlight == inflight = {}
 
+\* No started work waits for its turn to begin, which the main loop reads
+\* from every host as it reads the workers (app_agents_runtime.zig
+\* anyTurnRunning, anyStartInFlight). Planted defect exit_skips_start: it
+\* reads only the workers and the hand-offs, so a start whose subagent's
+\* worker runs nothing yet is missed.
+NoStartInFlight == starting = {} \/ Bug = "exit_skips_start"
+
 \* A waiting message starts its subagent's next work once the subagent is
 \* idle. A worker asked to stop holds it.
 Deliver(s) ==
@@ -317,12 +329,15 @@ NoMailWaits ==
 -----------------------------------------------------------------------------
 (* The main loop.                                                          *)
 
-\* Ctrl+G with a turn running and nothing in the way, no waiting message
-\* among it. The check and the ask are two steps: a message the host
-\* admitted before can queue between them (app_upgrade_runtime.zig
-\* applyReadyUpgradeWithDeps, restartBlocked then requestTurnYields).
+\* Ctrl+G with a turn running or a start in flight (anyTurnRunning) and
+\* nothing in the way, no waiting message among it. The check and the ask
+\* are two steps: a message the host admitted before can queue between them
+\* (app_upgrade_runtime.zig applyReadyUpgradeWithDeps, restartBlocked then
+\* requestTurnYields).
 CtrlG ==
-    /\ wait = "none" /\ \E a \in Agents : st[a] = "run"
+    /\ wait = "none"
+    /\ \/ \E a \in Agents : st[a] = "run"
+       \/ starting # {}
     /\ NoMailWaits
     /\ wait' = "checked"
     /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered, starting>>
@@ -362,6 +377,7 @@ AutoRestart ==
     /\ (~draft \/ Bug = "auto_ignores_draft")
     /\ NoMailWaits
     /\ NoMessageInFlight
+    /\ NoStartInFlight
     /\ wait' = "exited"
     /\ autoStarted' = TRUE
     /\ UNCHANGED <<st, asked, released, passed, draft, open, mail, screen, inflight, steered, registered, starting>>
@@ -371,7 +387,7 @@ AutoRestart ==
 Release ==
     /\ wait = "waiting"
     /\ NoMessageInFlight
-    /\ starting = {}
+    /\ NoStartInFlight
     /\ \A a \in Agents : st[a] \in {"idle", "held"} \/ Bug = "release_early"
     /\ wait' = "releasing"
     /\ released' = All
@@ -381,7 +397,7 @@ Release ==
 Exit ==
     /\ wait = "releasing"
     /\ NoMessageInFlight
-    /\ starting = {}
+    /\ NoStartInFlight
     /\ \A a \in Agents : st[a] \in {"idle", "stopped"}
     /\ wait' = "exited"
     /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered, starting>>
@@ -440,6 +456,7 @@ IdleExit ==
     /\ \A a \in Agents : st[a] = "idle"
     /\ NoMailWaits
     /\ NoMessageInFlight
+    /\ NoStartInFlight
     /\ wait' = "exited"
     /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered, starting>>
 
@@ -530,6 +547,11 @@ AutoRestartOnlyWhenIdle ==
 \* fx never exits while a parent's message waits for a subagent, in its
 \* host or steered into its turn: the message lives only in this process.
 NoMailLostAtExit == wait = "exited" => mail = {} /\ steered = {}
+
+\* fx never exits while a work its host started waits for its turn to begin:
+\* the quit would cancel the start, and its parent would hear the quit's
+\* cause, not the restart's.
+NoStartLostAtExit == wait = "exited" => starting = {}
 
 \* A waiting restart ends: fx restarts, the person cancels it, or a prompt
 \* puts it off until idle.

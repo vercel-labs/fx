@@ -78,6 +78,7 @@
 #   steer-skips-ask     a busy subagent's worker takes a steered message after the ask  NoMailLostAtExit
 #   recheck-skips-unregistered  Ctrl+G's check skips a message for a subagent the app does not list yet  NoMailLostAtExit
 #   copied-ask          a subagent the app lists after Ctrl+G asked begins its turn unasked  NoTurnPassesBoundaryWhileWaiting
+#   exit-skips-start    the restart exits while a subagent's start has not reached its worker  NoStartLostAtExit
 #
 # restart-wait-host-admits.cfg has the host admit a message while the
 # restart waits, and must pass: every worker reads the restart's stop
@@ -202,6 +203,7 @@ RestartWait restart-wait-mutation-ctrlg-no-recheck NoMailLostAtExit
 RestartWait restart-wait-mutation-steer-skips-ask NoMailLostAtExit
 RestartWait restart-wait-mutation-recheck-skips-unregistered NoMailLostAtExit
 RestartWait restart-wait-mutation-copied-ask NoTurnPassesBoundaryWhileWaiting
+RestartWait restart-wait-mutation-exit-skips-start NoStartLostAtExit
 RestartWait restart-wait-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 RestartWait restart-wait-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
 ChildResume childresume -

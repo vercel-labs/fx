@@ -66,6 +66,12 @@ const Slot = struct {
     /// refuses, as it does while fx waits to restart for an upgrade, reports
     /// them as never run. Guarded by the owner's lock.
     begun_messages: usize = 0,
+    /// Set once the work's turn begins: at the attach of a plain turn, or
+    /// when the child's own agent begins a hosted one (`hostedTurnBegins`),
+    /// and cleared when the host chooses the slot's next work (`markNext`).
+    /// Until then, and until the work's end is saved, its start is in
+    /// flight (`startInFlight`). Guarded by the owner's lock.
+    turn_begun: bool = false,
     /// Set by the host once it has no next work for the slot, which then
     /// finishes. A start for the child waits for that.
     ending: bool = false,
@@ -594,7 +600,24 @@ pub const Owner = struct {
             slot.continues_yielded = false;
             slot.ended = false;
             slot.unstarted = messages;
+            slot.turn_begun = false;
         }
+    }
+
+    /// Whether a work this owner started has not begun its turn and its end
+    /// is not saved yet: from the host's choice of the work until the
+    /// child's worker takes the turn or refuses it, as it refuses another
+    /// agent's message while fx waits to restart for an upgrade. An
+    /// upgrade's restart waits for it, so the start reaches the worker and a
+    /// refusal reaches the parent with its cause, not as the quit's
+    /// (`tests/tla/recovery/RestartWait.tla` NoStartLostAtExit).
+    pub fn startInFlight(self: *Owner) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (slot.completion == .running and !slot.ended and !slot.turn_begun) return true;
+        }
+        return false;
     }
 
     /// The host has no next work for the child's slot, which is about to
@@ -1341,6 +1364,34 @@ test "a work whose turn has not begun answers starting until its worker processe
     try std.testing.expect((try owner.steer("child", "work", "after-end", fingerprint, "text")) == .waiting);
 }
 
+test "a work's start is in flight from the host's choice until its turn begins or its end is saved" {
+    const alloc = std.testing.allocator;
+    var owner = Owner{ .alloc = alloc, .children = undefined, .state_store = undefined, .services = undefined, .authority_resolver = undefined, .approvals = undefined };
+    const slot = try alloc.create(Slot);
+    slot.* = .{ .owner = &owner, .child_id = try alloc.dupe(u8, "child"), .unstarted = 1 };
+    try owner.slots.append(alloc, slot);
+    defer owner.deinit();
+
+    // The host started the work, whose turn has not begun.
+    try std.testing.expect(owner.startInFlight());
+    // The child's own agent begins the hosted turn.
+    try std.testing.expect(hostedTurnBegins(slot));
+    try std.testing.expect(!owner.startInFlight());
+
+    // The work ended, and the host chose the slot's next work.
+    slot.ended = true;
+    try std.testing.expect(!owner.startInFlight());
+    owner.markNext("child", 1);
+    try std.testing.expect(owner.startInFlight());
+    // A stop came first, so that turn does not begin: the start stays in
+    // flight until the work's end is saved.
+    slot.cancel.store(true, .seq_cst);
+    try std.testing.expect(!hostedTurnBegins(slot));
+    try std.testing.expect(owner.startInFlight());
+    slot.ended = true;
+    try std.testing.expect(!owner.startInFlight());
+}
+
 test "a steer into a child whose restart was asked is refused and never queued" {
     const alloc = std.testing.allocator;
     var phase: worker_runtime.RestartPhase = .{};
@@ -1624,7 +1675,10 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
     slot.hosted = turn.hosted_worker != null;
     // A hosted turn begins later, on the child's own agent, which asks
     // `hostedTurnBegins` then: until it does, the count stays for a stop.
-    if (!slot.hosted) slot.unstarted = 0;
+    if (!slot.hosted) {
+        slot.unstarted = 0;
+        slot.turn_begun = true;
+    }
     slot.begun_messages = 0;
     slot.work_id = turn.active_work_id;
     if (slot.cancel.load(.seq_cst)) stopTurn(slot, .shutdown);
@@ -1669,13 +1723,16 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
         admission,
         &slot.cancel,
     ) catch |err| {
+        // The child's worker refused the turn, so it never began: that is
+        // the work's end, also when fx's quit set the cancel since, as the
+        // restart's exit does once every turn has stopped.
+        if (err == error.ReceiverRestarting) return refusedStart(slot, work_id, err);
         const outcome: child_state.Outcome = if (interruptedByTeardown(slot))
             .interrupted
         else if (slot.cancel.load(.seq_cst) or err == error.Cancelled)
             .cancelled
         else
             .failed;
-        if (outcome == .failed and err == error.ReceiverRestarting) return refusedStart(slot, work_id, err);
         return .{
             .work_id = work_id,
             .outcome = outcome,
@@ -1977,6 +2034,7 @@ fn hostedTurnBegins(raw: *anyopaque) bool {
     if (slot.cancel.load(.seq_cst)) return false;
     slot.begun_messages = slot.unstarted;
     slot.unstarted = 0;
+    slot.turn_begun = true;
     return true;
 }
 
