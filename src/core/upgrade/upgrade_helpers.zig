@@ -549,8 +549,9 @@ fn getFollowingRedirects(
             else => error.Failed,
         };
         req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| {
-            // A cancel shuts the connecting socket down, and the open fails
-            // for it: that is the user's cancel, not a failed fetch.
+            // The socket is published only after the open returns, so a cancel
+            // during the connect shows only as a failed open; if the user is
+            // canceling, that is the user's cancel, not a failed fetch.
             if (controlCancelled(control)) return error.Cancelled;
             return openFailure(err);
         };
@@ -1538,6 +1539,29 @@ fn downloadCancelable(client: *std.http.Client, url: []const u8, dest: []const u
     return downloadFileWithin(client, url, dest, null, control, 30_000);
 }
 
+test "a canceling transfer whose first hop fails ends as a cancel, and fails otherwise" {
+    const alloc = std.testing.allocator;
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    var stopping: std.atomic.Value(bool) = .init(true);
+    var slot: TransferInterrupt = .{};
+    const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
+    var watch: IdleWatch = .{};
+    var location_buf: [redirect_location_bytes]u8 = undefined;
+    var req: std.http.Client.Request = undefined;
+    // A scheme the proxy reader refuses, so the hop fails before a socket.
+    try std.testing.expectError(
+        error.Cancelled,
+        getFollowingRedirects(&client, "ftp://example.test/latest.txt", &location_buf, control, &watch, &req),
+    );
+    // The same failure, for a transfer nobody is canceling, is a failure.
+    stopping.store(false, .release);
+    try std.testing.expectError(
+        error.Failed,
+        getFollowingRedirects(&client, "ftp://example.test/latest.txt", &location_buf, control, &watch, &req),
+    );
+}
+
 test "a cancel outranks the idle mark, whatever a read saw" {
     var stopping: std.atomic.Value(bool) = .init(false);
     const control: TransferControl = .{ .cancel = &stopping };
@@ -1601,6 +1625,8 @@ test "a transfer the caller left unguarded is still stopped when it stalls" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     // The call waits for the answer to arrive, so nothing here races its head.
     var task = try io_mod.getIo().concurrent(fetchTextCall, .{ &client, alloc, stalled.url });
+    // A test that fails before the answer leaves nothing running on its stack.
+    errdefer _ = task.cancel(io_mod.getIo()) catch {};
     // The answer is on the wire, so what follows is the stall, not the request.
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     // It fails, rather than a stall being read as the answer's end.
@@ -1625,6 +1651,8 @@ test "a download the caller left unguarded fails on a stalled body instead of sa
     defer client.deinit();
     const args: DownloadCall = .{ .client = &client, .url = stalled.url, .dest = dest };
     var task = try io_mod.getIo().concurrent(downloadCall, .{args});
+    // A test that fails before the answer leaves nothing running on its stack.
+    errdefer _ = task.cancel(io_mod.getIo()) catch {};
     // The answer is on the wire, so what follows is the stall, not the request.
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     try std.testing.expectError(error.DownloadFailed, task.await(io_mod.getIo()));
