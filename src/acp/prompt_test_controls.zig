@@ -148,8 +148,8 @@ pub fn noteMemberRemoved() void {
 }
 
 /// Set by a unit test. The first holder that lets go of a session because it is not the last
-/// holder parks after that decision and before it lets go (`releaseMembershipAt`), and every
-/// later one passes (`parkFirst`). Null outside a test.
+/// holder parks after that decision and before it takes its membership off its connection's list
+/// (`keepIfLastHolder`), and every later one passes (`parkFirst`). Null outside a test.
 pub var holder_gate: ?*Gate = null;
 
 pub fn noteHolderLetsGo() void {

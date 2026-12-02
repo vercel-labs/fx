@@ -2603,11 +2603,24 @@ pub fn addMembershipLocked(state: *ServerState, session: *ActiveSessionState, me
 /// membership's hold on the record, and frees the session when it is closed and this was its last
 /// holder. Only this connection's reader thread calls it.
 fn removeMembershipAt(state: *ServerState, index: usize) void {
-    const membership = state.memberships.orderedRemove(index);
-    var audience = lockAudience(membership.session);
-    membership.session.holders -= 1;
-    const freed = membership.session.closed and membership.session.holders == 0;
+    const session = state.memberships.items[index].session;
+    var audience = lockAudience(session);
+    const freed = lowerHoldersLocked(session);
     audience.unlock();
+    finishRemovalAt(state, index, freed);
+}
+
+/// Lowers `session`'s holder count by the caller's hold, and returns whether the session is closed
+/// and that was its last holder, so the caller frees it. The caller holds `audience_mutex`.
+fn lowerHoldersLocked(session: *ActiveSessionState) bool {
+    session.holders -= 1;
+    return session.closed and session.holders == 0;
+}
+
+/// Takes the membership at `index` off this connection's list, after its hold was counted out
+/// (`lowerHoldersLocked`), drops its hold on the record, and frees the session when `freed`.
+fn finishRemovalAt(state: *ServerState, index: usize, freed: bool) void {
+    const membership = state.memberships.orderedRemove(index);
     membership.member.drop();
     if (freed) destroySession(state, membership.session);
 }
@@ -2673,7 +2686,8 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// session that has no member left and that nobody closed closes it, as `closeAllSessions` closes a
 /// session its connection left with no member. Two clients that end at once can each see the other as
 /// a member while they read their own standing, and each then only lets go of the session; the holder
-/// count, read under `audience_mutex`, names one of them last. When the leaver's input ended (`left`),
+/// count names one of them last, because each holder looks at it and lowers it in one step
+/// (`keepIfLastHolder`). When the leaver's input ended (`left`),
 /// the running turn runs to its end only when the leaver kept it or a client that keeps started it;
 /// otherwise it stops. The queued prompts and steers run after it either way, and the session closes
 /// when they end (src/protocol/spec/sh-fx.md "Keeping turns after a disconnect";
@@ -2681,10 +2695,7 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// close stops all work, as every last close does (LastCloseEndsQueuedWork).
 fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
     const membership = state.memberships.items[index];
-    if (!lastHolderOfEmpty(membership.session)) {
-        prompt_test_controls.noteHolderLetsGo();
-        return removeMembershipAt(state, index);
-    }
+    if (!keepIfLastHolder(state, index, .not_last)) return;
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
         const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
@@ -2695,20 +2706,35 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
         // A client that joined during the wait keeps the session: this holder only lets go of it, and
         // that client's leave closes it later (`tests/tla/acp/AcpSessionStaysOpen.tla`
         // StaysOpenWhileMember, mutant-b-wait-no-recheck).
-        if (!lastHolderOfEmpty(membership.session)) {
-            debug_trace.logf("acp", "event=session_kept_by_joiner session={s}", .{membership.session.session_id});
-            return removeMembershipAt(state, index);
-        }
+        if (!keepIfLastHolder(state, index, .joined_during_wait)) return;
     }
     closeSession(state, membership.session);
 }
 
-/// Whether the caller's membership is the last hold on `session`, which nobody closed and which has
-/// no member left. Read under `audience_mutex`, which a join takes to list its member.
-fn lastHolderOfEmpty(session: *ActiveSessionState) bool {
+/// Why a holder looks at whether it holds a session last: as it leaves, or again after it waited
+/// for the kept work, when a client may have joined meanwhile.
+const HolderLook = enum { not_last, joined_during_wait };
+
+/// Keeps this connection's hold on the session of the membership at `index`, and returns true, when
+/// that hold is the last one on a session that nobody closed and that has no member left: the
+/// caller then closes it. Otherwise it lets go of the membership and returns false. The look and the
+/// lower holder count are one hold of `audience_mutex`, which a join also takes to list its member.
+/// So of two holders that let go at once, the second sees the first one's hold gone and closes the
+/// session (`tests/tla/acp/AcpSessionStaysOpen.tla` LastHolderCloses, mutant-b-stale-holders). The
+/// caller holds no other lock of the session.
+fn keepIfLastHolder(state: *ServerState, index: usize, look: HolderLook) bool {
+    const session = state.memberships.items[index].session;
     var audience = lockAudience(session);
-    defer audience.unlock();
-    return !session.closed and session.holders == 1 and session.members.items.len == 0;
+    if (!session.closed and session.holders == 1 and session.members.items.len == 0) {
+        audience.unlock();
+        return true;
+    }
+    if (look == .joined_during_wait) debug_trace.logf("acp", "event=session_kept_by_joiner session={s}", .{session.session_id});
+    const freed = lowerHoldersLocked(session);
+    audience.unlock();
+    prompt_test_controls.noteHolderLetsGo();
+    finishRemovalAt(state, index, freed);
+    return false;
 }
 
 /// The live member record for `connection_id`, or null. The caller holds `audience_mutex`.
