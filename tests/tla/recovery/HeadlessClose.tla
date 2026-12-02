@@ -65,7 +65,7 @@ CONSTANTS
 
 Bugs == {"none", "int_closes", "close_skips_save", "eof_cancels", "no_record",
          "no_latch", "latch_skips_record_only", "replay_skips_hold",
-         "exit_checks_latch_only"}
+         "exit_checks_latch_only", "eof_skips_claim"}
 
 ASSUME /\ Host \in {"ask", "acp"}
        /\ Policy \in {"current", "design_a", "design_b"}
@@ -286,12 +286,23 @@ CloseExit ==
     /\ UNCHANGED <<phase, sent, turn, rec, closed, replayed, taken, claimed,
                    closing, stepped>>
 
+\* eof_skips_claim plants `fx acp` before this change: its end of input
+\* closes on the reader's own thread without the closer's claim, so after
+\* the handler took a signal it saves again and ends fx with status 0.
+UnclaimedEofEnd ==
+    /\ rec' = IF InFlight /\ SavesRecords THEN "clean" ELSE rec
+    /\ UNCHANGED turn
+    /\ End("eof")
+
 \* What fx does for `how`, the signal or the end of input, while it runs.
-\* A second close signal once the handler took one changes nothing.
+\* Once the closer took a close, a second close, a signal or the end of
+\* input, changes nothing: the end of input takes the same claim
+\* (`closer.claimClose`).
 Signal(how) ==
     /\ ended = "no"
-    /\ (taken # "no" => how = "kill")
+    /\ (taken # "no" => how = "kill" \/ (how = "eof" /\ Bug = "eof_skips_claim"))
     /\ CASE how = "kill" -> DieEnd(how)
+         [] taken # "no" -> UnclaimedEofEnd
          \* The host's exit claimed the end: the handler ends fx by the
          \* signal at once, as the signal's own action would.
          [] claimed -> DieEnd(how)

@@ -128,6 +128,8 @@
 #   exit-checks-latch-only  the host's exit looks only at the save's
 #                       latch, so a run that ends between the handler and
 #                       the save ends fx itself                            OneEnd
+#   eof-skips-claim     fx acp's end of input closes without the claim,
+#                       so during a signal's close it ends fx with status 0 OneEnd
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -236,4 +238,5 @@ HeadlessClose headless-close-mutation-no-latch-crash NoFalseCrash
 HeadlessClose headless-close-mutation-latch-skips-record-only NoStepAfterClose
 HeadlessClose headless-close-mutation-replay-skips-hold NoStepAfterClose
 HeadlessClose headless-close-mutation-exit-checks-latch-only OneEnd
+HeadlessClose headless-close-mutation-eof-skips-claim OneEnd
 EOF

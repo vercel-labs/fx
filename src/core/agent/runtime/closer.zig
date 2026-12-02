@@ -17,11 +17,14 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const request_recovery = @import("request_recovery.zig");
 const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
+const hold_marker = @import("../../shared/hold_marker.zig");
+const test_markers = @import("../../shared/test_markers.zig");
 
 /// The host's last step: it ends fx by `sig`, as a death by that signal
 /// would, and does not return. It runs on the closer thread, after the save,
@@ -34,6 +37,9 @@ pub const Finish = std.posix.Sigaction.handler_fn;
 var end_claim: std.atomic.Value(i32) = .init(open);
 const open: i32 = 0;
 const exit_claimed: i32 = -1;
+/// The claim of a close that ends fx with status 0, as `fx acp`'s end of
+/// input does. Above every signal number, so it counts as a close.
+const input_closed: i32 = std.math.maxInt(i32);
 
 /// The handler reads these two, so `start` stores them before it returns,
 /// and so before any host installs `handler`. They are atomic because a
@@ -75,16 +81,19 @@ pub fn claimExit() void {
 }
 
 /// Claims the end of fx for a close that fx starts on the calling thread,
-/// as a terminal that hangs up does, before that close saves and ends fx by
-/// `sig`. When a close signal came first, it never returns, as `claimExit`.
-pub fn claimClose(sig: std.posix.SIG) void {
-    claimOrHold(@intCast(@backingInt(sig)));
+/// before that close saves and ends fx: a terminal that hangs up, which ends
+/// fx by `sig`, or the end of `fx acp`'s input, which ends it with status 0
+/// (`sig` null). When a close signal came first, it never returns, as
+/// `claimExit`; a close signal after it changes nothing.
+pub fn claimClose(sig: ?std.posix.SIG) void {
+    claimOrHold(if (sig) |taken| @intCast(@backingInt(taken)) else input_closed);
 }
 
 fn claimOrHold(claim: i32) void {
     const claimed = end_claim.cmpxchgStrong(open, claim, .seq_cst, .seq_cst) orelse return;
     if (claimed == exit_claimed) return;
     if (builtin.is_test) _ = held_claims_for_test.fetchAdd(1, .seq_cst);
+    debug_trace.logf("app", "event=close_claim_held claim={d} taken={d}", .{ claim, claimed });
     // The caller must not end fx, so it waits for the closer to end the
     // process. Outside tests nothing gives the claim back, so nothing ever
     // wakes this; it polls only so a test's reset can end it.
@@ -182,11 +191,28 @@ fn closerMain(wake_read: std.posix.fd_t, finish: Finish) void {
     const sig: std.posix.SIG = @fromBackingInt(@intCast(sig_number));
     const saved = saveAndStop();
     debug_trace.logf("app", "event=closing signal={d} records_saved={d}", .{ sig_number, saved });
+    holdBeforeFinish();
     finish(sig);
     // `finish` does not return outside tests. If it ever did, fx would still
     // run with every turn held, so it ends here with the status the signal
     // gives.
     if (!builtin.is_test) std.c._exit(128 + sig_number);
+}
+
+/// Test-only, from the environment: with `FX_TEST_CLOSER_FINISH_HELD` and
+/// `FX_TEST_CLOSER_FINISH_RELEASE` set, the closer thread writes the held
+/// marker after its save and waits until the release file exists, for at
+/// most a minute, before it ends fx. A test can end fx another way in that
+/// gap and check that only the closer ends it
+/// (`tests/tla/drivers/acp_eof/headless_close.test.ts`). libfx and the unit
+/// tests leave it out, and a build without the controls reads one variable.
+fn holdBeforeFinish() void {
+    if (comptime build_options.libfx or builtin.is_test) return;
+    const held = io_mod.getenvAbsolutePath("FX_TEST_CLOSER_FINISH_HELD") orelse return;
+    const release = io_mod.getenvAbsolutePath("FX_TEST_CLOSER_FINISH_RELEASE") orelse return;
+    hold_marker.write(held, "closer_finish_held") catch return;
+    const deadline = io_mod.milliTimestamp() + 60 * std.time.ms_per_s;
+    while (!test_markers.pathExists(release) and io_mod.milliTimestamp() < deadline) io_mod.sleep(std.time.ns_per_ms);
 }
 
 /// Test-only: ends the closer thread, forgets the host's `Finish`, and gives
@@ -257,14 +283,19 @@ test "a close signal on a thread that never synchronized with the start reaches 
     try std.testing.expectEqual(@as(i32, @backingInt(std.posix.SIG.TERM)), TestFinish.waitForSignal());
 }
 
-/// Runs `claimExit`, or `claimClose` for `close`, on its own thread and
-/// reports when it returned.
+/// Runs one claim on its own thread and reports when it returned.
 const Claimer = struct {
-    close: ?std.posix.SIG,
+    const Claim = enum { exit, hang_up, end_of_input };
+
+    claim: Claim,
     returned: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *Claimer) void {
-        if (self.close) |sig| claimClose(sig) else claimExit();
+        switch (self.claim) {
+            .exit => claimExit(),
+            .hang_up => claimClose(.HUP),
+            .end_of_input => claimClose(null),
+        }
         self.returned.store(true, .seq_cst);
     }
 
@@ -280,14 +311,14 @@ const Claimer = struct {
 };
 
 test "claimExit and claimClose hold once a close signal was taken, before the closer's save began" {
-    for ([_]?std.posix.SIG{ null, .HUP }) |close| {
+    for ([_]Claimer.Claim{ .exit, .hang_up, .end_of_input }) |claim| {
         resetAll();
         defer resetAll();
         // No closer thread runs, so the save never begins: only the signal
         // is taken, as in the moment after the handler and before the
         // closer thread runs.
         handler(.HUP);
-        var claimer = Claimer{ .close = close };
+        var claimer = Claimer{ .claim = claim };
         const thread = try std.Thread.spawn(.{}, Claimer.run, .{&claimer});
         const held = claimer.holds();
         resetForTest();
@@ -339,4 +370,18 @@ test "installAll hands the closer each close signal, leaves one that starts igno
     try std.testing.expect(during[1].handler.handler == std.posix.SIG.IGN);
     try std.testing.expect(during[2].handler.handler == handler);
     for (after, starts) |now, start_action| try std.testing.expect(now.handler.handler == start_action.handler.handler);
+}
+
+test "a close signal after a close that fx started itself changes nothing" {
+    for ([_]?std.posix.SIG{ null, .HUP }) |close| {
+        resetAll();
+        defer resetAll();
+        try std.testing.expect(start(TestFinish.finish));
+        // The end of input or a hang-up claimed the close and goes on to
+        // end fx itself.
+        claimClose(close);
+        handler(.TERM);
+        try std.testing.expectEqual(@as(u32, 0), TestFinish.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(u32, 0), heldClaimsForTest());
+    }
 }
