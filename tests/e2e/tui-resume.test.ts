@@ -15846,6 +15846,87 @@ test.skipIf(!tmuxAvailable())(
   TIMEOUT * 3,
 );
 
+// fx withdraws a restored prompt from the session log only once a frame has
+// drawn it in the composer. A resume that fx kills after the restore and
+// before that frame leaves the prompt accepted, so the next resume restores
+// it again (`input_restore_test_controls.zig` holds the main loop there).
+test.skipIf(!tmuxAvailable())(
+  "a prompt that comes back in the composer comes back again when fx is killed before it draws it",
+  async () => {
+    const fixture = resumeFixture("fx-eb03-restore-before-frame-");
+    const mcpFixture = startModernMcpHttpFixture("stall_call");
+    writeStalledMcpConfig(fixture.home, mcpFixture.url);
+
+    const p1 = "Start the stalled MCP call before the held restore.";
+    const p2 = "QUEUED_BEFORE_HELD_RESTORE";
+    const resumedMarker = "RESUMED_OK_HELD_RESTORE";
+    const held = join(fixture.root, "restore.held");
+    const release = join(fixture.root, "restore.release");
+    let inResume = false;
+
+    const gateway = startDynamicFakeGateway((body) => {
+      if (inResume) return fakeGatewayFinalText(resumedMarker);
+      if (body.includes("call_mcp")) return fakeGatewayFinalText("MCP_DONE");
+      if (body.includes("select_mcp")) {
+        return fakeGatewayToolCall("call_mcp", "toolbox", {
+          run: "mcp_fixture_echo",
+          arguments: { text: "hello" },
+        });
+      }
+      if (body.includes(p1)) {
+        return fakeGatewayToolCall("select_mcp", "toolbox", {
+          open: "mcp_fixture_echo",
+        });
+      }
+      return fakeGatewayFinalText("UNEXPECTED");
+    });
+
+    let active: TmuxSession | null = null;
+    try {
+      active = (await launchQueuingFx(fixture, gateway, "", "first")).session;
+      await active.sendText(p1);
+      await waitForCondition(
+        () => mcpFixture.requests.some((req) => req.message.method === "tools/call"),
+        "MCP tools/call held",
+      );
+      active.sendLiteralImmediate(p2);
+      active.sendKeysImmediate(["Enter"]);
+      await waitForQueuedRow(active, p2);
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      // The second fx puts the prompt back in the composer, then holds before
+      // it draws a frame, and is killed there.
+      inResume = true;
+      const second = await launchQueuingFx(
+        fixture,
+        gateway,
+        "-c",
+        "second",
+        { FX_TEST_INPUT_RESTORE_HELD: held, FX_TEST_INPUT_RESTORE_RELEASE: release },
+        false,
+      );
+      active = second.session;
+      await waitForCondition(() => existsSync(held), "the restore held before its frame");
+      await endFx(active, "SIGKILL");
+      active = null;
+
+      const third = await launchQueuingFx(fixture, gateway, "-c", "third", {}, false);
+      active = third.session;
+      const resumed = await waitForResumedPaneSettled(active, p1, null, resumedMarker, true);
+      expect(resumed.scrollback).toContain(RESTORE_SINGULAR_NOTICE);
+      expect(composerText(resumed.pane)).toBe(p2);
+      expect(readFileSync(third.stderrPath, "utf8")).toBe("");
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      mcpFixture.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  },
+  TIMEOUT * 4,
+);
+
 test.skipIf(!tmuxAvailable())(
   "two prompts typed during a compaction come back in order after fx is killed",
   async () => {

@@ -5,6 +5,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const input_restore_test_controls = @import("input_restore_test_controls.zig");
 const question_answer = @import("../agent/question_answer.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -2258,6 +2259,7 @@ pub fn Runtime(comptime App: type) type {
             const task = restore.takeCompleted() orelse return;
             defer task.deinit();
             try applyPendingInputRestore(app, agent, task);
+            input_restore_test_controls.holdAfterRestore();
         }
 
         fn applyPendingInputRestore(
