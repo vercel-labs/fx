@@ -38,7 +38,7 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const session_runtime = @import("../session/session.zig");
 const result_store = @import("../session/result_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
 const subagent_agent_adapter = @import("../subagent/agent_adapter.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const subagent_domain = @import("../subagent/domain.zig");
@@ -67,7 +67,7 @@ else
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const toolbox = @import("../tooling/toolbox.zig");
-const skill_invocation = @import("../skills/skill_invocation.zig");
+const skill_invocation = @import("../../libfx/lib.zig").skill_invocation;
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const types = @import("../shared/types.zig");

@@ -58,7 +58,7 @@ const app_process_runtime = @import("core/app/app_process_runtime.zig");
 const managed_execution = @import("core/execution/managed_execution.zig");
 const prompt_history_runtime = @import("core/app/prompt_history_runtime.zig");
 const app_agent_runtime = @import("core/app/app_agent_runtime.zig");
-const skill_loading = @import("core/skills/skill_loading.zig");
+const skill_loading = @import("libfx/lib.zig").skill_loading;
 const app_render_runtime = @import("core/app/app_render_runtime.zig");
 const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
@@ -114,8 +114,8 @@ const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
-const skill_commands = @import("core/skills/skill_commands.zig");
-const skill_runtime = @import("core/skills/skill_runtime.zig");
+const skill_commands = @import("libfx/lib.zig").skill_commands;
+const skill_runtime = @import("libfx/lib.zig").skill_runtime;
 const cli_surface = @import("core/cli/cli_surface.zig");
 const hooks = @import("core/hooks/hooks.zig");
 const github_publish = @import("core/github/github_publish.zig");
@@ -408,7 +408,7 @@ const app_secret_store = if (host_target.is_wasm)
     host.unavailable_secret_store
 else
     native_host.secret_store;
-const wasm_skill_root_policy: @import("core/skills/skill_contract.zig").RootPolicy = .{
+const wasm_skill_root_policy: @import("libfx/lib.zig").skill_contract.RootPolicy = .{
     .managed_root_source = null,
 };
 fn currentBuild() update_target.CurrentBuild {
@@ -6133,7 +6133,7 @@ test {
     _ = @import("ui/footer/surface_frame.zig");
     _ = @import("ui/footer/paint_plan.zig");
     _ = @import("ui/render_request.zig");
-    _ = @import("core/skills/skill_loading.zig");
+    _ = @import("libfx/lib.zig").skill_loading;
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/session/session_persistence.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
@@ -6307,7 +6307,7 @@ test {
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
-    _ = @import("core/skills/skill_runtime.zig");
+    _ = @import("libfx/lib.zig").skill_runtime;
     _ = @import("core/subagent/domain.zig");
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/managed_owner.zig");

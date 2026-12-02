@@ -15,8 +15,6 @@ src/core/app/app_agent_runtime.zig -> src/core/permissions/permissions.zig
 src/core/app/app_agent_runtime.zig -> src/core/session/result_store.zig
 src/core/app/app_agent_runtime.zig -> src/core/session/session.zig
 src/core/app/app_agent_runtime.zig -> src/core/session/session_child_store.zig
-src/core/app/app_agent_runtime.zig -> src/core/skills/skill_invocation.zig
-src/core/app/app_agent_runtime.zig -> src/core/skills/skill_runtime.zig
 src/core/app/app_agent_runtime.zig -> src/core/subagent/agent_adapter.zig
 src/core/app/app_agent_runtime.zig -> src/core/subagent/authority.zig
 src/core/app/app_agent_runtime.zig -> src/core/subagent/domain.zig
@@ -43,9 +41,6 @@ src/core/app/app_agents_runtime.zig -> src/core/subagent/reports.zig
 src/core/app/app_agents_runtime.zig -> src/core/subagent/tool_host.zig
 src/core/app/app_agents_runtime.zig -> src/core/tooling/tool_presentation.zig
 src/core/app/app_bootstrap_runtime.zig -> src/core/permissions/permissions.zig
-src/core/app/app_bootstrap_runtime.zig -> src/core/skills/skill_contract.zig
-src/core/app/app_bootstrap_runtime.zig -> src/core/skills/skill_loading.zig
-src/core/app/app_bootstrap_runtime.zig -> src/core/skills/skill_runtime.zig
 src/core/app/app_callbacks.zig -> src/core/agent/agent_runtime.zig
 src/core/app/app_callbacks.zig -> src/core/agent/execution_memory.zig
 src/core/app/app_callbacks.zig -> src/core/agent/runtime/deps.zig
@@ -71,12 +66,9 @@ src/core/app/app_commands.zig -> src/core/mcp/mcp_contract.zig
 src/core/app/app_commands.zig -> src/core/permissions/session_permission_state.zig
 src/core/app/app_commands.zig -> src/core/session/session_commands.zig
 src/core/app/app_commands.zig -> src/core/session/session_display_metadata.zig
-src/core/app/app_commands.zig -> src/core/skills/skill_commands.zig
-src/core/app/app_commands.zig -> src/core/skills/skill_runtime.zig
 src/core/app/app_commands.zig -> src/core/tooling/tool_dispatch.zig
 src/core/app/app_entry_runtime.zig -> src/core/mcp/health.zig
 src/core/app/app_entry_runtime.zig -> src/core/mcp/mcp_contract.zig
-src/core/app/app_entry_runtime.zig -> src/core/skills/skill_contract.zig
 src/core/app/app_entry_runtime.zig -> src/core/tooling/tool_set.zig
 src/core/app/app_hook_gate_runtime.zig -> src/core/agent/runtime/lifecycle.zig
 src/core/app/app_hook_gate_runtime.zig -> src/core/agent/runtime/user_hooks.zig
@@ -91,7 +83,6 @@ src/core/app/app_input_runtime.zig -> src/core/session/session.zig
 src/core/app/app_input_runtime.zig -> src/core/session/session_adapter.zig
 src/core/app/app_input_runtime.zig -> src/core/session/session_catalog.zig
 src/core/app/app_input_runtime.zig -> src/core/session/session_commands.zig
-src/core/app/app_input_runtime.zig -> src/core/skills/skill_runtime.zig
 src/core/app/app_instances_runtime.zig -> src/core/agent/worker_runtime.zig
 src/core/app/app_lifecycle.zig -> src/core/agent/runtime/request_recovery.zig
 src/core/app/app_mcp_runtime.zig -> src/core/mcp/access_policy.zig
@@ -117,7 +108,6 @@ src/core/app/app_render_runtime.zig -> src/core/permissions/permission_request.z
 src/core/app/app_render_runtime.zig -> src/core/session/session_child_store.zig
 src/core/app/app_render_runtime.zig -> src/core/session/session_store.zig
 src/core/app/app_render_runtime.zig -> src/core/session/session_store.zig
-src/core/app/app_render_runtime.zig -> src/core/skills/skill_runtime.zig
 src/core/app/app_render_runtime.zig -> src/core/subagent/execution.zig
 src/core/app/app_session_runtime.zig -> src/core/agent/agent_runtime.zig
 src/core/app/app_session_runtime.zig -> src/core/agent/question_answer.zig
@@ -171,10 +161,8 @@ src/core/app/input_approval_runtime.zig -> src/core/permissions/approval_decisio
 src/core/app/input_approval_runtime.zig -> src/core/permissions/permission_request.zig
 src/core/app/input_approval_runtime.zig -> src/core/permissions/session_permission_state.zig
 src/core/app/input_completion_runtime.zig -> src/core/session/session_commands.zig
-src/core/app/input_completion_runtime.zig -> src/core/skills/skill_runtime.zig
 src/core/app/input_history_runtime.zig -> src/core/session/prompt_history_store.zig
 src/core/app/input_interrupt_runtime.zig -> src/core/agent/worker_runtime.zig
-src/core/app/input_paste_runtime.zig -> src/core/skills/skill_runtime.zig
 src/core/app/input_question_runtime.zig -> src/core/agent/worker_runtime.zig
 src/core/app/input_submit_runtime.zig -> src/core/agent/worker_runtime.zig
 src/core/app/input_submit_runtime.zig -> src/core/session/submission_state.zig
@@ -187,7 +175,6 @@ src/core/app/token_pass_runtime.zig -> src/core/session/session_commands.zig
 src/core/app/trace_report.zig -> src/core/agent/worker_runtime.zig
 src/core/app/trace_report.zig -> src/core/mcp/tool_result.zig
 src/core/app/trace_report.zig -> src/core/permissions/permissions.zig
-src/core/app/trace_report.zig -> src/core/skills/skill_runtime.zig
 src/core/app/trace_report.zig -> src/core/subagent/tool_host.zig
 src/core/app/trace_report.zig -> src/core/tooling/tool_presentation.zig
 src/core/app/usage_host.zig -> src/core/agent/stream_provider.zig
@@ -213,9 +200,6 @@ src/core/cli/cli_ask.zig -> src/core/session/session_child_store.zig
 src/core/cli/cli_ask.zig -> src/core/session/session_codec.zig
 src/core/cli/cli_ask.zig -> src/core/session/session_store.zig
 src/core/cli/cli_ask.zig -> src/core/session/session_title_generation.zig
-src/core/cli/cli_ask.zig -> src/core/skills/skill_contract.zig
-src/core/cli/cli_ask.zig -> src/core/skills/skill_loading.zig
-src/core/cli/cli_ask.zig -> src/core/skills/skill_runtime.zig
 src/core/cli/cli_ask.zig -> src/core/subagent/agent_adapter.zig
 src/core/cli/cli_ask.zig -> src/core/subagent/authority.zig
 src/core/cli/cli_ask.zig -> src/core/subagent/child_state.zig
@@ -247,16 +231,12 @@ src/core/cli/cli_surface.zig -> src/core/mcp/project_config.zig
 src/core/cli/cli_surface.zig -> src/core/session/session_adapter.zig
 src/core/cli/cli_surface.zig -> src/core/session/session_codec.zig
 src/core/cli/cli_surface.zig -> src/core/session/session_store.zig
-src/core/cli/cli_surface.zig -> src/core/skills/skill_contract.zig
 src/core/cli/cli_surface.zig -> src/core/tooling/tool_set.zig
 src/core/cli/doctor_probes.zig -> src/core/mcp/mcp_contract.zig
 src/core/cli/doctor_runtime.zig -> src/core/mcp/health.zig
 src/core/cli/doctor_runtime.zig -> src/core/mcp/mcp_contract.zig
 src/core/cli/doctor_runtime.zig -> src/core/mcp/project_config.zig
 src/core/cli/doctor_runtime.zig -> src/core/session/session_adapter.zig
-src/core/cli/doctor_runtime.zig -> src/core/skills/skill_contract.zig
-src/core/cli/doctor_runtime.zig -> src/core/skills/skill_loading.zig
-src/core/cli/doctor_runtime.zig -> src/core/skills/skill_runtime.zig
 src/main.zig -> src/core/agent/agent_runtime.zig
 src/main.zig -> src/core/agent/agent_runtime.zig
 src/main.zig -> src/core/agent/execution_memory.zig
@@ -324,12 +304,6 @@ src/main.zig -> src/core/session/session_store.zig
 src/main.zig -> src/core/session/session_title_generation.zig
 src/main.zig -> src/core/session/v1_conversion.zig
 src/main.zig -> src/core/session/web_fetch_artifacts.zig
-src/main.zig -> src/core/skills/skill_commands.zig
-src/main.zig -> src/core/skills/skill_contract.zig
-src/main.zig -> src/core/skills/skill_loading.zig
-src/main.zig -> src/core/skills/skill_loading.zig
-src/main.zig -> src/core/skills/skill_runtime.zig
-src/main.zig -> src/core/skills/skill_runtime.zig
 src/main.zig -> src/core/subagent/agent_adapter.zig
 src/main.zig -> src/core/subagent/approval_registry.zig
 src/main.zig -> src/core/subagent/authority.zig

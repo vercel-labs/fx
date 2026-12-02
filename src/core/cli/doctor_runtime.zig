@@ -23,10 +23,10 @@ const configured_provider = @import("../config/configured_provider.zig");
 const model_provider = @import("../config/model_provider.zig");
 const safe_git = @import("../shell_command/safe_git.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
+const skill_contract = @import("../../libfx/lib.zig").skill_contract;
 const doctor_check = @import("../output/doctor_check.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
-const skill_loading = @import("../skills/skill_loading.zig");
+const skill_runtime = @import("../../libfx/lib.zig").skill_runtime;
+const skill_loading = @import("../../libfx/lib.zig").skill_loading;
 const hook_verbs = @import("hook_verbs.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 
