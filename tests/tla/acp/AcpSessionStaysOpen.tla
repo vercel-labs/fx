@@ -180,11 +180,13 @@ CurrentOwnerLeave(c, kind) ==
 \* running turn of another client on a close that leaves a member behind. The mutant
 \* leaveKeepsQueue keeps a leaver's queue on an input end while another member remains. The
 \* mutant lastStopsKept stops the running turn at the last input end even when it was kept.
+\* The mutant stopKeptQueued stops it there only while the turn's sender has a prompt queued.
 LeaveOwn(c, kind) ==
   LET rest == Without(s.members, c)
       lastLeave == rest = <<>>
       cancelLast == lastLeave /\ s.turn = "running"
                     /\ (kind = "close" \/ Mutant = "lastStopsKept"
+                        \/ (Mutant = "stopKeptQueued" /\ Queued(s, s.turnSender))
                         \/ (~(s.keep[c] \/ s.keep[s.turnSender]) /\ Mutant # "lastNoCancel"))
                     /\ (Mutant # "leftTurnRuns" \/ s.turnSender = c)
       cancelOther == Mutant = "closeCancelsOthers" /\ kind = "close" /\ ~lastLeave
