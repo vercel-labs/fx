@@ -2665,28 +2665,15 @@ fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
 }
 
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
+    return libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx));
+}
+
+fn acpSocketCore(ctx: *AcpContext) libfx.socket.Core {
     const session = ctx.session;
-    session.capture_home = if (!ctx.session.workspace_capture)
-        null
-    else if (server.sessionsStore(ctx.host)) |store|
-        store.home
-    else
-        null;
-    var deps: agent_runtime.AgentRuntimeDeps = .{
+    return .{
         .ctx = @ptrCast(ctx),
-        .observer = ctx.observer,
-        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
-        .report_usage = reportUsage,
-        .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
-        .render_assistant_text = false,
-        .tool_registry = ctx.toolRegistry(),
-        .context_registry = ctx.host.cfg.context_registry,
-        .context_enabled = ctx.session.context_enabled,
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeSteeringBoundary,
-        // The web core's host keeps its steering queue, so the core asks it
-        // while a reply streams whether a steer should cut it short.
-        .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
@@ -2696,33 +2683,67 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
-        .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
-        .describe_tool_action = describeToolAction,
-        .describe_tool_action_completed = describeToolActionCompleted,
-        .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
-        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
-        .publish_deferred_tool_completion = publishDeferredToolCompletion,
         .propagate_history_turn = propagateHistoryTurn,
-        .append_turn_piece = if (session.v2 != null)
-            appendTurnPiece
-        else if (session.journal != null)
-            appendJournalToolIntent
-        else
-            null,
-        // ACP leaves a refused or failed turn out of the history, and the host
-        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
-        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
-        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
-        .session_log_turns = false,
-        .record_usage = if (session.v2 != null) recordUsage else null,
-        .cache_warmer = acpCacheWarmer(ctx.host, session),
-        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
         .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
         .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
         .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .propagate_grant = retainAcpGrant,
+        .emit_event = emitEvent,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .format_tool_execution_error = formatToolExecutionError,
+    };
+}
+
+fn acpSocketConfig(ctx: *AcpContext) libfx.socket.SocketConfig {
+    return .{
+        .observer = ctx.observer,
+        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.host.cfg.context_registry,
+        .context_enabled = ctx.session.context_enabled,
+        .cache_warmer = acpCacheWarmer(ctx.host, ctx.session),
+    };
+}
+
+/// ACP leaves a refused or failed turn out of the history, and the host
+/// that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+/// native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+/// (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
+fn acpSocketStore(session: *server.ActiveSessionState) libfx.socket.Store {
+    if (session.v2 != null) return .{ .session_log = .{
+        .append_turn_piece = appendTurnPiece,
+        .save_recovery_record = null,
+        .record_usage = recordUsage,
+        .save_prompt_images = savePromptImages,
+        .host_ends_failed_turns = true,
+    } };
+    if (session.journal != null) return .{ .journal = appendJournalToolIntent };
+    return .none;
+}
+
+fn acpSocketOptions(ctx: *AcpContext) libfx.socket.HostOptions {
+    const session = ctx.session;
+    return .{
+        .store = acpSocketStore(session),
+        .live_root_mode = acpSnapshotRootPermissionMode,
+        .catalog_failure = modelCatalogFailure,
+        .route_recovery_status = saveRouteRecoveryStatus,
+        .steering = .{
+            // The web core's host keeps its steering queue, so the core asks it
+            // while a reply streams whether a steer should cut it short.
+            .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
+        },
+        .host_tools = publishDeferredToolCompletion,
+        .terminals = if (ctx.host.cfg.allowsNativeTools()) releaseAgentTerminalLease else null,
+        .reports = .{
+            .record_tool_call_rejected = recordToolCallRejected,
+            .record_tool_call_failed = recordToolCallFailed,
+        },
         .recovery_checkpoint = if (session.journal != null)
             .{
                 .set = setJournalProgress,
@@ -2730,25 +2751,22 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
             }
         else
             null,
-        .propagate_grant = retainAcpGrant,
-        // Bound on every turn: a member that does not list session.compaction still gets the done line.
-        .compaction_activity = .{
-            .begin = compactionBegin,
-            .running = compactionRunning,
-            .settle = compactionSettle,
+        .presentation = .{
+            .render_assistant_text = false,
+            .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
+            .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+            .describe_tool_action = describeToolAction,
+            .describe_tool_action_completed = describeToolActionCompleted,
+            .describe_tool_action_denied = describeToolActionDenied,
+            // Bound on every turn: a member that does not list session.compaction still gets the done line.
+            .compaction_activity = .{
+                .begin = compactionBegin,
+                .running = compactionRunning,
+                .settle = compactionSettle,
+            },
+            .report_usage = reportUsage,
         },
-        .emit_event = emitEvent,
-        .save_route_recovery_status = saveRouteRecoveryStatus,
-        .refresh_gateway_credential = refreshGatewayCredential,
-        .available_model_capabilities = availableModelCapabilities,
-        .resolve_model_capabilities = resolveModelCapabilities,
-        .model_catalog_failure = modelCatalogFailure,
-        .format_tool_execution_error = formatToolExecutionError,
-        .record_tool_call_rejected = recordToolCallRejected,
-        .record_tool_call_failed = recordToolCallFailed,
     };
-    if (ctx.host.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
-    return deps;
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending

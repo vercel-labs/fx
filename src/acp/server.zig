@@ -447,7 +447,7 @@ pub const ActiveSessionState = struct {
     /// The saved session; null on the wasm host, which keeps `wasm_state`.
     v2: ?*session_adapter.Session = null,
     /// The home of the session store while workspace captures are on, set
-    /// as each prompt starts; null when they are off (D98).
+    /// when the session opens; null when they are off (D98).
     capture_home: ?[]const u8 = null,
     /// The current turn's workspace captures.
     turn_capture: turn_capture.TurnCapture = .{},
@@ -2073,6 +2073,12 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.session_titles = state.session_titles;
     session.cache_warming = state.cache_warming;
     session.workspace_capture = state.workspace_capture;
+    session.capture_home = if (!session.workspace_capture)
+        null
+    else if (sessionsStore(state.host)) |store|
+        store.home
+    else
+        null;
     session.web_search_runtime = web_search_runtime.Runtime.init(.{ .provider = state.host.cfg.provider_set.gateway.fx_search });
     if (binding) |staged| {
         session.own_workspace = .{};
