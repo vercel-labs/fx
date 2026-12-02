@@ -623,7 +623,7 @@ const current_inventory = [_]EntrypointInventory{
         .entrypoint = .interactive,
         .assembly_path = "main.App.enqueuePrompt -> app_agent_runtime.processQueuedPrompt -> agent_runtime dependencies",
         .static_context = "builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot before enqueue, then adds scoped deltas from effective structured tool targets",
-        .transient_context = "tool_runtime transient context each model step: env_context, captured permission mode, background runtime, non-live background history",
+        .transient_context = "tool_runtime transient context each model step: env_context, the live permission mode, background runtime, non-live background history",
         .tools = "App.snapshotModelToolProjection pairs full tool advertisement with included custom-provider guidance after permission and deferred MCP discovery",
         .permission = "PermissionEngine mode, persistent rules, and session grants are enforced by interactive permission prompts",
         .session = "live SessionRuntime history plus persisted session/log/artifact stores when enabled",
@@ -823,7 +823,7 @@ test "entrypoint context inventory snapshot documents current deltas" {
         \\- entrypoint: interactive
         \\  assembly_path: main.App.enqueuePrompt -> app_agent_runtime.processQueuedPrompt -> agent_runtime dependencies
         \\  static_context: builtins/context captures one global/root/ancestor/applicable AGENTS.md snapshot before enqueue, then adds scoped deltas from effective structured tool targets
-        \\  transient_context: tool_runtime transient context each model step: env_context, captured permission mode, background runtime, non-live background history
+        \\  transient_context: tool_runtime transient context each model step: env_context, the live permission mode, background runtime, non-live background history
         \\  tools: App.snapshotModelToolProjection pairs full tool advertisement with included custom-provider guidance after permission and deferred MCP discovery
         \\  permission: PermissionEngine mode, persistent rules, and session grants are enforced by interactive permission prompts
         \\  session: live SessionRuntime history plus persisted session/log/artifact stores when enabled
