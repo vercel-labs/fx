@@ -79,7 +79,7 @@ const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
 const prompt_line = @import("../protocol/libfx/prompt_line.zig");
 const connection = @import("../protocol/libfx/connection.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
-const libfx_journal = @import("libfx_journal.zig");
+const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const mcp_access_policy = @import("../core/mcp/access_policy.zig");
@@ -435,7 +435,7 @@ pub const ActiveSessionState = struct {
     /// and `account_id`: each session keeps its own credential, so one
     /// session's refresh or provider change never touches another's.
     gateway_team: ?[]u8 = null,
-    observer_hooks: ?@import("libfx_hooks.zig").Config = null,
+    observer_hooks: ?@import("../protocol/libfx/libfx_hooks.zig").Config = null,
     /// The user's hooks for this session's own workspace, or null when hooks are off or on Wasm.
     /// `openSession` opens it; the session ends and frees it when the session is freed.
     user_hooks: UserHooksSlot = if (host_target.is_wasm) {} else null,

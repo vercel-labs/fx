@@ -4,8 +4,8 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
-    _ = @import("acp/libfx_hooks.zig");
-    _ = @import("acp/libfx_journal.zig");
+    _ = @import("protocol/libfx/libfx_hooks.zig");
+    _ = @import("protocol/libfx/libfx_journal.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/member_tools.zig");
     _ = @import("acp/prompt.zig");

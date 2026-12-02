@@ -66,7 +66,7 @@ const session_log = @import("../core/session/session_log.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
-const libfx_journal = @import("libfx_journal.zig");
+const libfx_journal = @import("../protocol/libfx/libfx_journal.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_steering = @import("../protocol/libfx/libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
@@ -114,7 +114,7 @@ const worker_runtime = @import("../core/agent/worker_runtime.zig");
 const compaction_activity = @import("../core/output/compaction_activity.zig");
 const activity_status = @import("../core/output/activity_status.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
-const libfx_hooks = @import("libfx_hooks.zig");
+const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
 const runtime_gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 
 const Allocator = std.mem.Allocator;
