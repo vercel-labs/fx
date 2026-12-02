@@ -1068,9 +1068,10 @@ test "a child still running at the deadline is killed with its group and its wai
     try std.testing.expect(!left);
 }
 
-/// Starts `probe` and returns the pid its script writes to `name` in `dir`. On an error, such as a pid that is
-/// not positive, it first stops the probe with what it started and joins its waiter, so a failed test leaves no
-/// check running and no waiter reading the test's stack.
+/// Starts `probe` and returns the pid its script writes to `name` in `dir`. A text that is not a number yet is
+/// read again; a pid that names no one process fails at once with `error.PidNotPositive`. On an error,
+/// it first stops the probe with what it started and joins its waiter, so a failed test leaves no check running
+/// and no waiter reading the test's stack.
 fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Group, dir: std.Io.Dir, name: []const u8) !std.posix.pid_t {
     probe.spawn(waiters, null);
     errdefer _ = wait(io_mod.milliTimestamp(), null, &.{probe}, waiters, null);
@@ -1078,8 +1079,7 @@ fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Gro
         if (dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(32))) |text| {
             defer alloc.free(text);
             if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
-                if (pid <= 0) return error.PidNotPositive;
-                return pid;
+                return testing_pid.check(pid) catch error.PidNotPositive;
             } else |_| {}
         } else |_| {}
         io_mod.sleep(5 * std.time.ns_per_ms);
@@ -1087,7 +1087,7 @@ fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Gro
     return error.PidNotWritten;
 }
 
-test "a check whose pid file holds a pid that is not positive is stopped and its waiter joined before the test fails" {
+test "a check whose pid file holds a pid that names no one process is stopped and its waiter joined before the test fails" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1513,12 +1513,12 @@ const StopWatchdog = struct {
 const stop_path_hung_fmt = "{s} had not returned after {d} ms, so the watchdog killed the processes it waited on: the stop path did not end them\n";
 
 /// Kills each of `pids` and its group. A pid of 0 or 1 would signal the test's
-/// own group or every process, so it is skipped.
+/// own group or every process, so it is skipped (`testing_pid.group`).
 fn killStarted(pids: []const std.posix.pid_t) void {
     for (pids) |pid| {
-        if (pid <= 1) continue;
+        const group = testing_pid.group(pid) catch continue;
         // A group that has already ended is what the kill is for.
-        std.posix.kill(-pid, .KILL) catch {};
+        std.posix.kill(group, .KILL) catch {};
         // So is a process that has.
         std.posix.kill(pid, .KILL) catch {};
     }
@@ -1585,7 +1585,7 @@ test "no more server checks run at once than the cap, and the next starts when o
     var waited = false;
     // A test that fails before the stop must not return while a waiter still reads this stack.
     errdefer if (!waited) {
-        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, &servers);
     };
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     // Both still run, so no slot is free.

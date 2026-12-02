@@ -19,8 +19,6 @@ const settle_poll_ms = 5;
 /// ProcessNotFound means gone. EPERM is polled again, up to `settle_max_polls`, and
 /// a group that still answers so after that is not gone. Any other answer is not gone.
 pub fn groupGone(group: std.posix.pid_t) bool {
-    // A group of 1 or less names no one group: negated, 1 would ask about every process of the user.
-    _ = testing_pid.group(group) catch return false;
     return groupGoneWith(LibcKill, group);
 }
 
@@ -35,6 +33,8 @@ const LibcKill = struct {
 };
 
 fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
+    // A group of 1 or less names no one group: negated, 1 would ask about every process of the user.
+    _ = testing_pid.group(group) catch return false;
     for (0..settle_max_polls) |_| {
         Killer.call(group) catch |err| switch (err) {
             error.ProcessNotFound => return true,
@@ -69,6 +69,14 @@ test "FXC-2431: a group that keeps answering EPERM is not gone after the settle 
     ScriptedKill.reset(&.{.{ .failed = error.PermissionDenied }});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, settle_max_polls), ScriptedKill.calls);
+}
+
+test "a group that names no one group is not gone and is never asked" {
+    for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |group| {
+        ScriptedKill.reset(&.{.alive});
+        try std.testing.expect(!groupGoneWith(ScriptedKill, group));
+        try std.testing.expectEqual(@as(usize, 0), ScriptedKill.calls);
+    }
 }
 
 test "FXC-2431: an unexpected kill error is not gone and is not polled again" {
