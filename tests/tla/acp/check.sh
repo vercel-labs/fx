@@ -12,7 +12,9 @@
 # one session see of each other's prompts, approvals, cancels, and presence,
 # likewise not landed. AcpSubagents: child sessions in the shape of ACP's
 # Subagent Sessions, likewise not landed. Their Today configs show fx now, and each
-# must fail on the rule it names. The other configs must pass.
+# must fail on the rule it names. The other configs must pass, and so must
+# AcpPromptDeliveryAnswers, which checks that fx's answers carry no next_turn
+# today.
 #
 # AcpStopReasons: ACP v1 stop reasons for fx acp, fx's own names for libfx, and
 # a stop reason that agrees with what the next prompt holds, for every cause: a
@@ -99,6 +101,7 @@ MCAcpPromptDelivery AcpPromptDeliveryToday-lost NothingLost
 MCAcpPromptDelivery AcpPromptDeliveryToday-dropped DeliveryValues
 MCAcpPromptDelivery AcpPromptDeliveryToday-late LateRunTogether
 MCAcpPromptDelivery AcpPromptDeliveryToday-withdraw PendingRefused
+MCAcpPromptDelivery AcpPromptDeliveryAnswers -
 MCAcpFollow MCAcpFollow -
 MCAcpFollow AcpFollowToday-busy JoinWorks
 MCAcpFollow AcpFollowToday-ids StableIds

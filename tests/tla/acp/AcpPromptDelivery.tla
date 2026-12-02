@@ -134,7 +134,7 @@ StartNext ==
              LET group == IF Rules THEN Range(late) ELSE {Head(late)} IN
              /\ running' = TRUE
              /\ phase' = "gen"
-             /\ cur' = [owner |-> Head(late), ctx |-> group, group |-> group, direct |-> FALSE]
+             /\ cur' = [owner |-> Head(late), ctx |-> group, group |-> IF Rules THEN group ELSE {}, direct |-> FALSE]
              /\ late' = IF Rules THEN <<>> ELSE Tail(late)
              /\ placed' = Place(group)
              /\ started' = Append(started, Head(late))
@@ -303,7 +303,7 @@ Close ==
     /\ closed' = TRUE
     /\ answers' = [m \in Msgs |->
             IF running /\ m \in cur.ctx THEN Ok("cancelled", Delivery(cur, m))
-            \* Today fx refuses a late steer (libfx_steering.zig:398, :444), so this Ok is not fx's answer.
+            \* Today fx runs a late steer as its own next turn (server.zig:2118-2124), not as a refusal; this answers it as a waiting steer.
             ELSE IF m \in Range(waiting) \cup Range(late) \cup Range(queue)
             THEN (IF Rules THEN Err(-32800) ELSE Ok("cancelled", "dropped"))
             ELSE answers[m]]
@@ -353,6 +353,10 @@ NothingLost ==
 \* A steer's delivery is where it ran; no steer is dropped.
 DeliveryValues == \A m \in Msgs : answers[m].delivery \in {"", NoDelivery, "absorbed", "next_turn"}
 
+\* Today's fx has no next_turn delivery: a steer that runs as the next turn gets
+\* no delivery result, so no answer carries next_turn while Rules is FALSE.
+TodayNoNextTurn == \A m \in Msgs : answers[m].delivery # "next_turn"
+
 \* A steer is answered absorbed only after a model request held it.
 AbsorbedAfterRequest == \A m \in Msgs : answers[m].delivery = "absorbed" => placed[m] >= 1
 
@@ -370,12 +374,15 @@ QueuedInOrder ==
         (i < j /\ Kind(started[i]) = "queue" /\ Kind(started[j]) = "queue") =>
             SentIndex(started[i]) < SentIndex(started[j])
 
-\* When a turn starts while late steers wait, it starts with all of them,
-\* before any queued prompt.
+\* When a turn starts with steers handed to it, it starts with all of them,
+\* before any queued prompt, and the late list is empty. A stop hands off the
+\* late steers and then the waiting ones, in that order.
 LateRunTogether ==
-    [][(Len(started') > Len(started) /\ late # <<>>) =>
-           /\ late' = <<>>
-           /\ started'[Len(started')] \in Range(late)]_vars
+    [][LET handed == IF cancels' > cancels THEN late \o waiting ELSE late IN
+           (Len(started') > Len(started) /\ handed # <<>>) =>
+               /\ late' = <<>>
+               /\ Range(handed) \subseteq cur'.ctx
+               /\ started'[Len(started')] \in Range(handed)]_vars
 
 \* A steer with an image, sent during a turn, fails with -32602.
 ImageSteerRefused ==
