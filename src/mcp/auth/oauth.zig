@@ -336,7 +336,7 @@ pub fn tokenFailure(a: Allocator, status: u16, raw: []const u8) Allocator.Error!
 /// fx shows drop both, so such a description would show as nothing.
 pub fn descriptionText(description: []const u8) ?[]const u8 {
     const text = std.mem.trim(u8, description, &std.ascii.whitespace);
-    if (std.mem.trim(u8, text, ". " ++ std.ascii.whitespace).len == 0) return null;
+    if (std.mem.trim(u8, text, "." ++ std.ascii.whitespace).len == 0) return null;
     return text;
 }
 
