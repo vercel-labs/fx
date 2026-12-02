@@ -1099,28 +1099,7 @@ fn loadProjectMcpConfigs(
         choices.choices,
     );
     errdefer workspace.deinit(alloc);
-    if (debug_trace.isScopeEnabled("mcp")) {
-        for (workspace.diagnostics.items) |diagnostic| {
-            var name_buf: [256]u8 = undefined;
-            var variable_buf: [160]u8 = undefined;
-            debug_trace.logf(
-                "mcp",
-                "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
-                .{
-                    @tagName(diagnostic.cause),
-                    if (diagnostic.server_name) |name|
-                        debug_trace.terminalPreview(name_buf[0..], name)
-                    else
-                        "none",
-                    if (diagnostic.environment_field) |field| @tagName(field) else "none",
-                    if (diagnostic.environment_variable) |name|
-                        debug_trace.terminalPreview(variable_buf[0..], name)
-                    else
-                        "none",
-                },
-            );
-        }
-    }
+    traceAcpWorkspaceDiagnostics(workspace.diagnostics.items);
     // Project servers run in the session's workspace, which a client `cwd`
     // may have moved away from the directory fx was launched in.
     for (workspace.configs.items) |*config| {
@@ -1128,6 +1107,30 @@ fn loadProjectMcpConfigs(
         config.cwd = try alloc.dupe(u8, workspace_root);
     }
     return workspace;
+}
+
+fn traceAcpWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
+    for (diagnostics) |diagnostic| {
+        var name_buf: [256]u8 = undefined;
+        var variable_buf: [160]u8 = undefined;
+        debug_trace.logf(
+            "mcp",
+            "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
+            .{
+                @tagName(diagnostic.cause),
+                if (diagnostic.server_name) |name|
+                    debug_trace.terminalPreview(name_buf[0..], name)
+                else
+                    "none",
+                if (diagnostic.environment_field) |field| @tagName(field) else "none",
+                if (diagnostic.environment_variable) |name|
+                    debug_trace.terminalPreview(variable_buf[0..], name)
+                else
+                    "none",
+            },
+        );
+    }
 }
 
 fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8) bool {

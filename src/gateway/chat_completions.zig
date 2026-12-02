@@ -81,12 +81,14 @@ fn build(raw: ?*anyopaque, alloc: Allocator, request: streams.RequestData) ![]u8
 /// another endpoint. Caller owns the result.
 pub fn build_for(definition: *const definitions.Definition, alloc: Allocator, request: streams.RequestData) ![]u8 {
     const identity = bound_identity(definition);
-    for (request.messages) |message| if (message.provider_replay) |replay| {
-        if (!replay.matches(.{ .provider = identity, .model = request.model })) {
-            debug_trace.logf("gateway", "provider_replay_omitted reason=source_mismatch", .{});
-            break;
-        }
-    };
+    if (debug_trace.isScopeEnabled("gateway")) {
+        for (request.messages) |message| if (message.provider_replay) |replay| {
+            if (!replay.matches(.{ .provider = identity, .model = request.model })) {
+                debug_trace.logf("gateway", "provider_replay_omitted reason=source_mismatch", .{});
+                break;
+            }
+        };
+    }
     const metadata = definition.metadata_for(request.model);
     const request_fields: request_fragment.Fragment = if (metadata) |known| known.request orelse .{} else .{};
     const level = effort_fields(metadata, request.provider_options.reasoning);

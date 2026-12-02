@@ -408,6 +408,7 @@ pub fn Runtime(comptime App: type) type {
         /// Traces how `agent`'s profile resolved: its ignored keys, prompt,
         /// and tools.
         pub fn reportProfile(app: *App, agent: *AppAgent, label: []const u8) !void {
+            if (!debug_trace.isScopeEnabled("profile")) return;
             const held = &agent.profile;
             for (held.profile.ignored) |ignored| {
                 debug_trace.eventf("profile", "profile_key_ignored", .{}, "name={s} key={s} reason={s}", .{
