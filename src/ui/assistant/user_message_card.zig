@@ -595,8 +595,8 @@ const TabExpandedRow = struct {
 
     /// Expands the start of `line` up to one display unit past `window`
     /// columns, so `wrapCut` sees where the row must break. A tab at a full
-    /// row stays for the next row. Returns the text; it lives until the next
-    /// call.
+    /// row is one space past it, the row's wrap point. Returns the text; it
+    /// lives until the next call.
     fn expand(self: *TabExpandedRow, alloc: std.mem.Allocator, line: []const u8, window: usize, cols: u16) ![]const u8 {
         self.text.clearRetainingCapacity();
         self.line_ends.clearRetainingCapacity();
@@ -611,9 +611,12 @@ const TabExpandedRow = struct {
             }
             if (line[index] == '\t') {
                 if (width >= window) {
-                    // The row is full, so the tab is the break itself: it
-                    // ends the row, and the next row starts with the text
-                    // after it, as the row breaks without the fill.
+                    // The row is full, so the tab is whitespace at the wrap
+                    // point. It stays one space past the row, so `wrapCut`
+                    // breaks there as it breaks at a space: after text the
+                    // tab ends the row, and after only indentation no row is
+                    // drawn. The next row starts with the text after it.
+                    try self.append(alloc, " ", index + 1);
                     self.line_bytes = index + 1;
                     return self.text.items;
                 }
@@ -1547,8 +1550,11 @@ test "a space at the wrap point never makes a row of its own, with the fill on a
         // rather than leaving the indentation alone on a row.
         .{ .text = "  ab cd", .expected = "┃   ab cd" },
         .{ .text = "  verylongword", .expected = "┃   verylong\n┃ word" },
-        // An indentation wider than the row is a wrap point itself.
+        // An indentation wider than the row is a wrap point itself, with a
+        // tab at the wrap point too.
         .{ .text = text_utils.repeat(" ", 12) ++ "foo", .expected = "┃ foo" },
+        .{ .text = text_utils.repeat(" ", 10) ++ "\tfoo", .expected = "┃ foo" },
+        .{ .text = text_utils.repeat(" ", 10) ++ "\t   foo", .expected = "┃ foo" },
         // A line of only spaces still draws one rail row.
         .{ .text = "a\n" ++ text_utils.repeat(" ", 14) ++ "\nb", .expected = "┃ a\n┃\n┃ b" },
     };
@@ -1566,6 +1572,33 @@ test "a space at the wrap point never makes a row of its own, with the fill on a
             defer alloc.free(shown);
             try std.testing.expectEqualStrings(case.expected, shown);
         }
+    }
+}
+
+test "a tab at the wrap point of a filled message's indentation makes no row of its own" {
+    const alloc = std.testing.allocator;
+    defer resetCardStyles();
+    useFill(false, dark_terminal, false);
+    const Case = struct { cols: u16, text: []const u8, expected: []const u8 };
+    const cases = [_]Case{
+        // Ten text columns: the fill draws each tab as the spaces to its tab
+        // stop, so these indentations fill the row before the last tab.
+        .{ .cols = 13, .text = "\t\t\tfoo", .expected = "┃ foo" },
+        .{ .cols = 13, .text = text_utils.repeat(" ", 8) ++ "\t\tfoo", .expected = "┃ foo" },
+        // 77 text columns: ten tabs reach the row's last column.
+        .{ .cols = 80, .text = text_utils.repeat("\t", 11) ++ "foo", .expected = "┃ foo" },
+        // A tab after text that fills the row is still the row's break.
+        .{ .cols = 13, .text = "abcdefghij\t\tklm", .expected = "┃ abcdefghij\n┃ klm" },
+        // A line of only tabs wider than the row still draws its rail.
+        .{ .cols = 13, .text = "a\n\t\t\t\nb", .expected = "┃ a\n┃\n┃ b" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("cols={d} text=\"{s}\"\n", .{ case.cols, case.text });
+        const card = try buildUserPromptCard(alloc, case.text, &.{}, case.cols);
+        defer alloc.free(card);
+        const shown = try cardRowsText(alloc, card, case.cols, @intCast(countRows(card) + 1));
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.expected, shown);
     }
 }
 
