@@ -1927,6 +1927,20 @@ else:
 
         with self.assertRaisesRegex(PgsoError, "profile section alignment"):
             validate_profile_section_alignment(good.replace("2^14", "2^3", 1))
+        # otool -l indents each field under its "Section" line.
+        validate_profile_section_alignment("\n".join(
+            f"Section\n  sectname {name}\n   segname __DATA\n     align 2^14 (16384)\n    reloff 0"
+            for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits")
+        ))
+        # A field and its value stay on one line, and a name matches whole.
+        for invalid in (
+            good.replace("sectname __llvm_prf_cnts", "sectname\n__llvm_prf_cnts"),
+            good.replace("align 2^14 (16384)", "align\n2^14 (16384)", 1),
+            good.replace("align 2^14 (16384)", "align 2^14\n(16384)", 1),
+            good.replace("sectname __llvm_prf_cnts", "sectname __llvm_prf_cnts_x"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "profile section alignment"):
+                validate_profile_section_alignment(invalid)
 
     def good_candidate_metadata(self) -> CandidateMetadata:
         return CandidateMetadata(
