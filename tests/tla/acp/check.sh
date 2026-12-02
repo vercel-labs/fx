@@ -53,7 +53,7 @@
 # AcpSessionReaders: the two readers of one session, the owner's and a follower's:
 # a start claims the prompt slot and waits while a taken turn is joined, a reap
 # takes a finished turn out and joins it, and a close refuses new starts, unregisters,
-# waits for the uses, and frees. Its Today config shows
+# waits for the uses, waits for the running turn to end in its slot, and frees. Its Today config shows
 # fx today, where two starts can both see an empty slot. The design (Rules TRUE)
 # is not landed yet, and the model says so at its top.
 # AcpSharedInput: two clients on one session, the owner and a follower, and the
