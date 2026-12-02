@@ -127,6 +127,40 @@ test "the startup background query reads a reply that waited past its deadline" 
     try std.testing.expect(background.light);
 }
 
+test "the startup background query ends at its deadline when nothing waits" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    const started = io_mod.milliTimestamp();
+    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0));
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+}
+
+test "the startup background query reads at most its buffer past its deadline" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const noise: [300]u8 = @splat('x');
+    try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
+    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0));
+    var left: usize = 0;
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = std.c.read(stdin_pipe[0], &buf, buf.len);
+        if (n <= 0) break;
+        left += @intCast(n);
+    }
+    try std.testing.expectEqual(@as(usize, noise.len - 192), left);
+}
+
 test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives" {
     if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
 
