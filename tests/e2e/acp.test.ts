@@ -20877,6 +20877,186 @@ describe("acp: model-independent", () => {
     return { follower, clientId: clientId as string | undefined, loaded };
   }
 
+  /// A follower in a Python process that loads the session, sends `steer` as a steer and `queued`
+  /// as a queued prompt, and on `stopReading` shuts its socket's read side while the connection
+  /// stays open. fx's next write to it then fails (EPIPE) while fx's reader sees no end, so the
+  /// write drops it from the audience, as it drops a client that stopped reading.
+  async function stoppingFollower(socket: string, sessionId: string, root: SharedRoot, steer: string, queued: string) {
+    const script = [
+      "import json, socket, sys",
+      "s = socket.socket(socket.AF_UNIX)",
+      "s.connect(sys.argv[1])",
+      "f = s.makefile('rb')",
+      "def send(m): s.sendall((json.dumps(m) + '\\n').encode())",
+      "def answer(i):",
+      "    for line in f:",
+      "        m = json.loads(line)",
+      "        if m.get('id') == i and ('result' in m or 'error' in m): return m",
+      "caps = {'_meta': {k: {} for k in json.loads(sys.argv[4])}}",
+      "send({'jsonrpc': '2.0', 'id': 1, 'method': 'initialize', 'params': {'protocolVersion': 1, 'clientCapabilities': caps}})",
+      "client_id = answer(1)['result'].get('_meta', {}).get('sh.fx/clientId')",
+      "send({'jsonrpc': '2.0', 'id': 2, 'method': 'session/load', 'params': {'sessionId': sys.argv[2], 'cwd': sys.argv[3], 'mcpServers': []}})",
+      "loaded = answer(2)",
+      "for i, text, how in ((3, sys.argv[5], 'steer'), (4, sys.argv[6], 'queue')):",
+      "    send({'jsonrpc': '2.0', 'id': i, 'method': 'session/prompt', 'params': {'sessionId': sys.argv[2], 'prompt': [{'type': 'text', 'text': text}], '_meta': {'sh.fx/delivery': how}}})",
+      "send({'jsonrpc': '2.0', 'id': 5, 'method': 'session/prompt', 'params': {'sessionId': sys.argv[2], 'prompt': [{'type': 'text', 'text': 'REFUSED'}]}})",
+      "refused = answer(5)",
+      "print(json.dumps({'clientId': client_id, 'loadError': loaded.get('error'), 'refused': refused.get('error')}), flush=True)",
+      "sys.stdin.readline()",
+      "s.shutdown(socket.SHUT_RD)",
+      "print(json.dumps({'stopped': True}), flush=True)",
+      "sys.stdin.readline()",
+      "s.close()",
+    ].join("\n");
+    const extensions = Object.keys(listingCapabilities._meta);
+    const child = nodeSpawn("python3", ["-c", script, socket, sessionId, root.workspace, JSON.stringify(extensions), steer, queued], {
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const lines: any[] = [];
+    let stderr = "";
+    let buffer = "";
+    child.stdout!.setEncoding("utf8");
+    child.stdout!.on("data", (chunk: string) => {
+      buffer += chunk;
+      let end = buffer.indexOf("\n");
+      while (end !== -1) {
+        lines.push(JSON.parse(buffer.slice(0, end)));
+        buffer = buffer.slice(end + 1);
+        end = buffer.indexOf("\n");
+      }
+    });
+    child.stderr!.on("data", (chunk) => (stderr += String(chunk)));
+    await waitForCondition("the stopping follower's load", () => lines.length > 0 || child.exitCode !== null, TIMEOUT);
+    const ready = lines[0];
+    if (!ready) throw new Error(`the stopping follower failed: ${stderr}`);
+    expect(ready.loadError).toBeNull();
+    expect(ready.refused?.code).toBe(-32600);
+    return {
+      clientId: ready.clientId as string,
+      stopReading: () => child.stdin!.write("stop\n"),
+      close: () => {
+        if (child.exitCode === null) child.stdin!.write("close\n");
+        child.kill();
+      },
+    };
+  }
+
+  test(
+    "a follower dropped during a load, a hooks change, and a steer during a turn never hang, and the dropped follower's input never runs",
+    async () => {
+      // A follower with a waiting steer and a queued prompt stops reading while a second
+      // follower loads the session (its replay and list of clients run under the write and
+      // audience locks, and a write to the stopped follower drops it), the owner changes its
+      // hooks (`setObserverHooks`), and the owner steers (the line, then the write lock). Every
+      // order is allowed; none may hang (src/acp/server.zig, the lock order at
+      // `session_write_mutex`).
+      const root = createShortIsolatedRoot("fx-acp-lock-race-");
+      const started = join(root.root, "tick.started");
+      const go = join(root.root, "tick.go");
+      const ticking = fakeShellRun("tick_shell", `touch '${started}'; while [ ! -f '${go}' ]; do echo tick; sleep 0.02; done; echo DONE`);
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        ticking,
+        finalText("RUNNING_DONE"),
+        finalText("SPARE_ONE"),
+        finalText("SPARE_TWO"),
+      ]);
+      const pick = <T,>(items: T[]): T => items[Math.floor(Math.random() * items.length)]!;
+      const order = ["drop", "load", "hooks", "steer"].sort(() => Math.random() - 0.5);
+      const plan = { order, gapMs: pick([0, 0, 1, 3]) };
+      console.log(`lock race plan ${JSON.stringify(plan)}`);
+      let owner: AcpClient | undefined;
+      let first: Awaited<ReturnType<typeof stoppingFollower>> | undefined;
+      let second: LeaderSocketClient | undefined;
+      try {
+        const published = await publishListingSession(root, gateway);
+        owner = published.owner;
+        const sessionId = published.sessionId;
+        const mode = (await owner.request("session/set_mode", { sessionId, modeId: "full-access" }, 30)) as any;
+        expect(mode.error).toBeUndefined();
+        sendPrompt(owner, 10, "RUNNING_PROMPT");
+        await waitForPath(started, TIMEOUT);
+        first = await stoppingFollower(published.socket, sessionId, root, "DROPPED_STEER", "DROPPED_QUEUED");
+        const joined = first;
+
+        let loading: Promise<Awaited<ReturnType<typeof followAs>>> | undefined;
+        const steps: Record<string, () => void> = {
+          drop: () => first!.stopReading(),
+          load: () => {
+            loading = followAs(published.socket, sessionId, root);
+          },
+          hooks: () =>
+            owner!.send({
+              jsonrpc: "2.0",
+              id: 41,
+              method: "session/resume",
+              params: { sessionId, cwd: root.workspace, mcpServers: [], _meta: { "sh.fx/hooks": { captureContent: true } } },
+            }),
+          steer: () =>
+            owner!.send({
+              jsonrpc: "2.0",
+              id: 42,
+              method: "session/prompt",
+              params: { sessionId, prompt: [{ type: "text", text: "OWNER_STEER" }], _meta: { "sh.fx/delivery": "steer" } },
+            }),
+        };
+        for (const name of plan.order) {
+          steps[name]!();
+          if (plan.gapMs > 0) await Bun.sleep(plan.gapMs);
+        }
+        const loaded = await loading!;
+        second = loaded.follower;
+        // The stopped follower has left every list before the turn goes on.
+        await waitForCondition(
+          "a list of clients without the stopped follower",
+          () => {
+            const clients = latestClients(second!.received);
+            return clients !== undefined && clients.every((client: any) => client.clientId !== joined.clientId);
+          },
+          TIMEOUT,
+        );
+        writeFileSync(go, "");
+
+        const answers = await readUntilResponses(owner, [10, 41, 42], TIMEOUT);
+        expect(answers.responses.get(41)!.error).toBeUndefined();
+        expect(answers.responses.get(10)!.result.stopReason).toBe("end_turn");
+        expect(answers.responses.get(42)!.result.stopReason).toBe("end_turn");
+        const ran = (text: string) => gateway.requests.some((request) => request.body.includes(text));
+        expect(ran("OWNER_STEER")).toBe(true);
+        expect(ran("DROPPED_STEER")).toBe(false);
+        expect(ran("DROPPED_QUEUED")).toBe(false);
+        // fx still answers, and every accepted input ends once in the log.
+        const after = (await owner.request("session/set_mode", { sessionId, modeId: "full-access" }, 43)) as any;
+        expect(after.error).toBeUndefined();
+        const unresolved = () => {
+          const events = readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8")
+            .trimEnd()
+            .split("\n")
+            .filter((line) => line.length > 0)
+            .map((line) => JSON.parse(line));
+          const ends = (id: number) =>
+            events.filter((event) => (event.kind === "input_delivered" || event.kind === "input_withdrawn") && event.id === id).length;
+          return events
+            .filter((event) => event.kind === "input_accepted")
+            .map((event) => ({ id: event.id, text: event.text, ends: ends(event.id) }))
+            .filter((input) => input.ends !== 1);
+        };
+        const deadline = Date.now() + 5_000;
+        while (unresolved().length > 0 && Date.now() < deadline) await Bun.sleep(50);
+        expect(unresolved()).toEqual([]);
+        expect(owner.stderr).toBe("");
+      } finally {
+        writeFileSync(go, "");
+        first?.close();
+        second?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "a client that lists sh.fx/sessionClients gets its own id as sh.fx/clientId in its initialize answer",
     async () => {
