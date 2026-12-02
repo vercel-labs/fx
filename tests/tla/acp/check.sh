@@ -3,7 +3,8 @@
 # verdict.
 #
 # AcpPermissionModes: the ACP permission-mode contract, which matches the CLI's
-# /permissions. AcpSpeed: the per-session Standard, Fast, and Ultrafast speed
+# /permissions, and a mode change made during a turn, which applies to the turn's
+# next action. AcpSpeed: the per-session Standard, Fast, and Ultrafast speed
 # contract. AcpSessionTarget: how a request that names a session is answered,
 # under ACP v1's error rules, in fx acp and in libfx's minimal kernel (the
 # SDK's _sh.fx/* methods). AcpSystemPrompt: the client's systemPrompt on session/new,
@@ -80,7 +81,16 @@
 # with no member left closes it (LastHolderCloses): mutant-b-holder-keeps-open is
 # fx before that close, where a leaver that read the session with another member
 # only let go of it, and mutant-b-stale-close closes on a stale read while a
-# member remains (StaysOpenWhileMember).
+# member remains (StaysOpenWhileMember). The last leave stops the running turn,
+# whoever started it, on a close, and on an input end unless the leaver or the
+# turn's sender kept (LastLeaveStopsUnkeptTurn): mutant-b-left-turn-runs is the
+# model before that rule, which let a turn that an earlier leaver left running go
+# on, and mutant-b-left-turn-runs-others shows that it breaks no other rule. An
+# input end where the leaver or the turn's sender kept leaves a turn of that
+# sender running (LastInputEndKeepsKeptTurn): mutant-b-last-stops-kept stops a
+# kept turn at the last input end, mutant-b-stop-kept-queued stops it there only
+# while its sender has a prompt queued, and each -others config shows that its
+# mutant breaks no other rule.
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -169,6 +179,9 @@ status=0
 {
 cat <<'EOF'
 MCAcpPermissionModes MCAcpPermissionModes -
+# permission-modes-mutant-turn-start plants a turn that enforces its actions with the mode it started
+# with; ActionUsesModeInForce must catch it.
+MCAcpPermissionModes permission-modes-mutant-turn-start ActionUsesModeInForce
 # AcpNotices: what a client with and without ACP v1 Session Notices gets for
 # each kind of text fx emits about a turn, and for the text of each cause that
 # ends a turn. MCAcpNotices must pass; Before is fx before the rule, the two
@@ -321,6 +334,12 @@ AcpSessionStaysOpen mutant-mode-any MainChangesModeOnly
 AcpSessionStaysOpen mutant-last-no-cancel LastLeaverRule
 AcpSessionStaysOpen mutant-b-holder-keeps-open LastHolderCloses
 AcpSessionStaysOpen mutant-b-stale-close StaysOpenWhileMember
+AcpSessionStaysOpen mutant-b-left-turn-runs LastLeaveStopsUnkeptTurn
+AcpSessionStaysOpen mutant-b-left-turn-runs-others -
+AcpSessionStaysOpen mutant-b-last-stops-kept LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-last-stops-kept-others -
+AcpSessionStaysOpen mutant-b-stop-kept-queued LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-stop-kept-queued-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1
