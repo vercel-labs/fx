@@ -72,17 +72,16 @@ fn isPort(digits: []const u8) bool {
 /// Forms the rule refuses, and forms it leaves alone. The engine's copy answers the same on every row
 /// (`src/core/mcp_host/wire_tests.zig`).
 pub const bad_forms = [_][]const u8{
-    "https://[]/x",                "https://[]:443/x",            "https://[]:0/x",       "https://[]?a=1",
-    "https://[]#a",                "https://[]",                  "https://[]:]",         "https://[::1]:foo]",
-    "https://[::1]:80]",           "https://[::1]:80]/x",         "http://[]/x",          "http://[::1]:80]/x",
-    "http://[]",                   "https://[::1]:/x",            "http://[::1]:/x",      "https://[::1]:65536/x",
-    "https://[::1]:99999999999/x", "https://[::1]:-1/x",          "https://[::1]:0x50/x", "https://[::1]:\xd9\xa8/x",
-    "https://[::1]]/x",            "https://[::1]]:80/x",         "https://[[::1]]/x",    "https://[",
-    "https://[/x",                 "https://[::1",                "https://[::1:80/x",    "https://[::1]x/x",
-    "https://[::1]:80x/x",         "https://[::1]:80:80/x",       "https://[]]/x",        "http://[::1]evil.test:8080/x",
-    // A port with `]` in it is no port of a host that is not bracketed either.
-    "https://example.test:443]/x", "http://[::1]\xc2\xa0:8080/x", "https://[::1]::1]",    "https://user@[::1]:+80/x",
-    "https://[::1]:+80/x",         "https://[::1]:8_0/x",
+    "https://[]/x",                "https://[]:443/x",      "https://[]:0/x",           "https://[]?a=1",
+    "https://[]#a",                "https://[]",            "https://[]:]",             "https://[::1]:foo]",
+    "https://[::1]:80]",           "https://[::1]:80]/x",   "http://[]/x",              "http://[::1]:80]/x",
+    "http://[]",                   "https://[::1]:/x",      "http://[::1]:/x",          "https://[::1]:65536/x",
+    "https://[::1]:99999999999/x", "https://[::1]:-1/x",    "https://[::1]:0x50/x",     "https://[::1]:\xd9\xa8/x",
+    "https://[::1]]/x",            "https://[::1]]:80/x",   "https://[[::1]]/x",        "https://[",
+    "https://[/x",                 "https://[::1",          "https://[::1:80/x",        "https://[::1]x/x",
+    "https://[::1]:80x/x",         "https://[::1]:80:80/x", "https://[]]/x",            "http://[::1]evil.test:8080/x",
+    "http://[::1]\xc2\xa0:8080/x", "https://[::1]::1]",     "https://user@[::1]:+80/x", "https://[::1]:+80/x",
+    "https://[::1]:8_0/x",
 };
 
 pub const good_forms = [_][]const u8{
@@ -96,8 +95,9 @@ pub const good_forms = [_][]const u8{
 
 test "a port of a host that is not bracketed is digits" {
     const bad = [_][]const u8{
-        "https://example.test:+80/x", "https://example.test:8_0/x", "https://example.test:/x",
-        "https://example.test:80x/x", "https://example.test:-1/x",  "https://example.test:0x50/x",
+        "https://example.test:+80/x",  "https://example.test:8_0/x", "https://example.test:/x",
+        "https://example.test:80x/x",  "https://example.test:-1/x",  "https://example.test:0x50/x",
+        "https://example.test:443]/x",
     };
     for (bad) |url| try std.testing.expect(authorityPortIsBad(url));
     const good = [_][]const u8{
