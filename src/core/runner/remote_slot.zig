@@ -42,6 +42,11 @@ const Entry = struct {
     mark: setup.Mark,
 };
 
+const MarkEntry = struct {
+    key: []u8,
+    entry: Entry,
+};
+
 pub const Slot = struct {
     alloc: std.mem.Allocator,
     mutex: std.Io.Mutex = .init,
@@ -54,7 +59,7 @@ pub const Slot = struct {
     /// The login that passed the user check. Its user id is owned by `alloc`.
     checked_login: ?CheckedLogin = null,
     /// Keys are owned by `alloc`.
-    marks: std.array_hash_map.String(Entry) = .empty,
+    marks: std.ArrayList(MarkEntry) = .empty,
 
     pub fn create(alloc: std.mem.Allocator) std.mem.Allocator.Error!*Slot {
         const slot = try alloc.create(Slot);
@@ -68,7 +73,7 @@ pub const Slot = struct {
             alloc.free(checked.user_id);
             if (checked.default_team_id) |team| alloc.free(team);
         }
-        for (self.marks.keys()) |key| alloc.free(key);
+        for (self.marks.items) |item| alloc.free(item.key);
         self.marks.deinit(alloc);
         if (self.destination_arena) |*arena| arena.deinit();
         alloc.destroy(self);
@@ -195,9 +200,10 @@ pub const Slot = struct {
         const session = session_key orelse return .none;
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
-        const entry = self.marks.getPtr(session) orelse return .none;
+        const idx = self.findMarkIndexLocked(session) orelse return .none;
+        const entry = self.marks.items[idx].entry;
         if (turn_id == 0 or entry.turn_id == turn_id) return entry.mark;
-        self.removeMarkLocked(session);
+        self.removeMarkAtLocked(idx);
         return .none;
     }
 
@@ -210,13 +216,13 @@ pub const Slot = struct {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         if (mark == .none) return self.removeMarkLocked(session);
-        if (self.marks.getPtr(session)) |entry| {
-            entry.* = .{ .turn_id = turn_id, .mark = mark };
+        if (self.findMarkIndexLocked(session)) |idx| {
+            self.marks.items[idx].entry = .{ .turn_id = turn_id, .mark = mark };
             return;
         }
         const key = try self.alloc.dupe(u8, session);
         errdefer self.alloc.free(key);
-        try self.marks.put(self.alloc, key, .{ .turn_id = turn_id, .mark = mark });
+        try self.marks.append(self.alloc, .{ .key = key, .entry = .{ .turn_id = turn_id, .mark = mark } });
     }
 
     /// Removes the mark that `session_key` holds, when that session ends, so the marks of ended
@@ -228,8 +234,20 @@ pub const Slot = struct {
         self.removeMarkLocked(session);
     }
 
+    fn findMarkIndexLocked(self: *const Slot, session: []const u8) ?usize {
+        for (self.marks.items, 0..) |item, idx| {
+            if (std.mem.eql(u8, item.key, session)) return idx;
+        }
+        return null;
+    }
+
     fn removeMarkLocked(self: *Slot, session: []const u8) void {
-        const removed = self.marks.fetchSwapRemove(session) orelse return;
+        const idx = self.findMarkIndexLocked(session) orelse return;
+        self.removeMarkAtLocked(idx);
+    }
+
+    fn removeMarkAtLocked(self: *Slot, idx: usize) void {
+        const removed = self.marks.swapRemove(idx);
         self.alloc.free(removed.key);
     }
 };

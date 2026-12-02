@@ -1399,11 +1399,20 @@ pub const HookGate = struct {
     }
 
     /// Asks the open decision to stop. The hooks stop within one poll, and the next `take` returns `cancelled`. It
-    /// does not wait. Returns false when no gate is open.
+    /// does not wait. Returns false, and sets nothing, when no gate is open or its decision has already finished: the
+    /// decision then keeps its meaning, and the key does what it does otherwise.
     pub fn requestCancel(self: *HookGate) bool {
         const job = self.current orelse return false;
+        if (job.done.load(.acquire)) return false;
         job.cancel.store(true, .seq_cst);
         return true;
+    }
+
+    /// Whether Esc can still stop the open gate: it is open and its decision has not finished. It agrees with
+    /// `requestCancel`, so a finished gate is not active work while it waits for `take`.
+    pub fn cancelable(self: *const HookGate) bool {
+        const job = self.current orelse return false;
+        return !job.done.load(.acquire);
     }
 
     /// Whether a gate is open: started, and not yet taken.
@@ -3712,6 +3721,27 @@ test "requestCancel stops the hooks, and take returns cancelled once they are go
     try std.testing.expectEqual(HookGate.Outcome.cancelled, result.outcome);
     try std.testing.expect(result.refusal == null);
     try std.testing.expect(hooks_host.test_signal.groupGone(pid));
+}
+
+test "Esc does not cancel a gate whose decision already finished, so its refusal keeps its meaning" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo locked >&2; exit 2\"}]}]}}");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var gate: HookGate = .{ .alloc = alloc };
+    defer gate.deinit();
+    const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = "settings" } }};
+
+    try gate.start(&runtime, .setting, settingEvent(&fixture, "settings", &fields), false);
+    // The decision is done, and the tick has not taken it yet: the window in which Esc used to turn it into a cancel.
+    if (!testing_listener.waitFor(&gate.current.?.done, gate_wait_ms)) return error.GateTimedOut;
+    try std.testing.expect(!gate.requestCancel());
+    var result = gate.take() orelse return error.GateNotFinished;
+    defer result.deinit();
+    try std.testing.expectEqual(HookGate.Outcome.refused, result.outcome);
+    try std.testing.expectEqualStrings("A hook refused this setting change: locked", result.refusal orelse return error.MissingRefusal);
 }
 
 test "deinit stops an open gate's hooks, so a late write never happens" {

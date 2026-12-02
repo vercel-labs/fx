@@ -448,13 +448,23 @@ pub fn usesAnswer(state: *const State, event: Event) bool {
 
 /// The try number of the send the module makes on its own after a failure:
 /// the resend on the wire, or the one at the end of the wait. Null for the
-/// first send, a wait for the user, and an idle request. fx names it on a
-/// failed call's line in Ctrl+O.
+/// first send, a send the user's answer or sign-in made, a compacted request,
+/// which is a new request rather than a resend, a wait for the user, and an
+/// idle request. fx names it on a failed call's line in Ctrl+O.
 pub fn nextAutomaticTry(state: *const State) ?u16 {
     return switch (state.phase) {
-        .sending => if (state.attempt > 1 and !state.polling) state.attempt else null,
+        .sending => if (state.attempt > 1 and !state.polling and resendsOnItsOwn(state.retry_label)) state.attempt else null,
         .waiting => state.attempt +| 1,
         .idle, .need_user => null,
+    };
+}
+
+/// Whether a send with this label is one the module made on its own after a
+/// failure, with nothing from the user.
+fn resendsOnItsOwn(label: RetryLabel) bool {
+    return switch (label) {
+        .after_failure, .after_content_filter, .without_effort_updates => true,
+        .compacting, .resuming, .after_sign_in, .after_user => false,
     };
 }
 
@@ -1163,6 +1173,30 @@ test "the next automatic try is the resend on the wire or the one after the wait
     // A failure only the user can fix makes no try on its own.
     _ = fail(&state, .quota, 9_000);
     try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&state));
+}
+
+test "a resend after the user's sign-in or a compaction is no try the module made on its own" {
+    // The user signed in while the wait's own resend was on the wire, and
+    // that resend failed with the old login.
+    var signed_in: State = .{};
+    _ = startNew(&signed_in, 0, false);
+    _ = fail(&signed_in, .sign_in, 1_000);
+    _ = step(&signed_in, .tick, 181_000);
+    _ = step(&signed_in, .user_continue, 181_500);
+    try testing.expect(fail(&signed_in, .sign_in, 182_000).send != null);
+    try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&signed_in));
+    // A request too long goes out compacted: a new request, no resend.
+    var long: State = .{};
+    _ = startNew(&long, 0, false);
+    try testing.expect(fail(&long, .too_long, 1_000).send.?.compact_first);
+    try testing.expectEqual(@as(?u16, null), nextAutomaticTry(&long));
+    // A blocked reply and a refused effort update go again on their own.
+    var blocked: State = .{};
+    _ = startNew(&blocked, 0, false);
+    _ = fail(&blocked, .content_filter, 1_000);
+    try testing.expectEqual(@as(?u16, 2), nextAutomaticTry(&blocked));
+    _ = step(&blocked, .{ .failed = .{ .kind = .rejected, .updates_refused = true } }, 2_000);
+    try testing.expectEqual(@as(?u16, 3), nextAutomaticTry(&blocked));
 }
 
 test "a resumed request's try goes on from the try that was cut off" {

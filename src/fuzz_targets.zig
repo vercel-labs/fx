@@ -11,6 +11,7 @@ test {
     _ = @import("builtins/context.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
+    _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");
@@ -135,4 +136,5 @@ test {
     _ = @import("core/runner/vercel/isolated.zig");
     _ = @import("core/runner/vercel/sandbox.zig");
     _ = @import("core/input/paste_framing.zig");
+    _ = @import("core/shared/base64_decode.zig");
 }

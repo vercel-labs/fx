@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 
@@ -21,9 +22,9 @@ fn writeEncodedJson(
     for (entries, 0..) |entry, index| {
         if (index > 0) try writer.writeAll(",");
         try writer.writeAll("{\"question\":");
-        try std.json.Stringify.value(entry.question, .{}, writer);
+        try text_utils.writeJsonCompact(entry.question, writer);
         try writer.writeAll(",\"answer\":");
-        try std.json.Stringify.value(answers[index], .{}, writer);
+        try text_utils.writeJsonCompact(answers[index], writer);
         try writer.writeAll("}");
     }
     try writer.writeAll("]");

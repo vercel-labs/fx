@@ -2610,6 +2610,10 @@ test "diff rows stay terminal-safe and saveable on fuzzed file text" {
     });
 }
 
+test "every saved input of the diff_rows fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").diff_rows);
+}
+
 /// The input's first half is a file before an edit and its second half the
 /// file after it. Whatever the bytes, the saved rows must be valid UTF-8,
 /// both renderings must be terminal-safe, and the resumed full diff must

@@ -4,6 +4,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -36,6 +37,7 @@ const MODERN_RESULT = "MODERN_MCP_TOOL_RESULT";
 const LEGACY_RESULT = "LEGACY_MCP_TOOL_RESULT";
 const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
 const LEGACY_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-legacy-stdio.mjs");
+const DEEP_ELICIT_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-deep-elicit-stdio.mjs");
 const REPO_ROOT = realpathSync(join(import.meta.dirname, "..", ".."));
 
 type FixtureRoot = {
@@ -4095,6 +4097,49 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
     }
   }
 
+  test("a form request nested 200 levels during a tool call gets cancel back", async () => {
+    const root = createRoot("deep-elicitation", DEEP_ELICIT_FIXTURE);
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("Deep question complete."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the deep question fixture."],
+        { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
+      );
+      const replies = readWire(root.wireLogPath).filter((entry) => entry.message.id === "deep-1");
+      expect(result.code).toBe(0);
+      expect(replies).toHaveLength(1);
+      expect(replies[0].message.result).toEqual({ action: "cancel" });
+    } finally {
+      activeGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  test("a modern form request nested 200 levels in a tool call's input round is declined and the call still completes", async () => {
+    const deepSchema = `${'{"a":'.repeat(199)}"x"${"}".repeat(199)}`;
+    const requests = `{"team":{"method":"elicitation/create","params":{"message":"Deep","requestedSchema":{"type":"object","properties":{"name":{"type":"string"}},"x":${deepSchema}}}}}`;
+    const root = createRoot("deep-mrtr", MODERN_FIXTURE, { mode: "mrtr_raw", mrtrRaw: [{ requests, state: RAW_STATE }] });
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("select_mcp", "toolbox", { open: TOOL_NAME }),
+      fakeGatewayToolCall("call_mcp", "toolbox", { run: TOOL_NAME, arguments: { text: "hello" } }),
+      fakeGatewayFinalText("Deep round complete."),
+    ], { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Call the raw round fixture."],
+        { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
+      );
+      expect(result.code).toBe(0);
+    } finally {
+      activeGateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 90_000);
+
   test.skipIf(!tmuxAvailable())(
     "a URL request and a form request in one round both go back under their own keys",
     async () => {
@@ -5794,6 +5839,12 @@ describe("fx mcp call", () => {
     while (!fileText(path).includes(text) && Date.now() < deadline) await Bun.sleep(50);
     return fileText(path).includes(text);
   };
+  // Polls `check` until it holds, for at most `timeoutMs`. Returns whether it did.
+  const waitUntil = async (check: () => boolean, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!check() && Date.now() < deadline) await Bun.sleep(50);
+    return check();
+  };
   // Polls a file until it has text, for at most `timeoutMs`. Returns "" if none came.
   const waitForFileValue = async (path: string, timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
@@ -6124,19 +6175,125 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(toolCalls(root)).toHaveLength(1);
   }, 90_000);
 
-  test("a ninth call while eight are running exits 4, and it never reaches the server", async () => {
-    const root = bridgeRoot("bridge-busy", {}, { mode: "stall_operation", operationTimeoutMs: 15_000 });
-    const holders = Array.from({ length: 8 }, (_, index) =>
-      `"${FX_BIN}" mcp call ${TOOL_NAME} '{"text":"hold${index}"}' > /dev/null 2>&1 &`).join(" ");
-    const seen = await runBridgeCommand(
-      root,
-      `${holders} sleep 3; ${callTo("out.txt", "ninth")}; kill $(jobs -p) 2>/dev/null; wait 2>/dev/null; true`,
-    );
-    expect(seen).toContain("exit=4");
-    expect(seen).toContain("out=0");
-    const texts = toolCalls(root).map((entry) => (entry.message.params?.arguments as { text?: string } | undefined)?.text);
-    expect(texts).not.toContain("ninth");
-    expect(texts.length).toBeLessThanOrEqual(8);
+  // A root whose server answers with a short result: at once, or, with
+  // `hold`, only after the file `release` exists. Then it writes one line to
+  // `started` for each call it gets, so a test sees how many run at once.
+  const queueRoot = (label: string, hold: boolean) => {
+    const root = bridgeRoot(label);
+    const profilePath = join(root.home, ".fx", "mcp.json");
+    const profile = JSON.parse(readFileSync(profilePath, "utf8"));
+    const environment = profile.mcp.fixture.environment;
+    environment.FX_MCP_RESULT_PAD_BYTES = "0";
+    if (hold) {
+      environment.FX_MCP_CALL_RELEASE_PATH = join(root.root, "release");
+      environment.FX_MCP_CALL_STARTED_PATH = join(root.root, "started");
+    }
+    writeFileSync(profilePath, JSON.stringify(profile));
+    return root;
+  };
+  const startedCalls = (root: FixtureRoot) => fileText(join(root.root, "started")).split("\n").filter(Boolean).length;
+  // A command that makes `count` calls at once, then prints how many exited
+  // with each code, as exit<code>=<count>.
+  const manyCalls = (count: number) =>
+    `for i in $(seq 1 ${count}); do ("${FX_BIN}" mcp call ${TOOL_NAME} "{\\"text\\":\\"q$i\\"}" > /dev/null 2> "err$i.txt"; echo $? > "code$i.txt") & done; wait; cat code*.txt | sort | uniq -c | awk '{print "exit" $2 "=" $1}'`;
+  // The exit codes the calls of `manyCalls` wrote so far.
+  const exitCodes = (root: FixtureRoot) =>
+    readdirSync(root.workspace).filter((name) => /^code\d+\.txt$/.test(name)).map((name) => fileText(join(root.workspace, name)).trim());
+  const runQueueCommand = async (root: FixtureRoot, command: string, env: Record<string, string> = {}) => {
+    let seen = "";
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 60_000 }),
+      (body: string) => {
+        seen = toolResultText(body, "run_call");
+        return fakeGatewayFinalText("QUEUE_DONE");
+      },
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway), ...env },
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    return seen;
+  };
+
+  test("eighty calls at once run sixteen at a time, the rest wait their turn, and every one exits 0", async () => {
+    const root = queueRoot("bridge-queue-80", true);
+    let runningAtOnce = -1;
+    let endedWhileHeld = -1;
+    const watcher = (async () => {
+      await waitUntil(() => startedCalls(root) >= 16, 40_000);
+      // No more reach the server while sixteen run, and none fails meanwhile. A
+      // fixed window is the point: no event announces a call that never starts.
+      await Bun.sleep(1000);
+      runningAtOnce = startedCalls(root);
+      endedWhileHeld = exitCodes(root).length;
+      writeFileSync(join(root.root, "release"), "");
+    })();
+    const seen = await runQueueCommand(root, manyCalls(80));
+    await watcher;
+    expect(runningAtOnce).toBe(16);
+    expect(endedWhileHeld).toBe(0);
+    expect(seen).toContain("exit0=80");
+    expect(startedCalls(root)).toBe(80);
+    expect(toolCalls(root)).toHaveLength(80);
+  }, 120_000);
+
+  test("a call that waits past its limit for room exits 4, names the limit, and never reaches the server", async () => {
+    const root = queueRoot("bridge-queue-timeout", true);
+    const watcher = (async () => {
+      await waitUntil(() => exitCodes(root).includes("4"), 40_000);
+      writeFileSync(join(root.root, "release"), "");
+    })();
+    const seen = await runQueueCommand(root, `${manyCalls(17)}; cat err*.txt`, { FX_TEST_MCP_CALL_ROOM_WAIT_MS: "1500" });
+    await watcher;
+    expect(seen).toContain("exit0=16");
+    expect(seen).toContain("exit4=1");
+    expect(seen).toContain("fx already runs 16 fx mcp call requests at once in this process, and this one waited 1500 ms");
+    expect(seen).toContain("Nothing ran");
+    expect(toolCalls(root)).toHaveLength(16);
+  }, 120_000);
+
+  test("eighty calls while no shell call follows all wait, none is refused, and an interact runs every one", async () => {
+    const root = queueRoot("bridge-queue-unfollowed", false);
+    const command = `while [ ! -f go ]; do sleep 0.1; done; ${manyCalls(80)} > counts.txt; grep -l "connection to fx was lost" err*.txt | wc -l > lost.txt`;
+    let waitingBeforeInteract = -1;
+    let endedBeforeInteract = -1;
+    let callsBeforeInteract = -1;
+    const activeGateway = startFakeGateway([
+      fakeGatewayToolCall("run_call", "shell", { action: "run", command, yield_time_ms: 1000 }),
+      async (body: string) => {
+        const runResult = JSON.parse(toolResultText(body, "run_call"));
+        writeFileSync(join(root.workspace, "go"), "");
+        // 64 wait at the bridge for a shell call to follow, and the rest in its listener's queue.
+        const waiting = () => fileText(traceLogFor(root)).split(WAITING_CALL_TRACE).length - 1;
+        await waitUntil(() => waiting() >= 64, 30_000);
+        // A fixed window is the point: no event announces a call that never ends.
+        await Bun.sleep(500);
+        waitingBeforeInteract = waiting();
+        endedBeforeInteract = exitCodes(root).length;
+        callsBeforeInteract = toolCalls(root).length;
+        return fakeGatewayToolCall("interact_call", "shell", { action: "interact", session_id: runResult.session_id, yield_time_ms: 60_000 });
+      },
+      () => fakeGatewayFinalText("QUEUE_DONE"),
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    gateway = activeGateway;
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run the command."], {
+      cwd: root.workspace,
+      env: withCallTrace(root, activeGateway),
+      timeoutMs: 90_000,
+    });
+    expect(result.code).toBe(0);
+    expect(waitingBeforeInteract).toBe(64);
+    expect(endedBeforeInteract).toBe(0);
+    expect(callsBeforeInteract).toBe(0);
+    expect(await waitForFileValue(join(root.workspace, "lost.txt"), 10_000)).toBe("0");
+    expect(fileText(join(root.workspace, "counts.txt"))).toContain("exit0=80");
+    expect(toolCalls(root)).toHaveLength(80);
   }, 120_000);
 
   // A socket that answers like an fx bridge, so the client's own refusals

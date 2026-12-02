@@ -2,7 +2,6 @@
 //! `vt_emulator.Grid` without a TTY or signals.
 
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const question_prompt = @import("../core/agent/question_prompt.zig");
 const wait_card = @import("../core/agent/wait_card.zig");
@@ -20,7 +19,6 @@ const builtin_commands = @import("../builtins/commands.zig");
 
 const surface_frame = @import("footer/surface_frame.zig");
 const surface_invalidation = @import("footer/surface_invalidation.zig");
-const interaction_state = @import("footer/interaction_state.zig");
 const approval_prompt = @import("../core/permissions/approval_prompt.zig");
 const render_input = @import("footer/render_input.zig");
 const footer_viewport = @import("footer/viewport.zig");

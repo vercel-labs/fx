@@ -4106,7 +4106,8 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
           await session.waitForText("__FX_EXIT_0__", TIMEOUT);
           const scrollback = await session.captureFullScrollback();
           expect(scrollback).toContain("Local done.");
-          expect(scrollback).toContain("● Running on remote sleep 2; echo done");
+          // The row names the command's programs, as the TUI's does.
+          expect(scrollback).toContain("● Running on remote sleep, echo");
           expect(scrollback).toContain("● Running echo local-ok");
           expect(scrollback).not.toContain("on remote echo local-ok");
         },

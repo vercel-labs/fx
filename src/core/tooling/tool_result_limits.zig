@@ -160,7 +160,7 @@ pub fn truncateText(arena: std.mem.Allocator, opts: TruncateOptions) ![]const u8
     const parts = truncatedParts(opts.text, opts.max_bytes, opts.marker);
     if (!parts.cut) return parts.kept;
 
-    debug_trace.logf(
+    debug_trace.logfDynamic(
         opts.trace_scope,
         "model-facing tool result truncated label={s} original_bytes={d} cap_bytes={d}",
         .{ opts.trace_label, opts.text.len, opts.max_bytes },

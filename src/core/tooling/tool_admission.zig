@@ -1016,6 +1016,9 @@ fn directGitPushBranch(
         return null;
     }
     for (argv.tokens) |token| {
+        // A word that starts with an unquoted `#` starts a comment, so the
+        // words after it are not the branch that git pushes.
+        if (token.raw.len > 0 and token.raw[0] == '#') return null;
         if (!token.quoted and (command_lex.redirection_kind(token.value) != null or
             std.mem.eql(u8, token.value, "|") or
             std.mem.eql(u8, token.value, "||") or
@@ -1120,9 +1123,18 @@ test "direct git push branch proof accepts only explicit literal operands" {
         "git push origin $(current-branch)",
         "git push origin feature/*",
         "git push origin feature/media-ui && printf done",
+        // The `#` starts a comment, so the last word is not the pushed branch.
+        "git push origin feature/media-ui # other-branch",
+        "git push origin #feature/media-ui",
     }) |command| {
         try std.testing.expect(try directGitPushBranch(arena, command) == null);
     }
+    // The shell pushes `feature/media-ui\r`, so the proof keeps the `\r` and
+    // no longer matches the current branch.
+    try std.testing.expectEqualStrings(
+        "feature/media-ui\r",
+        (try directGitPushBranch(arena, "git push origin feature/media-ui\r")).?,
+    );
 }
 
 /// What `/trace` keeps of one review's result.
@@ -2397,9 +2409,9 @@ fn canonicalVisionPathCall(
     var arguments: std.Io.Writer.Allocating = .init(arena);
     defer arguments.deinit();
     try arguments.writer.writeAll("{\"paths\":");
-    try std.json.Stringify.value(canonical_paths, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(canonical_paths, &arguments.writer);
     try arguments.writer.writeAll(",\"focus\":");
-    try std.json.Stringify.value(request.focus, .{}, &arguments.writer);
+    try text_utils.writeJsonCompact(request.focus, &arguments.writer);
     try arguments.writer.writeByte('}');
     return .{
         .id = call.id,

@@ -7,7 +7,7 @@
 import { tokenString } from "./subscription.js";
 
 const encoder = new TextEncoder();
-const reservedNames = new Set(["gateway", "codex", "grok", "google"]);
+const reservedNames = new Set(["gateway", "google", "codex", "grok"]);
 const namePattern = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
 const loopbackHosts = new Set(["localhost", "127.0.0.1", "[::1]"]);
 const providerFields = new Set(["name", "baseUrl", "models", "modelDefaults", "titleModel", "visionModel"]);

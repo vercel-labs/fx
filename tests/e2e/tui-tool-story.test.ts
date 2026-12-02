@@ -1154,6 +1154,71 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a command with a long quoted message or a secret reads by its program while it runs and once it ran, at each width, as after resume",
+  async () => {
+    // A message with escaped quotes after a key name the secret mask reads,
+    // as an agent sends to another pane, and a command with a secret before
+    // it. Each script waits until the test lets it end.
+    const message =
+      "Reviewer: fix the trace mask now. A double-quoted value inside a JSON tool payload (for example API_KEY=\\\"...\\\") stays in plain text in /trace. Work in a fresh worktree, and add a test that fails first with fake secrets.";
+    const finalText = "Both messages are sent.";
+    // The first comes back still running, as when steering arrives.
+    const steps: StoryStep[] = [
+      { at: 0, calls: [{ name: "shell", input: { action: "run", command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`, yield_time_ms: 500 } }] },
+      {
+        at: 1,
+        text: "The first message is still sending.",
+        calls: [{ name: "shell", input: { action: "run", command: 'API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 "hi there"', yield_time_ms: 60_000 } }],
+      },
+      { at: 2, text: finalText },
+    ];
+    const rows = (pane: string) => paneLines(pane).filter((line) => /^[●├└] /.test(line) && !line.startsWith("● Reviewer"));
+    const expectShortRows = (pane: string) => {
+      const shown = rows(pane);
+      expect(shown.some((line) => /send\.sh 92|Reviewer|FAKEVALUE|API_KEY|rexboard/.test(line))).toBe(false);
+      return shown;
+    };
+    for (const width of [40, 80, 120]) {
+      const root = createStoryRoot();
+      roots.push(root);
+      mkdirSync(join(root.workspace, "rexboard"));
+      writeFileSync(join(root.workspace, "rexboard", "send.sh"), 'while [ ! -f "released-$1" ]; do sleep 0.1; done\necho "sent to $1"\n');
+      const gateway = startStoryGateway(steps);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({ cwd: root.workspace, env: storyEnv(root, gateway), width, height: 60 });
+      sessions.push(session);
+      await session.waitForComposer();
+      await session.sendText("send both messages");
+
+      // Each row names its program and script, not the message or the
+      // secret: while the second command runs, and once it ran.
+      const running = await session.waitForText(/^● Still running sh send\.sh$[\s\S]*^● Running sh send\.sh$/m, TIMEOUT);
+      expect(expectShortRows(running)).toEqual(["● Still running sh send.sh", "● Running sh send.sh"]);
+      writeFileSync(join(root.workspace, "released-926"), "");
+      await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
+      const live = expectShortRows(await session.waitForComposer(TIMEOUT));
+      expect(live).toEqual(["● Still running sh send.sh", "● Ran sh send.sh ✓"]);
+      await session.kill();
+      sessions.splice(sessions.indexOf(session), 1);
+
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: root.workspace,
+        env: storyEnv(root, gateway),
+        width,
+        height: 60,
+      });
+      sessions.push(resumed);
+      await resumed.waitForText(finalText, TIMEOUT);
+      expect({ width, rows: expectShortRows(await resumed.waitForComposer(TIMEOUT)) }).toEqual({ width, rows: live });
+      await resumed.kill();
+      sessions.splice(sessions.indexOf(resumed), 1);
+    }
+  },
+  TIMEOUT * 6,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a row of several commands counts its calls while it runs, once it ran, at a narrow width, and after resume",
   async () => {
     const root = createStoryRoot();
@@ -1337,6 +1402,75 @@ test.skipIf(!tmuxAvailable())(
     sessions.push(resumed);
     await resumed.waitForText("The session saved the notes.", TIMEOUT);
     expectNames(paneLines(await resumed.waitForComposer(TIMEOUT)));
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a session's interact and stop that send a null or empty command name the session's program, live and after resume",
+  async () => {
+    // Strict-schema models send null, "" or "null" for the fields an action
+    // does not use, and the shell tool drops them before it runs. The rows
+    // still name the session's program, never its launch command or the
+    // secret before it.
+    const secret = "FAKEVALUE" + "1234567890".repeat(5);
+    const finalText = "The sleep is stopped.";
+    const { root, gateway, session, pane, tape } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 } }] },
+        { at: 1, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 } }] },
+        { at: 2, calls: [{ name: "shell", input: { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 } }] },
+        { at: 3, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1", command: "null" } }] },
+        { at: 4, text: finalText },
+      ],
+      { prompt: "start a sleep, then stop it", finalText, width: 40, record: true },
+    );
+    const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
+    const live = rows(paneLines(pane));
+    expect(live).toEqual(["● Stopped sleep · 4 calls ✓"]);
+    expect(pane).not.toContain("FAKEVALUE");
+    // No frame drew the secret while the calls ran.
+    const frames = await runFx(["replay", tape!, "--frames"], { cwd: root.workspace, env: { HOME: root.home } });
+    expect(frames.code).toBe(0);
+    expect(frames.stdout).not.toContain("FAKEVALUE");
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const { lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /The sleep is stopped\./, width: 40 });
+    expect(rows(lines)).toEqual(live);
+    expect(lines.join("\n")).not.toContain("FAKEVALUE");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "a call that carries a session_id it does not act on keeps its own row, live and after resume",
+  async () => {
+    // A strict-schema model sends "null" for a run's unused session_id, and
+    // the shell drops it, so the run still starts session shell-1 and joins
+    // its stop's row. A read that carries shell-1 reads its file, and its
+    // row names the file, never the session's launch command.
+    const secret = "FAKEVALUE" + "1234567890".repeat(5);
+    const finalText = "The sleep is stopped.";
+    const { root, gateway, session, pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, session_id: "null", yield_time_ms: 500 } }] },
+        { at: 1, calls: [{ name: "read_file", input: { path: "desktop/src/main.ts", session_id: "shell-1" } }] },
+        { at: 2, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1" } }] },
+        { at: 3, text: finalText },
+      ],
+      { prompt: "start a sleep, read main.ts, then stop the sleep", finalText, width: 40 },
+    );
+    const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
+    const live = rows(paneLines(pane));
+    expect(live).toEqual(["● Ran a command, read a file", "├ Stopped sleep · 2 calls", "└ Read main.ts"]);
+    expect(pane).not.toContain("FAKEVALUE");
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const { lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /The sleep is stopped\./, width: 40 });
+    expect(rows(lines)).toEqual(live);
+    expect(lines.join("\n")).not.toContain("FAKEVALUE");
   },
   TIMEOUT * 3,
 );

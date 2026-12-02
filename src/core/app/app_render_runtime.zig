@@ -1238,7 +1238,7 @@ pub fn Runtime(comptime App: type) type {
         fn transcriptInputPending(context: *anyopaque) bool {
             const app: *App = @ptrCast(@alignCast(context));
             if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
-            const state = app.terminal.pollInput(0) catch |err| {
+            const state = app.terminal.peekInput() catch |err| {
                 debug_trace.logf(
                     "frame_schedule",
                     "input_poll_failed err={s}",
@@ -4092,7 +4092,7 @@ const BufferedInputCheckpointTestApp = struct {
     };
 
     const Terminal = struct {
-        fn pollInput(_: *Terminal, _: i32) !PollState {
+        fn peekInput(_: *Terminal) !PollState {
             return .{};
         }
     };
@@ -4109,6 +4109,32 @@ test "transcript checkpoint sees input retained above an empty terminal" {
     var checkpoint = Runtime(BufferedInputCheckpointTestApp).transcriptBuildCheckpoint(&app).?;
 
     try std.testing.expectError(error.InputPending, build_checkpoint.poll(&checkpoint));
+}
+
+const WakeKeepingTestApp = struct {
+    terminal: shell_runtime.TerminalState = .{},
+    input_runtime: core_input_runtime.Runtime = .{},
+    terminal_input_runtime: ui_input.Runtime = .{},
+};
+
+test "the transcript's input check leaves a resize wake for the event loop" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (wake_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake = [_]u8{1};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(wake_pipe[1], &wake, 1));
+    var app = WakeKeepingTestApp{ .terminal = .{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe } };
+
+    try std.testing.expect(!Runtime(WakeKeepingTestApp).transcriptInputPending(&app));
+
+    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
 }
 
 const CoordinatorFaultTestApp = struct {

@@ -10,7 +10,6 @@ const config = @import("config.zig");
 const consent = @import("consent.zig");
 const decide = @import("decide.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const launch = @import("launch.zig");
 const remote_slot = @import("remote_slot.zig");

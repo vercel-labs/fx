@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
+const gateway_base_url = @import("../shared/gateway_base_url.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -276,6 +277,7 @@ pub const ConfigDiagnosticCause = enum {
     reserved_provider_id,
     mod_provider_problem,
     unsupported_proxy,
+    refused_gateway_base_url,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -287,6 +289,11 @@ pub const ConfigDiagnostic = struct {
 
     pub fn reportAtStartup(self: ConfigDiagnostic) bool {
         return self.cause != .legacy_workspace_preferences and self.note() == null;
+    }
+
+    /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
+    pub fn isWarning(self: ConfigDiagnostic) bool {
+        return self.cause == .refused_gateway_base_url;
     }
 
     /// A one-line note for the user instead of a configuration issue.
@@ -1135,6 +1142,10 @@ fn loadMergedSettingsDetailedWithOptionalHome(
             errdefer alloc.free(text);
             try diagnostics.append(alloc, .{ .layer = .user, .cause = .unsupported_proxy, .message = text });
         }
+        if (try refusedGatewayBaseUrlWarning(alloc)) |text| {
+            errdefer alloc.free(text);
+            try diagnostics.append(alloc, .{ .layer = .user, .cause = .refused_gateway_base_url, .message = text });
+        }
     }
 
     return .{
@@ -1147,6 +1158,15 @@ fn loadMergedSettingsDetailedWithOptionalHome(
         .prompt_history_store_allowed = prompt_history_store_allowed,
         .additional_directories = additional_directories,
         .additional_directory_sources = additional_directory_sources,
+    };
+}
+
+/// The startup warning for a refused `FX_GATEWAY_BASE_URL`, or null when the variable is unset or accepted.
+fn refusedGatewayBaseUrlWarning(alloc: Allocator) error{OutOfMemory}!?[]u8 {
+    const value = io_mod.getenv(gateway_base_url.env_name);
+    return switch (gateway_base_url.decide(value)) {
+        .refused => |refusal| try gateway_base_url.warningText(alloc, value.?, refusal),
+        .unset, .accepted => null,
     };
 }
 
@@ -2540,13 +2560,13 @@ const max_shortcut_problem_bytes = 48;
 /// records the field that failed; the rest of the profile still loads.
 fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.Value) !void {
     var problem: shortcut_rules.Problem = .{};
-    const map = shortcut_rules.parseJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
+    shortcut_rules.validateJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
         settings.shortcut_problem = try shortcutProblemKey(alloc, problem);
         return;
     };
     const stored = try alloc.create(shortcut_rules.Map);
     errdefer alloc.destroy(stored);
-    stored.* = map;
+    try shortcut_rules.parseJsonObjectInto(value, builtin_commands.shortcutMayBind, stored);
     settings.shortcuts = stored;
 }
 
@@ -2793,7 +2813,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         .bool => |b| try writer.writeAll(if (b) "true" else "false"),
         .integer => |i| try writer.print("{d}", .{i}),
         .float => |f| try writer.print("{d}", .{f}),
-        .string => |s| try std.json.Stringify.value(s, .{}, writer),
+        .string => |s| try text_utils.writeJsonCompact(s, writer),
         .array => |arr| {
             try writer.writeByte('[');
             for (arr.items, 0..) |item, idx| {
@@ -2809,7 +2829,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
             while (it.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonValue(writer, entry.value_ptr.*);
             }
@@ -5804,7 +5824,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
         const layer: SettingsLayer = if (key.where == .project_safe) .project else .profile;
         const wrong = switch (key.kind) {
             .string, .string_or_null => try alloc.dupe(u8, "5"),
-            .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children[0]}),
+            .switches => try alloc.print("{{\"{s}\": \"wrong\"}}", .{key.children()[0]}),
             .refused => try alloc.dupe(u8, "true"),
             else => try alloc.dupe(u8, "\"wrong\""),
         };
@@ -5815,11 +5835,11 @@ test "the settings list gives the types, values, and bounds the settings parser 
         if (key.kind != .refused) {
             const right = switch (key.kind) {
                 .boolean => try alloc.dupe(u8, "true"),
-                .integer => try alloc.print("{d}", .{key.minimum orelse 0}),
-                .string => try alloc.print("\"{s}\"", .{if (key.values.len > 0) key.values[0] else "dark"}),
+                .integer => try alloc.print("{d}", .{key.minimum() orelse 0}),
+                .string => try alloc.print("\"{s}\"", .{if (key.values().len > 0) key.values()[0] else "dark"}),
                 .string_or_null => try alloc.dupe(u8, "\"auto\""),
                 .strings => try alloc.dupe(u8, "[]"),
-                .switches => try alloc.print("{{\"{s}\": true}}", .{key.children[0]}),
+                .switches => try alloc.print("{{\"{s}\": true}}", .{key.children()[0]}),
                 else => try alloc.dupe(u8, "{}"),
             };
             defer alloc.free(right);
@@ -5830,12 +5850,12 @@ test "the settings list gives the types, values, and bounds the settings parser 
 
         // A map's values are checked by its own tests; a plain string key
         // takes each listed value as its whole value.
-        if (key.kind == .string) for (key.values) |value| {
+        if (key.kind == .string) for (key.values()) |value| {
             const json = try alloc.print("\"{s}\"", .{value});
             defer alloc.free(json);
             try expectSettingForTest(layer, key.name, json, true);
         };
-        if (key.minimum) |minimum| {
+        if (key.minimum()) |minimum| {
             const at = try alloc.print("{d}", .{minimum});
             defer alloc.free(at);
             const below = try alloc.print("{d}", .{minimum - 1});
@@ -5843,7 +5863,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, at, true);
             try expectSettingForTest(layer, key.name, below, false);
         }
-        if (key.maximum) |maximum| {
+        if (key.maximum()) |maximum| {
             const at = try alloc.print("{d}", .{maximum});
             defer alloc.free(at);
             const above = try alloc.print("{d}", .{maximum + 1});
@@ -5851,7 +5871,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
             try expectSettingForTest(layer, key.name, at, true);
             try expectSettingForTest(layer, key.name, above, false);
         }
-        if (key.max_items) |max_items| {
+        if (key.maxItems()) |max_items| {
             var items: std.Io.Writer.Allocating = .init(alloc);
             defer items.deinit();
             try items.writer.writeAll("[\"slug-0\"");
@@ -5870,7 +5890,7 @@ test "the settings list gives the types, values, and bounds the settings parser 
 test "the settings list names every value the settings enums accept" {
     const listed = struct {
         fn has(name: []const u8, value: []const u8) bool {
-            for (settings_keys.find(name).?.values) |listed_value| {
+            for (settings_keys.find(name).?.values()) |listed_value| {
                 if (std.mem.eql(u8, listed_value, value)) return true;
             }
             return false;
@@ -5885,7 +5905,7 @@ test "the settings list names every value the settings enums accept" {
         if (types.parseCredentialSource(@tagName(source)) != null) try std.testing.expect(listed.has("credential_source", @tagName(source)));
     }
     for (std.meta.tags(tool_placement.Placement)) |placement| try std.testing.expect(listed.has("tool_placement", @tagName(placement)));
-    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values.len);
+    try std.testing.expectEqual(std.meta.tags(tool_placement.Placement).len, settings_keys.find("tool_placement").?.values().len);
 }
 
 test "experimental.monitor is read from the profile only and stays off by default" {
@@ -6071,6 +6091,13 @@ fn installFixtureMod(
     try writeFixtureFile(tmp.dir, mf_rel, mod_json);
     const outcome = try mods.add(alloc, mods_root, mod_name, src_abs);
     try std.testing.expectEqual(mods.Outcome.ok, outcome);
+}
+
+test "only a refused gateway base URL is a warning diagnostic" {
+    const warning: ConfigDiagnostic = .{ .layer = .user, .cause = .refused_gateway_base_url };
+    const proxy: ConfigDiagnostic = .{ .layer = .user, .cause = .unsupported_proxy };
+    try std.testing.expect(warning.isWarning());
+    try std.testing.expect(!proxy.isWarning());
 }
 
 fn hasDiagnosticContaining(diagnostics: []const ConfigDiagnostic, needle: []const u8) bool {

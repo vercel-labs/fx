@@ -1,9 +1,9 @@
 const std = @import("std");
+const collections = @import("../core/shared/collections.zig");
 const observation = @import("../core/agent/runtime/observation.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const fake_server = @import("../core/mcp_host/fake_server.zig");
 const mcp_runtime = @import("../core/mcp_host/runtime.zig");
-const skill_contract = @import("../core/skills/skill_contract.zig");
 const std_builtin = @import("builtin");
 const continuation = @import("../core/continuation/continuation.zig");
 const command_admission = @import("../core/permissions/command_admission.zig");
@@ -14,7 +14,6 @@ const model_provider = @import("../core/config/model_provider.zig");
 const host = @import("../core/hosts/host.zig");
 const host_target = @import("../core/hosts/target.zig");
 const session_title_generation = @import("../core/session/session_title_generation.zig");
-const token_pass = @import("../core/gateway/token_pass.zig");
 const token_pass_team = @import("../core/gateway/token_pass_team.zig");
 const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
@@ -54,11 +53,9 @@ const mrtr = @import("../core/mcp/mrtr.zig");
 const mcp_tools = @import("../core/mcp/features/tools.zig");
 const permission_auto_classifier = @import("../core/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("../core/permissions/auto_classifier_context.zig");
-const permission_gate = @import("../core/permissions/permission_gate.zig");
 const permissions = @import("../core/permissions/permissions.zig");
 const permission_request = @import("../core/permissions/permission_request.zig");
 const session_codec = @import("../core/session/session_codec.zig");
-const session_log = @import("../core/session/session_log.zig");
 const session_store = @import("../core/session/session_store.zig");
 const session_adapter = @import("../core/session/session_adapter.zig");
 const turn_capture = @import("../core/workspace/turn_capture.zig");
@@ -90,7 +87,6 @@ const tool_projection_mod = @import("../core/tooling/tool_projection.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const tool_admission = @import("../core/tooling/tool_admission.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
-const tool_specs = @import("../core/tooling/tool_specs.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
 const tool_presentation = @import("../core/tooling/tool_presentation.zig");
@@ -106,6 +102,7 @@ else
     struct {};
 const types = @import("../core/shared/types.zig");
 const history_range = @import("../core/shared/history_range.zig");
+const recovery_rules = @import("../core/recovery/recovery.zig");
 const worker_runtime = @import("../core/agent/worker_runtime.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
@@ -372,6 +369,10 @@ test "a notice title is trimmed text or none on fuzzed text" {
     });
 }
 
+test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_notice_title);
+}
+
 const AgentMessageKind = enum {
     assistant,
     operational,
@@ -474,7 +475,7 @@ const AcpContext = struct {
     /// card stands. Keys are owned copies of provider call ids so the ID
     /// stays stable from permission review through execution, and are freed
     /// only in `deinitPublishedToolCalls` at turn end (`RULES.md` R3.9).
-    published_tool_calls: std.StringHashMapUnmanaged(PublishedToolCall) = .empty,
+    published_tool_calls: collections.StringArrayMap(PublishedToolCall) = .empty,
     published_tool_calls_mutex: std.Io.Mutex = .init,
     /// Calls whose command output ended partway through a character. A
     /// command's worker thread sends its output, and keeps sending after
@@ -1370,6 +1371,51 @@ test "a host tool answer that came before the cancel is kept, and one that came 
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
 }
 
+/// Answers a host tool request with `result_json`. When `once` is set, it arms
+/// the allocator first, so the next allocation fails: the parse of the answer.
+const AnswerHostToolResult = struct {
+    state: *server.ServerState,
+    result_json: []const u8,
+    once: ?*testing_allocator.OneShotFailure = null,
+
+    fn onFrame(raw: ?*anyopaque, bytes: []const u8) anyerror!void {
+        if (std.mem.find(u8, bytes, "libfx/tool_call") == null) return;
+        const self: *AnswerHostToolResult = @ptrCast(@alignCast(raw.?));
+        if (self.once) |once| once.fail_index = once.index;
+        const state = self.state;
+        const io = io_mod.getIo();
+        state.outbound_mutex.lockUncancelable(io);
+        defer state.outbound_mutex.unlock(io);
+        const pending = state.pending_outbound.getPtr(state.next_outbound_request_id - 1) orelse return;
+        pending.response = .{ .result_json = try state.alloc.dupe(u8, self.result_json) };
+        state.outbound_cond.broadcast(io);
+    }
+};
+
+test "FXC-2206: a host tool result whose parse runs out of memory returns OutOfMemory, and bad JSON stays an invalid result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    var answer: AnswerHostToolResult = .{ .state = &state, .result_json = "{\"content\":\"host ok\"}", .once = &once };
+    state.writer = jsonrpc.Writer.initCallback(&answer, AnswerHostToolResult.onFrame);
+    try std.testing.expectError(error.OutOfMemory, callHostTool(&state, once.allocator(), "lookup", "call_1", "{}", 1024, null));
+    try std.testing.expect(once.induced);
+
+    var bad = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer bad.deinit();
+    var bad_answer: AnswerHostToolResult = .{ .state = &bad, .result_json = "{" };
+    bad.writer = jsonrpc.Writer.initCallback(&bad_answer, AnswerHostToolResult.onFrame);
+    const result = try callHostTool(&bad, alloc, "lookup", "call_2", "{}", 1024, null);
+    switch (result) {
+        .failure => |text| try std.testing.expectEqualStrings("Host tool returned an invalid result", text),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1472,15 +1518,14 @@ fn callHostTool(
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer params.deinit();
     params.writer.writeAll("{\"sessionId\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(
+    text_utils.writeJsonCompact(
         if (state.active_session) |*session| session.session_id else "",
-        .{},
         &params.writer,
     ) catch return error.OutOfMemory;
     params.writer.writeAll(",\"name\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(name, .{}, &params.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(name, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"toolCallId\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(call_id, .{}, &params.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(call_id, &params.writer) catch return error.OutOfMemory;
     params.writer.writeAll(",\"input\":") catch return error.OutOfMemory;
     params.writer.writeAll(arguments_json) catch return error.OutOfMemory;
     params.writer.writeByte('}') catch return error.OutOfMemory;
@@ -1513,8 +1558,10 @@ fn callHostTool(
     }
     const raw = response.result_json orelse
         return .{ .failure = try alloc.dupe(u8, "Host tool returned no result") };
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") },
+    };
     defer parsed.deinit();
     if (parsed.value != .object) {
         return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
@@ -1926,7 +1973,7 @@ fn handleManualCompact(
     }
 
     const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
-    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(arena, history);
+    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
     // The summary works in `c_allocator` under the arena, which frees as the
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
@@ -2141,16 +2188,12 @@ pub fn handlePromptWithInputId(
     var continued_turn: ?continuation.Stop = null;
     var recovery_resume: ?types.RecoveryResume = null;
     // A native resume takes its turn out of the history until the continued
-    // turn reaches it. An error, or a turn whose save fails, puts the turn
-    // back and drops the continuation's base, so the next prompt still reads
-    // the stopped turn.
+    // turn reaches it. An error, or a turn whose save fails, ends the
+    // continuation and puts the turn back, so the next prompt, a retry, and a
+    // reload all still read the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
     defer if (comptime server.has_v2_session_store) {
-        if (native_taken) |taken| {
-            session.session_rt.returnNewestTurn(taken);
-            session.v2.?.setContinuesYielded(null);
-            debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});
-        }
+        if (native_taken) |taken| returnStoppedTurn(state.alloc, session, taken);
     };
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2212,7 +2255,7 @@ pub fn handlePromptWithInputId(
         v2.setContinuesYielded(&entry.execution);
         continued_turn = if (found.yielded) .yielded else .interrupted;
         // No age is passed, so a turn of any age continues at once.
-        recovery_resume = .{ .record = found.record, .stale = false };
+        recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .stale = false };
     } else if (prompt_input.continue_recovery) {
         return .{
             .rpc_error = .{
@@ -2286,12 +2329,11 @@ pub fn handlePromptWithInputId(
     defer types.freeHistoryTurnSlice(alloc, context_history);
     var context_snapshot = try state.context_snapshot.dupe(alloc);
     defer context_snapshot.deinit(alloc);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        session.session_rt.agent.history.items,
-    );
-    defer alloc.free(root_user_intent_context);
+    // The ACP client sends what its person typed. A continued turn keeps the
+    // author of the message that opened it, so one a subagent's report opened
+    // trusts the user's last request when it starts, never the report, as the
+    // report's own turn did (`runReportTurns`).
+    const prompt_author: types.MessageAuthor = if (recovery_checkpoint) |checkpoint| checkpoint.user.author else .user;
 
     const current_images = if (recovery_checkpoint) |checkpoint| checkpoint.user.images else prompt_input.images;
     const authorized_image_catalog = if (recovery_checkpoint != null)
@@ -2308,6 +2350,7 @@ pub fn handlePromptWithInputId(
         .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else 0,
         .input_id = unused_v2_input_id,
         .prompt = @constCast(owned_prompt),
+        .author = prompt_author,
         .images = @constCast(current_images),
         .authorized_image_catalog = authorized_image_catalog,
         .model = session.model,
@@ -2316,7 +2359,6 @@ pub fn handlePromptWithInputId(
         .permission_mode = captured_permission_mode,
         .history = context_history,
         .unversioned_history_count = session.session_rt.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = first_grants,
         .context_snapshot = context_snapshot,
         .attached_files = .{
@@ -2900,20 +2942,21 @@ fn parsePromptInput(alloc: Allocator, params_json: []const u8) !ParsedPromptInpu
 /// the returned bytes.
 fn decodePromptImageData(alloc: Allocator, data_value: std.json.Value) ![]u8 {
     if (data_value != .string) return error.InvalidPromptImage;
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(data_value.string) catch
+    const decoder = @import("../core/shared/base64_decode.zig").standard;
+    const decoded_len = decoder.calcSizeForSlice(data_value.string) catch
         return error.InvalidPromptImage;
     if (decoded_len == 0) return error.InvalidPromptImage;
     if (decoded_len > image_attachments.max_image_bytes) {
         return error.ImageTooLarge;
     }
-    if (std.base64.standard.Encoder.calcSize(decoded_len) != data_value.string.len) {
+    if (std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(decoded_len) != data_value.string.len) {
         return error.InvalidPromptImage;
     }
     const decoded = try alloc.alloc(u8, decoded_len);
     errdefer alloc.free(decoded);
     // The standard decoder rejects non-zero padding bits, so canonical
     // validation needs no second encoded buffer.
-    std.base64.standard.Decoder.decode(decoded, data_value.string) catch
+    decoder.decode(decoded, data_value.string) catch
         return error.InvalidPromptImage;
     return decoded;
 }
@@ -3878,11 +3921,13 @@ fn requestAcpPermission(
 }
 
 fn writeValidatedToolArguments(alloc: Allocator, writer: *std.Io.Writer, arguments_json: []const u8) !void {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch
-        return error.InvalidToolArgumentsJson;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolArgumentsJson,
+    };
     defer parsed.deinit();
     if (jsonrpc.exceedsValueDepth(parsed.value)) return error.InvalidToolArgumentsJson;
-    try std.json.Stringify.value(parsed.value, .{}, writer);
+    try text_utils.writeJsonCompact(parsed.value, writer);
 }
 
 fn writePermissionOption(
@@ -4471,8 +4516,8 @@ const AcpUnansweredApprovalCheck = struct {
 /// The prompt ends once its whole tree is quiet: each report
 /// or message a subagent sends runs as the session's next turn, and a report
 /// shows on the subagent call that sent the work. A turn
-/// started this way is the child's, never the user's, so its root context
-/// stays the user's own request. Returns the prompt's outcome when a turn
+/// started this way is the child's, never the user's, so the root context it
+/// builds when it starts holds the user's requests, never the report. Returns the prompt's outcome when a turn
 /// ends it early. Each turn's usage is added to `usage_total` when it ends.
 fn runReportTurns(
     state: *server.ServerState,
@@ -4498,9 +4543,15 @@ fn runReportTurns(
             // Main's turn left subagent approvals unanswered: ask the ACP
             // client directly (`tests/tla/subagent/ParentApproval.tla` `AskClient`).
             .approvals_unanswered => {
+                // Between turns, so the user's requests in the history are
+                // all the check trusts.
+                const history = try session.session_rt.snapshotHistory(alloc);
+                defer types.freeHistoryTurnSlice(alloc, history);
+                const root_user_intent_context = try auto_classifier_context.forTurn(alloc, null, history);
+                defer alloc.free(root_user_intent_context);
                 var check = AcpUnansweredApprovalCheck{
                     .ctx = ctx,
-                    .root_user_intent_context = base.root_user_intent_context,
+                    .root_user_intent_context = root_user_intent_context,
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                 };
                 const resolved = tree.askUnansweredApprovals(&session.cancel_flag, .{
@@ -4691,6 +4742,37 @@ fn commitCancelledJournalTurn(alloc: Allocator, session_alloc: Allocator, sessio
     };
     defer cancelled.deinit(session_alloc);
     try persistAcpHistoryTurn(alloc, session, cancelled.interruptedTurn(), prompt_input, session_alloc);
+}
+
+/// The saved record a native resume continues from. A record whose resume
+/// asks the user first, as one after repeated crashes or one saved while a
+/// terminal waited for its user does, would wait for an answer ACP has no
+/// way to send. The client's request to continue is that answer, so the
+/// request starts without the record, as a new one does.
+fn resumeRecord(saved: ?recovery_rules.Record, yielded: bool) ?recovery_rules.Record {
+    const record = saved orelse return null;
+    var probe: recovery_rules.State = .{};
+    const plan = recovery_rules.step(&probe, .{ .start = .{ .resume_from = record, .continues = yielded } }, 0);
+    if (plan.send != null) return record;
+    debug_trace.logf("session", "event=acp_resume_record_dropped reason=asks_user need={s}", .{if (probe.need) |need| @tagName(need) else "none"});
+    return null;
+}
+
+/// Gives the history back the stopped turn a native resume took, when the
+/// continued turn did not reach the history: the continuation ends, and the
+/// turn goes back whole, as a reload reads it
+/// (`session_adapter.Session.endFailedContinuation`). A turn that cannot go
+/// back is freed, with a trace line.
+fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionState, taken: session_runtime.SessionRuntime.TakenTurn) void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    session.v2.?.endFailedContinuation();
+    session.session_rt.restoreTakenTurn(session_alloc, taken) catch |err| {
+        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={s}", .{@errorName(err)});
+        types.freeHistoryTurn(session_alloc, taken.turn);
+        return;
+    };
+    debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});
 }
 
 fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_store.SessionChildCapability {
@@ -5105,6 +5187,23 @@ pub fn sendSettingsHookNotices(
             debug_trace.logf("hooks", "dropped settings hook notice for ACP: bytes={d}: {s}", .{ notice.text.len, @errorName(err) });
         };
     }
+}
+
+/// Shows the refused `FX_GATEWAY_BASE_URL` warning once per process, on the first session that starts. A client without
+/// `session.notices` gets nothing: agent text outside a turn would show as a stray message.
+pub fn sendGatewayBaseUrlWarning(state: *server.ServerState, session_id: []const u8) void {
+    if (comptime host_target.is_wasm) return;
+    const text = state.gateway_base_url_warning orelse return;
+    state.gateway_base_url_warning = null;
+    defer state.alloc.free(text);
+    if (!state.client_notices) {
+        debug_trace.logf("acp", "kept gateway warning off ACP: client has no notices: bytes={d}", .{text.len});
+        return;
+    }
+    var ctx: AcpContext = .{ .alloc = state.alloc, .state = state, .session_id = session_id };
+    ctx.sendNotice(.warning, text) catch |err| {
+        debug_trace.logf("acp", "dropped gateway warning for ACP: bytes={d}: {s}", .{ text.len, @errorName(err) });
+    };
 }
 
 /// ACP sends a notice as plain text, so the topic is not shown.
@@ -5600,7 +5699,7 @@ fn finishAcpUrlElicitations(
             var params: std.Io.Writer.Allocating = .init(alloc);
             defer params.deinit();
             params.writer.writeAll("{\"elicitationId\":") catch continue;
-            std.json.Stringify.value(id, .{}, &params.writer) catch continue;
+            text_utils.writeJsonCompact(id, &params.writer) catch continue;
             params.writer.writeByte('}') catch continue;
             responder.acp.state.writer.writeNotification(
                 alloc,
@@ -5841,6 +5940,24 @@ test "ACP lifecycle action preserves dynamic MCP availability boundaries" {
     const builtin = dynamicMcpToolAvailable(builtin_tools.registry, "terminal", &.{"shell"}, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
     try std.testing.expect(!builtin);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
+    // A request a crash cut off, then the resume of it that crashed too.
+    var first: recovery_rules.State = .{};
+    const sending = recovery_rules.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var second: recovery_rules.State = .{};
+    const resumed_once = recovery_rules.step(&second, .{ .start = .{ .resume_from = sending } }, 2_000).save.?;
+    // A request that waited for its user to fix the account.
+    var third: recovery_rules.State = .{};
+    _ = recovery_rules.step(&third, .{ .start = .{} }, 1_000);
+    const waiting = recovery_rules.step(&third, .{ .failed = .{ .kind = .quota } }, 1_500).save.?;
+
+    try std.testing.expectEqual(sending, resumeRecord(sending, false).?);
+    try std.testing.expectEqual(sending, resumeRecord(sending, true).?);
+    try std.testing.expect(resumeRecord(resumed_once, false) == null);
+    try std.testing.expect(resumeRecord(waiting, false) == null);
+    try std.testing.expect(resumeRecord(null, false) == null);
 }
 
 /// Keeps a test's frames off stdout, which the test runner reads as its protocol.
@@ -6476,6 +6593,21 @@ test "ACP permission arguments are validated and reserialized before emission" {
         writeValidatedToolArguments(alloc, &malformed.writer, "{\"path\":}"),
     );
     try std.testing.expectEqual(@as(usize, 0), malformed.written().len);
+}
+
+test "FXC-2206: ACP permission arguments return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try std.testing.expectError(
+        error.OutOfMemory,
+        writeValidatedToolArguments(once.allocator(), &out.writer, "{\"path\":\"README.md\"}"),
+    );
+    try std.testing.expect(once.induced);
+    try std.testing.expectError(
+        error.InvalidToolArgumentsJson,
+        writeValidatedToolArguments(std.testing.allocator, &out.writer, "{\"path\":}"),
+    );
 }
 
 test "acp exposes web_search progress updates" {
@@ -8492,6 +8624,7 @@ test "ACP turn sign-in outlives a refreshed credential the server publishes" {
     var first = try TurnSignIn.capture(alloc, &state, &state.active_session.?);
     defer first.deinit(alloc);
     var job: worker_runtime.QueuedPrompt = .{
+        .author = .user,
         .prompt = &.{},
         .images = &.{},
         .model = &.{},
@@ -8737,6 +8870,7 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
 
     const agent_config = buildAgentConfig(&state, &state.active_session.?, .{ .custom_tool_guidance = "" });
     const base: worker_runtime.QueuedPrompt = .{
+        .author = .user,
         .prompt = &.{},
         .images = &.{},
         .model = @constCast("test-model"),
@@ -8976,19 +9110,19 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                         config.toolbox_behind = &behind;
                     }
                     const job: worker_runtime.QueuedPrompt = .{
-                        .prompt = @constCast("run"),
+                        .author = .user,
+                        .prompt = @constCast("run the action"),
                         .images = &.{},
                         .model = state.active_session.?.model,
                         .api_key = &.{},
                         .permission_mode = .ask,
                         .history = &.{},
                         .grants = &.{},
-                        .root_user_intent_context = @constCast("run the action"),
                     };
                     _ = try agent_runtime.processAgentPrompt(&state.active_session.?.session_rt.agent, &deps, null, .{
                         .view = state.lifecycle_view,
                         .scope = .{ .kind = .acp, .workspace_root = ws, .session_id = "session_1" },
-                        .outcome_allocator = arena,
+                        .outcome_allocator = test_alloc,
                     }, config, job);
                 },
             }

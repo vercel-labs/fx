@@ -71,17 +71,14 @@ const context_contract = @import("../workspace/context_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
-const project_config = @import("../mcp/project_config.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mod_verbs = if (build_options.libfx) struct {} else @import("../mods/verbs.zig");
 const text_utils = @import("../shared/text_utils.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const hook_verbs = @import("hook_verbs.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const workspace_access = @import("../workspace/workspace_access.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
 const usage = @import("../../usage/usage.zig");
 const usage_host = @import("../app/usage_host.zig");
@@ -1620,7 +1617,7 @@ fn activateProviderSelectionFallible(
             switch (target) {
                 .codex => "Codex credential is unavailable",
                 .grok => "Grok credential is unavailable",
-                .google => "configure a Google credential first: run fx login google --api-key, or set GEMINI_API_KEY",
+                .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
                 .configured => "configure the connection's auth in ~/.fx/settings.json first",
             },
@@ -4065,9 +4062,9 @@ fn writeWorkspaceCommandError(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":");
-    try std.json.Stringify.value(@errorName(err), .{}, &out.writer);
+    try text_utils.writeJsonCompact(@errorName(err), &out.writer);
     try out.writer.writeByte('}');
     try writeJsonLine(deps, out.writer.buffered());
 }
@@ -4093,7 +4090,7 @@ fn writeWorkspaceIndeterminateError(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"kind\":\"workspace\",\"error\":");
-    try std.json.Stringify.value(message, .{}, &out.writer);
+    try text_utils.writeJsonCompact(message, &out.writer);
     try out.writer.writeAll(",\"code\":\"SettingsCommitIndeterminate\"}");
     try writeJsonLine(deps, out.writer.buffered());
 }
@@ -7910,7 +7907,7 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
-test "provider google without a key names fx login google --api-key and fails" {
+test "provider google without a credential names the plan sign-in first, then the API key, and fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7927,7 +7924,7 @@ test "provider google without a key names fx login google --api-key and fails" {
 
     try std.testing.expectEqual(RunResult.handled_failure, result);
     try std.testing.expectEqualStrings(
-        "fx provider: configure a Google credential first: run fx login google --api-key, or set GEMINI_API_KEY\n",
+        "fx provider: configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY\n",
         capture.stderr.written(),
     );
     try std.testing.expectEqualStrings("", capture.stdout.written());
@@ -9407,7 +9404,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
             var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
             errdefer model_catalog.freeModelCatalog(a, &entries);
             try entries.append(a, .{
-                .id = try a.dupe(u8, "spacexai/grok-4.7"),
+                .id = try a.dupe(u8, "google/gemini-4-neon"),
                 .model_type = try a.dupe(u8, "language"),
             });
             return .{ .catalog = entries };
@@ -9434,7 +9431,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
         &notice1,
     ));
     try std.testing.expectEqualStrings(
-        "New chats now use Vercel AI Gateway with spacexai/grok-4.7. To go back, run fx provider google.",
+        "New chats now use Vercel AI Gateway with google/gemini-4-neon. To go back, run fx provider google.",
         notice1.line.?,
     );
 

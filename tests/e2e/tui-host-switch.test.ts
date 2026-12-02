@@ -22,7 +22,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { parseCompleteJsonlLines } from "./saved-sessions";
+import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -409,7 +409,7 @@ function lastRecoveryRecords(home: string) {
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const lines = parseEndedJsonlLines<any>(readFileSync(log, "utf8"));
     const saved = lines.filter((line) => line.kind === "item" && line.type === "recovery" && line.data?.record).at(-1);
     const record = saved ? { phase: Number.parseInt(saved.data.record.slice(2, 4), 16), clean: (Number.parseInt(saved.data.record.slice(4, 6), 16) & 1) === 1 } : null;
     if (lines[0].role === "root") {
@@ -7185,6 +7185,59 @@ describe("a subagent's wait shows in the view the person is on", () => {
         (home) => {
           writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ sandbox: "none", shortcuts: { F8: "/help" } }));
         },
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "S2e (300-byte model): a 300-byte model picked while a subagent waits is the model its next request uses",
+    async () => {
+      const secondModel = `openai/${"m".repeat(293)}`;
+      expect(secondModel.length).toBe(300);
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2EL_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2el"')) {
+            return toolCall("main_s2el", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2EL_CHILD" } });
+          }
+          return text("main_s2el_done", "WAIT_S2EL_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S2EL_TASK");
+          await session.waitForText("WAIT_S2EL_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2EL_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2EL_DRAFT"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel.slice(0, 20)) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2EL_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+          const childRequests = context.requests.filter((request) => !isMainRequest(request.body));
+          expect(childRequests[1]?.headers.get("ai-language-model-id")).toBe(secondModel);
+        },
+        undefined,
         false,
         {},
         {

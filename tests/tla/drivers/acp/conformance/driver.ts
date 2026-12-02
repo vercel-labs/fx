@@ -29,7 +29,6 @@ import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { REPO_ROOT, outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "../../lib/tlc";
-import { targetModule } from "../../lib/context";
 import {
   Acp,
   byteClass,
@@ -42,7 +41,7 @@ import {
   type StopObservation,
 } from "./trace";
 
-const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
+type JsonlReader = (text: string) => any[];
 
 type Gateway = { baseUrl: string; chatUrl: string; requests: unknown[]; stop: () => void };
 type Helpers = {
@@ -130,9 +129,9 @@ async function startSession(acp: Acp, run: Run, mode: string): Promise<{ session
 
 /// The turn ends a native session's v2 log holds after the process exits:
 /// the interrupted turns' reasons, and how many turns it superseded.
-function savedTurnEnds(run: Run, sessionId: string): { ends: string[]; superseded: number } {
+function savedTurnEnds(run: Run, sessionId: string, readLog: JsonlReader): { ends: string[]; superseded: number } {
   const text = readFileSync(join(run.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-  const lines: any[] = parseCompleteJsonlLines(text);
+  const lines = readLog(text);
   return {
     ends: lines.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason),
     superseded: lines.filter((line) => line.type === "superseded").length,
@@ -157,7 +156,7 @@ function deferred() {
 const shellCall = (helpers: Helpers, id: string) =>
   helpers.fakeGatewayToolCall(id, "shell", { request: { action: "run", command: "echo one", yield_time_ms: 30_000 } });
 
-async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObservation[]> {
+async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete: JsonlReader; ended: JsonlReader }): Promise<StopObservation[]> {
   const observations: StopObservation[] = [];
   const lengthReply = () => helpers.fakeGatewaySse([
     { type: "text-delta", id: "answer_1", delta: "Cut short" },
@@ -205,8 +204,9 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
       observations.push({ cause, response: "prompt", wire: String(answer.result.stopReason), history });
       if (options.checkLog) {
         // A clean exit writes the session's log, so the refused turn's end is read after it.
-        await acp.close();
-        const saved = savedTurnEnds(run, sessionId);
+        const closed = await acp.close();
+        // A killed fx may have torn its last line, so only a clean exit is read strictly.
+        const saved = savedTurnEnds(run, sessionId, closed.killed ? readers.complete : readers.ended);
         if (JSON.stringify(saved.ends) !== JSON.stringify(["failed"]) || saved.superseded !== 1) {
           throw new Error(`${name}: the session log ends the refused turn as ${JSON.stringify(saved.ends)} with ${saved.superseded} superseded; expected [\"failed\"] and 1`);
         }
@@ -664,6 +664,7 @@ async function main() {
   writeJson(join(reportDir, "manifest.json"), manifest);
 
   const helpers = await import(join(worktree, "tests", "e2e", "tmux-helpers.ts")) as Helpers;
+  const { parseCompleteJsonlLines, parseEndedJsonlLines } = await import(join(worktree, "tests", "e2e", "saved-sessions.ts")) as { parseCompleteJsonlLines: JsonlReader; parseEndedJsonlLines: JsonlReader };
   const results: Array<{ name: string; verdict: string; length: number; error?: string }> = [];
   const check = async (name: string, model: "stop" | "options" | "output", observe: () => Promise<any>) => {
     let trace: any = null;
@@ -681,7 +682,7 @@ async function main() {
     return trace;
   };
 
-  const stop = await check("stop-reasons", "stop", () => stopReasons(fxBin, helpers));
+  const stop = await check("stop-reasons", "stop", () => stopReasons(fxBin, helpers, { complete: parseCompleteJsonlLines, ended: parseEndedJsonlLines }));
   const options = await check("config-options", "options", () => configOptions(fxBin, helpers));
   let firstOutput: any = null;
   for (const plan of [...DIRECTED_OUTPUT, ...randomOutputPlans(randomCount, seed)]) {

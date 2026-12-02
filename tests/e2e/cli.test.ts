@@ -6301,7 +6301,7 @@ describe("cli: credits", () => {
         expect(models()[2]).toBe("deepseek/deepseek-v4.1-flash");
         expect(saved()).toEqual(["no_pass"]);
         await ask([], "NO_PASS_ASK");
-        expect(models()[3]).toBe("spacexai/grok-4.7");
+        expect(models()[3]).toBe("google/gemini-4-neon");
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);
@@ -6528,7 +6528,7 @@ describe("cli: credits", () => {
         // A run that saves its session waits for the check, which says the
         // team has no Token Pass, and saves that.
         await ask([], "SAVING_ASK");
-        expect(models()).toEqual(["spacexai/grok-4.7"]);
+        expect(models()).toEqual(["google/gemini-4-neon"]);
         expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
         const savedBytes = readFileSync(savedPath);
         const before = snapshotTree(home);
@@ -10675,7 +10675,7 @@ describe("cli: ask stream events", () => {
             [
               "sh",
               "-c",
-              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n 1 > "$FX_HEAD_OUT"; touch "$FX_HEAD_DONE")',
+              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n 1 > "$FX_HEAD_OUT"; exec <&-; touch "$FX_HEAD_DONE")',
               FX_BIN,
               "ask",
               "--stream-events",

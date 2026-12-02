@@ -52,7 +52,7 @@ Bugs == {"none", "stop_at_boundary", "hold_ignores_flag",
          "cancel_while_releasing", "release_early",
          "subagents_not_asked", "cancel_skips_subagents", "auto_ignores_draft",
          "screen_mail_ignored", "admits_during_wait", "queue_skips_wait",
-         "ctrlg_no_recheck"}
+         "ctrlg_no_recheck", "steer_skips_ask", "recheck_skips_unregistered"}
 
 ASSUME /\ Subagents \subseteq Agents
        /\ Unopened \subseteq Subagents
@@ -78,9 +78,11 @@ VARIABLES
     open,       \* the agents with a worker in this process
     mail,       \* the subagents with a parent's message waiting in the host
     screen,     \* the agent on screen
-    inflight    \* the subagents with a parent's message the host admitted and has not queued yet
+    inflight,   \* the subagents with a parent's message the host admitted and has not queued yet
+    steered,    \* the subagents with a parent's message in their running turn's queue, not read yet
+    registered  \* the subagents the app lists (app.child_agents); the host can keep a message before
 
-vars == <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+vars == <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 TypeOK ==
     /\ wait \in Waits
@@ -94,6 +96,8 @@ TypeOK ==
     /\ mail \subseteq Subagents
     /\ screen \in Agents
     /\ inflight \subseteq Subagents
+    /\ steered \subseteq Subagents
+    /\ registered \subseteq Subagents
 
 None == [a \in Agents |-> FALSE]
 All  == [a \in Agents |-> TRUE]
@@ -110,6 +114,8 @@ Init ==
     /\ mail = {}
     /\ screen \in Agents
     /\ inflight = {}
+    /\ steered = {}
+    /\ registered = Subagents \ Unopened
 
 -----------------------------------------------------------------------------
 (* The agents' workers.                                                    *)
@@ -118,14 +124,21 @@ Init ==
 Start(a) ==
     /\ wait # "exited" /\ a \in open /\ st[a] = "idle" /\ ~asked[a]
     /\ st' = [st EXCEPT ![a] = "run"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
+
+\* A turn that ends leaves a message steered into it and not read for its
+\* next turn, which takes it as it takes a waiting message.
+LeftOver(a) ==
+    /\ steered' = steered \ {a}
+    /\ mail' = IF a \in steered THEN mail \cup {a} ELSE mail
 
 \* The turn ends on its own: its answer, or a provider that never stops
 \* between steps.
 End(a) ==
     /\ Faults /\ st[a] = "run"
     /\ st' = [st EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ LeftOver(a)
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, screen, inflight, registered>>
 
 \* The turn reaches a step boundary and reads the stop request there. An
 \* asked turn saves its record and checks (Hold). Planted defect
@@ -137,9 +150,9 @@ Boundary(a) ==
     /\ st[a] = "run" /\ (asked[a] \/ wait \in {"waiting", "releasing"})
     /\ IF asked[a]
        THEN /\ st' = [st EXCEPT ![a] = IF Bug = "stop_at_boundary" THEN "stopped" ELSE "check"]
-            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
        ELSE /\ passed' = passed \cup {a}
-            /\ UNCHANGED <<wait, st, asked, released, draft, autoStarted, open, mail, screen, inflight>>
+            /\ UNCHANGED <<wait, st, asked, released, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* The clean record and the marker are saved, and the turn holds, unless a
 \* cancel cleared the request after the read: then it goes on. Planted
@@ -147,38 +160,39 @@ Boundary(a) ==
 Hold(a) ==
     /\ st[a] = "check"
     /\ st' = [st EXCEPT ![a] = IF asked[a] \/ Bug = "hold_ignores_flag" THEN "held" ELSE "run"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* The clean record does not land: the turn goes on, and its next boundary
 \* asks again (request_recovery.zig closeForYield).
 SaveFails(a) ==
     /\ Faults /\ st[a] = "check"
     /\ st' = [st EXCEPT ![a] = "run"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* A released turn returns from its hold: it stops for the restart.
 Return(a) ==
     /\ st[a] = "held" /\ released[a]
     /\ st' = [st EXCEPT ![a] = "stopped"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Esc twice, or /quit: the turn ends cancelled, wherever it is.
 Esc(a) ==
     /\ Faults /\ st[a] \in {"run", "check", "held"}
     /\ st' = [st EXCEPT ![a] = "idle"]
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ LeftOver(a)
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, screen, inflight, registered>>
 
 \* The person types or clears a draft in the composer while idle, or while a
 \* restart put off by a prompt waits for idle.
 TypeDraft ==
     /\ wait \in {"none", "when_idle"} /\ ~draft
     /\ draft' = TRUE
-    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 ClearDraft ==
     /\ wait \in {"none", "when_idle"} /\ draft
     /\ draft' = FALSE
-    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<wait, st, asked, released, passed, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* The restart waits: the main loop asked the agents to stop and has not
 \* exited or cancelled. The host reads it as main's own stop request.
@@ -197,12 +211,12 @@ Send(s) ==
     /\ IF s \notin open
        THEN /\ open' = open \cup {s}
             /\ st' = [st EXCEPT ![s] = "run"]
-            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, mail, screen, inflight>>
+            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, mail, screen, inflight, steered, registered>>
        ELSE IF st[s] = "idle" /\ ~asked[s]
        THEN /\ st' = [st EXCEPT ![s] = "run"]
-            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+            /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
        ELSE /\ inflight' = inflight \cup {s}
-            /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen>>
+            /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen, steered, registered>>
 
 \* The host queues a message it admitted for a busy subagent, with its lock
 \* taken again after admission let it go (tool_host.zig executeManaged,
@@ -215,7 +229,37 @@ Queue(s) ==
     /\ IF RestartWaits /\ Bug # "queue_skips_wait"
        THEN UNCHANGED mail
        ELSE mail' = mail \cup {s}
-    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, screen>>
+    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, screen, steered, registered>>
+
+\* The host steers a message it admitted for a busy subagent into that
+\* subagent's running turn instead, under the worker's lock
+\* (WorkerRuntime.admitActiveSteering, from managed_owner.zig steer), and
+\* the turn reads it at its next step boundary. A worker asked to stop
+\* refuses it, which its sender hears, so nothing is lost. Planted defect
+\* steer_skips_ask: the worker takes it whatever the ask, which was read
+\* before, outside its lock.
+Steer(s) ==
+    /\ s \in inflight /\ st[s] = "run" /\ s \notin steered
+    /\ inflight' = inflight \ {s}
+    /\ IF asked[s] /\ Bug # "steer_skips_ask"
+       THEN UNCHANGED steered
+       ELSE steered' = steered \cup {s}
+    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen, registered>>
+
+\* A running turn reads the message steered into it at its next step
+\* boundary. A turn held for the restart reads none, so the message would
+\* end with the process.
+TakeSteered(s) ==
+    /\ wait # "exited" /\ s \in steered /\ st[s] = "run"
+    /\ steered' = steered \ {s}
+    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, registered>>
+
+\* The app lists a subagent the host opened (bindPost, ensureChild). Until
+\* then the host can already keep a message for it.
+Register(s) ==
+    /\ wait # "exited" /\ s \in open \ registered
+    /\ registered' = registered \cup {s}
+    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered>>
 
 \* A parent's turn waits for its message call to return, so no turn stops
 \* or ends, and fx does not exit, while a message is in flight.
@@ -227,18 +271,24 @@ Deliver(s) ==
     /\ wait # "exited" /\ s \in mail /\ st[s] = "idle" /\ ~asked[s]
     /\ st' = [st EXCEPT ![s] = "run"]
     /\ mail' = mail \ {s}
-    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, screen, inflight>>
+    /\ UNCHANGED <<wait, asked, released, passed, draft, autoStarted, open, screen, inflight, steered, registered>>
 
 \* The person shows another agent's screen.
 Switch(a) ==
     /\ wait # "exited" /\ screen # a
     /\ screen' = a
-    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, inflight>>
+    /\ UNCHANGED <<wait, st, asked, released, passed, draft, autoStarted, open, mail, inflight, steered, registered>>
 
-\* No message waits that the restart would drop. Planted defect
-\* screen_mail_ignored: the check skips the subagent on screen.
+\* No message waits that the restart would drop: none in a host, and none
+\* steered into a turn and not read yet, for every subagent, listed or not
+\* (app_agents_runtime.zig queuedWorkElsewhere). Planted defect
+\* screen_mail_ignored: the check skips the subagent on screen. Planted
+\* defect recheck_skips_unregistered: it reads only the subagents the app
+\* lists.
 NoMailWaits ==
-    IF Bug = "screen_mail_ignored" THEN mail \subseteq {screen} ELSE mail = {}
+    LET read == IF Bug = "recheck_skips_unregistered" THEN registered ELSE Subagents
+        waiting == (mail \cup steered) \cap read
+    IN IF Bug = "screen_mail_ignored" THEN waiting \subseteq {screen} ELSE waiting = {}
 
 -----------------------------------------------------------------------------
 (* The main loop.                                                          *)
@@ -251,7 +301,7 @@ CtrlG ==
     /\ wait = "none" /\ \E a \in Agents : st[a] = "run"
     /\ NoMailWaits
     /\ wait' = "checked"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Ctrl+G then asks every open agent to stop, subagents included, and reads
 \* the waiting messages again under the host's lock: one that queued since
@@ -266,7 +316,7 @@ CtrlGAsk ==
             /\ asked' = [a \in Agents |-> a \in open /\ (Bug # "subagents_not_asked" \/ a \notin Subagents)]
        ELSE /\ wait' = "when_idle"
             /\ UNCHANGED asked
-    /\ UNCHANGED <<st, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* When fx is idle and an update is ready, fx restarts by itself on the
 \* same exit path. Planted defect auto_ignores_draft: the automatic trigger
@@ -284,7 +334,7 @@ AutoRestart ==
     /\ NoMessageInFlight
     /\ wait' = "exited"
     /\ autoStarted' = TRUE
-    /\ UNCHANGED <<st, asked, released, passed, draft, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, open, mail, screen, inflight, steered, registered>>
 
 \* A tick once every turn holds or has ended: the held turns are released.
 \* Planted defect release_early: it releases while a turn still runs.
@@ -294,7 +344,7 @@ Release ==
     /\ \A a \in Agents : st[a] \in {"idle", "held"} \/ Bug = "release_early"
     /\ wait' = "releasing"
     /\ released' = All
-    /\ UNCHANGED <<st, asked, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* A tick once no turn runs: fx exits for the relaunch.
 Exit ==
@@ -302,7 +352,7 @@ Exit ==
     /\ NoMessageInFlight
     /\ \A a \in Agents : st[a] \in {"idle", "stopped"}
     /\ wait' = "exited"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* A second Ctrl+G while the restart waits cancels it: the requests clear
 \* and each held turn goes on. Planted defect cancel_while_releasing: it
@@ -317,7 +367,7 @@ Cancel ==
     /\ st' = [a \in Agents |->
                  IF st[a] = "held" /\ ~(Bug = "cancel_skips_subagents" /\ a \in Subagents)
                  THEN "run" ELSE st[a]]
-    /\ UNCHANGED <<passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* fx has exited.
 Done ==
@@ -337,7 +387,7 @@ Submit ==
     /\ asked' = None
     /\ released' = None
     /\ st' = [a \in Agents |-> IF st[a] = "held" THEN "run" ELSE st[a]]
-    /\ UNCHANGED <<passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Planted defect, fx before prompts went out at once: the turns stay asked
 \* and held, so the prompt waits behind them. A config plants it with
@@ -345,7 +395,7 @@ Submit ==
 SubmitKeepsAsks ==
     /\ wait = "waiting"
     /\ wait' = "when_idle"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* A tick once no turn runs and no draft holds Idle after a Submit: fx
 \* exits for the relaunch. In fx the tick also waits for subagents, open
@@ -359,14 +409,14 @@ IdleExit ==
     /\ NoMailWaits
     /\ NoMessageInFlight
     /\ wait' = "exited"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Planted defect: fx exits while a turn still runs. A config plants it
 \* with IdleExit <- IdleExitEarly.
 IdleExitEarly ==
     /\ wait = "when_idle"
     /\ wait' = "exited"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Ctrl+G while stopping now would lose or cut off work: queued prompts, a
 \* draft, a sent prompt, an answer an agent waits for, or an open view. It
@@ -376,7 +426,7 @@ IdleExitEarly ==
 CtrlGBusy ==
     /\ wait = "none"
     /\ wait' = "when_idle"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Planted defect: a busy Ctrl+G still asks the turns to stop, so queued or
 \* typed work waits behind held turns. A config plants it with
@@ -385,19 +435,19 @@ CtrlGBusyAsks ==
     /\ wait = "none"
     /\ wait' = "when_idle"
     /\ asked' = All
-    /\ UNCHANGED <<st, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 \* Ctrl+G while the restart waits for idle cancels it.
 CancelWhenIdle ==
     /\ wait = "when_idle"
     /\ wait' = "none"
-    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight>>
+    /\ UNCHANGED <<st, asked, released, passed, draft, autoStarted, open, mail, screen, inflight, steered, registered>>
 
 Next ==
     \/ \E a \in Agents :
           \/ Start(a) \/ End(a) \/ Boundary(a) \/ Hold(a) \/ SaveFails(a)
           \/ Return(a) \/ Esc(a) \/ Switch(a)
-    \/ \E s \in Subagents : Send(s) \/ Queue(s) \/ Deliver(s)
+    \/ \E s \in Subagents : Send(s) \/ Queue(s) \/ Deliver(s) \/ Steer(s) \/ TakeSteered(s) \/ Register(s)
     \/ TypeDraft \/ ClearDraft
     \/ CtrlG \/ CtrlGAsk \/ AutoRestart \/ Release \/ Exit \/ Cancel \/ Done
     \/ Submit \/ IdleExit \/ CancelWhenIdle \/ CtrlGBusy
@@ -406,7 +456,7 @@ Next ==
 \* person's (Start, Esc, CtrlG, Cancel) and a turn's own end may not.
 Fairness ==
     /\ \A a \in Agents : WF_vars(Boundary(a)) /\ SF_vars(Hold(a)) /\ WF_vars(Return(a))
-    /\ \A s \in Subagents : WF_vars(Deliver(s)) /\ WF_vars(Queue(s))
+    /\ \A s \in Subagents : WF_vars(Deliver(s)) /\ WF_vars(Queue(s)) /\ WF_vars(TakeSteered(s)) /\ WF_vars(Register(s))
     /\ WF_vars(CtrlGAsk)
     /\ WF_vars(Release) /\ WF_vars(Exit) /\ WF_vars(IdleExit)
 
@@ -441,9 +491,9 @@ ExitOnlyWhenStopped ==
 AutoRestartOnlyWhenIdle ==
     autoStarted => (~draft /\ \A a \in Agents : st[a] \in {"idle", "stopped"})
 
-\* fx never exits while a parent's message waits for a subagent: the
-\* message lives only in this process.
-NoMailLostAtExit == wait = "exited" => mail = {}
+\* fx never exits while a parent's message waits for a subagent, in its
+\* host or steered into its turn: the message lives only in this process.
+NoMailLostAtExit == wait = "exited" => mail = {} /\ steered = {}
 
 \* A waiting restart ends: fx restarts, the person cancels it, or a prompt
 \* puts it off until idle.

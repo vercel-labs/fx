@@ -1,5 +1,4 @@
 const std = @import("std");
-const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const acp_types = @import("types.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
@@ -804,4 +803,8 @@ test "ACP MCP parser handles fuzzed request bytes" {
             "{\"mcpServers\":[{\"type\":\"http\",\"name\":\"fixture\",\"url\":\"http://localhost:4321/mcp\",\"headers\":[]}]}",
         }) ++ @import("fuzz_corpus").acp_mcp_servers.*),
     });
+}
+
+test "every saved input of the acp_mcp_servers fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_mcp_servers);
 }

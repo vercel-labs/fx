@@ -147,14 +147,33 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
     };
 }
 
-/// Whether a finished hook check still targets the screen agent (or an active card model-picker subagent) and its session.
+/// The agent a finished hook check is for (`Change.owner`). A screen change is the screen agent's. A pick and the
+/// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
+/// or showed while its hooks ran, and null once that agent is gone. One exception: main's model choice is the screen's
+/// selection, so main's pick applies only while main is on screen, and is dropped otherwise. A subagent keeps its own
+/// choice in its session, and a switch's notices and context need no screen, so those reach their agent wherever the
+/// screen is.
+pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
+    const App = @TypeOf(app.*);
+    const owner = taken.change.owner();
+    const screen = agents.screenAgentOf(app);
+    if (owner == .screen) return screen;
+    if (@intFromPtr(screen) == taken.agent_key) return screen;
+    if (comptime @hasField(App, "child_agents")) {
+        for (app.child_agents.items) |child| {
+            if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
+        }
+    }
+    if (comptime @hasField(App, "main_agent")) {
+        if (owner == .switched and @intFromPtr(&app.main_agent) == taken.agent_key) return &app.main_agent;
+    }
+    return null;
+}
+
+/// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
 pub fn gatedTargetIsCurrent(app: anytype, taken: *const app_hook_gate_runtime.Taken) bool {
     const App = @TypeOf(app.*);
-    const agent = switch (taken.change) {
-        .model => |change| if (change.picker != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
-        .setting => |change| if (change.picked != null and @hasField(App, "model_choice_target")) app.model_choice_target orelse agents.screenAgentOf(app) else agents.screenAgentOf(app),
-        .permission_mode, .model_switched => agents.screenAgentOf(app),
-    };
+    const agent = gatedAgent(app, taken) orelse return false;
     return app_hook_gate_runtime.isCurrentTarget(taken, @intFromPtr(agent), app_session_runtime.Runtime(App).activeSessionId(agent));
 }
 
@@ -1582,7 +1601,7 @@ pub fn Runtime(comptime App: type) type {
                     .records = if (app_session_runtime.Runtime(App).childCapability(agent)) |capability| result_store.compactorStore(capability) else null,
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
-                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(arena, job.history),
+                    .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {
@@ -1735,6 +1754,7 @@ pub fn Runtime(comptime App: type) type {
                     base_context.credential_source,
                 ) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.Cancelled) return error.Cancelled;
                     if (turn) |value| value.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
                     return error.ProviderFailed;
                 };
@@ -3705,8 +3725,10 @@ test "app agent runtime prefers active queued project context snapshot" {
     try std.testing.expectEqualStrings("test.default_context", tool_context.context_registry.defaultProvider().id);
 }
 
+/// A prompt the user typed.
 fn makeQueuedPrompt(alloc: Allocator) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "draft an issue"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -4447,6 +4469,45 @@ test "app agent runtime queued prompt config uses captured job settings over sta
     try std.testing.expectEqualStrings("test model overlay", config.model_prompt_overlay.?);
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), app.agent().effort);
+}
+
+test "a subagent's turn its parent started trusts the run's root request, never its own message" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .root_user_intent_context = try alloc.dupe(u8, "current_request: ROOT_REQUEST\n"),
+        .work_id = try alloc.dupe(u8, "work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, job);
+    job.author = .parent;
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+
+    try std.testing.expect(config.origin == .subagent);
+    try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

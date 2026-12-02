@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const selected_schema = @import("selected_schema.zig");
 const tool_names = @import("tool_names.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -432,13 +433,13 @@ fn renderSearchResult(
         "],\"count\":{d},\"total_matches\":{d},\"more_available\":{s},\"next_cursor\":",
         .{ selected_count, total_matches, if (next_cursor != null) "true" else "false" },
     );
-    try std.json.Stringify.value(next_cursor, .{}, &out.writer);
+    try text_utils.writeJsonCompact(next_cursor, &out.writer);
     if (limit_triggered) {
         try out.writer.print(
             ",\"context_limit\":{{\"name\":\"mcp_search_result_bytes\",\"action\":\"omitted\",\"omitted_count\":{d},\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":",
             .{ matches.len - selected_count, observed_bytes, result_limit.effectiveBytes() },
         );
-        try std.json.Stringify.value(result_limit.source.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(result_limit.source.label(), &out.writer);
         try out.writer.writeAll(",\"override\":\"--context-limit mcp_search_result_bytes=BYTES|off\"}");
     }
     try out.writer.writeByte('}');
@@ -506,7 +507,7 @@ fn writeToolMetadataJson(
     try writer.writeAll(",\"server\":");
     try writeEncodedJsonScalar(alloc, writer, match.server_name);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(bounded.text, .{}, writer);
+    try text_utils.writeJsonCompact(bounded.text, writer);
     try writer.writeAll(",\"usage\":[");
     for (tool.tags, 0..) |tag, index| {
         if (index > 0) try writer.writeByte(',');
@@ -520,7 +521,7 @@ fn writeToolMetadataJson(
             ",\"context_limit\":{{\"name\":\"mcp_description_bytes\",\"action\":\"truncated\",\"observed_bytes\":{d},\"effective_bytes\":{d},\"source\":",
             .{ bounded.observed_bytes, description_limit.effectiveBytes() },
         );
-        try std.json.Stringify.value(description_limit.source.label(), .{}, writer);
+        try text_utils.writeJsonCompact(description_limit.source.label(), writer);
         try writer.writeAll(",\"override\":\"--context-limit mcp_description_bytes=BYTES|off\"}");
     }
     switch (arguments) {

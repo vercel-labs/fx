@@ -150,6 +150,16 @@ pub const Decoder = struct {
         return ingress;
     }
 
+    /// Whether a sequence has waited past its timeout, so `flush` would act on it.
+    pub fn flushDue(self: *const Decoder, now_ms: i64, timeout_ms: i64) bool {
+        if (self.stage == 0) return false;
+        const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))
+            @max(timeout_ms, mouse_report_escape_timeout_ms)
+        else
+            timeout_ms;
+        return now_ms - self.started_ms >= effective_timeout_ms;
+    }
+
     pub fn flush(
         self: *Decoder,
         now_ms: i64,
@@ -157,13 +167,7 @@ pub const Decoder = struct {
         paste_active: bool,
     ) input_action.TerminalInputIngress {
         var ingress = input_action.TerminalInputIngress{};
-        if (self.stage == 0) return ingress;
-
-        const effective_timeout_ms = if (escape_parser.isMouseReportPayloadStage(self.stage))
-            @max(timeout_ms, mouse_report_escape_timeout_ms)
-        else
-            timeout_ms;
-        if (now_ms - self.started_ms < effective_timeout_ms) return ingress;
+        if (!self.flushDue(now_ms, timeout_ms)) return ingress;
 
         if (paste_active) {
             self.reset();

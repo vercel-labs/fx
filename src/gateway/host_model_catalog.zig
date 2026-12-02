@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
@@ -53,7 +54,7 @@ pub fn get(
 ) Allocator.Error!GetResult {
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    std.json.Stringify.value(headers, .{}, &encoded.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(headers, &encoded.writer) catch return error.OutOfMemory;
     if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
     const handle = transport.open_fn(transport.context, "GET", url, encoded.written(), "") catch return .{ .failure = .{ .category = .transport } };
     if (handle < 0) return .{ .failure = .{ .category = .transport } };

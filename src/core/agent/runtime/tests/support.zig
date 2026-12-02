@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const agent_stream_provider = @import("../../stream_provider.zig");
 const command_admission = @import("../../../permissions/command_admission.zig");
@@ -14,13 +15,11 @@ const gateway_client = @import("../../../../gateway/client.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
-const model_provider = @import("../../../config/model_provider.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
-const provider_set = @import("../../../gateway/provider_set.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
@@ -60,7 +59,6 @@ const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const Config = runtime_config.Config;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
-const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
 const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
 
@@ -786,6 +784,8 @@ pub const FakeAgentRuntimeDeps = struct {
     enable_recovery_record: bool = false,
     /// The newest record the hook saved; null once cleared.
     recovery_record: ?[32]u8 = null,
+    /// The own resend's try the newest saved record went with.
+    recovery_own_resend_try: ?u16 = null,
     recovery_record_writes: usize = 0,
     recovery_record_clears: usize = 0,
     /// The next record saves through `save_recovery_record` fail, as a
@@ -824,6 +824,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
     recovery_record_writes_at_hold: usize = 0,
+    /// Each record save in order: `S` for one the module made, `P` for one a
+    /// turn piece carried (`appendSessionLogPiece`). `record_saves_at_hold`
+    /// and `checkpoints_at_hold` count them when the turn held.
+    record_saves: [64]u8 = @splat(0),
+    record_save_count: usize = 0,
+    record_saves_at_hold: usize = 0,
+    checkpoints_at_hold: usize = 0,
     /// Returned by every session writer check; null confirms the writer.
     session_writer_error: ?anyerror = null,
     session_writer_checks: usize = 0,
@@ -843,6 +850,14 @@ pub const FakeAgentRuntimeDeps = struct {
     steering_author: worker_runtime.MessageAuthor = .user,
     steering_take_at: usize = 1,
     steering_take_count: usize = 0,
+    /// The steering at `steering_take_at` cannot join the turn, as a
+    /// `$skill` or image steer cannot, so the turn hands off to it.
+    steering_handoff: bool = false,
+    /// How many texts the turn had shown when it last took steering.
+    texts_at_steering_take: ?usize = null,
+    /// Set as the turn next reads its runtime context, as a cancel that
+    /// comes while fx inspects the workspace does.
+    cancel_on_runtime_context: ?*std.atomic.Value(bool) = null,
     immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
@@ -1178,6 +1193,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .model, .finalizing => blk: {
                 self.steering_take_count += 1;
                 if (self.steering_take_count != self.steering_take_at) return .none;
+                if (self.steering_handoff) return .handoff;
                 break :blk self.steering_messages;
             },
             .cancelled => blk: {
@@ -1188,6 +1204,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
         };
         if (source.len == 0) return if (kind == .cancelled) .interrupt else .none;
+        self.texts_at_steering_take = self.texts.items.len;
         const messages = try arena.alloc(worker_runtime.SteeringMessage, source.len);
         for (source, messages) |text, *copy| copy.* = .{ .text = try arena.dupe(u8, text), .author = self.steering_author };
         return .{ .continue_turn = messages };
@@ -1219,7 +1236,20 @@ pub const FakeAgentRuntimeDeps = struct {
     fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.session_log_pieces += 1;
-        if (progress.recovery_record == .save) self.session_log_record_saves += 1;
+        if (progress.recovery_record == .save) {
+            self.session_log_record_saves += 1;
+            self.noteRecordSave('P');
+        }
+        switch (progress.recovery_record) {
+            .save => |saved| if (saved.own_resend_try) |try_number| try self.record("turn_piece:own_resend_try={d}", .{try_number}),
+            .keep, .clear => {},
+        }
+    }
+
+    fn noteRecordSave(self: *FakeAgentRuntimeDeps, kind: u8) void {
+        if (self.record_save_count == self.record_saves.len) return;
+        self.record_saves[self.record_save_count] = kind;
+        self.record_save_count += 1;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -1233,13 +1263,15 @@ pub const FakeAgentRuntimeDeps = struct {
         if (!self.recovery_turn_written) return false;
         switch (write) {
             .keep => return false,
-            .save => |bytes| {
+            .save => |saved| {
                 if (self.recovery_record_save_failures > 0) {
                     self.recovery_record_save_failures -= 1;
                     return error.WriteFailed;
                 }
-                self.recovery_record = bytes;
+                self.recovery_record = saved.record;
+                self.recovery_own_resend_try = saved.own_resend_try;
                 self.recovery_record_writes += 1;
+                self.noteRecordSave('S');
             },
             .clear => {
                 self.recovery_record = null;
@@ -1264,6 +1296,8 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.restart_holds += 1;
         self.recovery_record_writes_at_hold = self.recovery_record_writes;
+        self.record_saves_at_hold = self.record_save_count;
+        self.checkpoints_at_hold = self.recovery_checkpoints.items.len;
         const end = self.restart_hold_end.?;
         if (end != .stop) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;
@@ -1362,6 +1396,10 @@ pub const FakeAgentRuntimeDeps = struct {
 
     fn appendRuntimeContext(raw: *anyopaque, arena: Allocator, _: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        if (self.cancel_on_runtime_context) |flag| {
+            self.cancel_on_runtime_context = null;
+            flag.store(true, .seq_cst);
+        }
         if (self.runtime_context_error) |err| return err;
         if (self.runtime_context_texts.len > 0) {
             const index = @min(self.runtime_context_index, self.runtime_context_texts.len - 1);
@@ -2239,6 +2277,7 @@ pub const PromptFixture = struct {
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
+            .author = .user,
             .prompt = @constCast("user prompt"),
             .images = self.images[0..],
             .model = @constCast("anthropic/claude-opus-4.6"),
@@ -2615,10 +2654,10 @@ pub fn expectPromptExtends(previous_body: []const u8, next_body: []const u8) !vo
     for (previous_prompt, next_prompt[0..previous_prompt.len]) |earlier, later| {
         var earlier_bytes: std.Io.Writer.Allocating = .init(alloc);
         defer earlier_bytes.deinit();
-        try std.json.Stringify.value(earlier, .{}, &earlier_bytes.writer);
+        try text_utils.writeJsonCompact(earlier, &earlier_bytes.writer);
         var later_bytes: std.Io.Writer.Allocating = .init(alloc);
         defer later_bytes.deinit();
-        try std.json.Stringify.value(later, .{}, &later_bytes.writer);
+        try text_utils.writeJsonCompact(later, &later_bytes.writer);
         try std.testing.expectEqualStrings(earlier_bytes.written(), later_bytes.written());
     }
 }

@@ -226,6 +226,9 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
             FX_TEST_SKIP_ONBOARDING: "1",
+            // The narrow widths below leave room for this model's label, so
+            // the test does not follow the built-in default's name.
+            FX_MODEL: "spacexai/grok-4.7",
           },
           stderrPath,
           width: 100,

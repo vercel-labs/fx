@@ -852,3 +852,7 @@ test "fuzzy match keeps the model's laws on arbitrary bytes" {
         }) ++ @import("fuzz_corpus").fuzzy_match.*),
     });
 }
+
+test "every saved input of the fuzzy_match fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").fuzzy_match);
+}

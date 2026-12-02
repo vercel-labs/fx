@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const edit_contract = @import("../input/editor_state.zig");
@@ -653,9 +654,9 @@ pub const QuestionPrompt = struct {
             var out: std.Io.Writer.Allocating = .init(alloc);
             defer out.deinit();
             if (opt.is_freeform_slot) {
-                std.json.Stringify.value(.{ .value = entry.freeform_buffer.items }, .{}, &out.writer) catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(.{ .value = entry.freeform_buffer.items }, &out.writer) catch return error.OutOfMemory;
             } else {
-                std.json.Stringify.value(.{ .option = idx }, .{}, &out.writer) catch return error.OutOfMemory;
+                text_utils.writeJsonCompact(.{ .option = idx }, &out.writer) catch return error.OutOfMemory;
             }
             break :blk try out.toOwnedSlice();
         } else null;

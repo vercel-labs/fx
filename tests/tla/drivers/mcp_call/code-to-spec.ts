@@ -7,11 +7,12 @@
 // what the core shows, mixed with every fault the model allows: a crash at
 // any step (the process is killed), forged and revoked tokens, other
 // versions, an answer delivered twice, late, or for a request that is gone or
-// was never admitted, a disconnect at any stage, a lost reply, and the
-// session stopping or a subagent ending mid-call.
+// was never admitted, a disconnect at any stage, a lost reply, a call that
+// found no room on its server, a queue deadline at any step, and the session
+// stopping or a subagent ending mid-call.
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { Harness, actFor, checkTlc, seededRandom, specFiles, toTla, type CheckedTlc, type Event, type Shown } from "./lib.ts";
+import { Harness, actFor, checkTlc, limitsOf, seededRandom, specFiles, toTla, type CheckedTlc, type Event, type Shown } from "./lib.ts";
 
 const start = (token = "t1"): Event => ({ event: "started", token });
 const stop: Event = { event: "stopped" };
@@ -25,6 +26,7 @@ const deny = (id: number): Event => ({ event: "authorized", id, allow: false });
 const finish = (id: number, outcome = "ok"): Event => ({ event: "call_finished", id, outcome });
 const replied = (id: number, delivered = true): Event => ({ event: "reply_done", id, delivered });
 const gone = (id: number): Event => ({ event: "client_gone", id });
+const timeout = (id: number): Event => ({ event: "queue_timeout", id });
 const crash: Event = { event: "crash" };
 
 /// The adversarial cases, by name.
@@ -52,6 +54,30 @@ export const scripted: Record<string, Event[]> = {
   "a crash mid-call starts the next process from nothing": [start(), request(), allow(0), crash, finish(0), start(), request(), allow(0), finish(0, "failed")],
   "a lost reply is logged": [start(), request(), allow(0), finish(0), replied(0, false), replied(0)],
   "answers for ids never issued are stale": [start(), allow(5), finish(7), replied(9), gone(3), request(), finish(1), allow(0)],
+  "a third allowed call waits its turn and runs when a call ends": [
+    start(), request(), request(), request(), allow(0), allow(1), allow(2), finish(0), replied(0), finish(1), finish(2), replied(1), replied(2),
+  ],
+  "the queue runs requests in the order they came, not the order they were allowed": [
+    start(), request(), request(), request(), request(), allow(0), allow(1), allow(3), allow(2), finish(0), replied(0), finish(1), replied(1), finish(2), finish(3),
+  ],
+  "a call that found no room on its server replies busy and frees its room": [
+    start(), request(), request(), request(), allow(0), allow(1), allow(2), finish(0, "busy"), replied(0), gone(1), finish(1, "busy"), finish(2), replied(2),
+  ],
+  "a request that waits too long hears busy, and its timeout comes once": [
+    start(), request(), request(), request(), allow(0), allow(1), allow(2), timeout(2), timeout(2), replied(2), timeout(0), finish(0), replied(0),
+  ],
+  "a client that leaves while it waits frees its place": [
+    start(), request(), request(), request(), request(), allow(0), allow(1), allow(2), allow(3), gone(2), finish(0), replied(0), finish(3), request(), request(),
+  ],
+  "stopping lets waiting requests go with ended": [
+    start(), request(), request(), request(), allow(0), allow(1), allow(2), stop, replied(2), finish(0), finish(1, "busy"), replied(2),
+  ],
+  "a follower's cancel lets its waiting requests go": [
+    start(), add(), follow(), request("t2"), request("t2"), request("t2"), allow(0), allow(1), allow(2), unfollow("child", true), replied(2), finish(0, "failed"), finish(1, "ok"),
+  ],
+  "the bridge refuses a request only when it holds its most entries": [
+    start(), request(), request(), request(), request(), request(), deny(0), request(), replied(0), request(),
+  ],
 };
 
 function pick<T>(random: () => number, items: T[]): T {
@@ -74,11 +100,12 @@ function randomEvent(random: () => number, shown: Shown, previous: Event | undef
   const roll = random();
   if (previous && previous.event !== "crash" && roll < 0.05) return previous;
   if (!shown.open && roll < 0.35) return start(pick(random, ["t1", "t2"]));
-  if (roll < 0.3) return request(token(), random() < 0.9 ? 1 : 2);
-  if (roll < 0.45) return random() < 0.75 ? allow(anyId()) : deny(anyId());
-  if (roll < 0.6) return finish(anyId(), pick(random, ["ok", "ok", "tool_error", "failed"]));
-  if (roll < 0.7) return replied(anyId(), random() < 0.85);
-  if (roll < 0.78) return gone(anyId());
+  if (roll < 0.28) return request(token(), random() < 0.9 ? 1 : 2);
+  if (roll < 0.42) return random() < 0.75 ? allow(anyId()) : deny(anyId());
+  if (roll < 0.56) return finish(anyId(), pick(random, ["ok", "ok", "tool_error", "failed", "busy"]));
+  if (roll < 0.65) return replied(anyId(), random() < 0.85);
+  if (roll < 0.72) return gone(anyId());
+  if (roll < 0.78) return timeout(anyId());
   if (roll < 0.82) return add(pick(random, ["t1", "t2"]), random() < 0.9 ? "child" : "main");
   if (roll < 0.87) return follow(random() < 0.9 ? "child" : "main");
   if (roll < 0.92) return unfollow(random() < 0.9 ? "child" : "main", random() < 0.5);
@@ -108,7 +135,10 @@ export async function codeToSpec(options: {
   cfgText?: string;
 }): Promise<CodeToSpecResult> {
   const random = seededRandom(options.seed);
-  const harness = await Harness.start(options.bin);
+  const files = specFiles();
+  const cfgName = options.cfgName ?? "TraceMcpCall.cfg";
+  if (options.cfgText) files[cfgName as keyof typeof files] = options.cfgText;
+  const harness = await Harness.start(options.bin, limitsOf(files[cfgName as keyof typeof files]!));
   const traces: { name: string; states: Record<string, unknown>[] }[] = [];
   let steps = 0;
   const record = async (name: string, next: (shown: Shown, previous: Event | undefined) => Event | null) => {
@@ -149,9 +179,6 @@ export async function codeToSpec(options: {
     "====",
     "",
   ].join("\n");
-  const files = { ...specFiles(), "TraceData.tla": data };
-  const cfgName = options.cfgName ?? "TraceMcpCall.cfg";
-  if (options.cfgText) files[cfgName as keyof typeof files] = options.cfgText;
-  const tlc = await checkTlc(join(options.dir, "tlc"), "TraceMcpCall", cfgName, files);
+  const tlc = await checkTlc(join(options.dir, "tlc"), "TraceMcpCall", cfgName, { ...files, "TraceData.tla": data });
   return { traces: traces.length, steps, crashes: harness.crashes, tracesPath, tlc };
 }

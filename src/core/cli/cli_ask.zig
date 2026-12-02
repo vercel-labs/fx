@@ -1,6 +1,5 @@
 const std = @import("std");
 const toolbox = @import("../tooling/toolbox.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -26,7 +25,6 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
-const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -59,15 +57,11 @@ const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
 const recovery_policy = @import("../recovery/recovery.zig");
@@ -96,7 +90,6 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -109,7 +102,6 @@ const tool_runtime = @import("../tooling/tool_runtime.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -1952,7 +1944,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {
-            try notice_writer.writer.print("fx ask: note: {s}", .{text});
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx ask: config {s}: {s}",
@@ -2104,6 +2097,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .fast_mode = ctx.fast_mode,
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
+        presenter.?.command_rows = .{
+            .registry = ctx.toolRegistry(),
+            .workspace_root = ctx.workspace_root,
+            .sessions = .{ .terminal_client = &ctx.terminal_client, .managed_executions = &ctx.managed_executions },
+        };
         ctx.presenter = &presenter.?;
     }
 
@@ -2268,17 +2266,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     const context_history = try ctx.session.snapshotHistory(alloc);
     defer types.freeHistoryTurnSlice(alloc, context_history);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        ctx.session.agent.history.items,
-    );
-    defer alloc.free(root_user_intent_context);
     ctx.active_turn_id = debug_trace.nextTurnId();
     ctx.user_turn_id = ctx.active_turn_id;
 
     const job: worker_runtime.QueuedPrompt = .{
         .turn_id = ctx.active_turn_id,
+        // The user gave `fx ask` this prompt. A report's turn after it takes
+        // the report's author.
+        .author = .user,
         .prompt = owned_prompt,
         .images = current_images,
         .authorized_image_catalog = authorized_image_catalog,
@@ -2291,7 +2286,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .history = context_history,
         .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
@@ -4657,7 +4651,7 @@ fn mapTerminalAnswer(
         if (ordinal > 0 and ordinal <= options.len) {
             try out.writer.print("{{\"option\":{d}}}", .{ordinal - 1});
         } else {
-            try std.json.Stringify.value(.{ .value = trimmed }, .{}, &out.writer);
+            try text_utils.writeJsonCompact(.{ .value = trimmed }, &out.writer);
         }
         return out.toOwnedSlice();
     }
@@ -5150,11 +5144,11 @@ fn renderTurnStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"turn_start\",\"session_id\":");
-    try std.json.Stringify.value(session_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(session_id, &out.writer);
     try out.writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(model, .{}, &out.writer);
+    try text_utils.writeJsonCompact(model, &out.writer);
     try out.writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(provider, .{}, &out.writer);
+    try text_utils.writeJsonCompact(provider, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5168,11 +5162,11 @@ fn renderToolStartEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_start\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"target\":");
-    try std.json.Stringify.value(target, .{}, &out.writer);
+    try text_utils.writeJsonCompact(target, &out.writer);
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
 }
@@ -5187,14 +5181,14 @@ fn renderToolEndEventJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.writeAll("{\"type\":\"tool_end\",\"call_id\":");
-    try std.json.Stringify.value(call_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(call_id, &out.writer);
     try out.writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(name, .{}, &out.writer);
+    try text_utils.writeJsonCompact(name, &out.writer);
     try out.writer.writeAll(",\"status\":");
-    try std.json.Stringify.value(status, .{}, &out.writer);
+    try text_utils.writeJsonCompact(status, &out.writer);
     if (err_text) |text| {
         try out.writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(text, .{}, &out.writer);
+        try text_utils.writeJsonCompact(text, &out.writer);
     }
     try out.writer.writeAll("}\n");
     return try out.toOwnedSlice();
@@ -5216,43 +5210,42 @@ fn renderFinalJsonResult(alloc: Allocator, result: PromptRunResult) ![]u8 {
 
 fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.writeAll("\"output\":");
-    try std.json.Stringify.value(result.assistant_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.assistant_output, writer);
     try writer.writeAll(",\"final_output\":");
-    try std.json.Stringify.value(result.final_output, .{}, writer);
+    try text_utils.writeJsonCompact(result.final_output, writer);
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
-    try std.json.Stringify.value(result.model, .{}, writer);
+    try text_utils.writeJsonCompact(result.model, writer);
     if (result.served_model.len > 0) {
         try writer.writeAll(",\"served_model\":");
-        try std.json.Stringify.value(result.served_model, .{}, writer);
+        try text_utils.writeJsonCompact(result.served_model, writer);
     }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
-        try std.json.Stringify.value(result.resolved_provider, .{}, writer);
+        try text_utils.writeJsonCompact(result.resolved_provider, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"session_id\":");
-    try std.json.Stringify.value(result.session_id, .{}, writer);
+    try text_utils.writeJsonCompact(result.session_id, writer);
     try writer.print(",\"steps\":{d}", .{result.step_count});
     try writer.writeAll(",\"tool_calls\":[");
     for (result.tool_calls, 0..) |tc, i| {
         if (i > 0) try writer.writeAll(",");
         try writer.writeAll("{\"name\":");
-        try std.json.Stringify.value(tc.name, .{}, writer);
+        try text_utils.writeJsonCompact(tc.name, writer);
         try writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(tc.status, .{}, writer);
+        try text_utils.writeJsonCompact(tc.status, writer);
         if (tc.action) |action| {
             try writer.writeAll(",\"action\":");
-            try std.json.Stringify.value(@tagName(action), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(action), writer);
         }
         if (tc.error_category) |category| {
             try writer.writeAll(",\"error\":{\"category\":");
-            try std.json.Stringify.value(@tagName(category), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(category), writer);
             try writer.writeAll(",\"code\":");
-            try std.json.Stringify.value(
+            try text_utils.writeJsonCompact(
                 tc.error_code orelse "tool_failed",
-                .{},
                 writer,
             );
             try writer.writeByte('}');
@@ -5263,14 +5256,14 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
         }
         if (tc.ask_question_text) |text| {
             try writer.writeAll(",\"question\":");
-            try std.json.Stringify.value(text, .{}, writer);
+            try text_utils.writeJsonCompact(text, writer);
         }
         if (tc.web_search_completion) |completion| {
             try writer.print(",\"web_search\":{{\"searches\":{d},\"duration_ms\":{d}}}", .{ completion.searches, completion.duration_ms });
         }
         if (tc.web_fetch_completion) |completion| {
             try writer.writeAll(",\"web_fetch\":{\"url\":");
-            try std.json.Stringify.value(completion.url(), .{}, writer);
+            try text_utils.writeJsonCompact(completion.url(), writer);
             try writer.print(",\"bytes\":{d},\"status\":{d},\"duration_ms\":{d},\"cache_hit\":{s},\"artifact\":\"{s}\"}}", .{
                 completion.bytes,
                 completion.status,
@@ -5292,12 +5285,12 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
             if (entry.name) |name| {
-                try std.json.Stringify.value(name, .{}, writer);
+                try text_utils.writeJsonCompact(name, writer);
             } else {
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"id\":");
-            try std.json.Stringify.value(entry.id, .{}, writer);
+            try text_utils.writeJsonCompact(entry.id, writer);
             try writer.writeAll(",\"usage\":");
             try writeUsageJson(writer, entry.usage);
             try writer.writeByte('}');
@@ -5306,7 +5299,7 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     }
     if (result.error_code) |error_code| {
         try writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(error_code, .{}, writer);
+        try text_utils.writeJsonCompact(error_code, writer);
     }
     if (result.auth_failure) |failure| {
         try writer.writeAll(",\"auth_failure\":");
@@ -5325,11 +5318,11 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     for (result.notices, 0..) |notice, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"topic\":");
-        try std.json.Stringify.value(notice.topic, .{}, writer);
+        try text_utils.writeJsonCompact(notice.topic, writer);
         try writer.writeAll(",\"tone\":");
-        try std.json.Stringify.value(notice.tone, .{}, writer);
+        try text_utils.writeJsonCompact(notice.tone, writer);
         try writer.writeAll(",\"text\":");
-        try std.json.Stringify.value(notice.text, .{}, writer);
+        try text_utils.writeJsonCompact(notice.text, writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -5342,9 +5335,9 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
 /// so a count reads the same wherever it sits.
 fn writeUsageJson(writer: *std.Io.Writer, usage: types.Usage) !void {
     try writer.writeAll("{\"input_tokens\":");
-    try std.json.Stringify.value(usage.input_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.input_tokens, writer);
     try writer.writeAll(",\"output_tokens\":");
-    try std.json.Stringify.value(usage.output_tokens, .{}, writer);
+    try text_utils.writeJsonCompact(usage.output_tokens, writer);
     // Present only when the provider reports caching, so a missing count
     // never reads as zero cached tokens.
     if (usage.cache_read_tokens) |tokens| try writer.print(",\"cache_read_tokens\":{d}", .{tokens});
@@ -7507,6 +7500,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     // worker frees what it queues with `std.heap.c_allocator`.
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
+        .author = .child,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -11138,11 +11132,11 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         try deps.append_turn_piece.?(deps.ctx, .{
             .user = .{ .text = @constCast("resume me") },
             .execution = .{},
-            .recovery_record = .{ .save = rec1 },
+            .recovery_record = .{ .save = .{ .record = rec1 } },
         });
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
         try std.testing.expect(try save_rec(deps.ctx, .clear));
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
     }
 
     var reopened_store = try session_adapter.Store.open(alloc, home);

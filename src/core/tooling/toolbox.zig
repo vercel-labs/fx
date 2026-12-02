@@ -165,7 +165,7 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     if (parsed.object.get("arguments")) |value| {
         const object = (try runArguments(arena, value)) orelse return null;
         from_text = value == .string;
-        std.json.Stringify.value(object, .{}, &arguments.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(object, &arguments.writer) catch return error.OutOfMemory;
     } else arguments.writer.writeAll("{}") catch return error.OutOfMemory;
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }
@@ -916,4 +916,8 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
             "\x00\xc3\xa9\xe2\x82\tdesc\n\x00a\t\x00\x00\x00",
         }) ++ @import("fuzz_corpus").toolbox_menu.*),
     });
+}
+
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_menu);
 }

@@ -152,10 +152,12 @@ pub const RequestRecovery = struct {
     host_showing: bool = false,
     /// The try number of the module's latest send when it made that send on
     /// its own after a failure: at the end of a wait, or at once for a
-    /// blocked or refused reply. Null for any other send, including a
-    /// sign-in wait's own resend, since the request still waits for the
-    /// user. The turn loop's next send takes it (`takeOwnResendTry`), so a
-    /// resend of fx's own inside it, such as after a compaction, is none.
+    /// blocked or refused reply (`recovery.nextAutomaticTry`). Null for any
+    /// other send, including a sign-in wait's own resend, since the request
+    /// still waits for the user, and the resend after the user signs in. The
+    /// turn loop's next send takes it (`takeOwnResendTry`), so a resend of
+    /// fx's own inside it, such as after a compaction, is none, and the
+    /// send's failure, answer or cancel drops one no send took.
     own_resend_try: ?u16 = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
@@ -168,6 +170,10 @@ pub const RequestRecovery = struct {
     inner_pulse: ?agent_stream_provider.CooperativePulse = null,
     /// The module's newest save, and whether it reached the turn.
     record: ?recovery.Record = null,
+    /// The try of the send `record` goes with when the module made that
+    /// send on its own after a failure (`own_resend_try` then); null for any
+    /// other save.
+    record_own_resend_try: ?u16 = null,
     record_written: bool = false,
     /// A record on disk says a send is or was in flight; a completed
     /// response or the request's end clears it.
@@ -207,7 +213,7 @@ pub const RequestRecovery = struct {
 
     pub const Resume = types.RecoveryResume;
 
-    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record };
+    const BeforeYield = struct { state: recovery.State, record: ?recovery.Record, record_own_resend_try: ?u16 };
 
     /// A new request, or one resumed. `fast` is the request's Fast
     /// selection, which makes "retrying without Fast" a real option.
@@ -245,7 +251,7 @@ pub const RequestRecovery = struct {
         const record = self.record orelse return .keep;
         self.record_written = true;
         self.record_live = true;
-        return .{ .save = record };
+        return .{ .save = .{ .record = record, .own_resend_try = self.record_own_resend_try } };
     }
 
     /// The record for the write that saves a response: a complete response
@@ -305,12 +311,39 @@ pub const RequestRecovery = struct {
         while (process_closing.load(.seq_cst)) io_mod.sleep(close_hold_poll_ms * std.time.ns_per_ms);
     }
 
+    /// Takes this request's lock for a reopen once fx is not closing, and
+    /// returns with the lock held. The close is checked with the lock held:
+    /// `closeActive` sets the latch before it takes this lock, so a close
+    /// that starts after the check finds the request open and closes it, and
+    /// one that started before is seen here. A check before the lock would
+    /// let a close skip the yield's closed request in between, and the
+    /// reopen would then open it over the clean record
+    /// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    fn lockForReopen(self: *RequestRecovery) void {
+        const io = io_mod.getIo();
+        while (true) {
+            if (builtin.is_test) _ = reopen_locks_for_test.fetchAdd(1, .seq_cst);
+            self.mutex.lockUncancelable(io);
+            if (!process_closing.load(.seq_cst)) return;
+            self.mutex.unlock(io);
+            holdWhileClosing();
+        }
+    }
+
     /// Test-only: ends every hold and lets turns run again, after a test
     /// that called `closeActive`.
     pub fn resetClosingForTest() void {
         if (comptime !builtin.is_test) @compileError("resetClosingForTest is test-only");
         process_closing.store(false, .seq_cst);
         held_turns_for_test.store(0, .seq_cst);
+        reopen_locks_for_test.store(0, .seq_cst);
+    }
+
+    /// Test-only: how many times a reopen began to take its request's lock
+    /// since the last reset.
+    fn reopenLocksForTest() u32 {
+        if (comptime !builtin.is_test) @compileError("reopenLocksForTest is test-only");
+        return reopen_locks_for_test.load(.seq_cst);
     }
 
     /// Test-only: how many turns began to hold since the last reset.
@@ -361,6 +394,7 @@ pub const RequestRecovery = struct {
         if (self.closed) return false;
         const state_before = self.state;
         const record_before = self.record;
+        const own_resend_try_before = self.record_own_resend_try;
         const written_before = self.record_written;
         _ = self.stepLocked(.closing) catch |err| {
             debug_trace.logf("recovery", "closing status publication failed err={s}", .{@errorName(err)});
@@ -368,11 +402,12 @@ pub const RequestRecovery = struct {
         if (!self.record_written) {
             self.state = state_before;
             self.record = record_before;
+            self.record_own_resend_try = own_resend_try_before;
             self.record_written = written_before;
             debug_trace.eventf("recovery", "yield_close_failed", self.trace_ctx, "reason=clean_record_not_saved", .{});
             return false;
         }
-        self.before_yield = .{ .state = state_before, .record = record_before };
+        self.before_yield = .{ .state = state_before, .record = record_before, .record_own_resend_try = own_resend_try_before };
         self.closed = true;
         debug_trace.eventf("recovery", "closed", self.trace_ctx, "record_written=true", .{});
         return true;
@@ -390,14 +425,13 @@ pub const RequestRecovery = struct {
     pub fn reopenAfterYield(self: *RequestRecovery) ReopenError!void {
         // A restart cancelled while fx closes reopens nothing: its send's
         // record would replace the clean one the close saved.
-        holdWhileClosing();
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.lockForReopen();
+        defer self.mutex.unlock(io_mod.getIo());
         const before = self.before_yield orelse return error.NotYielded;
         self.before_yield = null;
         self.state = before.state;
         self.record = before.record;
+        self.record_own_resend_try = before.record_own_resend_try;
         self.record_written = false;
         self.closed = false;
         self.writeRecordLocked();
@@ -409,15 +443,38 @@ pub const RequestRecovery = struct {
         debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled", .{});
     }
 
+    /// A steer joined the cancelled restart's held request, so the step
+    /// rebuilds the request instead of sending it as it was. The request goes
+    /// back to how it was before `closeForYield`, with its send's record not
+    /// yet written: the rebuilt request's checkpoint saves that record with
+    /// the checkpoint (`sendRecord`), so no send's record lands before the
+    /// request it belongs to (`tests/tla/recovery/Resume.tla` CancelRestart).
+    /// Writes nothing. Called on the request's own thread.
+    pub fn reopenForRebuild(self: *RequestRecovery) ReopenError!void {
+        // As in `reopenAfterYield`: a restart cancelled while fx closes reopens
+        // nothing, or the rebuilt request's send record would replace the clean
+        // one the close kept (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+        self.lockForReopen();
+        defer self.mutex.unlock(io_mod.getIo());
+        const before = self.before_yield orelse return error.NotYielded;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.record_written = false;
+        self.closed = false;
+        debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled_rebuild", .{});
+    }
+
     /// The restart this request's turn stopped for was cancelled, and the
     /// turn ends with it: the request opens again as it was before
     /// `closeForYield`, without saving its send's record again, so `cancel`
     /// then ends it as any other request and clears what it shows. Called on
     /// the request's own thread.
     pub fn reopenToCancel(self: *RequestRecovery) void {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        // As in `reopenAfterYield`: while fx closes, the cancel must not end the
+        // request over the clean record the close kept, which resumes the turn.
+        self.lockForReopen();
+        defer self.mutex.unlock(io_mod.getIo());
         const before = self.before_yield orelse return;
         self.before_yield = null;
         self.state = before.state;
@@ -827,6 +884,12 @@ pub const RequestRecovery = struct {
         if (self.closed) return null;
         const now_ms = self.nowMs();
         const plan = recovery.step(&self.state, value, now_ms);
+        // A failure, an answer or a cancel ends the latest send, and with it
+        // a resend of fx's own that no send of the turn loop took.
+        switch (value) {
+            .failed, .succeeded, .user_cancel => self.own_resend_try = null,
+            else => {},
+        }
         if (plan.send) |send| {
             self.attempts +|= 1;
             self.send = send;
@@ -850,6 +913,7 @@ pub const RequestRecovery = struct {
         }
         if (plan.save) |record| {
             self.record = record;
+            self.record_own_resend_try = if (plan.send != null) self.own_resend_try else null;
             self.record_written = false;
             // A save with a send travels in the write before that send.
             if (plan.send == null) self.writeRecordLocked();
@@ -890,7 +954,7 @@ pub const RequestRecovery = struct {
     fn writeRecordLocked(self: *RequestRecovery) void {
         if (self.record_written) return;
         const record = self.record orelse return;
-        if (self.saveLocked(.{ .save = record })) {
+        if (self.saveLocked(.{ .save = .{ .record = record, .own_resend_try = self.record_own_resend_try } })) {
             self.record_written = true;
             self.record_live = true;
         }
@@ -958,6 +1022,7 @@ const close_hold_poll_ms: u64 = 50;
 /// its closer ends the process.
 var process_closing = std.atomic.Value(bool).init(false);
 var held_turns_for_test = std.atomic.Value(u32).init(0);
+var reopen_locks_for_test = std.atomic.Value(u32).init(0);
 
 fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
     var waited_ms: u64 = 0;
@@ -1559,6 +1624,49 @@ test "only a send the module makes on its own after a failure counts as its own 
     try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
 }
 
+test "no resend of fx's own outlives the send it was for" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    // The compacted send fails the same way without going out, and the
+    // module asks the user.
+    try std.testing.expect((try request.failed(.{ .kind = .too_long })).?.compact_first);
+    try std.testing.expect(try request.failed(.{ .kind = .too_long }) == null);
+    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+    // Esc before a blocked reply's resend goes out leaves nothing to send.
+    _ = (try request.userContinue()).?;
+    try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
+    try request.cancel();
+    try std.testing.expectEqual(@as(?u16, null), request.ownResendTry());
+}
+
+test "a resend after a sign-in that finished on the wire is the user's, not fx's own" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var continue_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.continue_flag = &continue_flag;
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    _ = try request.failed(.{ .kind = .sign_in });
+    _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
+    // The wait's own resend goes out with the old login.
+    try std.testing.expect(try request.event(.tick) != null);
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    // The user signs in while it is on the wire, and it fails.
+    continue_flag.store(true, .seq_cst);
+    try std.testing.expect(try request.failed(.{ .kind = .sign_in }) != null);
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+}
+
 test "a resumed request names its tries from the try that was cut off" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
@@ -1692,7 +1800,7 @@ test "a send's save travels with its write, and a wait's is written at once" {
     // A wait has no send, so its save goes at once.
     try std.testing.expectEqual(@as(?Send, null), try request.failed(.{ .kind = .dropped }));
     try std.testing.expectEqual(@as(usize, 1), fake.recovery_record_writes);
-    try std.testing.expect(!std.mem.eql(u8, &first.save, &fake.recovery_record.?));
+    try std.testing.expect(!std.mem.eql(u8, &first.save.record, &fake.recovery_record.?));
 
     _ = (try request.waitForSend()).?;
     try std.testing.expect(request.sendRecord() == .save);
@@ -1700,6 +1808,34 @@ test "a send's save travels with its write, and a wait's is written at once" {
     try std.testing.expect(request.responseRecord(true) == .clear);
     try request.succeeded();
     try std.testing.expectEqual(@as(usize, 0), fake.recovery_record_clears);
+}
+
+test "only the record that goes before fx's own resend names its try" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expectEqual(@as(?u16, null), request.sendRecord().save.own_resend_try);
+    // The wait's record goes at once, and it goes before no send.
+    _ = try request.failed(.{ .kind = .dropped });
+    try std.testing.expectEqual(@as(?u16, null), fake.recovery_own_resend_try);
+    _ = (try request.waitForSend()).?;
+    try std.testing.expectEqual(@as(?u16, 2), request.sendRecord().save.own_resend_try);
+    _ = request.takeOwnResendTry();
+    // A blocked reply goes again at once; a provider with no write before
+    // its send flushes the record, with the try.
+    try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
+    request.flushRecord();
+    try std.testing.expectEqual(@as(?u16, 3), fake.recovery_own_resend_try);
+    _ = request.takeOwnResendTry();
+    // The user's answer is no resend of fx's own.
+    _ = try request.failed(.{ .kind = .rejected });
+    _ = (try request.userContinue()).?;
+    try std.testing.expectEqual(@as(?u16, null), request.sendRecord().save.own_resend_try);
 }
 
 test "a success whose response write never ran clears through the host" {
@@ -1810,7 +1946,7 @@ test "a yield whose clean record does not land leaves the request open with its 
     const send_write = request.sendRecord();
     try std.testing.expect(send_write == .save);
     // The write before the send stores the send's record.
-    const sent = send_write.save;
+    const sent = send_write.save.record;
     fake.recovery_record = sent;
     fake.recovery_record_save_failures = 1;
 
@@ -1840,7 +1976,7 @@ test "a cancelled restart reopens the request and saves its send's record again"
     _ = (try request.start(false, null)).?;
     const send_write = request.sendRecord();
     try std.testing.expect(send_write == .save);
-    const sent = send_write.save;
+    const sent = send_write.save.record;
     fake.recovery_record = sent;
     try std.testing.expect(request.closeForYield());
     const clean = fake.recovery_record.?;
@@ -1862,7 +1998,7 @@ test "a reopen whose send record does not land fails and keeps the request close
     _ = (try request.start(false, null)).?;
     const send_write = request.sendRecord();
     try std.testing.expect(send_write == .save);
-    fake.recovery_record = send_write.save;
+    fake.recovery_record = send_write.save.record;
     try std.testing.expect(request.closeForYield());
     const clean = fake.recovery_record.?;
 
@@ -1870,6 +2006,136 @@ test "a reopen whose send record does not land fails and keeps the request close
     try std.testing.expectError(error.RecordNotSaved, request.reopenAfterYield());
     try std.testing.expect(!request.recordSaved());
     try std.testing.expectEqual(clean, fake.recovery_record.?);
+}
+
+/// Reopens `request` on its own thread, as the turn's thread does when a cancelled restart sends again
+/// (`after_yield`), a steer (`rebuild`) or a cancel (`cancel`) ends a held restart.
+const HeldReopen = struct {
+    request: *RequestRecovery,
+    kind: enum { after_yield, rebuild, cancel },
+    done: std.atomic.Value(bool) = .init(false),
+    result: RequestRecovery.ReopenError!void = {},
+
+    fn run(self: *HeldReopen) void {
+        switch (self.kind) {
+            .after_yield => self.result = self.request.reopenAfterYield(),
+            .rebuild => self.result = self.request.reopenForRebuild(),
+            .cancel => self.request.reopenToCancel(),
+        }
+        self.done.store(true, .seq_cst);
+    }
+
+    /// Starts the reopen while fx closes and reports whether it held: it began to hold and had not returned
+    /// within the deadline, and the request was still closed. Ends the close and joins the thread before it
+    /// returns.
+    fn heldWhileClosing(self: *HeldReopen) !bool {
+        const thread = try std.Thread.spawn(.{}, HeldReopen.run, .{self});
+        return self.endHold(thread);
+    }
+
+    /// Starts the reopen while the request's lock is busy, so the reopen waits for the lock after it began to
+    /// take it. fx then closes, and the close skips the request, which the yield already closed and whose lock
+    /// is busy. Once the lock is free, the reopen must see the close and hold, as in `heldWhileClosing`.
+    fn heldWhenCloseComesFirst(self: *HeldReopen) !bool {
+        const io = io_mod.getIo();
+        self.request.mutex.lockUncancelable(io);
+        // An earlier reopen's thread can count once more after the last reset, so this reopen waits for a count
+        // above the one it starts from.
+        const locks_before = RequestRecovery.reopenLocksForTest();
+        const thread = std.Thread.spawn(.{}, HeldReopen.run, .{self}) catch |err| {
+            self.request.mutex.unlock(io);
+            return err;
+        };
+        const deadline_ms = io_mod.milliTimestamp() + 5000;
+        while (RequestRecovery.reopenLocksForTest() == locks_before and io_mod.milliTimestamp() < deadline_ms) {
+            // A failed yield only makes this bounded wait look again sooner.
+            std.Thread.yield() catch {};
+        }
+        const began_to_lock = RequestRecovery.reopenLocksForTest() > locks_before;
+        const written = RequestRecovery.closeActive();
+        self.request.mutex.unlock(io);
+        const held = try self.endHold(thread);
+        return began_to_lock and held and written == 0;
+    }
+
+    fn endHold(self: *HeldReopen, thread: std.Thread) !bool {
+        const deadline_ms = io_mod.milliTimestamp() + 5000;
+        while (RequestRecovery.heldTurnsForTest() == 0 and !self.done.load(.seq_cst) and io_mod.milliTimestamp() < deadline_ms) {
+            // A failed yield only makes this bounded wait look again sooner.
+            std.Thread.yield() catch {};
+        }
+        const held = RequestRecovery.heldTurnsForTest() == 1 and !self.done.load(.seq_cst);
+        // While it holds, the request is still closed: nothing it would write replaces the clean record.
+        const still_closed = self.request.isClosed();
+        RequestRecovery.resetClosingForTest();
+        thread.join();
+        return held and still_closed;
+    }
+};
+
+/// A request that yielded for a restart, with the clean record that the yield saved.
+fn yieldedRequest(request: *RequestRecovery) !void {
+    _ = (try request.start(false, null)).?;
+    try std.testing.expect(request.sendRecord() == .save);
+    try std.testing.expect(request.closeForYield());
+}
+
+test "each reopen of a held restart while fx closes reopens nothing until the close ends" {
+    defer RequestRecovery.resetClosingForTest();
+    for ([_]@FieldType(HeldReopen, "kind"){ .after_yield, .rebuild, .cancel }) |kind| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        const deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        try yieldedRequest(&request);
+        const clean = fake.recovery_record.?;
+        // A SIGTERM, SIGHUP, or hangup closes fx while the turn is held; the held request keeps its clean record.
+        try std.testing.expectEqual(@as(usize, 0), RequestRecovery.closeActive());
+
+        var reopen: HeldReopen = .{ .request = &request, .kind = kind };
+        try std.testing.expect(try reopen.heldWhileClosing());
+        try reopen.result;
+        // After the close ends, only `reopenAfterYield` saves its send's record again.
+        if (kind != .after_yield) try std.testing.expectEqual(clean, fake.recovery_record.?);
+    }
+}
+
+test "each reopen of a held restart holds when the close comes after it began to take the request's lock" {
+    defer RequestRecovery.resetClosingForTest();
+    for ([_]@FieldType(HeldReopen, "kind"){ .after_yield, .rebuild, .cancel }) |kind| {
+        var fake = recordingFake();
+        defer fake.deinit();
+        const deps = fake.deps();
+        var cancel_flag = std.atomic.Value(bool).init(false);
+        var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+        defer request.deinit();
+        try yieldedRequest(&request);
+        const clean = fake.recovery_record.?;
+
+        var reopen: HeldReopen = .{ .request = &request, .kind = kind };
+        try std.testing.expect(try reopen.heldWhenCloseComesFirst());
+        try reopen.result;
+        if (kind != .after_yield) try std.testing.expectEqual(clean, fake.recovery_record.?);
+    }
+}
+
+test "a steer that joins a held restart reopens the request and writes nothing" {
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    try yieldedRequest(&request);
+    const clean = fake.recovery_record.?;
+
+    try request.reopenForRebuild();
+    try std.testing.expect(!request.isClosed());
+    try std.testing.expectEqual(clean, fake.recovery_record.?);
+    // The rebuilt request's checkpoint saves its send's record.
+    try std.testing.expect(request.sendRecord() == .save);
 }
 
 test "a request that never yielded cannot be reopened" {
@@ -1882,6 +2148,7 @@ test "a request that never yielded cannot be reopened" {
 
     _ = (try request.start(false, null)).?;
     try std.testing.expectError(error.NotYielded, request.reopenAfterYield());
+    try std.testing.expectError(error.NotYielded, request.reopenForRebuild());
 }
 
 test "closing saves a clean record for every request in flight" {

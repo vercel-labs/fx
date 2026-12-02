@@ -7,6 +7,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const json_decode = @import("../shared/json_decode.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("server_json_depth.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
@@ -872,7 +874,7 @@ fn answerMultiSelect(
     try out.writer.writeByte('[');
     for (selected.items, 0..) |value, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     try out.writer.writeByte(']');
     return .{ .value = try out.toOwnedSlice() };
@@ -983,7 +985,7 @@ fn buildAcceptedFormResponse(alloc: Allocator, values: []const FieldValue) Error
     for (values) |value| {
         const json = value.json orelse continue;
         if (wrote) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value.name, &out.writer);
         try out.writer.writeByte(':');
         try out.writer.writeAll(json);
         wrote = true;
@@ -1033,7 +1035,7 @@ fn buildReviewQuestion(
 fn stringifyString(alloc: Allocator, value: []const u8) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 
@@ -1059,6 +1061,8 @@ fn validateNumberAnswer(
 ) Error![]u8 {
     const trimmed = std.mem.trim(u8, answer, " \t\r\n");
     if (trimmed.len == 0) return error.InvalidAnswer;
+    // A number never nests, so text past the server limit is refused without a parse that could recurse this deep.
+    if (json_depth.exceedsDepth(trimmed, server_json_depth.max_server_json_depth)) return error.InvalidAnswer;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, trimmed, .{
         .parse_numbers = false,
     }) catch return error.InvalidAnswer;
@@ -1071,6 +1075,22 @@ fn validateNumberAnswer(
     // Constraint and integer checks run immediately afterward in the pure
     // elicitation core, which retains the original JSON number lexeme.
     return alloc.dupe(u8, trimmed);
+}
+
+test "a number answer nested past the server limit is refused before it is parsed" {
+    const nested = text_utils.repeat("[", server_json_depth.max_server_json_depth + 1) ++
+        text_utils.repeat("]", server_json_depth.max_server_json_depth + 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidAnswer, validateNumberAnswer(failing.allocator(), nested));
+    try std.testing.expect(!failing.has_induced_failure);
+}
+
+test "a number answer nested at the server limit still reaches the parse" {
+    const at_limit = text_utils.repeat("[", server_json_depth.max_server_json_depth) ++
+        text_utils.repeat("]", server_json_depth.max_server_json_depth);
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    try std.testing.expectError(error.InvalidAnswer, validateNumberAnswer(counting.allocator(), at_limit));
+    try std.testing.expect(counting.allocations > 0);
 }
 
 /// The most answers one single-select question takes while each typed label matches

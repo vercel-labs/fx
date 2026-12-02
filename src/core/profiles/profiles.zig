@@ -508,6 +508,7 @@ fn hasProfileSettings(arena: Allocator, dir_path: []const u8, name: []const u8) 
 }
 
 fn traceModPinProblems(op: []const u8, problems: []const []u8) void {
+    if (!debug_trace.isScopeEnabled("profile")) return;
     for (problems) |problem| {
         debug_trace.logf("profile", "mod_pin_skipped op={s} problem={s}", .{ op, problem });
     }
@@ -1288,6 +1289,10 @@ test "profile parsing stays bounded on fuzzed settings and prompts" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").profile_parse.*),
     });
+}
+
+test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").profile_parse);
 }
 
 fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
