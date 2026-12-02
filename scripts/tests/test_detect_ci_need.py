@@ -148,7 +148,6 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/sdk/ui-order.ts",
             "tests/tla/drivers/sdk/recovery-process.mjs",
             "src/core/hosts/host.zig",
-            "src/core/session_manager/api.zig",
             "src/core/session_storage/storage.zig",
             "scripts/sdk-model-check.sh",
         ), libfx=True, mcp=False)
@@ -160,6 +159,7 @@ class DetectCiNeedTests(unittest.TestCase):
             "src/napi_core_main.zig",
             "src/napi_fetch_state.zig",
             "src/wasm_core_main.zig",
+            "src/libfx/session_manager/api.zig",
         ), libfx=True, mcp=False, turns=True)
 
     def test_turn_paths_need_only_the_turn_check(self) -> None:

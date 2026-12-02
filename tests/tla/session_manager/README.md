@@ -82,7 +82,7 @@ to report the matching invariant or action property as violated. The first
 Every spec also checks `TypeOK` where one is defined.
 
 `StorageSocket.tla` states the rules of the storage socket that the session
-manager reaches storage through (`src/core/session_manager/storage_socket.zig`).
+manager reaches storage through (`src/libfx/session_manager/storage_socket.zig`).
 fx's file system host (`src/core/session_storage/`) is its `Bug = "none"`
 config. It plants one storage defect per rule in its own configs, not in
 `mutants.py`: a sync that returns before the bytes are durable, a rename that
@@ -163,7 +163,7 @@ FX_RELEASE_ZIG=/path/to/zig-0.16 bun test ../drivers/session_manager/conversion/
 - Byte offsets. `Fork.tla` copies lines as values, so it cannot see that a
   snapshot's `compaction_offset` moves when the fork's line 1 is longer; the
   driver found that, and the fork now encodes each copied snapshot again
-  (`src/core/session_manager/session.zig` test "a fork after a compaction and snapshots").
+  (`src/libfx/session_manager/session.zig` test "a fork after a compaction and snapshots").
 - Which bytes open reads. `SessionLog.tla` recovers a whole log; the manager
   reads only line 1, the newest snapshot and what follows, so older damage
   is found by `read` and `verify` (`system-design.md` Reliability And

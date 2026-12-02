@@ -26,7 +26,7 @@ FRONT_DOORS = {
     "src/core/indexer": "indexer.zig",
     "src/libfx/quiesce": "quiesce.zig",
     "src/libfx/recovery": "recovery.zig",
-    "src/core/session_manager": "api.zig",
+    "src/libfx/session_manager": "api.zig",
     "src/libfx": "lib.zig",
 }
 
@@ -120,7 +120,7 @@ class ImportGraphTests(unittest.TestCase):
         for path in ("src/napi_core_main.zig", "src/acp/server.zig", "src/core/application.zig", "src/uikit.zig", "src/core/client.zig"):
             self.assertFalse(is_cli(path), path)
         self.assertEqual("src/core/agents", module_of("src/core/agents/agent.zig"))
-        self.assertEqual("src/core/session_manager", module_of("src/core/session_manager/log/reader.zig"))
+        self.assertEqual("src/libfx/session_manager", module_of("src/libfx/session_manager/log/reader.zig"))
         self.assertIsNone(module_of("src/core/agents_menu.zig"))
         self.assertIsNone(module_of("src/core/agent/worker_runtime.zig"))
 

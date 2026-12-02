@@ -21,9 +21,6 @@ src/core/session/
 !src/core/session/prompt_history_provider.zig
 !src/core/session/prompt_history_store.zig
 
-# The log format moves; its storage is the host's, behind its storage socket
-# (src/core/session_storage/).
-
 src/core/compactor/
 
 src/core/subagent/

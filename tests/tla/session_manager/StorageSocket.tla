@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* What the session manager's format half asks of its storage.             *)
 (*                                                                         *)
-(* The files of src/core/session_manager/ reach storage only through the   *)
+(* The files of src/libfx/session_manager/ reach storage only through the  *)
 (* socket in storage_socket.zig, which the host fills. This model states   *)
 (* the rules each host must keep. fx's host, the file system in            *)
 (* src/core/session_storage/storage.zig, keeps every rule: it is the       *)

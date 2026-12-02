@@ -243,7 +243,7 @@ When the detector can't read the change, the `macOS arm64` check fails instead o
 - The shared driver code in `tests/tla/drivers/lib/`
 - The shared TLC code in `tests/tla/lib/`
 - The Node-API or WebAssembly core entry point
-- `src/acp/`, `src/core/hosts/`, or `src/core/session_manager/`
+- `src/acp/`, `src/core/hosts/`, or `src/libfx/session_manager/`
 
 The `TLA+ MCP engine models and driver`, `TLA+ MCP host SignIn model`, `TLA+ MCP host other models` and `TLA+ MCP host drivers` jobs run in parallel, take 7 to 28 minutes, and run their checks when the change touches:
 

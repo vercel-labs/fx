@@ -18571,7 +18571,7 @@ test "only the adapter imports the session manager and its storage" {
     var checked: usize = 0;
     while (try walker.next(io)) |entry| {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.basename, ".zig")) continue;
-        if (std.mem.startsWith(u8, entry.path, "core/session_manager/")) continue;
+        if (std.mem.startsWith(u8, entry.path, "libfx/session_manager/")) continue;
         // The storage socket's host imports the session manager for the socket's types.
         if (std.mem.startsWith(u8, entry.path, "core/session_storage/")) continue;
         if (std.mem.eql(u8, entry.path, "core/session/session_adapter.zig")) continue;

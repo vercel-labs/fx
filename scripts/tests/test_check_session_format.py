@@ -43,8 +43,8 @@ class CheckSessionFormatTests(unittest.TestCase):
         write_tree(
             self.root,
             {
-                "src/core/session_manager/log.zig": 'const storage = @import("storage_socket.zig");\n',
-                "src/core/session_manager/storage_socket.zig": 'const std = @import("std");\n',
+                "src/libfx/session_manager/log.zig": 'const storage = @import("storage_socket.zig");\n',
+                "src/libfx/session_manager/storage_socket.zig": 'const std = @import("std");\n',
                 "src/core/session_storage/storage.zig": 'const sm = @import("session_manager");\n',
                 "src/core/session/session_adapter.zig": 'const host = @import("../session_storage/storage.zig");\n',
             },
@@ -57,30 +57,30 @@ class CheckSessionFormatTests(unittest.TestCase):
         write_tree(
             self.root,
             {
-                "src/core/session_manager/storage.zig": 'const std = @import("std");\n',
-                "src/core/session_manager/lock_wait.zig": 'const std = @import("std");\n',
-                "src/core/session_manager/log.zig": (
+                "src/libfx/session_manager/storage.zig": 'const std = @import("std");\n',
+                "src/libfx/session_manager/lock_wait.zig": 'const std = @import("std");\n',
+                "src/libfx/session_manager/log.zig": (
                     'const storage = @import("storage.zig");\n'
                     '// @import("lock_wait.zig") in a comment does not count\n'
                     'test { _ = @import("storage.zig"); }\n'
                 ),
-                "src/core/session_manager/session.zig": 'const lock_wait = @import("lock_wait.zig");\n',
+                "src/libfx/session_manager/session.zig": 'const lock_wait = @import("lock_wait.zig");\n',
             },
         )
         code, _, err = run_check(self.root)
         self.assertEqual(1, code)
-        self.assertIn("src/core/session_manager/log.zig:1: imports host storage src/core/session_manager/storage.zig", err)
-        self.assertIn("src/core/session_manager/log.zig:3: imports host storage src/core/session_manager/storage.zig", err)
-        self.assertIn("src/core/session_manager/session.zig:1: imports host storage src/core/session_manager/lock_wait.zig", err)
+        self.assertIn("src/libfx/session_manager/log.zig:1: imports host storage src/libfx/session_manager/storage.zig", err)
+        self.assertIn("src/libfx/session_manager/log.zig:3: imports host storage src/libfx/session_manager/storage.zig", err)
+        self.assertIn("src/libfx/session_manager/session.zig:1: imports host storage src/libfx/session_manager/lock_wait.zig", err)
         self.assertNotIn("log.zig:2", err)
         self.assertIn("3 imports in 2 edges", err)
-        self.assertIn("src/core/session_manager/storage.zig: a host storage file in the format folder", err)
+        self.assertIn("src/libfx/session_manager/storage.zig: a host storage file in the format folder", err)
 
     def test_a_path_into_the_host_storage_folder_crosses(self) -> None:
         write_tree(
             self.root,
             {
-                "src/core/session_manager/api.zig": 'const disk = @import("../session_storage/disk.zig");\n',
+                "src/libfx/session_manager/api.zig": 'const disk = @import("../../core/session_storage/disk.zig");\n',
                 "src/core/session_storage/disk.zig": 'const std = @import("std");\n',
             },
         )

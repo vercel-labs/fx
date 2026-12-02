@@ -10,7 +10,7 @@
 (* scan reads no other signal. For each saved session it tries the lock    *)
 (* without waiting: when the try fails, a running fx holds the session and *)
 (* it is live; when it succeeds, nobody does, and the scan lets the lock go *)
-(* at once (src/core/session_manager/session.zig isBusy). It then reads    *)
+(* at once (src/libfx/session_manager/session.zig isBusy). It then reads   *)
 (* the live session's log without the lock (D37): whether a turn is open,  *)
 (* and each child's newest work by name. A child closed for good is not    *)
 (* listed.                                                                 *)

@@ -24,7 +24,7 @@
 (* then copies it to its place, so the open holds the continuation's slot, *)
 (* and the main loop, which runs only at the app's place, starts it.       *)
 (* The code that builds the contract today: the crash repair in            *)
-(* src/core/session_manager/session.zig (repair, D1), the continuation in  *)
+(* src/libfx/session_manager/session.zig (repair, D1), the continuation in *)
 (* src/core/subagent/tool_host.zig (continueYieldedWorks and               *)
 (* yieldedContinuationCandidate), its child-turn question in               *)
 (* src/core/session/session_adapter.zig (Store.childTurnYielded), and      *)
