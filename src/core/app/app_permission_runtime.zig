@@ -447,14 +447,17 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Applies or shows a finished permission-mode check, on the UI thread (R2.1). The change applies to the screen
-        /// agent of the session it was made in. If either changed meanwhile, the change is dropped and the person is told.
+        /// agent of the session it was made in (`gatedTarget`). If either changed or the agent closed meanwhile, the
+        /// change is dropped and the person is told why.
         pub fn finishGatedChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
-            const agent = agents.screenAgentOf(app);
-            if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the permission mode change: the screen or the session changed while its hook check ran", .{});
-                writeChangeNotice(app, "The permission mode change was dropped: the session changed while its hooks ran.");
-                return;
-            }
+            const agent = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the permission mode change: reason={t}", .{reach});
+                    writeChangeNotice(app, reach.droppedNotice("permission mode change"));
+                    return;
+                },
+            };
             switch (taken.result.outcome) {
                 .allowed => {},
                 .refused => writeChangeNotice(app, taken.result.refusal orelse "A hook refused the permission mode change."),
