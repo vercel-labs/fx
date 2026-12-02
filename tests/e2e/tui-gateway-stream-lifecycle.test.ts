@@ -4137,6 +4137,55 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     TIMEOUT * 2,
   );
 
+  // SIGTERM closes fx: the closer saves the request it is sending as closed, so the reopen sends
+  // it again without counting a crash, and three closes in a row never reach the crash question
+  // (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). fx acp does the same (acp.test.ts).
+  test(
+    "three SIGTERMs while a request is on the wire count as closes, so the reopen sends it again with no crash question",
+    async () => {
+      const finalText = "Sent after three closes.";
+      const holds: HoldState[] = [0, 1, 2].map(() => ({ started: false, cancelled: false }));
+      const { queuedGateway } = await launchRouteRecoveryTui("fx-tui-three-sigterms-", [
+        ...holds.map((hold) => () => heldGatewayResponse(hold)),
+        fakeGatewayFinalText(finalText),
+      ]);
+      const reopen = async (close: number) => TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
+        cwd: join(root!, "workspace"),
+        width: 100,
+        height: 32,
+        stderrPath: join(root!, `resumed-stderr-${close}.log`),
+        env: {
+          HOME: join(root!, "home"),
+          AI_GATEWAY_API_KEY: "fake-route-recovery-key",
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+          FX_GATEWAY_BASE_URL: queuedGateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: queuedGateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${queuedGateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: MODEL,
+        },
+      });
+      await session!.sendText("Answer after three closes.");
+      for (let close = 0; close < 3; close += 1) {
+        if (close > 0) session = await reopen(close);
+        await waitForCondition(() => holds[close]!.started, `send ${close + 1}`);
+        const pid = session!.processPid();
+        process.kill(pid, "SIGTERM");
+        await waitForCondition(() => !isProcessAlive(pid), `fx ${close + 1} closed`);
+        await session!.kill();
+        session = null;
+      }
+      session = await reopen(3);
+      await session.waitForText(finalText, TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("crashed fx");
+      expect(queuedGateway.requests).toHaveLength(4);
+    },
+    TIMEOUT * 3,
+  );
+
   // fx often sees a closed window as its terminal hanging up before SIGHUP
   // reaches it. This fx starts with SIGHUP blocked, so the hang-up is all it
   // sees, and the window must still close as SIGHUP closes it.

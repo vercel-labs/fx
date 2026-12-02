@@ -5606,6 +5606,99 @@ describe("acp: model-independent", () => {
     TIMEOUT * 2,
   );
 
+  // A request that fx acp is sending when it stops: SIGTERM, as an editor sends to close its
+  // agent, or SIGKILL. Each stop is followed by a new fx acp, `session/load` and continueRecovery,
+  // and the next send waits too, until the gateway's `held` sends are spent.
+  async function stopWhileSending(signal: "SIGTERM" | "SIGKILL", stops: number) {
+    const root = createIsolatedRoot(`fx-acp-${signal.toLowerCase()}-while-sending-`);
+    let held = 0;
+    const gateway = startDynamicFakeGateway(async () => {
+      if (held < stops) {
+        held += 1;
+        return new Promise<Response>(() => {});
+      }
+      return finalText("ACP_SENT_AFTER_THE_STOPS");
+    });
+    const env = fakeGatewayEnv(root, gateway);
+    let sessionId = "";
+    // Reads the client until the gateway has had `count` sends, or until a status asks the person
+    // about crashes; returns which came first.
+    const sendOrQuestion = async (client: AcpClient, count: number) => {
+      const deadline = Date.now() + TIMEOUT;
+      while (Date.now() < deadline) {
+        if (gateway.requests.length >= count) return { sent: true, recovery: null as any };
+        let message: any;
+        try {
+          message = await client.readLine(100);
+        } catch {
+          continue;
+        }
+        const recovery = message.params?.update?._meta?.["sh.fx/modelResponseRecovery"];
+        if (typeof recovery?.message === "string" && recovery.message.includes("crashed fx")) return { sent: false, recovery };
+      }
+      throw new Error(`no send ${count} and no crash question`);
+    };
+    const resume = async (id: number) => {
+      const client = await AcpClient.create({ cwd: root.workspace, env });
+      await client.request("initialize", { protocolVersion: 1 }, 10);
+      const loaded = await client.request("session/load", { sessionId, cwd: root.workspace, mcpServers: [] }, 11) as any;
+      expect(loaded.error).toBeUndefined();
+      client.send({ jsonrpc: "2.0", id, method: "session/prompt", params: { sessionId, prompt: [], _meta: { "sh.fx/continueRecovery": true } } });
+      return client;
+    };
+    const stop = async (client: AcpClient) => {
+      const exited = client.waitForExit();
+      client.kill(signal);
+      await exited;
+      expect(client.signalCode).toBe(signal);
+    };
+    return { root, gateway, sendOrQuestion, resume, stop, setSession: (id: string) => { sessionId = id; } };
+  }
+
+  // An editor stops its agent with SIGTERM. Like the TUI's close
+  // (tui-gateway-stream-lifecycle.test.ts, "three SIGTERMs ..."), fx acp then saves the request it
+  // is sending as closed, not crashed, so three closes in a row never reach the crash question
+  // (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion).
+  test(
+    "ACP: three SIGTERMs while a request is on the wire count as closes, so continueRecovery sends it again with no crash question",
+    async () => {
+      const run = await stopWhileSending("SIGTERM", 3);
+      let client: AcpClient | null = null;
+      try {
+        client = await AcpClient.create({ cwd: run.root.workspace, env: fakeGatewayEnv(run.root, run.gateway) });
+        run.setSession(await startAutoSession(client));
+        sendPrompt(client, 40, "ACP request closed three times");
+        for (let close = 1; close <= 3; close += 1) {
+          if (close > 1) client = await run.resume(12);
+          expect((await run.sendOrQuestion(client, close)).sent).toBe(true);
+          await run.stop(client);
+        }
+        client = await run.resume(12);
+        const messages: any[] = [];
+        let resumed: any = null;
+        while (resumed === null) {
+          const message = await client.readLine(TIMEOUT) as any;
+          if (message.id === 12) resumed = message;
+          else messages.push(message);
+        }
+        expect(resumed.error).toBeUndefined();
+        expect(resumed.result.stopReason).toBe("end_turn");
+        expect(run.gateway.requests).toHaveLength(4);
+        const statuses = messages
+          .map((message) => message.params?.update?._meta?.["sh.fx/modelResponseRecovery"]?.message)
+          .filter((text) => typeof text === "string");
+        expect(statuses.some((text) => text.startsWith("Resuming the interrupted request · attempt "))).toBe(true);
+        expect(statuses.some((text) => text.includes("crashed fx"))).toBe(false);
+        expect(occurrenceCount(JSON.stringify(messages), "ACP_SENT_AFTER_THE_STOPS")).toBeGreaterThan(0);
+      } finally {
+        await client?.close();
+        run.gateway.stop();
+        rmSync(run.root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 4,
+  );
+
   test(
     "ACP continueRecovery whose save fails keeps the stopped turn for the next prompt",
     async () => {
