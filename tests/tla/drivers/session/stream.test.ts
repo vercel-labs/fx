@@ -193,7 +193,8 @@ function randomWalk(seed: number, walk: number): Scenario {
 type Run = {
   scenario: string;
   code: number;
-  /// fx was killed with SIGKILL (by the timer below, or by a signal), so its log may end torn.
+  /// fx was killed with SIGKILL (by the timer below, or by another sender), so its log may end torn. `proc.exited` gives
+  /// 128 plus the signal, never null, so the kill is read from `proc.signalCode`.
   killed: boolean;
   stdout: string;
   stderr: string;
@@ -321,7 +322,7 @@ async function runTurn(scenario: Scenario, bin: string, traced: boolean): Promis
     result = JSON.parse(stdout);
   } catch {}
   const trace = traced ? readFileSync(tracePath, "utf8") : "";
-  const run: Run = { scenario: scenario.name, code, killed: timedOut || code === null, stdout, stderr, result, issued, summaries, progress, trace, folder: sessionFolder(home), cpuMs, wallMs };
+  const run: Run = { scenario: scenario.name, code, killed: timedOut || proc.signalCode === "SIGKILL", stdout, stderr, result, issued, summaries, progress, trace, folder: sessionFolder(home), cpuMs, wallMs };
   writeJson(join(root, "run.json"), { ...run, trace: undefined, stdout: undefined });
   return run;
 }

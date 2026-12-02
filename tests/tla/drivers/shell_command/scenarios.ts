@@ -209,7 +209,8 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   clearTimeout(timer);
   gateway.stop();
 
-  const stored = sessionResults(home, expired || exitCode === null);
+  // `child.exited` gives 128 plus the signal, never null, so a SIGKILL is read from `signalCode`.
+  const stored = sessionResults(home, expired || child.signalCode === "SIGKILL");
   const calls: ObservedCall[] = sent.map((text, j) => {
     const id = `c${j + 1}`;
     const next = requests[offset + j + 1];
