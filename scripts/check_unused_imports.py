@@ -5,14 +5,20 @@ names it, so the import does nothing, but it still says that the file depends
 on another module, and so it hides the real shape of the code.
 
 The check looks at each top-level private import of the form
-`const name = @import("...");`, with any `.field` after the call. The import
-is unused when no other token in its file names it as code. It reads each file
-from start to end as Zig's tokenizer does, so a name inside a comment, a
-string, a char literal, or a multiline string never counts, and `@"name"`
-counts as the name. Two kinds of token can share the name without using the
-import, and neither counts: a field or a label (`name:`), and a member or an
-enum literal (`.name`). Zig lets no parameter, capture, or local reuse a
-top-level name, so no other token can share it.
+`const name = @import("...");`, with `zig fmt`'s trailing comma inside the
+call when it wraps and any `.field` after the call. The import is unused when
+no other token in its file names it as code. It reads each file from start to
+end as Zig's tokenizer does, so a name inside a comment, a string, a char
+literal, or a multiline string never counts, and `@"name"` counts as the name.
+
+A wrong "unused" blocks good code, while a missed one only leaves dead code,
+so every other token with the name counts as a use unless it surely declares
+something else: a member or an enum literal (`.name`), a label (`name:` before
+a block, a loop, or a switch, and `break :name`), or a container field
+(`name:` right after `{`, `,`, `;`, `}`, or `comptime`). A name before `:`
+anywhere else, as in `[1 + name:0]u8` or `asm (name : ...)`, is a use. An enum,
+union, or error-set tag of the same name also counts as a use, so it can hide
+an unused import, but never flag a used one.
 
 Only that one form is checked. A `pub` import is skipped, because another
 file may use it. So is an import inside a function, a test, or a struct, an
@@ -84,6 +90,30 @@ def tokens(source: str) -> list[Token]:
     return out
 
 
+def import_end(toks: list[Token], const_index: int) -> int | None:
+    """The index after the `)` of `const name = @import("path")`, which may
+    hold a trailing comma, or None when the tokens at `const_index` are not
+    that form."""
+
+    def text(j: int) -> str | None:
+        return toks[j].text if j < len(toks) else None
+
+    j = const_index + 1
+    if j >= len(toks) or toks[j].kind != "ident":
+        return None
+    if text(j + 1) != "=" or text(j + 2) != "@import" or text(j + 3) != "(":
+        return None
+    j += 4
+    if j >= len(toks) or toks[j].kind != "string":
+        return None
+    j += 1
+    if text(j) == ",":
+        j += 1
+    if text(j) != ")":
+        return None
+    return j + 1
+
+
 def top_level_imports(toks: list[Token]) -> list[int]:
     """The index of the name of each private top-level
     `const name = @import("...")` that ends at its `;`."""
@@ -100,20 +130,9 @@ def top_level_imports(toks: list[Token]) -> list[int]:
             continue
         if i > 0 and toks[i - 1].kind == "ident" and toks[i - 1].text == "pub":
             continue
-        head = toks[i + 1 : i + 7]
-        if len(head) < 6:
+        end = import_end(toks, i)
+        if end is None:
             continue
-        name, eq, call, open_paren, path, close_paren = head
-        if not (
-            name.kind == "ident"
-            and eq.text == "="
-            and call.text == "@import"
-            and open_paren.text == "("
-            and path.kind == "string"
-            and close_paren.text == ")"
-        ):
-            continue
-        end = i + 7
         while end + 1 < len(toks) and toks[end].text == "." and toks[end + 1].kind == "ident":
             end += 2
         if end < len(toks) and toks[end].text == ";":
@@ -121,20 +140,30 @@ def top_level_imports(toks: list[Token]) -> list[int]:
     return found
 
 
+LABELED = ("{", "while", "for", "inline", "switch")
+BEFORE_FIELD = ("{", ",", ";", "}", "comptime")
+
+
 def is_use(toks: list[Token], i: int) -> bool:
-    """Whether the name at `i` refers to a top-level declaration."""
-    if i > 0 and toks[i - 1].text == ".":
+    """Whether the name at `i` refers to a top-level declaration. Every token
+    counts unless it surely declares or names something else."""
+    before = toks[i - 1].text if i > 0 else None
+    if before == ".":
         # `a..name` is a range, so the name is used. `.name` is a member or an
         # enum literal.
         return i > 1 and toks[i - 2].text == "."
-    if i > 1 and toks[i - 1].text == ":" and toks[i - 2].text in ("break", "continue"):
+    if before == ":" and i > 1 and toks[i - 2].text in ("break", "continue"):
         # `break :name` names a label.
         return False
-    if i > 0 and toks[i - 1].text == "[":
-        # `[name:0]u8` is an array length with a sentinel.
-        return True
-    # `name:` declares a field or a label.
-    return not (i + 1 < len(toks) and toks[i + 1].text == ":")
+    if i + 1 < len(toks) and toks[i + 1].text == ":":
+        after = toks[i + 2].text if i + 2 < len(toks) else None
+        if after in LABELED:
+            # `name: while` or `name: {` declares a label.
+            return False
+        if before in BEFORE_FIELD:
+            # `{ name: u8` declares a container field.
+            return False
+    return True
 
 
 def unused_in(path: str, source: str) -> list[UnusedImport]:
@@ -161,23 +190,44 @@ def tracked_zig_files(root: Path) -> list[str]:
     return sorted(path for path in listed.split("\0") if path)
 
 
-def unused_imports(root: Path, files: list[str]) -> list[UnusedImport]:
+@dataclass(frozen=True)
+class Unreadable:
+    path: str
+    reason: str
+
+
+def unused_imports(root: Path, files: list[str]) -> tuple[list[UnusedImport], list[Unreadable]]:
+    """The unused imports in `files`, and each file it could not read."""
     found: list[UnusedImport] = []
+    unreadable: list[Unreadable] = []
     for path in files:
-        found.extend(unused_in(path, (root / path).read_text(encoding="utf-8")))
-    return found
+        try:
+            source = (root / path).read_bytes().decode("utf-8")
+        except UnicodeDecodeError:
+            unreadable.append(Unreadable(path, "not UTF-8"))
+            continue
+        except OSError as error:
+            unreadable.append(Unreadable(path, f"cannot read ({error.strerror or error})"))
+            continue
+        found.extend(unused_in(path, source))
+    return found, unreadable
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.parse_args(argv)
     root = Path.cwd()
-    found = unused_imports(root, tracked_zig_files(root))
-    if not found:
+    found, unreadable = unused_imports(root, tracked_zig_files(root))
+    if not found and not unreadable:
         return 0
-    print("Unused imports; delete each line:", file=sys.stderr)
-    for item in found:
-        print(f"  {item.path}:{item.line}: {item.name}", file=sys.stderr)
+    if unreadable:
+        print("Files the check cannot read:", file=sys.stderr)
+        for item in unreadable:
+            print(f"  {item.path}: {item.reason}", file=sys.stderr)
+    if found:
+        print("Unused imports; delete each line:", file=sys.stderr)
+        for item in found:
+            print(f"  {item.path}:{item.line}: {item.name}", file=sys.stderr)
     return 1
 
 
