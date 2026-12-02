@@ -5890,6 +5890,39 @@ fn notificationTargetSession(
     return parsedSessionTarget(state, parsed.value);
 }
 
+/// What the line hold at a turn's end gives back: the steers the line could not keep, which the caller
+/// answers as cancelled once the line unlocks, and the next waiting input, which runs as the next turn.
+const TurnEndHold = struct {
+    cancelled_steers: []const libfx_steering.Steer,
+    taken: ?prompt_line.Next,
+};
+
+/// Hands the turn's untaken steers back to the line, then settles the dropped followers, then takes the
+/// next waiting input. The order is the rule: a follower dropped since the turn ended must lose its steer
+/// here, so its steer never runs as the next turn. The caller holds the line lock. A steer the line takes
+/// back is owned by the line, which clears `finished.untaken`.
+fn handBackAndTakeNextLocked(alloc: Allocator, session: *ActiveSessionState, finished: *?libfx_steering.Finished) TurnEndHold {
+    const line = &session.waiting_prompts;
+    var cancelled_steers: []const libfx_steering.Steer = &.{};
+    if (finished.*) |*value| handBack: {
+        if (line.closing) {
+            cancelled_steers = value.untaken;
+            break :handBack;
+        }
+        line.handBackLocked(alloc, value.untaken) catch {
+            debug_trace.logf("acp", "dropped steers the turn never took count={d} reason=out_of_memory", .{value.untaken.len});
+            cancelled_steers = value.untaken;
+            break :handBack;
+        };
+        // The line owns the steers now.
+        alloc.free(value.untaken);
+        value.untaken = &.{};
+    }
+    if (comptime follow_supported) settleLeftWaitingLocked(session);
+    const taken = if (line.closing) null else line.takeNextLocked();
+    return .{ .cancelled_steers = cancelled_steers, .taken = taken };
+}
+
 /// Runs the session's turns: the prompt it started with, then, each time a
 /// turn ends, what waits for it (`prompt_line.zig`): every late steer together
 /// as one turn, else the first queued prompt. Once nothing waits, it marks
@@ -5953,27 +5986,13 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         var dropped_waiting: ?DroppedWaiting = null;
         const next = next: {
             const line = &session.waiting_prompts;
-            // Not `lockLine`: that settles the dropped followers first, and this hold hands back the
-            // turn's untaken steers before it settles. A follower dropped since the turn ended must lose
-            // its steer here, so the settle runs after the hand-back.
+            // Not `lockLine`: that settles the dropped followers before the turn's untaken steers are
+            // handed back. `handBackAndTakeNextLocked` does the hand-back first.
             line.lock();
             defer line.unlock();
-            if (finished) |*value| handBack: {
-                if (line.closing) {
-                    cancelled_steers = value.untaken;
-                    break :handBack;
-                }
-                line.handBackLocked(host.alloc, value.untaken) catch {
-                    debug_trace.logf("acp", "dropped steers the turn never took count={d} reason=out_of_memory", .{value.untaken.len});
-                    cancelled_steers = value.untaken;
-                    break :handBack;
-                };
-                // The line owns the steers now.
-                host.alloc.free(value.untaken);
-                value.untaken = &.{};
-            }
-            if (comptime follow_supported) settleLeftWaitingLocked(session);
-            if (!line.closing) if (line.takeNextLocked()) |taken| {
+            const hold = handBackAndTakeNextLocked(host.alloc, session, &finished);
+            cancelled_steers = hold.cancelled_steers;
+            if (hold.taken) |taken| {
                 var waiting = taken;
                 if (startNextTurn(active, session, &waiting)) {
                     session.turn_cancel.store(false, .seq_cst);
@@ -5988,7 +6007,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     // Answered after the line unlocks: answering takes the audience lock.
                     dropped_waiting = .{ .input = waiting, .err = err };
                 }
-            };
+            }
             // The turn that ended owned `active.msg`; a withdrawal reads it
             // under this mutex.
             active.msg = .{};
@@ -14391,23 +14410,20 @@ test "a follower dropped after a turn ends does not run its untaken steer as the
     const io = io_mod.getIo();
     session.steering.open(alloc);
     try std.testing.expect(try deliverSteerForTest(&fixture.follower, session, 7, "FOLLOWER_STEER") == .steered);
-    var finished = blk: {
+    var finished: ?libfx_steering.Finished = blk: {
         session.session_write_mutex.lockUncancelable(io);
         defer session.session_write_mutex.unlock(io);
         break :blk try session.steering.finishTurn(alloc, alloc, "turn_finished");
     };
-    defer finished.deinit(alloc);
+    defer if (finished) |*value| value.deinit(alloc);
     session.audience_mutex.lockUncancelable(io);
     fixture.failFollowerLocked();
     flushClientsListLocked(session);
     session.audience_mutex.unlock(io);
     session.waiting_prompts.lock();
-    try session.waiting_prompts.handBackLocked(alloc, finished.untaken);
-    alloc.free(finished.untaken);
-    finished.untaken = &.{};
-    if (comptime follow_supported) settleLeftWaitingLocked(session);
-    var next = session.waiting_prompts.takeNextLocked();
+    const hold = handBackAndTakeNextLocked(alloc, session, &finished);
     session.waiting_prompts.unlock();
+    var next = hold.taken;
     defer if (next) |*taken| taken.deinit(alloc);
     var follower_steers: usize = 0;
     if (next) |taken| switch (taken) {
