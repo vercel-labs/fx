@@ -310,6 +310,27 @@ test "host tool runtime projects registered provider tools without host executor
     try std.testing.expect(provider.write_provider_advertisement_fn != null);
 }
 
+test "a host tool needs the host's permission before each call, and a provider tool does not" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{}},{"name":"web_search","providerExecuted":true}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var runtime = try Runtime.initWithProviderRegistry(
+        alloc,
+        parsed.value,
+        .{ .tools = &.{test_provider_tool} },
+    );
+    defer runtime.deinit();
+
+    try std.testing.expect(runtime.toolSet().registry.lookup("lookup").?.requires_approval);
+    try std.testing.expect(!runtime.toolSet().registry.lookup("web_search").?.requires_approval);
+}
+
 test "host tool runtime rejects unknown provider tools" {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(
