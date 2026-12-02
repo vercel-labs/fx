@@ -21,12 +21,15 @@ from __future__ import annotations
 
 import re
 import sys
+import unicodedata
 
 # What Zig allows between two tokens: space and line comments. A comment runs
 # to the end of its line, so the import below can't end one early and match
 # text inside it. Two gaps never sit side by side, as in `{GAP},?{GAP}`: a run
 # of space could then be split between them in every way, which is quadratic.
-GAP = r"(?:\s|//[^\n]*(?![^\n]))*"
+# Only a space, a tab, or a line break: Zig rejects any other white space,
+# such as a form feed, a no-break space, or a carriage return alone.
+GAP = r"(?:[ \t\n]|\r\n|//[^\n]*(?![^\n]))*"
 STRING = r'"(?:[^"\\\n]|\\.)*"'
 # A string, char literal, or quoted name that is not closed on its line runs
 # to the line's end, where Zig reports it, so the next line is read as code. A
@@ -102,8 +105,16 @@ def import_paths(text: str) -> list[tuple[int, str]]:
 def listed(path: str) -> str:
     """`path` as one line of the list prints it: a quote, a backslash, or a
     control character, which no file name in the repository holds, is written
-    as a `\\xNN` escape, so the line stays one line and its quotes close it."""
-    return "".join(f"\\x{ord(char):02x}" if char in '"\\' or ord(char) < 0x20 or ord(char) == 0x7F else char for char in path)
+    as a Zig escape, `\\xNN` below U+0080 and `\\u{NN}` from there, so the
+    line stays one line and its quotes close it."""
+
+    def shown(char: str) -> str:
+        if char not in '"\\' and unicodedata.category(char) != "Cc":
+            return char
+        code = ord(char)
+        return f"\\x{code:02x}" if code < 0x80 else f"\\u{{{code:x}}}"
+
+    return "".join(shown(char) for char in path)
 
 
 def main(argv: list[str] | None = None) -> int:

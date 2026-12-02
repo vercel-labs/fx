@@ -174,6 +174,19 @@ class ZigImportsTests(unittest.TestCase):
             ["bash", "scripts/check-compactor-boundary.sh"], cwd=self.repo, capture_output=True, text=True, env=env
         )
 
+    def test_the_agents_check_follows_an_import_from_a_folder_whose_name_has_a_colon(self) -> None:
+        # The one-step check took a file's name up to its first colon, so it
+        # followed this import from the wrong folder and missed the crossing.
+        shutil.copy(ROOT / "scripts" / "check-agents-boundary.sh", self.repo / "scripts" / "check-agents-boundary.sh")
+        self.write("src/core/agents/agents.zig", "pub const Agent = struct {};\n")
+        self.write("src/core/agents/sub:x/a.zig", 'const helper = @import("../../../helper.zig");\n')
+        self.write("src/helper.zig", 'const screen = @import("ui/screen.zig");\n')
+        self.write("src/ui/screen.zig", "")
+        git(self.repo, "add", "-A")
+        result = subprocess.run(["bash", "scripts/check-agents-boundary.sh"], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("src/core/agents/sub:x/a.zig imports src/helper.zig, which imports src/ui or main.zig", result.stderr)
+
     def test_a_boundary_check_fails_when_git_grep_cannot_read_a_file(self) -> None:
         self.write("src/locked.zig", 'const a = @import("a.zig");\n')
         self.add_compactor_check()
@@ -271,6 +284,18 @@ class ReaderTests(unittest.TestCase):
                 self.assertEqual([], zig_imports.import_paths(text))
                 elapsed = time.perf_counter() - start
                 self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
+
+    def test_only_the_white_space_zig_accepts_sits_between_the_tokens(self) -> None:
+        for gap in ("\f", "\v", "\u00a0", "\r"):
+            with self.subTest(gap=repr(gap)):
+                self.assertEqual([], zig_imports.import_paths("@import" + gap + '("a.zig");\n'))
+        self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r\n\t ("a.zig" ,\r\n);\n'))
+
+    def test_a_control_character_in_a_path_is_listed_as_its_zig_escape(self) -> None:
+        self.assertEqual("a\\x07b", zig_imports.listed("a\x07b"))
+        self.assertEqual("a\\x7fb", zig_imports.listed("a\x7fb"))
+        self.assertEqual("a\\u{85}b", zig_imports.listed("a\u0085b"))
+        self.assertEqual("caf\u00e9.zig", zig_imports.listed("caf\u00e9.zig"))
 
     def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
         text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
