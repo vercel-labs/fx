@@ -4,8 +4,8 @@
 //
 // Enforcement entries are backticked tokens in the last column of the rule
 // and law tables under "## Enforcement":
-//   inv:Name        an invariant defined in McpCall.tla and listed in MCMcpCall.cfg
-//   prop:Name       a property defined in McpCall.tla and listed in MCMcpCall.cfg
+//   inv:Name        an invariant defined in McpCall.tla and listed in a model config
+//   prop:Name       a property defined in McpCall.tla and listed in a model config
 //   trace:Name      a check TraceMcpCall.cfg lists, run on traces of the real core
 //   mutation:ID     a planted bug in mutations.json
 //   zig:path#name   a `test "name"` block in that Zig file
@@ -15,7 +15,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "../lib/tlc.ts";
-import { MODEL_DIR, SPEC_DIR, configNames } from "./lib.ts";
+import { MODEL_CONFIGS, MODEL_DIR, SPEC_DIR, configNames } from "./lib.ts";
 import { mutations } from "./mutations.ts";
 
 export type Traceability = { problems: string[]; rules: number; laws: number; questions: number; entries: number };
@@ -40,7 +40,12 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
   const spec = readFileSync(join(SPEC_DIR, "McpCall.tla"), "utf8");
   const traceSpec = readFileSync(join(SPEC_DIR, "TraceMcpCall.tla"), "utf8");
   const finish = readFileSync(join(MODEL_DIR, "design", "FINISH.md"), "utf8");
-  const model = configNames();
+  // The model configs: MCMcpCall.cfg, MCQueue.cfg, and MCDrained.cfg.
+  const configs = MODEL_CONFIGS.map((name) => configNames(readFileSync(join(SPEC_DIR, name), "utf8")));
+  const model = {
+    invariants: [...new Set(configs.flatMap((c) => c.invariants))],
+    properties: [...new Set(configs.flatMap((c) => c.properties))],
+  };
   const trace = configNames(readFileSync(join(SPEC_DIR, "TraceMcpCall.cfg"), "utf8"));
   const mutationIds = new Set([...mutations.spec, ...mutations.code].map((m) => m.id));
   const defined = (text: string, name: string) => new RegExp(`^${name} ==`, "m").test(text);
@@ -56,12 +61,12 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
       case "inv":
         referenced.add(value);
         if (!defined(spec, value)) problems.push(`${owner}: ${token} is not defined in McpCall.tla`);
-        if (!model.invariants.includes(value)) problems.push(`${owner}: ${token} is not an INVARIANT in MCMcpCall.cfg`);
+        if (!model.invariants.includes(value)) problems.push(`${owner}: ${token} is not an INVARIANT in a model config`);
         break;
       case "prop":
         referenced.add(value);
         if (!defined(spec, value)) problems.push(`${owner}: ${token} is not defined in McpCall.tla`);
-        if (!model.properties.includes(value)) problems.push(`${owner}: ${token} is not a PROPERTY in MCMcpCall.cfg`);
+        if (!model.properties.includes(value)) problems.push(`${owner}: ${token} is not a PROPERTY in a model config`);
         break;
       case "trace":
         if (!defined(traceSpec, value)) problems.push(`${owner}: ${token} is not defined in TraceMcpCall.tla`);
@@ -132,7 +137,7 @@ export function checkTraceability(designPath = join(MODEL_DIR, "design", "DESIGN
 
   // Every check the model runs belongs to a rule or a law.
   for (const name of [...model.invariants, ...model.properties]) {
-    if (name !== "TypeOK" && !referenced.has(name)) problems.push(`MCMcpCall.cfg checks ${name}, which no rule or law names`);
+    if (name !== "TypeOK" && !referenced.has(name)) problems.push(`a model config checks ${name}, which no rule or law names`);
   }
   return { problems, rules: ruleRows.length, laws: lawIds.length, questions: answered.size + skipped.size, entries };
 }
