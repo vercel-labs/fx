@@ -2466,6 +2466,7 @@ pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: Fol
     // The withdrawal takes the line lock, so it runs before the audience hold. A member that leaves in
     // between makes this leaver the last one, and the close then answers its input the same way.
     if (othersRemain(session, state.connection_id)) withdrawFollowerInput(ownMember(state, session), session, leave);
+    if (comptime builtin.is_test) if (leave_window_hook) |hook| hook(session);
     var audience = lockAudience(session);
     defer audience.unlock();
     // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
@@ -14352,4 +14353,97 @@ test "ACP missingCredentialMessage returns provider-specific guidance for every 
     try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
     try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
     try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+}
+
+/// Runs in `leaveMember` between its check for other members and its audience hold, in tests only.
+var leave_window_hook: ?*const fn (*ActiveSessionState) void = null;
+var leave_window_joiner: ?*ServerState = null;
+var leave_window_join_failure: ?anyerror = null;
+
+fn joinInLeaveWindow(session: *ActiveSessionState) void {
+    joinMemberForTest(session, leave_window_joiner.?) catch |err| {
+        leave_window_join_failure = err;
+    };
+}
+
+// A follower whose steer the turn never took is dropped after the turn ends and before the next line
+// hold. That hold hands the steer back and then takes the next turn's input, so the steer must not run.
+test "a follower dropped after a turn ends does not run its untaken steer as the next turn" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fixture = try DropFixture.create(alloc);
+    defer fixture.destroy(alloc);
+    const session = fixture.session;
+    const io = io_mod.getIo();
+    session.steering.open(alloc);
+    try std.testing.expect(try deliverSteerForTest(&fixture.follower, session, 7, "FOLLOWER_STEER") == .steered);
+    var finished = blk: {
+        session.session_write_mutex.lockUncancelable(io);
+        defer session.session_write_mutex.unlock(io);
+        break :blk try session.steering.finishTurn(alloc, alloc, "turn_finished");
+    };
+    defer finished.deinit(alloc);
+    session.audience_mutex.lockUncancelable(io);
+    fixture.failFollowerLocked();
+    flushClientsListLocked(session);
+    session.audience_mutex.unlock(io);
+    lockLine(session);
+    try session.waiting_prompts.handBackLocked(alloc, finished.untaken);
+    alloc.free(finished.untaken);
+    finished.untaken = &.{};
+    var next = session.waiting_prompts.takeNextLocked();
+    session.waiting_prompts.unlock();
+    defer if (next) |*taken| taken.deinit(alloc);
+    var follower_steers: usize = 0;
+    if (next) |taken| switch (taken) {
+        .steers => |steers| for (steers.items) |steer| {
+            if (sameConnection(steer.from, fixture.follower.connection_id)) follower_steers += 1;
+        },
+        .prompt => {},
+    };
+    try std.testing.expectEqual(@as(usize, 0), follower_steers);
+}
+
+// A client joins between `leaveMember`'s check for other members and its audience hold, so the leave
+// finds a member when it ends. The leaver's late steer must not wait on the line for that member's turn.
+test "a late steer of a member that leaves while another client joins does not wait for the joiner's turn" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var log: LockTestLog = undefined;
+    try log.init(alloc);
+    defer log.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var leaver = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 1,
+    };
+    defer leaver.deinit();
+    var joiner = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 3,
+    };
+    defer joiner.deinit();
+    const session = try openSession(&leaver, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
+    try log.v2.beginTurn();
+    try std.testing.expect(try deliverSteerForTest(&leaver, session, 7, "LEAVER_LATE") == .late);
+    leave_window_joiner = &joiner;
+    leave_window_join_failure = null;
+    leave_window_hook = joinInLeaveWindow;
+    const remains = leaveMember(&leaver, session, .left);
+    leave_window_hook = null;
+    leave_window_joiner = null;
+    try std.testing.expectEqual(@as(?anyerror, null), leave_window_join_failure);
+    try std.testing.expect(remains);
+    lockLine(session);
+    var leaver_late: usize = 0;
+    for (session.waiting_prompts.late.items) |steer| {
+        if (sameConnection(steer.from, leaver.connection_id)) leaver_late += 1;
+    }
+    session.waiting_prompts.unlock();
+    try std.testing.expectEqual(@as(usize, 0), leaver_late);
 }
