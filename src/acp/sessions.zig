@@ -5532,7 +5532,11 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
     }
 }
 
-test "eb03: failed ACP restore notice still withdraws accepted inputs" {
+// X102. A load reports an accepted input that never reached a turn with a "not delivered" notice, and
+// then withdraws it. When that notice cannot be sent, the client never saw it, so the input stays
+// pending and the next load reports it (`tests/tla/session/AcceptedInput.tla` NoSilentDrop,
+// a2_withdraw_unshown).
+test "eb03: a failed ACP restore notice leaves the accepted input pending for the next load" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
@@ -5570,7 +5574,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
     } }, types.ConversationLanguage.default());
-    _ = try v2.recordInputAccepted("withdraw despite acp notice error");
+    _ = try v2.recordInputAccepted("kept despite acp notice error");
     const sid = try arena.dupe(u8, server.firstSession(&state).?.session_id);
     server.closeSession(&state, server.firstSession(&state).?);
 
@@ -5610,11 +5614,13 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     defer member.destroy();
 
     try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
-    var remaining = try reopened.pendingAcceptedInputs(alloc);
-    defer remaining.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+    {
+        var remaining = try reopened.pendingAcceptedInputs(alloc);
+        defer remaining.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), remaining.ids.len);
+    }
 
-    // Reloading on the same open handle sees the withdrawal at seq > opened_last_seq.
+    // The next load on the same open handle sends the notice, and then withdraws the input.
     var second_calls: usize = 0;
     const CountWriter = struct {
         fn write(raw: ?*anyopaque, _: []const u8) !void {
@@ -5624,7 +5630,18 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     };
     state.writer = transport.Writer.initCallback(&second_calls, CountWriter.write);
     try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
-    try std.testing.expectEqual(@as(usize, 0), second_calls);
+    try std.testing.expect(second_calls > 0);
+    {
+        var remaining = try reopened.pendingAcceptedInputs(alloc);
+        defer remaining.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+    }
+
+    // A load after that sees the withdrawal at seq > opened_last_seq, and sends nothing.
+    var third_calls: usize = 0;
+    state.writer = transport.Writer.initCallback(&third_calls, CountWriter.write);
+    try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
+    try std.testing.expectEqual(@as(usize, 0), third_calls);
 }
 
 test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mutex" {
