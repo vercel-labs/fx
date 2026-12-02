@@ -684,78 +684,60 @@ pub fn Bindings(comptime App: type) type {
             else
                 try app.shell.applyToolLifecycle(alloc, event);
             if (comptime @hasField(App, "workspace_root")) switch (event) {
-                // The row names the command that core's status line names,
-                // from the call's own arguments, as a resumed session does.
-                // A masked command never ends that line, so the row would
-                // keep the raw line.
-                .authoritative_started => |started| if (started.own_arguments_json orelse started.arguments_json) |arguments_json| {
-                    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| {
-                        debug_trace.logf(
-                            "ui_activity",
-                            "command metadata parse failed turn_id={d} err={s}",
-                            .{ started.id.turn_id, @errorName(err) },
-                        );
-                        return .{
-                            .previous_focused_entry_id = previous_focused_entry_id,
-                            .snapshot = worker_tool_lifecycle_snapshot(raw_ctx),
-                            .applied_activity_kind = applied_activity_kind,
-                            .terminal_record = null,
-                        };
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value == .object) {
-                        if (parsed.value.object.get("command")) |command_value| {
-                            if (command_value == .string) {
-                                const workspace_root = if (comptime @hasDecl(App, "workspaceHostInfo"))
-                                    if (app.workspaceHostInfo()) |info| info.root() else app.workspace_root
-                                else
-                                    app.workspace_root;
-                                const display = tool_presentation.formatRunCommandDetailBounded(
+                .authoritative_started => |started| {
+                    const workspace_root = if (comptime @hasDecl(App, "workspaceHostInfo"))
+                        if (app.workspaceHostInfo()) |info| info.root() else app.workspace_root
+                    else
+                        app.workspace_root;
+                    const named_command = app.shell.nameStartedCommand(alloc, app.toolRegistry(agent), workspace_root, started);
+                    if (comptime @hasField(App, "terminal_client") and agents.hasAgentField(App, "managed_executions")) if (!named_command) {
+                        // Terminal-session actions (interact, stop) carry no
+                        // command argument; their status line shows the launch
+                        // command resolved from the session registry, truncated
+                        // to the compact activity bound. Store the reflow-bound
+                        // display so group projection can reclip the phrase to
+                        // the live terminal width like any other command.
+                        if (app.toolRegistry(agent).lookup(started.tool_name)) |spec| {
+                            if (spec.executor_kind == .terminal) {
+                                const session_call: ToolCall = .{
+                                    .id = started.id.call_id,
+                                    .name = started.tool_name,
+                                    .arguments_json = started.own_arguments_json orelse started.arguments_json orelse "{}",
+                                };
+                                const session_display = tool_presentation.resolveTerminalDisplayTargetBounded(
                                     alloc,
-                                    command_value.string,
+                                    app.toolRegistry(agent),
                                     workspace_root,
+                                    &app.terminal_client,
+                                    &agent.managed_executions,
+                                    session_call,
                                     tool_presentation.max_run_command_reflow_bytes,
                                 ) catch |err| blk: {
                                     debug_trace.logf(
                                         "ui_activity",
-                                        "command display unavailable turn_id={d} err={s}",
+                                        "session command display unavailable turn_id={d} err={s}",
                                         .{ started.id.turn_id, @errorName(err) },
                                     );
                                     break :blk null;
                                 };
-                                defer if (display) |bytes| alloc.free(bytes);
-                                if (display == null) debug_trace.logf(
-                                    "ui_activity",
-                                    "command display withheld turn_id={d}",
-                                    .{started.id.turn_id},
-                                );
-                                const action_label = tool_presentation.runCommandCompletedActionLabel(
-                                    alloc,
+                                defer if (session_display) |bytes| alloc.free(bytes);
+                                const session_label = tool_presentation.terminalSessionCompletedActionLabel(
                                     app.toolRegistry(agent),
-                                    .{
-                                        .id = started.id.call_id,
-                                        .name = started.tool_name,
-                                        .arguments_json = arguments_json,
-                                    },
+                                    session_call,
                                 ) catch |err| blk: {
                                     debug_trace.logf(
                                         "ui_activity",
-                                        "command action label unavailable turn_id={d} err={s}",
+                                        "session command action label unavailable turn_id={d} err={s}",
                                         .{ started.id.turn_id, @errorName(err) },
                                     );
                                     break :blk null;
                                 };
-                                if (action_label == null) debug_trace.logf(
-                                    "ui_activity",
-                                    "command action label withheld turn_id={d}",
-                                    .{started.id.turn_id},
-                                );
-                                if (display != null and action_label != null) {
+                                if (session_display != null and session_label != null) {
                                     app.shell.setToolCommandMetadata(
                                         alloc,
                                         started.id,
-                                        display.?,
-                                        action_label.?,
+                                        session_display.?,
+                                        session_label.?,
                                     ) catch |err| debug_trace.logf(
                                         "ui_activity",
                                         "command metadata unavailable turn_id={d} err={s}",
@@ -763,68 +745,8 @@ pub fn Bindings(comptime App: type) type {
                                     );
                                 }
                             }
-                        } else if (comptime @hasField(App, "terminal_client") and agents.hasAgentField(App, "managed_executions")) {
-                            // Terminal-session actions (interact, stop) carry no
-                            // command argument; their status line shows the launch
-                            // command resolved from the session registry, truncated
-                            // to the compact activity bound. Store the reflow-bound
-                            // display so group projection can reclip the phrase to
-                            // the live terminal width like any other command.
-                            if (app.toolRegistry(agent).lookup(started.tool_name)) |spec| {
-                                if (spec.executor_kind == .terminal) {
-                                    const workspace_root = if (comptime @hasDecl(App, "workspaceHostInfo"))
-                                        if (app.workspaceHostInfo()) |info| info.root() else app.workspace_root
-                                    else
-                                        app.workspace_root;
-                                    const session_call: ToolCall = .{
-                                        .id = started.id.call_id,
-                                        .name = started.tool_name,
-                                        .arguments_json = arguments_json,
-                                    };
-                                    const session_display = tool_presentation.resolveTerminalDisplayTargetBounded(
-                                        alloc,
-                                        app.toolRegistry(agent),
-                                        workspace_root,
-                                        &app.terminal_client,
-                                        &agent.managed_executions,
-                                        session_call,
-                                        tool_presentation.max_run_command_reflow_bytes,
-                                    ) catch |err| blk: {
-                                        debug_trace.logf(
-                                            "ui_activity",
-                                            "session command display unavailable turn_id={d} err={s}",
-                                            .{ started.id.turn_id, @errorName(err) },
-                                        );
-                                        break :blk null;
-                                    };
-                                    defer if (session_display) |bytes| alloc.free(bytes);
-                                    const session_label = tool_presentation.terminalSessionCompletedActionLabel(
-                                        app.toolRegistry(agent),
-                                        session_call,
-                                    ) catch |err| blk: {
-                                        debug_trace.logf(
-                                            "ui_activity",
-                                            "session command action label unavailable turn_id={d} err={s}",
-                                            .{ started.id.turn_id, @errorName(err) },
-                                        );
-                                        break :blk null;
-                                    };
-                                    if (session_display != null and session_label != null) {
-                                        app.shell.setToolCommandMetadata(
-                                            alloc,
-                                            started.id,
-                                            session_display.?,
-                                            session_label.?,
-                                        ) catch |err| debug_trace.logf(
-                                            "ui_activity",
-                                            "command metadata unavailable turn_id={d} err={s}",
-                                            .{ started.id.turn_id, @errorName(err) },
-                                        );
-                                    }
-                                }
-                            }
                         }
-                    }
+                    };
                 },
                 else => {},
             };
