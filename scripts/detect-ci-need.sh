@@ -11,7 +11,8 @@
 # tests/tla/drivers/sdk/, the shared driver code in tests/tla/drivers/lib/,
 # the shared TLC code in tests/tla/lib/, the Node-API and WebAssembly core
 # entry points, src/acp/, src/protocol/, src/core/hosts/,
-# src/core/session_manager/, or scripts/sdk-model-check.sh.
+# src/core/session_manager/, the storage it reaches through its socket in
+# src/core/session_storage/, or scripts/sdk-model-check.sh.
 #
 # mcp: the TLA+ MCP jobs, the engine models and driver and the host models and
 # drivers (three parts of one job: the SignIn model, the other models, and the
@@ -246,7 +247,7 @@ while IFS= read -r -d '' path; do
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"
       require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
-    src/core/hosts/* | src/core/session_manager/*)
+    src/core/hosts/* | src/core/session_manager/* | src/core/session_storage/*)
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
       require_mcp "$path: MCP code changed" ;;

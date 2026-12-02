@@ -149,6 +149,7 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/sdk/recovery-process.mjs",
             "src/core/hosts/host.zig",
             "src/core/session_manager/api.zig",
+            "src/core/session_storage/storage.zig",
             "scripts/sdk-model-check.sh",
         ), libfx=True, mcp=False)
 
