@@ -10,7 +10,9 @@ The check reads every .zig file under src/protocol/ the way
 scripts/check_libfx_boundary.py reads libfx's imports: an import inside a test
 block or a comptime branch counts too, as does one that zig fmt splits over
 several lines or whose path uses string escapes, and an import in a comment
-does not. It prints each import that reaches out of the folder.
+does not. It prints each import that reaches out of the folder, and each
+import of a .zig file that does not exist: a file moved into the folder keeps
+its old relative paths, which may now point inside it at nothing.
 
 Run from the repository root: python3 -m scripts.check_protocol_boundary
 """
@@ -18,6 +20,7 @@ Run from the repository root: python3 -m scripts.check_protocol_boundary
 from __future__ import annotations
 
 import argparse
+import posixpath
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,19 +38,14 @@ class Reach:
     source: str
     line: int
     target: str
+    missing: bool = False
 
 
-def module_imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
-    """Each (line, name) that `source` imports by a module name, such as std or build_options."""
+def named_imports_of(repo: Path, source: str) -> list[tuple[int, str]]:
+    """Each (line, name) that `source` imports, as written: a module such as std, or a .zig path."""
     text = (repo / source).read_text(encoding="utf-8")
     code = "\n".join(code_of(line) for line in text.splitlines())
-    found = []
-    for match in IMPORT.finditer(code):
-        name = string_value(match.group(1))
-        if name.endswith(".zig"):
-            continue
-        found.append((code.count("\n", 0, match.start()) + 1, name))
-    return found
+    return [(code.count("\n", 0, match.start()) + 1, string_value(match.group(1))) for match in IMPORT.finditer(code)]
 
 
 def protocol_files(repo: Path) -> list[str]:
@@ -61,9 +59,14 @@ def reaches(repo: Path) -> list[Reach]:
         for line, target in imports_of(repo, source):
             if not target.startswith(FOLDER):
                 found.append(Reach(source, line, target))
-        for line, name in module_imports_of(repo, source):
-            if name not in MODULES:
-                found.append(Reach(source, line, name))
+        for line, name in named_imports_of(repo, source):
+            if not name.endswith(".zig"):
+                if name not in MODULES:
+                    found.append(Reach(source, line, name))
+                continue
+            target = posixpath.normpath(posixpath.join(posixpath.dirname(source), name))
+            if not (repo / target).is_file():
+                found.append(Reach(source, line, target, missing=True))
     return sorted(found, key=lambda reach: (reach.source, reach.line))
 
 
@@ -76,7 +79,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     print(f"{FOLDER} builds without the rest of fx, so its files import only {' and '.join(MODULES)} and each other:", file=sys.stderr)
     for reach in found:
-        print(f"  {reach.source}:{reach.line} imports {reach.target}", file=sys.stderr)
+        missing = ", which does not exist" if reach.missing else ""
+        print(f"  {reach.source}:{reach.line} imports {reach.target}{missing}", file=sys.stderr)
     return 1
 
 

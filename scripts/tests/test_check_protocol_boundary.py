@@ -58,6 +58,32 @@ class CheckProtocolBoundaryTests(unittest.TestCase):
         )
         self.assertEqual([("src/protocol/jsonrpc.zig", "src/protocol_extra/other.zig")], [(r.source, r.target) for r in found])
 
+    def test_an_import_of_a_missing_file_counts_wherever_it_points(self) -> None:
+        # A file moved into the folder keeps its old relative paths, which may
+        # now point inside the folder at nothing.
+        found = self.reaches(
+            {
+                "src/protocol/acp/types.zig": 'const std = @import("std");\nconst core_types = @import("../core/shared/types.zig");\nconst io_mod = @import("../../../core/io.zig");\n',
+            }
+        )
+        self.assertEqual(
+            [
+                check_protocol_boundary.Reach("src/protocol/acp/types.zig", 2, "src/protocol/core/shared/types.zig", missing=True),
+                check_protocol_boundary.Reach("src/protocol/acp/types.zig", 3, "core/io.zig", missing=True),
+            ],
+            found,
+        )
+
+    def test_main_names_a_missing_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {"src/protocol/jsonrpc.zig": 'const io_mod = @import("../core/shared/io.zig");\n'})
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_protocol_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        self.assertIn("src/protocol/jsonrpc.zig:1 imports src/core/shared/io.zig, which does not exist", stderr.getvalue())
+
     def test_a_build_module_counts(self) -> None:
         found = self.reaches(
             {
