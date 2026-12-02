@@ -8,14 +8,23 @@ const std = @import("std");
 /// without its first four bytes.
 pub fn expectSavedSlices(inputs: []const []const u8) !void {
     for (inputs) |input| {
-        if (input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4) continue;
-        std.debug.print("a saved input has no length in front: \"{f}\"\n", .{Preview{ .bytes = input[0..@min(input.len, max_preview_bytes)] }});
+        if (startsWithLength(input)) continue;
+        std.debug.print("a saved input has no length in front: \"{f}\"\n", .{preview(input)});
         return error.TestUnexpectedResult;
     }
 }
 
+fn startsWithLength(input: []const u8) bool {
+    return input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4;
+}
+
 /// The most bytes of a saved input that a failure shows, as in `fuzz_seed`.
 const max_preview_bytes: usize = 80;
+
+/// The first `max_preview_bytes` of `input`, escaped as `Preview` shows it, for a failure message.
+fn preview(input: []const u8) Preview {
+    return .{ .bytes = input[0..@min(input.len, max_preview_bytes)] };
+}
 
 /// As `fuzz_seed`'s preview: printable ASCII as it is, `\` and `"` after a
 /// backslash, and every other byte as `\xNN`, so no byte of a saved input
@@ -31,3 +40,28 @@ const Preview = struct {
         };
     }
 };
+
+test "every saved input is checked, not only the first" {
+    const saved = [_][]const u8{ "\x03\x00\x00\x00one", "\x11\x00\x00\x00split every field" };
+    try expectSavedSlices(&saved);
+    try std.testing.expectError(error.TestUnexpectedResult, expectSavedSlices(&.{ saved[0], saved[1], "\x1b[31mred\x1b[0m" }));
+}
+
+test "a saved input is shown escaped and cut to its preview limit" {
+    const alloc = std.testing.allocator;
+    const shown = try alloc.print("{f}", .{preview("\x1b[31mred\x1b[0m\x00\xc2\x9b\x7f\\\"é")});
+    defer alloc.free(shown);
+    try std.testing.expectEqualStrings("\\x1b[31mred\\x1b[0m\\x00\\xc2\\x9b\\x7f\\\\\\\"\\xc3\\xa9", shown);
+    const hundred: [100]u8 = @splat('a');
+    const long = try alloc.print("{f}", .{preview(&hundred)});
+    defer alloc.free(long);
+    try std.testing.expectEqual(max_preview_bytes, long.len);
+}
+
+test "a saved input needs a length in front that fits the bytes after it" {
+    for ([_][]const u8{ "\x00\x00\x00\x00", "\x03\x00\x00\x00one", "\x11\x00\x00\x00split every field" }) |input| try std.testing.expect(startsWithLength(input));
+    for ([_][]const u8{ "", "one", "Thu, 01 Jan 1970", "\x05\x00\x00\x00abcd", "\x00\x00\x00\x04abcd" }) |input| {
+        try std.testing.expect(!startsWithLength(input));
+    }
+    try std.testing.expect(startsWithLength("\x02\x00\x00\x00abcd"));
+}

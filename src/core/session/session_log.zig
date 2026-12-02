@@ -1343,6 +1343,22 @@ pub const ConversationTurnBuilder = struct {
         try self.model_calls.append(self.alloc, owned);
     }
 
+    /// The turn's request went out again as try `try_number`, a send the
+    /// recovery module made on its own: the turn's newest turn call, when it
+    /// failed, shows `retrying (try N)` in Ctrl+O. The send's own record may
+    /// never have settled, as when fx died with it on the wire, so its
+    /// `resent_as_try` cannot say so.
+    pub fn noteOwnResend(self: *ConversationTurnBuilder, try_number: u32) void {
+        var index = self.model_calls.items.len;
+        while (index > 0) {
+            index -= 1;
+            const record = &self.model_calls.items[index];
+            if (record.purpose != .turn) continue;
+            if (record.outcome == .failed and record.next_try == null) record.next_try = try_number;
+            return;
+        }
+    }
+
     /// Keeps the record of a call a command made through `fx mcp call` with
     /// the turn, for the row a resume shows in its shell call's group. Like
     /// a model call's, one before the turn's user message is left out.

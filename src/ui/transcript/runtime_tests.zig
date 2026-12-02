@@ -11236,6 +11236,63 @@ test "writeTranscriptClassified records raw entry class" {
     try std.testing.expectEqual(RawEntryClass.question_resolution, runtime.notebook.entries.items[0].raw_bytes.class);
 }
 
+test "a call's Ctrl+O line that comes after the turn's Cancelled line goes above it, and the inline rows stay" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
+    defer runtime.deinit(alloc);
+    var metrics = Metrics{};
+    const call_line = struct {
+        fn of(body: []const u8) types.SemanticNotice {
+            return .{ .topic = "model call", .tone = .@"error", .body = body, .visibility = .full_only };
+        }
+    }.of;
+
+    try runtime.writeTranscript(alloc, &metrics, "KEPT_PART\n", true);
+    // Esc writes the turn's end at once; the calls it stopped settle after.
+    try runtime.writeTurnCancellation(alloc, &metrics, true);
+    try runtime.writeNotice(alloc, &metrics, call_line("FAILED_CALL_LINE"), true);
+    try runtime.writeNotice(alloc, &metrics, call_line("STOPPED_CALL_LINE"), true);
+
+    // The same lines appended after the turn's end draw the same rows
+    // inline: a line shown only in Ctrl+O draws none.
+    var appended: TranscriptRuntime = .{
+        .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 },
+        .owned_top_row = 1,
+    };
+    defer appended.deinit(alloc);
+    var appended_metrics = Metrics{};
+    try appended.writeTranscript(alloc, &appended_metrics, "KEPT_PART\n", true);
+    try appended.writeTurnCancellation(alloc, &appended_metrics, true);
+    _ = try appended.appendSemanticNotice(alloc, call_line("FAILED_CALL_LINE"));
+    _ = try appended.appendSemanticNotice(alloc, call_line("STOPPED_CALL_LINE"));
+    var inline_appended = try appended.prepareTranscriptSource(alloc, null);
+    defer inline_appended.deinit(alloc);
+    var inline_moved = try runtime.prepareTranscriptSource(alloc, null);
+    defer inline_moved.deinit(alloc);
+    try std.testing.expectEqualStrings(inline_appended.bytes, inline_moved.bytes);
+    const entries = runtime.notebook.entries.items;
+    try std.testing.expectEqual(@as(usize, 4), entries.len);
+    try std.testing.expectEqualStrings("FAILED_CALL_LINE", entries[1].semantic_notice.body);
+    try std.testing.expectEqualStrings("STOPPED_CALL_LINE", entries[2].semantic_notice.body);
+    try std.testing.expectEqual(RawEntryClass.turn_cancellation, entries[3].raw_bytes.class);
+
+    var projection = try runtime.buildFullTranscriptProjection(alloc, null);
+    defer projection.deinit(alloc);
+    const full = try full_transcript_screen.renderProjectionViewportSourceInterruptible(alloc, &projection, null, 80, 20, 0, null);
+    defer alloc.free(full);
+    const failed_at = std.mem.find(u8, full, "FAILED_CALL_LINE") orelse return error.TestExpectedCallLine;
+    const stopped_at = std.mem.find(u8, full, "STOPPED_CALL_LINE") orelse return error.TestExpectedCallLine;
+    const cancelled_at = std.mem.find(u8, full, "Cancelled") orelse return error.TestExpectedCancelledLine;
+    try std.testing.expect(failed_at < stopped_at and stopped_at < cancelled_at);
+
+    // A line shown inline keeps its place after the turn's end.
+    try runtime.writeNotice(alloc, &metrics, .{ .topic = "system", .tone = .information, .body = "INLINE_NOTICE" }, true);
+    try std.testing.expect(runtime.notebook.entries.items[4] == .semantic_notice);
+}
+
 const RecordedWriteToolDetailFixture = struct {
     entry_id: u32,
     tool_name: []const u8,

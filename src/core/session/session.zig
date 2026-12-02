@@ -1952,9 +1952,9 @@ pub const SessionRuntime = struct {
         return mutable.conversation_language;
     }
 
-    /// Returns up to three nonempty replies, newest first. The slice uses buffer;
-    /// its text borrows from history until that history changes.
-    pub fn copyReplies(self: *const SessionRuntime, buffer: *[3][]const u8) []const []const u8 {
+    /// Returns up to `buffer.len` nonempty replies, newest first. The slice uses
+    /// buffer; its text borrows from history until that history changes.
+    pub fn copyReplies(self: *const SessionRuntime, buffer: [][]const u8) []const []const u8 {
         var count: usize = 0;
         var i = self.agent.history.items.len;
         while (i > 0 and count < buffer.len) {

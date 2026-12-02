@@ -13,6 +13,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const gateway_error_format = @import("../core/shared/gateway_error_format.zig");
 const http_pool = @import("../core/shared/http_pool.zig");
 const gateway_client = @import("../gateway/client.zig");
+const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const catalog_fetch_failure = @import("../gateway/catalog_fetch_failure.zig");
 const raw_answer_testing = @import("../gateway/raw_answer_testing.zig");
 const chat_completions_protocol = @import("../gateway/chat_completions_protocol.zig");
@@ -3093,11 +3094,14 @@ test "AI Gateway catalog keeps a refused connection transport and not retryable"
 }
 
 fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]const u8) ![]u8 {
-    const base_url = if (base_url_override) |candidate| blk: {
-        if (gateway_client.isLoopbackHttpUrl(candidate)) break :blk candidate;
-        debug_trace.logf("gateway", "ignoring {s}: not loopback http", .{base_url_env});
-        break :blk default_model_catalog_base_url;
-    } else default_model_catalog_base_url;
+    const base_url = switch (gateway_base_url.decide(base_url_override)) {
+        .accepted => |url| url,
+        .unset => default_model_catalog_base_url,
+        .refused => |refusal| blk: {
+            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ base_url_env, @tagName(refusal) });
+            break :blk default_model_catalog_base_url;
+        },
+    };
 
     return alloc.print("{s}{s}", .{ base_url, path });
 }
