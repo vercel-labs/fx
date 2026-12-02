@@ -383,12 +383,12 @@ const credentials = await completeDeviceSignIn(device);
 ```js
 const agent = createFxAgent({
   provider: "google",
-  model: "gemini-4-hydrogen",
+  model: "gemini-4-neon",
   credentials: async ({ provider, sessionId }) => ({ apiKey: await keys.load(provider, sessionId) }),
 });
 ```
 
-Name a Gemini model such as `gemini-4-hydrogen`, `gemini-4-neon`, `gemini-4-carbon`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Ultra plan sign-in is available in the fx CLI and TUI.
+Name a Gemini model such as `gemini-4-neon`, `gemini-4-carbon`, `gemini-4-hydrogen`, or `gemini-3.5-flash-lite`, here or in `agent.session(id, { model })`. Requests go to `/v1beta/interactions` with `x-goog-api-key`. Keys aren't refreshed, so `onCredentials` and `refreshLock` don't apply. In libfx, only the Gemini API key route is supported; the Google AI Ultra plan sign-in is available in the fx CLI and TUI.
 
 ### Several servers, one account
 

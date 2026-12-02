@@ -563,6 +563,46 @@ const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "minimax/minimax", .count = 1 },
 };
 
+/// The Gemini models fx leads with, in the order every model list shows them:
+/// these ids on the Google route, and `google/<id>` on AI Gateway. The first is
+/// the Google route's default model.
+pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
+
+const gateway_google_prefix = "google/";
+
+/// Where `id`, bare or as AI Gateway's `google/<id>`, stands in
+/// `gemini_lineup`, or null for any other model.
+pub fn geminiLineupRank(id: []const u8) ?usize {
+    const bare = if (std.mem.startsWith(u8, id, gateway_google_prefix)) id[gateway_google_prefix.len..] else id;
+    for (gemini_lineup, 0..) |lineup_id, rank| {
+        if (std.mem.eql(u8, bare, lineup_id)) return rank;
+    }
+    return null;
+}
+
+/// Moves the lineup's models to the front of `entries`, in lineup order, and
+/// keeps every other entry where it was relative to the rest.
+pub fn leadWithGeminiLineup(entries: []ModelCatalogEntry) void {
+    sort_utils.sort(ModelCatalogEntry, entries, {}, geminiLineupFirst);
+}
+
+fn geminiLineupFirst(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
+    const unranked = gemini_lineup.len;
+    return (geminiLineupRank(a.id) orelse unranked) < (geminiLineupRank(b.id) orelse unranked);
+}
+
+/// AI Gateway's Google highlights start with the lineup, in its order, ahead
+/// of any newer Google model.
+fn appendGatewayGeminiLineup(alloc: std.mem.Allocator, selected: *std.ArrayList(ModelCatalogEntry), candidates: []const ModelCatalogEntry) !void {
+    inline for (gemini_lineup) |lineup_id| {
+        for (candidates) |candidate| {
+            if (!std.mem.eql(u8, candidate.id, gateway_google_prefix ++ lineup_id)) continue;
+            if (!isPickerCandidate(candidate) or pickerCatalogContains(selected.items, candidate.id)) continue;
+            try appendClonedModelCatalogEntry(alloc, selected, candidate);
+        }
+    }
+}
+
 pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const ModelCatalogEntry) !std.ArrayList(ModelCatalogEntry) {
     var selected: std.ArrayList(ModelCatalogEntry) = .empty;
     errdefer freeModelCatalog(alloc, &selected);
@@ -590,6 +630,7 @@ pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const M
     // provider contributes its current models, rather than inheriting the
     // Gateway's global quality ranking.
     for (providers.items) |provider| {
+        if (std.mem.eql(u8, provider, google_picker_provider)) try appendGatewayGeminiLineup(alloc, &selected, candidates);
         while (pickerProviderSelectionCount(selected.items, provider) < pickerProviderLimit(provider)) {
             const candidate = newestUnselectedPickerProviderCandidate(candidates, provider, selected.items) orelse break;
             try appendClonedModelCatalogEntry(alloc, &selected, candidate.*);
@@ -688,10 +729,13 @@ fn modelPickerProvider(id: []const u8) []const u8 {
     return id[0..slash];
 }
 
+const google_picker_provider = "google";
+
 fn pickerProviderLimit(provider: []const u8) usize {
     if (std.mem.eql(u8, provider, "anthropic") or std.mem.eql(u8, provider, "openai")) {
         return extended_picker_provider_limit;
     }
+    if (std.mem.eql(u8, provider, google_picker_provider)) return gemini_lineup.len;
     return picker_provider_limit;
 }
 
@@ -1043,6 +1087,52 @@ test "catalog fallback classification stays bounded across repeated cycles" {
         try std.testing.expectEqual(@as(usize, 1), terminal.calls);
         try std.testing.expect(!terminal.anonymous_retry);
     }
+}
+
+test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, before newer Google models" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 1_788_307_200, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 1_791_849_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-5-preview"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
+        "google/gemini-4-argon",
+        "google/gemini-5-preview",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
+}
+
+test "picker curation fills Google's slots with its newest models when the lineup is missing" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.6-flash"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.7-flash"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 25, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.7-flash",
+        "google/gemini-3.6-flash",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
 }
 
 test "picker curation skips fast variants in provider scan but keeps them selectable" {
