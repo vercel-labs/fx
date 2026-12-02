@@ -104,8 +104,9 @@ OUTSIDE_FX_TESTS = {
     "core/flight_recorder/lab_script": "zig build test-flight-recorder-lab",
 }
 
-# A named test: `test "description"` or `test identifier`.
-_NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
+# A named test: `test "description"` or `test identifier`. A description that
+# is not closed on its line names no test.
+_NAMED_TEST = re.compile(r'^\s*test\s+(?:"((?:[^"\\\n]|\\.)*)"|([A-Za-z_][A-Za-z0-9_]*))', re.MULTILINE)
 
 
 def _named_tests(path: pathlib.Path) -> list[str]:

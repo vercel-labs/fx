@@ -179,6 +179,12 @@ class UnitTestShardTests(unittest.TestCase):
             (src / "b.zig").write_text("test {}\nconst t = \"test\";\n", encoding="utf-8")
             self.assertEqual({"a": 3}, shards.test_files(src))
 
+    def test_an_unclosed_test_name_ends_at_its_line(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "a.zig"
+            path.write_text('test "abc\nconst x = 1;\ntest "real" {}\ntest "a\\\ntest "b" {}\n', encoding="utf-8")
+            self.assertEqual(["real", "b"], shards._named_tests(path))
+
     def test_overlapping_filters_share_a_shard(self) -> None:
         # "core.runner." is a substring of "core.runner.vercel.stream.test.",
         # and "main." of "core.runner.runner_main.test.", so they must share
