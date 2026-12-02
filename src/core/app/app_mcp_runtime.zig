@@ -21,8 +21,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const mod_registry = @import("../mods/registry.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;

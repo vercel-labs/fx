@@ -71,7 +71,7 @@ const test_mcp_host = if (@import("builtin").is_test)
 else
     struct {};
 const test_tool_dispatch = if (@import("builtin").is_test)
-    @import("../tooling/tool_dispatch.zig")
+    @import("../../libfx/lib.zig").tool_dispatch
 else
     struct {};
 

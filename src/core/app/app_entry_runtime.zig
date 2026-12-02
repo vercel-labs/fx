@@ -31,7 +31,7 @@ const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
 const mcp_health = @import("../../libfx/lib.zig").mcp_health;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const tool_set_contract = @import("../tooling/tool_set.zig");
+const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
 const update_target = @import("../upgrade/update_target.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../../builtins/gateway.zig")

@@ -47,7 +47,7 @@ const shared_theme = @import("../shared/theme.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const ascii_case = @import("../shared/ascii_case.zig");
 const types = @import("../shared/types.zig");
-const tool_presentation = @import("../tooling/tool_presentation.zig");
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 
 const Allocator = std.mem.Allocator;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;

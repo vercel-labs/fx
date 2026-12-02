@@ -1,5 +1,5 @@
 const std = @import("std");
-const toolbox = @import("../tooling/toolbox.zig");
+const toolbox = @import("../../libfx/lib.zig").toolbox;
 const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
@@ -96,22 +96,22 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const tool_projection_mod = @import("../tooling/tool_projection.zig");
+const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
+const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
 const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_args = @import("../tooling/tool_args.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
-const tool_presentation = @import("../tooling/tool_presentation.zig");
-const tool_result_errors = @import("../tooling/tool_result_errors.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
+const tool_args = @import("../../libfx/lib.zig").tool_args;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
+const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_result_errors = @import("../../libfx/lib.zig").tool_result_errors;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
-const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
-const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../tooling/web_search_runtime.zig");
+const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
+const tool_specs = @import("../../libfx/lib.zig").tool_specs;
+const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
+const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -6316,7 +6316,7 @@ test "fx ask deps validate malformed registered calls" {
 
 test "CLI prompt projection configures web search then blocks native execution" {
     const alloc = std.testing.allocator;
-    const web_search_contract = @import("../tooling/web_search_contract.zig");
+    const web_search_contract = @import("../../libfx/lib.zig").web_search_contract;
     const ProviderState = struct {
         calls: usize = 0,
     };

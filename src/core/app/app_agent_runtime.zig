@@ -47,12 +47,12 @@ const subagent_authority = @import("../../libfx/lib.zig").subagent_authority;
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const diff = @import("../output/diff.zig");
-const tool_args = @import("../tooling/tool_args.zig");
+const tool_args = @import("../../libfx/lib.zig").tool_args;
 const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_projection_mod = @import("../tooling/tool_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_projection_mod = @import("../../libfx/lib.zig").tool_projection;
+const model_tool_schema = @import("../../libfx/lib.zig").model_tool_schema;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
 const context_contract = @import("../workspace/context_contract.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
@@ -64,12 +64,12 @@ const test_builtin_tools = if (@import("builtin").is_test)
     @import("../../builtins/tools.zig")
 else
     struct {};
-const tool_presentation = @import("../tooling/tool_presentation.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
-const toolbox = @import("../tooling/toolbox.zig");
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
+const toolbox = @import("../../libfx/lib.zig").toolbox;
 const skill_invocation = @import("../../libfx/lib.zig").skill_invocation;
-const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("../tooling/web_search_runtime.zig");
+const web_fetch_runtime = @import("../../libfx/lib.zig").web_fetch_runtime;
+const web_search_runtime = @import("../../libfx/lib.zig").web_search_runtime;
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -3012,7 +3012,7 @@ test "interactive app prepared file mutation callback applies app permission pol
 
 test "app prompt projection configures web search then blocks native execution" {
     const alloc = std.testing.allocator;
-    const web_search_contract = @import("../tooling/web_search_contract.zig");
+    const web_search_contract = @import("../../libfx/lib.zig").web_search_contract;
     const ProviderState = struct {
         calls: usize = 0,
     };

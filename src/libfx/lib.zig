@@ -133,6 +133,20 @@ pub const subagent_model_contract = @import("../core/subagent/model_contract.zig
 pub const subagent_reports = @import("../core/subagent/reports.zig");
 pub const subagent_tool_host = @import("../core/subagent/tool_host.zig");
 pub const subagent_usage_ledger = @import("../core/subagent/usage_ledger.zig");
+pub const captured_command = @import("../core/tooling/captured_command.zig");
+pub const model_request_budget = @import("../core/tooling/model_request_budget.zig");
+pub const shell_result_notice = @import("../core/tooling/shell_result_notice.zig");
+pub const tool_args = @import("../core/tooling/tool_args.zig");
+pub const tool_mcp_runtime = @import("../core/tooling/tool_mcp_runtime.zig");
+pub const tool_projection = @import("../core/tooling/tool_projection.zig");
+pub const tool_result_limits = @import("../core/tooling/tool_result_limits.zig");
+pub const tool_runtime = @import("../core/tooling/tool_runtime.zig");
+pub const tool_set = @import("../core/tooling/tool_set.zig");
+pub const tool_specs = @import("../core/tooling/tool_specs.zig");
+pub const web_fetch_runtime = @import("../core/tooling/web_fetch_runtime.zig");
+pub const web_search_contract = @import("../core/tooling/web_search_contract.zig");
+pub const web_search_policy = @import("../core/tooling/web_search_policy.zig");
+pub const web_search_runtime = @import("../core/tooling/web_search_runtime.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
