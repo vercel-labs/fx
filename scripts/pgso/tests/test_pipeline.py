@@ -2072,6 +2072,8 @@ else:
         self.assertEqual("x86_64", macos._parse_architecture(header("/tmp/macos-arm64/candidate", "X86_64")))
         for invalid in (
             header("/tmp/fx", "ARM64_32"),
+            # The candidate is 64-bit, so a 32-bit header row does not count.
+            header("/tmp/fx", "ARM64").replace("MH_MAGIC_64", "MH_MAGIC   "),
             "/tmp/arm64/fx:\nMach header\n",
             # A universal binary has a header row for each architecture.
             header("/tmp/fx (architecture x86_64)", "X86_64") + header("/tmp/fx (architecture arm64)", "ARM64"),
@@ -2086,10 +2088,28 @@ else:
             dataclasses.replace(metadata, load_commands=metadata.load_commands + "Load command 3\ncmd LC_RPATH\npath /tmp/__llvm_prf_x (offset 12)\n"),
             expected_minos="13.0", expected_contract=self.good_link_contract(),
         )
-        section = "Load command 3\ncmd LC_SEGMENT_64\nsegname __DATA\nSection\n  sectname __llvm_prf_cnts\n   segname __DATA\n"
-        with self.assertRaisesRegex(PgsoError, "retains an LLVM profile section"):
+        for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_names", "__llvm_prf_bits"):
+            section = f"Load command 3\ncmd LC_SEGMENT_64\nsegname __DATA\nSection\n  sectname {name}\n   segname __DATA\n"
+            with self.subTest(name=name), self.assertRaisesRegex(PgsoError, "retains an LLVM profile section"):
+                validate_candidate_metadata(
+                    dataclasses.replace(metadata, load_commands=metadata.load_commands + section),
+                    expected_minos="13.0", expected_contract=self.good_link_contract(),
+                )
+
+    def test_a_profile_runtime_is_found_by_its_dependency_row(self) -> None:
+        metadata = self.good_candidate_metadata()
+        # The binary's own path on the first line is no dependency.
+        rows = metadata.dependencies.split("\n", 1)[1]
+        validate_candidate_metadata(
+            dataclasses.replace(metadata, dependencies="/tmp/libclang_rt.profile_dir/fx:\n" + rows),
+            expected_minos="13.0", expected_contract=self.good_link_contract(),
+        )
+        with self.assertRaisesRegex(PgsoError, "profile runtime dependency"):
             validate_candidate_metadata(
-                dataclasses.replace(metadata, load_commands=metadata.load_commands + section),
+                dataclasses.replace(
+                    metadata,
+                    dependencies=metadata.dependencies + "\n\t/usr/local/lib/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)",
+                ),
                 expected_minos="13.0", expected_contract=self.good_link_contract(),
             )
 
@@ -2114,7 +2134,7 @@ else:
         cases = (
             (
                 "dependencies",
-                "/tmp/libclang_rt.profile_osx.dylib",
+                "fx:\n\t@rpath/libclang_rt.profile_osx.dylib (compatibility version 1.0.0, current version 1.0.0)\n",
                 "profile runtime dependency",
             ),
             (
