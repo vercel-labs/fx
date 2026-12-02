@@ -4589,18 +4589,17 @@ pub const Session = struct {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
         var from: sm.From = .start;
-        // Set from the first line, the session's `session_created`.
-        var fork_seq: ?u64 = null;
+        // Set from line 1, the session's `session_created`, as `stateAt` reads it: a later one does not move it.
+        var fork_seq: u64 = 0;
         while (true) {
             var page = try src.read(arena, from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
-                if (fork_seq == null) fork_seq = switch (body) {
-                    .session_created => |created| if (created.forked_from) |origin| origin.seq else 0,
-                    else => 0,
-                };
-                if (entry.seq <= fork_seq.?) continue;
+                if (entry.seq == 1 and body == .session_created) {
+                    if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
+                }
+                if (entry.seq <= fork_seq) continue;
                 switch (body) {
                     .child_spawned => |line| try lines.append(arena, .{ .spawned = .{
                         .child = try arena.dupe(u8, line.child),
@@ -19209,6 +19208,77 @@ test "a fork's report lines leave out its source's subagents from before the for
     try testing.expectEqual(@as(usize, 2), source_lines.len);
     try testing.expectEqualStrings(kept_id, source_lines[0].spawned.child);
     try testing.expectEqualStrings(kept_id, source_lines[1].finished.child);
+}
+
+test "a later session_created line does not hide a session's own report lines" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var model = "test-model".*;
+    const kid_id = "1786460757753-kept";
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    const id = blk: {
+        try parent.beginTurn();
+        try parent.appendChildLines(&.{.{ .spawned = .{ .child = kid_id, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+        {
+            const child = try Session.openChild(alloc, &t.store, parent.id(), kid_id, "/w", childSeed(&model, "Be brief."));
+            defer child.close();
+            try child.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
+        }
+        try parent.appendChildLines(&.{.{ .finished = .{ .child = kid_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
+        try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+        const before = try parent.reportLines(a);
+        try testing.expectEqual(@as(usize, 2), before.len);
+        try testing.expectEqualStrings(kid_id, before[0].spawned.child);
+        try testing.expectEqualStrings(kid_id, before[1].finished.child);
+        break :blk try alloc.dupe(u8, parent.id());
+    };
+    defer alloc.free(id);
+
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer alloc.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    const first_nl = std.mem.findScalarPos(u8, bytes, 0, '\n') orelse return error.TestExpectedLine;
+    const second_nl = std.mem.findScalarPos(u8, bytes, first_nl + 1, '\n') orelse return error.TestExpectedLine;
+    const first = bytes[0..first_nl];
+    const first_payload = first[0 .. std.mem.findLast(u8, first, ",\"crc\":\"") orelse return error.TestExpectedChecksum];
+
+    // Line 1 keeps its body but gets a kind this reader does not know, so its body reads as null.
+    const renamed = try std.mem.replaceOwned(u8, alloc, first_payload, "\"kind\":\"session_created\"", "\"kind\":\"session_seed\"");
+    defer alloc.free(renamed);
+    // Line 2 is a second session_created with a fork point past every line the session has.
+    const seq_two = try std.mem.replaceOwned(u8, alloc, first_payload, "\"seq\":1,", "\"seq\":2,");
+    defer alloc.free(seq_two);
+    var forked_line: std.ArrayList(u8) = .empty;
+    defer forked_line.deinit(alloc);
+    try forked_line.appendSlice(alloc, seq_two);
+    try forked_line.appendSlice(alloc, ",\"forked_from\":{\"id\":\"1786460757753-source\",\"seq\":1000}");
+
+    const frame = struct {
+        fn line(gpa: Allocator, out: *std.ArrayList(u8), payload: []const u8) !void {
+            try out.appendSlice(gpa, payload);
+            try out.print(gpa, ",\"crc\":\"{x:0>8}\"}}\n", .{std.hash.crc.@"CRC-32/ISCSI".hash(payload)});
+        }
+    };
+    var patched: std.ArrayList(u8) = .empty;
+    defer patched.deinit(alloc);
+    try frame.line(alloc, &patched, renamed);
+    try frame.line(alloc, &patched, forked_line.items);
+    try patched.appendSlice(alloc, bytes[second_nl + 1 ..]);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = patched.items });
+
+    // Read through the open session: a reopen refuses the renamed line 1.
+    const lines = try parent.reportLines(a);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqualStrings(kid_id, lines[0].spawned.child);
+    try testing.expectEqualStrings(kid_id, lines[1].finished.child);
 }
 
 fn reportChild(line: ReportLine) []const u8 {
