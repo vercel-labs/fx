@@ -398,6 +398,16 @@ LastLeaveStopsUnkeptTurn ==
          /\ s'.turn = "running" /\ s'.turnSender = s.turnSender)
           => (s.conn[c] /\ ~s'.conn[c] /\ (s.keep[c] \/ s.keep[s.turnSender])) ]_s
 
+\* The last member's close ends every queued prompt in the session: its own, and those that an
+\* earlier last leave left to run. None is left, and none starts in the step ("Leaving a
+\* session" in src/protocol/spec/sh-fx.md; closeSession and cancelAndReapPrompt in
+\* src/acp/server.zig, which drain the whole line). A close keeps the leaver's connection. The
+\* running turn's stop is LastLeaveStopsUnkeptTurn's.
+LastCloseEndsQueuedWork ==
+  [][ \A c \in Clients :
+        (s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ s'.conn[c] /\ s'.procAlive)
+          => (s'.queue = <<>> /\ (s'.turn = "running" => s'.turnSender = s.turnSender)) ]_s
+
 \* The last member's leave: its own running turn stays running after its input ends only when
 \* the member kept it ("Keeping turns after a disconnect"). The queue must not move in that
 \* step, so a queued prompt that starts in the step is not counted. The rule is an action
