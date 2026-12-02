@@ -198,7 +198,9 @@ try {
     expect(result.fetchAborted, "browser fetch did not receive abort");
     expect(JSON.stringify(result.api) === JSON.stringify(["checkpoint", "close", "followUp", "prompt", "resume", "sessionId"]), `unexpected public API ${JSON.stringify(result.api)}`);
   });
-  await runCase("host tool and skill", "transport=mock&autorun=use%20the%20tool&host-tool=1&host-skill=1&model=sdk%2Fchrome-model", (result) => {
+  // libfx asks the host before a host tool runs. The page answers allow_once, so the case does not wait for a click.
+  await runCase("host tool and skill", "transport=mock&autorun=use%20the%20tool&host-tool=1&host-skill=1&model=sdk%2Fchrome-model&permission=allow_once", (result) => {
+    expect(result.events.some((event) => event.type === "permission.request"), "browser host tool did not ask the host first");
     expect(result.stopReason === "end_turn", `unexpected stop reason ${result.stopReason}`);
     expect(result.chunks.join("").trimEnd() === "tool done", `unexpected chunks ${JSON.stringify(result.chunks)}`);
     expect(result.fetchCalls === 2, `expected two prompt fetches, got ${result.fetchCalls}`);

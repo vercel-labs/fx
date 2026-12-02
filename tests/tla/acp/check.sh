@@ -76,7 +76,11 @@
 # code at 3710141de6, where the owner's leave closes the session for every
 # client. Each current-* config breaks one rule, each mutant-* config plants one
 # bug that its named invariant must catch, and the simulate-* configs run random
-# behaviors. Ideal has no crash and no input end.
+# behaviors. Ideal has no crash and no input end. The last holder of a session
+# with no member left closes it (LastHolderCloses): mutant-b-holder-keeps-open is
+# fx before that close, where a leaver that read the session with another member
+# only let go of it, and mutant-b-stale-close closes on a stale read while a
+# member remains (StaysOpenWhileMember).
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -315,6 +319,8 @@ AcpSessionStaysOpen mutant-close-cancels-others LeaveAffectsOnlyOwnInput
 AcpSessionStaysOpen mutant-leave-keeps-queue LeftInputNeverRuns
 AcpSessionStaysOpen mutant-mode-any MainChangesModeOnly
 AcpSessionStaysOpen mutant-last-no-cancel LastLeaverRule
+AcpSessionStaysOpen mutant-b-holder-keeps-open LastHolderCloses
+AcpSessionStaysOpen mutant-b-stale-close StaysOpenWhileMember
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

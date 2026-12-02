@@ -4,15 +4,15 @@
 //! the trace when a tool call's input nests too deep to send. The messages
 //! themselves are `src/protocol/acp/types.zig`'s.
 const std = @import("std");
-const acp_types = @import("../protocol/acp/types.zig");
-const jsonrpc = @import("../protocol/jsonrpc.zig");
-const core_types = @import("../core/shared/types.zig");
-const io_mod = @import("../core/shared/io.zig");
-const local_time = @import("../core/shared/local_time.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const command_contract = @import("../core/execution/command_contract.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
-const json_depth = @import("../core/shared/json_depth.zig");
+const acp_types = @import("../acp/types.zig");
+const jsonrpc = @import("../jsonrpc.zig");
+const core_types = @import("../../libfx/lib.zig").types;
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const local_time = @import("../../libfx/lib.zig").local_time;
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const command_contract = @import("../../libfx/lib.zig").command_contract;
+const json_decode = @import("../../libfx/lib.zig").json_decode;
+const json_depth = @import("../../libfx/lib.zig").json_depth;
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;

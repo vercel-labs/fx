@@ -1,7 +1,7 @@
 //! ACP v1 messages and the `sh.fx` keys fx adds to them, as fx writes them.
 //! It imports only std and the rest of `src/protocol/`, so clients in other
 //! repositories can build it without fx (`scripts/check-protocol-boundary.sh`).
-//! Messages built from fx's own types are in `src/acp/fx_messages.zig`.
+//! Messages built from fx's own types are in `src/protocol/libfx/fx_messages.zig`.
 const std = @import("std");
 const jsonrpc = @import("../jsonrpc.zig");
 const sh_fx = @import("../fx/sh_fx.zig");

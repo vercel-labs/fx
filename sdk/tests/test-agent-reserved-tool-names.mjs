@@ -75,7 +75,7 @@ const agent = await createFxEngine({
   fetch: gateway.fetch,
   tools,
   // File mutations need a permission decision; answer allow for the test.
-  onPermission: () => "allow-once",
+  onPermission: () => "allow_once",
   ...(backend === "native"
     ? { nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node") }
     : { wasm: await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) }),

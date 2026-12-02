@@ -1,8 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
-const io_mod = @import("../core/shared/io.zig");
-const hold_marker = @import("../core/shared/hold_marker.zig");
+const build_options = @import("../../libfx/lib.zig").build_options;
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const hold_marker = @import("../../libfx/lib.zig").hold_marker;
 
 const Controls = struct {
     ready_path: []const u8,
