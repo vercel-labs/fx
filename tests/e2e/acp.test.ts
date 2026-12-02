@@ -37,7 +37,7 @@ import { LineQueue } from "./line-queue";
 import { RAW_ANSWER, RAW_KEYS, RAW_STATE, expectRawRetry, rawLinesAt, rawRequests } from "./mcp-raw-rounds";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
 import {
@@ -7500,6 +7500,58 @@ describe("acp: model-independent", () => {
         expect(prompts).toHaveLength(1);
         expect(JSON.stringify(prompts[0].value)).toContain(marker);
         expect(existsSync(join(root.home, ".fx", "session-files"))).toBe(false);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    `ACP refuses to load a session whose saved client system prompt is a list of bytes`,
+    async () => {
+      const root = createIsolatedRoot("fx-acp-system-prompt-bytes-");
+      const gateway = startFakeGateway([finalText("I am the browser assistant.")]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", {
+          cwd: root.workspace,
+          mcpServers: [],
+          systemPrompt: [{ type: "text", text: "You run inside Mini." }],
+          systemPromptMode: "append",
+        }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        const first = await runPrompt(client, "Who are you?", TIMEOUT);
+        expect(first.promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+
+        // Bytes that are not UTF-8, and a terminal's escape sequence.
+        for (const bytes of [[255], [27, 91, 50, 74]]) {
+          rebuildLog(root.home, sessionId, (line) =>
+            line.kind === "set" && line.key === "client_prompt" ? { ...line, value: bytes } : line);
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 10);
+          const loaded = await client.request("session/load", {
+            sessionId,
+            cwd: root.workspace,
+            mcpServers: [],
+          }, 11) as any;
+          expect(loaded.error.message).toBe("Session client system prompt could not be restored");
+          expect(client.stderr).toBe("");
+          await client.close();
+        }
+        expect(gateway.requests).toHaveLength(1);
       } finally {
         await client?.close();
         gateway.stop();
