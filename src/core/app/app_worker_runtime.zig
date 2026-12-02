@@ -27,7 +27,6 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
-const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
