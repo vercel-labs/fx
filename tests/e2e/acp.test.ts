@@ -3975,6 +3975,8 @@ describe("acp: model-independent", () => {
         expect(tinyCompact.promptResult.error?.code).toBe(-32600);
         expect(tinyCompact.promptResult.error?.message).toBe("No context to compact.");
         expect(gateway.requests).toHaveLength(1);
+        // Nothing compacts, so nothing can drop: no note about saved thinking.
+        expect(JSON.stringify(tinyCompact.messages)).not.toContain("saved thinking");
 
         // Next turn still sends the untouched first turn without compaction or /compact.
         expect((await runPrompt(client, "Still here?", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");

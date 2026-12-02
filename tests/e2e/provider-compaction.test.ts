@@ -1801,6 +1801,18 @@ describe("provider compaction", () => {
     });
   }, 240_000);
 
+  test.skipIf(!tmuxAvailable())("on Claude 4.5, a /compact that finds nothing to compact shows no note about saved thinking", async () => {
+    const sonnet = "anthropic/claude-sonnet-4.5";
+    await withTerminal(sonnet, {}, async (terminal, { counts }) => {
+      await runTurns(terminal, 1, 1);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("No context to compact.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(noteCount(await terminal.captureFullScrollback(), sonnet)).toBe(0);
+      expect(counts.fx).toBe(0);
+    });
+  }, 240_000);
+
   test.skipIf(!tmuxAvailable())("on Gemini, /compact compacts with no note about saved thinking", async () => {
     const gemini = "google/gemini-3-pro";
     await withTerminal(gemini, {}, async (terminal, { counts }) => {

@@ -1511,7 +1511,21 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
-        /// Shows before anything of the compaction runs, so the Esc it names
+        /// A compaction that runs at once shows its note once the compactor
+        /// has found turns to compact, before any request: one that finds
+        /// none drops nothing, so it shows none.
+        const ManualCompactionNote = struct {
+            arena: std.mem.Allocator,
+            deps: *const runtime_deps.AgentRuntimeDeps,
+            model: []const u8,
+
+            fn show(context: *anyopaque) anyerror!void {
+                const self: *const ManualCompactionNote = @ptrCast(@alignCast(context));
+                showManualCompactionNote(self.arena, self.deps, self.model);
+            }
+        };
+
+        /// Shows before the compaction sends anything, so the Esc it names
         /// still cancels it with nothing lost. The note is display only.
         fn showManualCompactionNote(arena: std.mem.Allocator, deps: *const runtime_deps.AgentRuntimeDeps, model: []const u8) void {
             const note = agent_runtime.manualCompactionNote(arena, deps.agent_stream_provider, model, .escape_key) catch |err| {
@@ -1550,7 +1564,6 @@ pub fn Runtime(comptime App: type) type {
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
-            showManualCompactionNote(arena, &deps, job.model);
             const capabilities = deps.available_model_capabilities(deps.ctx, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
@@ -1602,11 +1615,13 @@ pub fn Runtime(comptime App: type) type {
             // go into a new summary with every other turn, however small, as
             // the next turn would compact them.
             const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, job.history);
+            var note: ManualCompactionNote = .{ .arena = arena, .deps = &deps, .model = job.model };
             // The summary works in the allocator under the arena, which
             // frees as the summary goes (`compactor.compact`).
             const result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
                 .operation_id = operation_id,
                 .activity_origin = .manual,
+                .before_summary = .{ .context = &note, .run_fn = ManualCompactionNote.show },
                 .instructions = pre_compact.instructions,
                 .compactor = .{
                     .history = job.history,

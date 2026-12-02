@@ -1851,7 +1851,22 @@ fn manualCompactFailureMessage(err: anyerror) []const u8 {
     };
 }
 
-/// Sent before anything of the compaction runs, so the client's stop, which
+/// What `/compact` does once the compactor has found turns to compact, before
+/// any request: a `/compact` that finds none drops nothing, so it notes nothing.
+const ManualCompactStart = struct {
+    arena: Allocator,
+    ctx: *AcpContext,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    model: []const u8,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *const ManualCompactStart = @ptrCast(@alignCast(raw));
+        sendManualCompactionNote(self.arena, self.ctx, self.deps.agent_stream_provider, self.model);
+        try disarmManualCompactWarmer(@ptrCast(@constCast(self.deps)));
+    }
+};
+
+/// Sent before the compaction sends anything, so the client's stop, which
 /// sends `session/cancel`, still cancels it with nothing lost. A client that
 /// set `session.notices` gets an `info` Session Notice; any other gets agent
 /// text inside the `/compact` prompt. The model never reads it.
@@ -1918,7 +1933,7 @@ fn handleManualCompact(
     defer types.freeHistoryTurnSlice(alloc, history);
 
     const deps = agentRuntimeDeps(&ctx);
-    sendManualCompactionNote(arena, &ctx, deps.agent_stream_provider, session.model);
+    var start: ManualCompactStart = .{ .arena = arena, .ctx = &ctx, .deps = &deps, .model = session.model };
     const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
     const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
     var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
@@ -1993,7 +2008,7 @@ fn handleManualCompact(
     // summary goes (`compactor.compact`).
     var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
         .activity_origin = .manual,
-        .before_summary = .{ .context = @ptrCast(@constCast(&deps)), .run_fn = disarmManualCompactWarmer },
+        .before_summary = .{ .context = &start, .run_fn = ManualCompactStart.run },
         .instructions = pre_compact.instructions,
         .compactor = .{
             .history = history,
