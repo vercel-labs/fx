@@ -14764,14 +14764,6 @@ fn runHookHeldCardPick(alloc: Allocator, outcome: HookHeldOutcome, meanwhile: Ho
     try app_commands.Handlers(App).collectHookGateFacts(&app);
     try std.testing.expect(app.hook_gate.pending == null);
 
-    errdefer std.debug.print("outcome={t} meanwhile={t} payer_model={s} target_other={} held={?} composer=\"{s}\"\n", .{
-        outcome,
-        meanwhile,
-        payer.agent.session_persistence.session_preferences.?.model,
-        app.model_choice_target == &other.agent,
-        app.input_runtime.modelPickerHoldingDraft(),
-        app.input_runtime.edit_state.input.items,
-    });
     // Only the hook's answer decides the pick.
     try std.testing.expectEqualStrings(if (outcome == .allow) "openai/gpt-5-mini" else "openai/gpt-5", payer.agent.session_persistence.session_preferences.?.model);
     try std.testing.expectEqualStrings(main_model_before, provider_runtime.modelOf(&app, &app.main_agent));
@@ -14798,7 +14790,10 @@ fn runHookHeldCardPick(alloc: Allocator, outcome: HookHeldOutcome, meanwhile: Ho
 test "a submitted card pick that a hook holds ends only by its hook's answer, and its end leaves a newer picker alone" {
     for (std.enums.values(HookHeldOutcome)) |outcome| {
         for (std.enums.values(HookHeldMeanwhile)) |meanwhile| {
-            try runHookHeldCardPick(std.testing.allocator, outcome, meanwhile);
+            runHookHeldCardPick(std.testing.allocator, outcome, meanwhile) catch |err| {
+                std.debug.print("outcome={t} meanwhile={t}\n", .{ outcome, meanwhile });
+                return err;
+            };
         }
     }
 }
