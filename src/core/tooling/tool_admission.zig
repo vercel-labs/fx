@@ -151,6 +151,10 @@ fn toolRequiresApproval(input: Input, name: []const u8) bool {
     return if (registeredTool(input, name)) |spec| spec.requires_approval else false;
 }
 
+fn isHostTool(input: Input, name: []const u8) bool {
+    return if (registeredTool(input, name)) |spec| spec.executor_kind == .host else false;
+}
+
 fn registeredTerminalCallReadsOnly(
     input: Input,
     arena: Allocator,
@@ -1516,7 +1520,10 @@ fn resolveOrdinaryPermissionOutcome(
     {
         return ordinaryPermissionOutcome(.once);
     }
-    if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool) {
+    // A host tool runs in the host, so in ask mode libfx asks the host before
+    // each call. Auto keeps its own rules, as a host that passes a mode expects.
+    const host_tool_asks = permission_mode == .ask and isHostTool(input, call.name);
+    if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool and !host_tool_asks) {
         return ordinaryPermissionOutcome(.once);
     }
 
