@@ -3705,8 +3705,10 @@ test "app agent runtime prefers active queued project context snapshot" {
     try std.testing.expectEqualStrings("test.default_context", tool_context.context_registry.defaultProvider().id);
 }
 
+/// A prompt the user typed.
 fn makeQueuedPrompt(alloc: Allocator) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "draft an issue"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -4447,6 +4449,45 @@ test "app agent runtime queued prompt config uses captured job settings over sta
     try std.testing.expectEqualStrings("test model overlay", config.model_prompt_overlay.?);
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), app.agent().effort);
+}
+
+test "a subagent's turn its parent started trusts the run's root request, never its own message" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .root_user_intent_context = try alloc.dupe(u8, "current_request: ROOT_REQUEST\n"),
+        .work_id = try alloc.dupe(u8, "work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, job);
+    job.author = .parent;
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+
+    try std.testing.expect(config.origin == .subagent);
+    try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

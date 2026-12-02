@@ -2266,6 +2266,7 @@ pub const PromptFixture = struct {
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
+            .author = .user,
             .prompt = @constCast("user prompt"),
             .images = self.images[0..],
             .model = @constCast("anthropic/claude-opus-4.6"),

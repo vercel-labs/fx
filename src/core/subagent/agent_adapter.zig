@@ -233,6 +233,9 @@ pub fn run(
     const history = try turn.sessionRuntime().snapshotHistory(arena);
     const prompt = worker_runtime.QueuedPrompt{
         .turn_id = trace_context.turn_id,
+        // The parent's message opens the child's turn. The child trusts only
+        // the user's words the parent passes down in the config below.
+        .author = .parent,
         .prompt = try arena.dupe(u8, message.content),
         .images = &.{},
         .model = try arena.dupe(u8, admission.model),
@@ -250,10 +253,6 @@ pub fn run(
         .permission_mode = admission.permission_mode,
         .history = history,
         .unversioned_history_count = turn.sessionRuntime().unversionedHistoryEnd(),
-        .root_user_intent_context = if (message.root_user_intent_context.len > 0)
-            try arena.dupe(u8, message.root_user_intent_context)
-        else
-            &.{},
         .grants = try types.dupePermissionGrantSlice(arena, admission.grants),
         .agent_settings = .{
             .max_tool_result_bytes = config.tool_context.max_tool_result_bytes,
@@ -359,7 +358,7 @@ pub fn run(
             .workspace_root = config.tool_context.workspace_root,
             .access_scope = config.tool_context.access_scope,
             .origin = .subagent,
-            .root_user_intent_context = prompt.root_user_intent_context,
+            .root_user_intent_context = message.root_user_intent_context,
             .root_user_messages = message.root_user_messages,
             .root_user_evidence_complete = message.root_user_evidence_complete,
             .session_child_capability = turn.childCapability() catch null,

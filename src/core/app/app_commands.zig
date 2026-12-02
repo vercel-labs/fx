@@ -1946,6 +1946,7 @@ test "workspace mutation admission rejects queue-zero processing gap" {
     defer app.agent().worker.deinit(alloc);
 
     try app.agent().worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -1998,6 +1999,7 @@ test "workspace list refresh waits for an idle turn" {
 
     app.agent().stream.active = false;
     try app.agent().worker.enqueuePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "active turn"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
