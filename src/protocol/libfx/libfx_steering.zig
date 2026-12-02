@@ -2,12 +2,12 @@
 //! model: `tests/tla/sdk/DurableSteer.tla`.
 
 const std = @import("std");
-const debug_trace = @import("../core/shared/debug_trace.zig");
-const io_mod = @import("../core/shared/io.zig");
-const runtime_profile = @import("../core/hosts/runtime_profile.zig");
-const jsonrpc = @import("../protocol/jsonrpc.zig");
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const runtime_profile = @import("../../libfx/lib.zig").runtime_profile;
+const jsonrpc = @import("../jsonrpc.zig");
 const connection = @import("connection.zig");
-const text_utils = @import("../core/shared/text_utils.zig");
+const text_utils = @import("../../libfx/lib.zig").text_utils;
 
 const Allocator = std.mem.Allocator;
 const RequestId = jsonrpc.RequestId;
@@ -70,6 +70,10 @@ pub const Steer = struct {
     request_id: RequestId,
     /// The connection that sent the steer. A withdrawal matches it with the request id.
     from: connection.ConnectionId = connection.no_connection,
+    /// The v2 session log id that accepted the steer. It moves with the steer
+    /// until a turn's save delivers it or the steer leaves without running and
+    /// is withdrawn, so a crash in between never loses the steer (RULES.md R3.4).
+    v2_input_id: ?u64 = null,
 
     pub fn deinit(self: Steer, alloc: Allocator) void {
         alloc.free(self.text);
@@ -427,21 +431,6 @@ pub const Runtime = struct {
         return null;
     }
 
-    pub fn collectV2InputIdsChunk(self: *Runtime, start_index: *usize, out: []u64) []const u64 {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
-        var count: usize = 0;
-        while (start_index.* < self.messages.items.len and count < out.len) {
-            const entry = self.messages.items[start_index.*];
-            start_index.* += 1;
-            if (entry.v2_input_id) |id| {
-                out[count] = id;
-                count += 1;
-            }
-        }
-        return out[0..count];
-    }
-
     pub fn validateEnqueue(self: *Runtime, text_len: usize) EnqueueError!void {
         if (text_len == 0) return error.EmptySteeringMessage;
         if (text_len > max_message_bytes) return error.SteeringMessageTooLarge;
@@ -629,7 +618,7 @@ pub const Runtime = struct {
             const id = entry.request_id orelse continue;
             const text = try result_alloc.dupe(u8, entry.text);
             errdefer result_alloc.free(text);
-            untaken[copied_untaken] = .{ .text = text, .request_id = try dupeRequestId(result_alloc, id), .from = entry.from };
+            untaken[copied_untaken] = .{ .text = text, .request_id = try dupeRequestId(result_alloc, id), .from = entry.from, .v2_input_id = entry.v2_input_id };
             copied_untaken += 1;
         }
         // The untaken steers live on in the caller's copies, so only the
@@ -695,6 +684,7 @@ pub const Runtime = struct {
                 .text = removed.text,
                 .request_id = removed.request_id.?,
                 .from = removed.from,
+                .v2_input_id = removed.v2_input_id,
             });
         }
     }
@@ -1156,6 +1146,31 @@ test "markAnsweredFrom marks one client's steers that started a turn, once" {
     try std.testing.expectEqual(@as(usize, 2), marked.items.len);
 }
 
+test "a steer the turn never took keeps its v2 log id when the turn hands it back or a follower takes it" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.open(alloc);
+
+    try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, 101);
+    try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .integer = 12 }, 2, 102);
+
+    var taken: std.ArrayList(Steer) = .empty;
+    defer {
+        freeSteers(alloc, taken.items);
+        taken.deinit(alloc);
+    }
+    try runtime.takeRequestsFrom(alloc, 2, &taken);
+    try std.testing.expectEqual(@as(usize, 1), taken.items.len);
+    try std.testing.expectEqual(@as(?u64, 102), taken.items[0].v2_input_id);
+
+    const finished = try runtime.finishTurn(alloc, alloc, "turn_finished");
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), finished.untaken.len);
+    try std.testing.expectEqualStrings("first", finished.untaken[0].text);
+    try std.testing.expectEqual(@as(?u64, 101), finished.untaken[0].v2_input_id);
+}
+
 test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws request ids" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
@@ -1164,12 +1179,6 @@ test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws reque
 
     try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, 101);
     try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .string = "req-2" }, 1, 102);
-
-    var chunk_buf: [1]u64 = undefined;
-    var cursor: usize = 0;
-    try std.testing.expectEqualSlices(u64, &.{101}, runtime.collectV2InputIdsChunk(&cursor, &chunk_buf));
-    try std.testing.expectEqualSlices(u64, &.{102}, runtime.collectV2InputIdsChunk(&cursor, &chunk_buf));
-    try std.testing.expectEqual(@as(usize, 0), runtime.collectV2InputIdsChunk(&cursor, &chunk_buf).len);
 
     try std.testing.expectEqual(@as(?u64, 101), runtime.findQueuedRequest(1, .{ .integer = 11 }).?.v2_input_id);
     try std.testing.expect(runtime.withdrawRequest(alloc, 1, .{ .integer = 11 }));

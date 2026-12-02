@@ -5,7 +5,7 @@
 //! file imported here and an entry in the registry.
 
 test {
-    _ = @import("acp/command_output_text.zig");
+    _ = @import("acp/command_output_text_fuzz.zig");
     _ = @import("acp/transport.zig");
     _ = @import("acp/takeover.zig");
     _ = @import("acp/mcp_servers.zig");
