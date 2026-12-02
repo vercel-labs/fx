@@ -535,10 +535,12 @@ def validate_temporal_link_map(
 
 def validate_profile_section_alignment(load_commands: str) -> None:
     for section in PROFILE_SECTIONS:
+        # The section's own block runs to the next sectname. Its name and its
+        # align field each sit on one line, as otool prints them.
         pattern = re.compile(
-            rf"sectname\s+{re.escape(section)}"
-            rf"(?:(?!sectname).)*?align\s+2\^14\s+\(16384\)",
-            re.DOTALL,
+            rf"^[ \t]*sectname[ \t]+{re.escape(section)}[ \t]*$"
+            rf"(?:(?!sectname).)*?^[ \t]*align[ \t]+2\^14[ \t]+\(16384\)[ \t]*$",
+            re.DOTALL | re.MULTILINE,
         )
         if pattern.search(load_commands) is None:
             raise PgsoError(

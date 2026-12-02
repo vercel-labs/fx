@@ -36,7 +36,8 @@ pub fn Runtime(comptime App: type) type {
         /// already asked about its team. Applies the saved answer at once.
         pub fn start(app: *App) void {
             if (comptime builtin.single_threaded or !@hasField(App, "token_pass_check")) return;
-            if (provider_runtime.provider(app) != .gateway) return;
+            // The first instance's provider: the start model is its own, whichever instance is on show.
+            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
             const credential = app.auth.queuedPromptCredential() orelse return;
             // A login due for renewal waits for it, as `/credits` does: its
             // renewal starts the warmup, and so the check, again.
@@ -179,7 +180,7 @@ pub fn Runtime(comptime App: type) type {
         /// Gateway answers in this run (`token_pass_team.catalogAnswers`).
         pub fn observeCatalog(app: *App) void {
             if (comptime !@hasField(App, "model_cache") or !@hasField(App, "token_pass_check")) return;
-            if (provider_runtime.provider(app) != .gateway) return;
+            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
             if (app.model_cache.tokenPassStatus() == .active or !token_pass_team.catalogAnswers()) return;
             record(app, .has_pass, token_pass_team.catalog_source);
             applyStartModel(app) catch |err| {
@@ -389,8 +390,15 @@ const ClosedFirstStartFakeApp = struct {
     selected_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
     selected_model: std.ArrayList(u8) = .empty,
     model_cache: struct {
-        pub fn tokenPassStatus(_: *const @This()) token_pass.Status {
-            return .active;
+        status: token_pass.Status = .active,
+        observed: usize = 0,
+
+        pub fn tokenPassStatus(self: *const @This()) token_pass.Status {
+            return self.status;
+        }
+
+        pub fn observeTokenPassAnswer(self: *@This(), _: token_pass.Answer, _: []const u8) void {
+            self.observed += 1;
         }
     } = .{},
     notices: usize = 0,
@@ -486,6 +494,36 @@ test "token pass check: the start model goes to the first instance while another
     defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
     try std.testing.expectEqual(@as(usize, 1), events.items.len);
     try std.testing.expectEqualStrings(token_pass.default_model_notice, events.items[0].semantic_notice.body);
+}
+
+test "token pass check: a catalog with Token Pass marks answers for a gateway first instance while a Codex instance is on show" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.publishCatalog(&entries);
+    var app: ClosedFirstStartFakeApp = .{ .model_cache = .{ .status = .unknown } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-5.4-mini"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    Runtime(ClosedFirstStartFakeApp).observeCatalog(&app);
+
+    // The first instance runs on AI Gateway, so the marks answer for its team, whatever the instance on show runs on.
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expect(app.token_pass_check.heard);
 }
 
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {

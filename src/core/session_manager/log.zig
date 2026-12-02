@@ -29,7 +29,7 @@ const crc_field = ",\"crc\":\"";
 const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 
 /// CRC32C (Castagnoli, reflected, polynomial 0x82F63B78), matching
-/// `std.hash.crc.Crc32Iscsi`. Uses ARMv8 `crc32cx`/`crc32cb` instructions on
+/// `std.hash.crc.@"CRC-32/ISCSI"`. Uses ARMv8 `crc32cx`/`crc32cb` instructions on
 /// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
 /// 8") on other targets. Every line of a resume and every page read is
 /// checked, so this is on the hot path.

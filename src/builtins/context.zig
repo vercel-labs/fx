@@ -116,7 +116,7 @@ fn embeddedSystemPrompt() []const u8 {
     return &embedded_prompt_buf;
 }
 
-pub fn modelPromptOverlay(model: []const u8) ?[]const u8 {
+fn modelPromptOverlay(model: []const u8) ?[]const u8 {
     _ = model;
     return null;
 }

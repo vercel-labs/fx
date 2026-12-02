@@ -1091,7 +1091,9 @@ describe("cli: closed terminal", () => {
           mode: "ask_stream",
           argv: ["ask", "--auto", "Read note.txt and reply."],
           cwd: workspace,
-          needle: "First chunk paragraph.",
+          // The last word of the first step: fx paints a streamed line in
+          // parts, so the whole line never shows in one write.
+          needle: "paragraph.",
           onPtyClosed: () => releaseTurn2(),
           env: {
             HOME: home,
@@ -9367,11 +9369,11 @@ const PICKER_TEAMS: PickerTeam[] = [
 ];
 
 /// Answers a Vercel sign-in and its team list with `teams`. `onTeams` runs as fx asks for the list, before the list is sent.
-function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
+function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void | Promise<void>) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
+    async fetch(request) {
       const url = new URL(request.url);
       const issuer = `http://127.0.0.1:${server.port}`;
       if (url.pathname === "/.well-known/openid-configuration") {
@@ -9402,7 +9404,7 @@ function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
         });
       }
       if (url.pathname === "/v2/teams") {
-        onTeams();
+        await onTeams();
         return Response.json({ teams });
       }
       return new Response("not found", { status: 404 });
@@ -9564,13 +9566,25 @@ describe("fx login team picker on a hung-up terminal", () => {
     mkdirSync(dir);
     const gateway = startLoginGateway();
     let pty: PtySession | null = null;
+    let resolvePty!: (session: PtySession) => void;
+    let rejectPty!: (err: unknown) => void;
+    const ptyReady = new Promise<PtySession>((resolve, reject) => {
+      resolvePty = resolve;
+      rejectPty = reject;
+    });
+    ptyReady.catch(() => {});
     // fx asks for the teams once the sign-in is done, so the hang-up comes right before the team choice.
-    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
-      if (!pty) throw new Error("fx asked for the teams before its terminal was open");
-      pty.hangUp();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, async () => {
+      (await ptyReady).hangUp();
     });
     try {
-      pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+      try {
+        pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+        resolvePty(pty);
+      } catch (err) {
+        rejectPty(err);
+        throw err;
+      }
       expect(await pty.waitForExit(45_000)).toEqual({ code: 129, signal: null });
       expect(pty.stderr()).toBe("");
       expect(pty.output()).not.toContain("Select a Vercel team");

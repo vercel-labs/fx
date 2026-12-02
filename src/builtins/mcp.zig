@@ -138,19 +138,21 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
         return loaded;
     };
     defer choice_load.deinit(alloc);
-    for (choice_load.diagnostics.items) |diagnostic| {
-        var name_buf: [256]u8 = undefined;
-        debug_trace.logf(
-            "mcp",
-            "workspace MCP choice diagnostic cause={s} server={s}",
-            .{
-                @tagName(diagnostic.cause),
-                if (diagnostic.server_name) |name|
-                    debug_trace.terminalPreview(name_buf[0..], name)
-                else
-                    "none",
-            },
-        );
+    if (debug_trace.isScopeEnabled("mcp")) {
+        for (choice_load.diagnostics.items) |diagnostic| {
+            var name_buf: [256]u8 = undefined;
+            debug_trace.logf(
+                "mcp",
+                "workspace MCP choice diagnostic cause={s} server={s}",
+                .{
+                    @tagName(diagnostic.cause),
+                    if (diagnostic.server_name) |name|
+                        debug_trace.terminalPreview(name_buf[0..], name)
+                    else
+                        "none",
+                },
+            );
+        }
     }
 
     var workspace = try workspace_config.load(

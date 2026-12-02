@@ -41,7 +41,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.check_libfx_boundary import string_value
+from scripts.zig_imports import string_value
 
 ROOT_DIR = "src"
 

@@ -79,6 +79,7 @@ test {
     _ = @import("core/session/session_event.zig");
     _ = @import("core/shell_command/safe_git.zig");
     _ = @import("core/shared/cert_der_check.zig");
+    _ = @import("core/shared/debug_trace.zig");
     _ = @import("core/shared/display_width.zig");
     _ = @import("core/shared/fuzzy_match.zig");
     _ = @import("core/shared/gateway_error_format.zig");

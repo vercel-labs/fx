@@ -5523,6 +5523,14 @@ fn resumedCheckpoint(job: QueuedPrompt, assistant: []const u8, tool_state: sessi
     };
 }
 
+/// The record a request leaves while it waits for its user to fix the
+/// account, which a resume asks again before it resends.
+fn quotaWaitRecord() recovery.Record {
+    var probe: recovery.State = .{};
+    _ = recovery.step(&probe, .{ .start = .{} }, 1_000);
+    return recovery.step(&probe, .{ .failed = .{ .kind = .quota } }, 1_500).save.?;
+}
+
 test "a cancel while a resumed request asks before it resends keeps the text its earlier run wrote" {
     const alloc = std.testing.allocator;
     const steering = [_][]const u8{"STEER_WHILE_ASKED"};
@@ -5531,15 +5539,16 @@ test "a cancel while a resumed request asks before it resends keeps the text its
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var fixture = PromptFixture{};
-        // The resume is a day old, so the request asks first, and the
-        // person cancels at the question, or steering does.
+        // The request was waiting for its user to fix the account, so the
+        // resume asks again first, and the person cancels at the question,
+        // or steering does.
         hooks.cancel_on_need_user = &fixture.cancel_flag;
         if (steered) {
             hooks.immediate_steering_messages = &steering;
             hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
         }
         var job = fixture.job();
-        job.recovery_resume = .{ .stale = true };
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
         job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
         var gateway = FakeGateway.init(alloc, if (steered) &completions else completions[0..0]);
         defer gateway.deinit();
@@ -5895,9 +5904,10 @@ fn recordOnTheWire() recovery.Record {
 test "steering as a resumed turn's first step starts sends a new request, not the one its earlier run left" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{steered_reply};
-    // A day-old resume asks the person first, and a resume on the wire goes
-    // out as the request's second try; the steered request does neither.
-    for ([_]types.RecoveryResume{ .{ .stale = true }, .{ .record = recordOnTheWire() } }) |resumed| {
+    // A resume that waits on a question asks the person first, and a resume
+    // on the wire goes out as the request's second try; the steered request
+    // does neither.
+    for ([_]types.RecoveryResume{ .{ .record = quotaWaitRecord() }, .{ .record = recordOnTheWire() } }) |resumed| {
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         defer hooks.deinit();
         var fixture = PromptFixture{};
@@ -5919,7 +5929,7 @@ test "a cancel before a resumed turn's first step keeps the text its earlier run
     var gateway = FakeGateway.init(alloc, &.{});
     defer gateway.deinit();
 
-    try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, resumedCheckpoint(fixture.job(), "EARLIER_RUN_TEXT", .none), false, .{ .stale = true });
+    try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, resumedCheckpoint(fixture.job(), "EARLIER_RUN_TEXT", .none), false, .{ .record = quotaWaitRecord() });
 
     try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
 }
@@ -5943,7 +5953,7 @@ test "steering before a resumed turn's first step follows the text its earlier r
         var checkpoint = resumedCheckpoint(fixture.job(), "EARLIER_RUN_TEXT", earlier_run[1]);
         checkpoint.action = earlier_run[0];
 
-        try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, checkpoint, true, .{ .stale = true });
+        try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, checkpoint, true, .{ .record = quotaWaitRecord() });
 
         try expectSteeredAfterEarlierText(&hooks, &gateway, "STEER_BEFORE_THE_FIRST_STEP");
     }
@@ -5979,11 +5989,11 @@ test "steering that a resumed turn's first step takes as it starts follows the t
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{steered_reply};
     const steering = [_][]const u8{"STEER_AT_THE_BOUNDARY"};
-    // A day-old resume of a request that left a call it cannot prove, and a
-    // resume on the wire of a reply saved to deliver: mail and steering that
-    // do not cancel join as the step starts.
+    // A resume that waits for quota, of a request that left a call it cannot
+    // prove, and a resume on the wire of a reply saved to deliver: mail and
+    // steering that do not cancel join as the step starts.
     const earlier_runs = [_]struct { types.RecoveryResume, types.ModelRecoveryAction, session_codec.RecoveryToolState }{
-        .{ .{ .stale = true }, .retrying_request, .uncertain },
+        .{ .{ .record = quotaWaitRecord() }, .retrying_request, .uncertain },
         .{ .{ .record = recordOnTheWire() }, .delivering_response, .none },
     };
     for (earlier_runs) |earlier_run| {
@@ -6036,7 +6046,7 @@ test "a cancel while a resumed turn's first step reads its runtime context keeps
         defer gateway.deinit();
         var job = fixture.job();
         job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
-        job.recovery_resume = .{ .stale = true };
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -6061,7 +6071,7 @@ test "steering while a resumed turn's first step reads its runtime context follo
         defer gateway.deinit();
         var job = fixture.job();
         job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
-        job.recovery_resume = .{ .stale = true };
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
 
         try runFakePrompt(&gateway, &hooks, fixture.config(), job);
 
@@ -6237,7 +6247,7 @@ test "a cancel while a resumed turn checks its earlier run's images keeps that r
         checkpoint.user.images = &images;
 
         // The cancel is set before the turn starts, so the image check sees it first.
-        try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, checkpoint, steered, .{ .stale = true });
+        try runCancelBeforeFirstStep(&hooks, &gateway, &fixture, checkpoint, steered, .{ .record = quotaWaitRecord() });
 
         if (steered) {
             try expectSteeredAfterEarlierText(&hooks, &gateway, "STEER_BEFORE_THE_FIRST_STEP");
@@ -12533,6 +12543,7 @@ const ClosingPrompt = struct {
     /// holding.
     fn waitHeldOrDone(self: *ClosingPrompt) void {
         while (RequestRecovery.heldTurnsForTest() == 0 and !self.done.load(.seq_cst)) {
+            // A yield that fails only spins this loop once more.
             std.Thread.yield() catch {};
         }
     }
