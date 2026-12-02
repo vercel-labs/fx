@@ -2006,6 +2006,16 @@ fn isSessionFollowUp(scratch: std.mem.Allocator, record: *const ToolDetailRecord
     return std.mem.eql(u8, action, "interact") or std.mem.eql(u8, action, "stop");
 }
 
+/// The command a call's own arguments run. A session follow-up runs none:
+/// it acts on its session's command, which its row reads from the session
+/// (`command_display`), and a `command` it carries, such as a strict-schema
+/// model's "null", is one the tool drops before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields).
+fn storyCommandArg(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    if (isSessionFollowUp(scratch, record)) return null;
+    return storyArgString(scratch, record, "command");
+}
+
 /// Core's labels for a shell check, an `interact` call that sends no input:
 /// one while it runs and one once it came back (sessionPresentation in
 /// src/tools/shell/shell.zig).
@@ -3397,7 +3407,7 @@ fn pendingCallRow(scratch: std.mem.Allocator, rows: []StoryRow, entry: Transcrip
 fn combinedCommandSteps(scratch: std.mem.Allocator, records: []const *const ToolDetailRecord) !ShortCommand {
     var ran: std.ArrayList([]const u8) = .empty;
     for (records) |record| {
-        const source = storyArgString(scratch, record, "command") orelse record.command_display orelse continue;
+        const source = storyCommandArg(scratch, record) orelse record.command_display orelse continue;
         const before = ran.items.len;
         var raw_steps: usize = 0;
         if (!try collectShortSteps(scratch, source, &ran, &raw_steps, 0) or ran.items.len == before) {
@@ -3768,7 +3778,7 @@ const OutputSourceName = struct { full: []const u8, short: []const u8 };
 
 fn outputSourceName(scratch: std.mem.Allocator, source: *const ToolDetailRecord) !?OutputSourceName {
     if (isShellCommandCall(scratch, source)) {
-        const command = storyArgString(scratch, source, "command") orelse source.command_display orelse return null;
+        const command = storyCommandArg(scratch, source) orelse source.command_display orelse return null;
         const trimmed = std.mem.trim(u8, command, " \t\r\n");
         return .{ .full = trimmed, .short = try shortCommand(scratch, command) orelse trimmed };
     }
@@ -5851,7 +5861,7 @@ fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
 /// form of its command, so a fixed request for the same steps counts as its
 /// retry even when the model also reworded the command.
 fn shellRetryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
-    const command = storyArgString(scratch, record, "command") orelse record.command_display orelse return null;
+    const command = storyCommandArg(scratch, record) orelse record.command_display orelse return null;
     if (std.mem.trim(u8, command, " \t\r\n").len == 0) return null;
     const short = try shortCommand(scratch, command) orelse command;
     return try std.mem.concat(scratch, u8, &.{ "shell\x00", short });
@@ -6349,13 +6359,17 @@ fn storyIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !
             // run still joins, so a row can say "passed on the 3rd run".
             if (record.outcome) |outcome| if (outcome == .denied or outcome == .cancelled) return .{};
             if (shellCallNeverRan(scratch, record)) return .{};
-            if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
+            // A follow-up names the session it acts on. A run's session is
+            // the one its result names: a `session_id` the run carries, such
+            // as a strict-schema model's "null", is one the tool drops
+            // before it runs (src/tools/shell/shell.zig elideKnownNullFields).
+            if (isSessionFollowUp(scratch, record)) if (storyArgString(scratch, record, "session_id")) |id| return .{ .kind = .session, .key = id };
             if (record.command_session_id) |id| if (id.len > 0) return .{ .kind = .session, .key = id };
             if (record.result) |result| if (jsonField(scratch, result, "session_id")) |field| switch (field) {
                 .string => |id| if (id.len > 0) return .{ .kind = .session, .key = id },
                 else => {},
             };
-            const command = storyArgString(scratch, record, "command") orelse record.command_display orelse "";
+            const command = storyCommandArg(scratch, record) orelse record.command_display orelse "";
             if (command.len > 0) return .{ .kind = .command, .key = command };
             return .{};
         },
@@ -6732,7 +6746,7 @@ fn sessionLaunchCommand(scratch: std.mem.Allocator, details: []const ToolDetailR
         const run = &details[index];
         if (run.entry_id >= record.entry_id or isSessionFollowUp(scratch, run)) continue;
         const run_display = run.command_display orelse continue;
-        if (std.mem.eql(u8, run_display, display)) return storyArgString(scratch, run, "command");
+        if (std.mem.eql(u8, run_display, display)) return storyCommandArg(scratch, run);
     }
     return null;
 }
@@ -6871,7 +6885,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
     // call the model got wrong, and leaves why to Ctrl+O, unless the turn
     // ended on it, as for any failure a turn ends on.
     if (row.detail) |record| if (shellCallNeverRan(scratch, record)) {
-        const command = storyArgString(scratch, record, "command") orelse row.launch_command orelse record.command_display orelse record.tool_name;
+        const command = storyCommandArg(scratch, record) orelse row.launch_command orelse record.command_display orelse record.tool_name;
         const short = try shortCommand(scratch, command) orelse try terminalSafeText(scratch, command);
         const phrase = try inFailureStyle(scratch, try std.mem.concat(scratch, u8, &.{ "Couldn't run ", short }), style);
         const reason = if (row.ends_turn) try neverRanReason(scratch, record) orelse "" else "";
@@ -7351,7 +7365,7 @@ fn programReports(line: []const u8, programs: []const []const u8) bool {
 /// The programs a command runs, by name, such as "sed" and "git" for
 /// "sed -n 2p f && git status", so its output can tell their own messages.
 fn commandPrograms(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ![]const []const u8 {
-    const command = storyArgString(scratch, record, "command") orelse record.command_display orelse return &.{};
+    const command = storyCommandArg(scratch, record) orelse record.command_display orelse return &.{};
     var steps: std.ArrayList([]const u8) = .empty;
     var raw_steps: usize = 0;
     if (!try collectShortSteps(scratch, command, &steps, &raw_steps, 0)) return &.{};
@@ -8095,7 +8109,7 @@ const short_command_max_len = 60;
 
 /// What a word means to the short form, from the lists below. A word can be
 /// in several, such as `sh`, a shell and an interpreter.
-const WordRoles = packed struct {
+const WordRoles = packed struct(u16) {
     shell_setup: bool = false,
     leading_keyword: bool = false,
     step_keyword: bool = false,
@@ -8106,28 +8120,58 @@ const WordRoles = packed struct {
     interpreter: bool = false,
     command_operator: bool = false,
     redirection: bool = false,
+    _pad: u6 = 0,
 };
 
-/// Every word of the lists below with its roles. One table, so a token costs
-/// one lookup and the binary holds one lookup's code.
-const word_roles = blk: {
-    const lists = .{
-        .{ "shell_setup", shell_setup_programs },
-        .{ "leading_keyword", leading_keywords },
-        .{ "step_keyword", step_keywords },
-        .{ "wrapper", wrapper_programs },
-        .{ "output_filter", output_filter_programs },
-        .{ "plain", plain_programs },
-        .{ "shell", shell_programs },
-        .{ "interpreter", interpreter_programs },
-        .{ "command_operator", command_operators },
-        .{ "redirection", redirection_operators },
-    };
-    @setEvalBranchQuota(100_000);
+const word_roles_lists = .{
+    .{ "shell_setup", shell_setup_programs },
+    .{ "leading_keyword", leading_keywords },
+    .{ "step_keyword", step_keywords },
+    .{ "wrapper", wrapper_programs },
+    .{ "output_filter", output_filter_programs },
+    .{ "plain", plain_programs },
+    .{ "shell", shell_programs },
+    .{ "interpreter", interpreter_programs },
+    .{ "command_operator", command_operators },
+    .{ "redirection", redirection_operators },
+};
+
+const word_roles_meta = blk: {
+    @setEvalBranchQuota(200_000);
+    var words: [256][]const u8 = undefined;
+    var count: usize = 0;
+    var max_len: usize = 0;
+    var total_bytes: usize = 0;
+    for (word_roles_lists) |list| {
+        for (list[1]) |word| {
+            const seen = for (words[0..count]) |known| {
+                if (std.mem.eql(u8, known, word)) break true;
+            } else false;
+            if (!seen) {
+                words[count] = word;
+                count += 1;
+                if (word.len > max_len) max_len = word.len;
+                total_bytes += word.len + 2;
+            }
+        }
+    }
+    break :blk .{ .max_len = max_len, .total_bytes = total_bytes };
+};
+
+const WordRolesTable = struct {
+    offsets: [word_roles_meta.max_len + 2]u16,
+    bytes: [word_roles_meta.total_bytes]u8,
+};
+
+/// Every word of the lists below with its roles, packed into one pointer-free
+/// byte table grouped by word length so lookups need no `[]const []const u8`
+/// slice array in `__DATA_CONST,__const`.
+const word_roles_table: WordRolesTable = blk: {
+    @setEvalBranchQuota(200_000);
     var words: [256][]const u8 = undefined;
     var roles: [256]WordRoles = undefined;
     var count: usize = 0;
-    for (lists) |list| {
+    for (word_roles_lists) |list| {
         for (list[1]) |word| {
             const index = for (words[0..count], 0..) |known, at| {
                 if (std.mem.eql(u8, known, word)) break at;
@@ -8140,14 +8184,33 @@ const word_roles = blk: {
             @field(roles[index], list[0]) = true;
         }
     }
-    var entries: [count]struct { []const u8, WordRoles } = undefined;
-    for (&entries, words[0..count], roles[0..count]) |*entry, word, role| entry.* = .{ word, role };
-    const final = entries;
-    break :blk std.StaticStringMap(WordRoles).initComptime(&final);
+    var table: WordRolesTable = undefined;
+    var pos: usize = 0;
+    for (0..word_roles_meta.max_len + 1) |len| {
+        table.offsets[len] = @intCast(pos);
+        for (words[0..count], roles[0..count]) |w, role| {
+            if (w.len != len) continue;
+            @memcpy(table.bytes[pos..][0..len], w);
+            pos += len;
+            std.mem.writeInt(u16, table.bytes[pos..][0..2], @bitCast(role), .little);
+            pos += 2;
+        }
+    }
+    table.offsets[word_roles_meta.max_len + 1] = @intCast(pos);
+    break :blk table;
 };
 
 noinline fn wordRoles(word: []const u8) WordRoles {
-    return word_roles.get(word) orelse .{};
+    if (word.len == 0 or word.len > word_roles_meta.max_len) return .{};
+    const stride = word.len + 2;
+    var pos: usize = word_roles_table.offsets[word.len];
+    const end: usize = word_roles_table.offsets[word.len + 1];
+    while (pos < end) : (pos += stride) {
+        if (std.mem.eql(u8, word_roles_table.bytes[pos..][0..word.len], word)) {
+            return @bitCast(std.mem.readInt(u16, word_roles_table.bytes[pos + word.len ..][0..2], .little));
+        }
+    }
+    return .{};
 }
 
 /// Programs that change the shell's own state rather than run work, so a
@@ -8437,7 +8500,7 @@ fn expansionClose(command: []const u8, tokens: []const command_lex.ArgvToken, in
     const after_dollar = token.start > 0 and command[token.start - 1] == '$';
     return switch (token.value[0]) {
         '(' => if (after_dollar) ')' else null,
-        '{' => if (after_dollar or (token.end < command.len and !std.ascii.isWhitespace(command[token.end]))) '}' else null,
+        '{' => if (after_dollar or (token.end < command.len and !command_lex.is_whitespace(command[token.end]))) '}' else null,
         else => null,
     };
 }
@@ -8546,7 +8609,7 @@ const unnamed_command = "command";
 /// does not lex or only sets variables: the first program its lexed `text`
 /// names, such as "python3", or unnamed_command when it names none.
 fn unnamedCommandName(text: []const u8) []const u8 {
-    var words = std.mem.tokenizeAny(u8, text, " \t\r\n;&|(){}<>");
+    var words = std.mem.tokenizeAny(u8, text, command_lex.whitespace ++ ";&|(){}<>");
     while (words.next()) |word| {
         const roles = wordRoles(word);
         if (isEnvAssignment(word) or roles.leading_keyword or roles.wrapper) continue;
@@ -9016,7 +9079,7 @@ const ShortTextScan = struct {
                 continue;
             }
             if (c == '\\') continue;
-            if (std.ascii.isWhitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
+            if (command_lex.is_whitespace(c) or std.mem.findScalar(u8, ";&|<>()", c) != null) break;
             try delimiter.append(self.scratch, c);
         }
         self.index = scan;
@@ -9124,7 +9187,7 @@ fn shortPhraseParts(
     // Lex the command as the model sent it. The display folds its lines into
     // one, which would turn a comment line into a comment over the whole
     // command.
-    const source = storyArgString(scratch, record, "command") orelse launch_command orelse display;
+    const source = storyCommandArg(scratch, record) orelse launch_command orelse display;
     const short = try shortCommandSteps(scratch, source, display) orelse return null;
     return .{ .label = label, .short = short };
 }
@@ -15674,7 +15737,7 @@ fn checkStoryRows(input: []const u8) !void {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try out.writer.writeAll("{\"path\":");
                 const path = try arena.print("/w/{s}", .{fuzz.chunk(24)});
-                std.json.Stringify.value(path, .{}, &out.writer) catch try out.writer.writeAll("\"\"");
+                text_utils.writeJsonCompact(path, &out.writer) catch try out.writer.writeAll("\"\"");
                 try out.writer.print(",\"start_line\":{d},\"line_count\":{d}}}", .{ fuzz.int(), fuzz.int() });
                 break :blk out.written();
             },
@@ -15682,7 +15745,7 @@ fn checkStoryRows(input: []const u8) !void {
             2 => blk: {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try out.writer.print("{{\"action\":\"run\",\"{s}\":", .{tool.key});
-                std.json.Stringify.value(fuzz.chunk(48), .{}, &out.writer) catch try out.writer.writeAll("\"\"");
+                text_utils.writeJsonCompact(fuzz.chunk(48), &out.writer) catch try out.writer.writeAll("\"\"");
                 try out.writer.writeByte('}');
                 break :blk out.written();
             },
@@ -15697,7 +15760,7 @@ fn checkStoryRows(input: []const u8) !void {
                 for (0..agent_count) |agent_idx| {
                     if (agent_idx > 0) try out.writer.writeByte(',');
                     switch (fuzz.byte() % 4) {
-                        0 => std.json.Stringify.value(fuzz.chunk(16), .{}, &out.writer) catch try out.writer.writeAll("\"\""),
+                        0 => text_utils.writeJsonCompact(fuzz.chunk(16), &out.writer) catch try out.writer.writeAll("\"\""),
                         1 => try out.writer.writeAll("null"),
                         2 => try out.writer.print("{d}", .{fuzz.byte()}),
                         else => try out.writer.writeAll("\"alpha\""),
@@ -15773,7 +15836,7 @@ fn checkStoryRows(input: []const u8) !void {
         }
         var arguments: std.Io.Writer.Allocating = .init(arena);
         try arguments.writer.writeAll("{\"url\":");
-        std.json.Stringify.value(url.written(), .{}, &arguments.writer) catch try arguments.writer.writeAll("\"\"");
+        text_utils.writeJsonCompact(url.written(), &arguments.writer) catch try arguments.writer.writeAll("\"\"");
         try arguments.writer.writeByte('}');
         details[index].tool_name = @constCast("web_fetch");
         details[index].activity_kind = .read;
@@ -16477,6 +16540,22 @@ test "a command with a here-document shows its steps, whatever the document says
     // Core folds a command's lines into one for its row; the document still
     // ends its step at the delimiter.
     try std.testing.expectEqualStrings("cat, sleep", (try shortCommand(a, "cat <<'EOF' launch marker line EOF sleep 300")).?);
+    // A `\r` is part of the delimiter word, so a line that reads `EOF` does
+    // not close the document, and `ls` is in its body.
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<EOF\rX\nEOF\nls -la")).?);
+}
+
+test "a carriage return stays inside the shell word a short command reads" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // `{\recho` is one word to the shell, not a `{ ... }` group, so the short
+    // form names no `echo a` step.
+    try std.testing.expect(try shortCommand(a, "{\recho a; }\nls -la") == null);
+    try std.testing.expectEqualStrings("echo, ls", (try shortCommand(a, "{ echo a; }\nls -la")).?);
+    // `CI=1\rpython3` is one assignment and names no program.
+    try std.testing.expectEqualStrings(unnamed_command, unnamedCommandName("CI=1\rpython3"));
+    try std.testing.expectEqualStrings("python3", unnamedCommandName("CI=1 python3"));
 }
 
 test "a failed command's reason is the error it reports, not code it printed" {

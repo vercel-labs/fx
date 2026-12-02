@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
@@ -1083,7 +1084,7 @@ pub const TurnSavedOutputSources = struct {
 /// recorded while a saved conversation replays in order and keyed by output
 /// handle. Owns its keys and names; free them with `deinit`.
 pub const ReplayedSavedOutputSources = struct {
-    map: std.StringHashMapUnmanaged([]const u8) = .empty,
+    map: collections.StringArrayMap([]const u8) = .empty,
 
     pub fn deinit(self: *ReplayedSavedOutputSources, alloc: Allocator) void {
         var it = self.map.iterator();

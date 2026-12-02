@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
@@ -3883,9 +3884,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn reportProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
-            const session_id = savedSessionId(&app.main_agent) orelse return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse return;
+            const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
-            const folder = sessionFolderRealPath(app.alloc, &app.main_agent) catch |err| blk: {
+            const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
                 debug_trace.logf("program_resume", "reason=folder_unavailable err={s}", .{@errorName(err)});
                 break :blk null;
             };
@@ -3909,7 +3911,11 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
                 return;
             }
-            app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rule", "notice dropped reason=no_open_instance", .{});
+                return;
+            };
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "rex",
                 .tone = .information,
                 .body = "fx added its Rex resume rule",
@@ -3953,11 +3959,15 @@ pub fn Runtime(comptime App: type) type {
         /// and it copies what it keeps, so the arguments live in a scratch arena.
         fn startRexRule(app: *App, session_folder: []const u8) void {
             if (comptime !@hasField(App, "rex_rule")) return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rule", "start dropped reason=no_open_instance", .{});
+                return;
+            };
             const sessions_dir = std.Io.Dir.path.dirname(session_folder) orelse return;
             var scratch = std.heap.ArenaAllocator.init(app.alloc);
             defer scratch.deinit();
             const alloc = scratch.allocator();
-            const state_dir = rexStateDir(alloc, &app.main_agent) catch |err| {
+            const state_dir = rexStateDir(alloc, agent) catch |err| {
                 debug_trace.logf("rex_rule", "state dir unavailable err={s}", .{@errorName(err)});
                 return;
             };
@@ -4729,25 +4739,16 @@ pub fn Runtime(comptime App: type) type {
                     return self.app.historicalToolActivityKind(agents.screenAgentOf(self.app), call);
                 }
 
-                /// Terminal-session actions (interact, stop) carry no command
-                /// argument; restore their full launch command from the recorded
-                /// session label so resumed rows reclip to the live width.
-                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
+                /// Names the row of a saved call that acts on a terminal
+                /// session, such as an interact or a stop, by the session's
+                /// full launch command from its recorded label, so resumed
+                /// rows reclip to the live width; `label` is the verb the
+                /// finished row puts first.
+                fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall, label: []const u8) void {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
                     defer mem_utils.deinit_arena(scratch_state);
                     const scratch = scratch_state.allocator();
-                    const label = tooling_presentation.terminalSessionCompletedActionLabel(
-                        self.app.toolRegistry(agents.screenAgentOf(self.app)),
-                        call,
-                    ) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical session action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    } orelse return;
-                    const reflow = historicalSessionReflow(scratch, self.labels, call) orelse {
+                    const reflow = historicalSessionReflow(scratch, self.app.toolRegistry(agents.screenAgentOf(self.app)), self.labels, call) orelse {
                         debug_trace.logf(
                             "session",
                             "historical session command unknown entry_id={d}",
@@ -4767,74 +4768,33 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn attachCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
-                    var parsed = std.json.parseFromSlice(std.json.Value, self.projection.alloc, call.arguments_json, .{}) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical command metadata parse failed entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value != .object) return;
-                    const command_value = parsed.value.object.get("command") orelse {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    };
-                    if (command_value != .string) {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    }
                     // Use the app's live workspace root: the replayed status
                     // phrases are generated with that same root, so this keeps
-                    // both halves of the row consistent.
-                    const display = (tooling_presentation.formatRunCommandDetailBounded(
-                        self.projection.alloc,
-                        command_value.string,
-                        self.app.workspace_root,
-                        tooling_presentation.max_run_command_reflow_bytes,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    }) orelse {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display withheld entry_id={d}",
-                            .{entry_id},
-                        );
-                        return;
-                    };
-                    defer self.projection.alloc.free(display);
-                    const label = tooling_presentation.runCommandCompletedActionLabel(
+                    // both halves of the row consistent. No live session runs
+                    // a saved call's command, so a session action's row reads
+                    // the session's recorded label.
+                    switch (tooling_presentation.startedCommandRow(
                         self.projection.alloc,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
+                        self.app.workspace_root,
+                        null,
                         call,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    };
-                    if (label == null) debug_trace.logf(
-                        "session",
-                        "historical command action label withheld entry_id={d}",
-                        .{entry_id},
-                    );
-                    if (label) |value| self.projection.setHistoricalToolCommandMetadata(
-                        entry_id,
-                        display,
-                        value,
-                    ) catch |err| debug_trace.logf(
-                        "session",
-                        "historical command metadata unavailable entry_id={d} err={s}",
-                        .{ entry_id, @errorName(err) },
-                    );
+                    )) {
+                        .named => |row| {
+                            defer self.projection.alloc.free(row.display);
+                            self.projection.setHistoricalToolCommandMetadata(
+                                entry_id,
+                                row.display,
+                                row.action_label,
+                            ) catch |err| debug_trace.logf(
+                                "session",
+                                "historical command metadata unavailable entry_id={d} err={s}",
+                                .{ entry_id, @errorName(err) },
+                            );
+                        },
+                        .session => |label| self.attachSessionCommandDisplay(entry_id, call, label),
+                        .none, .unnamed => {},
+                    }
                 }
 
                 fn appendNotice(self: *Self, notice: types.SemanticNotice) !void {
@@ -5049,7 +5009,7 @@ pub fn Runtime(comptime App: type) type {
             };
 
             workspace_root: []const u8,
-            map: std.StringHashMapUnmanaged(Label) = .empty,
+            map: collections.StringArrayMap(Label) = .empty,
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},
@@ -5070,10 +5030,11 @@ pub fn Runtime(comptime App: type) type {
         /// (borrowed from `labels`), or null when the session is unknown.
         fn historicalSessionTarget(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?[]const u8 {
-            const entry = historicalSessionLabelEntry(arena, labels, call) orelse return null;
+            const entry = historicalSessionLabelEntry(arena, registry, labels, call) orelse return null;
             return entry.label;
         }
 
@@ -5082,20 +5043,26 @@ pub fn Runtime(comptime App: type) type {
         /// session is unknown or no full display was recorded.
         fn historicalSessionReflow(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?[]const u8 {
-            const entry = historicalSessionLabelEntry(arena, labels, call) orelse return null;
+            const entry = historicalSessionLabelEntry(arena, registry, labels, call) orelse return null;
             return entry.reflow;
         }
 
+        /// The recorded label of the session `call` acts on. Only a call
+        /// whose presentation names a session target acts on one, as its
+        /// live status line reads it (`tooling_presentation.sessionTargetId`):
+        /// a `session_id` that any other call carries, such as a
+        /// strict-schema run's "null", never names its row.
         fn historicalSessionLabelEntry(
             arena: Allocator,
+            registry: tool_dispatch.Registry,
             labels: *const HistoricalSessionLabels,
             call: types.ToolCall,
         ) ?HistoricalSessionLabels.Label {
-            const args = tool_args.parseToolArgsObject(arena, call.arguments_json) catch return null;
-            const session_id = tool_args.optionalStringArg(args, "session_id") orelse return null;
+            const session_id = tooling_presentation.sessionTargetId(arena, registry, call) orelse return null;
             return labels.map.get(session_id);
         }
 
@@ -5146,8 +5113,10 @@ pub fn Runtime(comptime App: type) type {
         /// Records the launch command of a completed `run` call whose result
         /// still owns a live session, so later interact/stop calls naming that
         /// session render the command instead of the raw session id. Calls
-        /// without a command argument, or whose result names no session,
-        /// return without recording.
+        /// that run no command, or whose result names no session, return
+        /// without recording: an interact or a stop can carry a `command` the
+        /// tool drops, such as a strict-schema model's "null", and that must
+        /// not rename the session.
         fn recordHistoricalSessionLabel(
             app: *App,
             labels: *HistoricalSessionLabels,
@@ -5158,6 +5127,7 @@ pub fn Runtime(comptime App: type) type {
             defer mem_utils.deinit_arena(scratch_state);
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
+            if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
             const command = tool_args.optionalStringArg(args, "command") orelse return;
             const output = if (result.output.len > 0)
                 result.output
@@ -5747,7 +5717,7 @@ pub fn Runtime(comptime App: type) type {
                 agent,
                 action_arena.allocator(),
                 call,
-                historicalSessionTarget(action_arena.allocator(), labels, call),
+                historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call),
                 "Cancelled",
                 &.{},
             );
@@ -5806,7 +5776,7 @@ pub fn Runtime(comptime App: type) type {
             const target = if (cancelled_wait) |wait|
                 wait.waited_for
             else
-                historicalSessionTarget(arena, labels, call) orelse
+                historicalSessionTarget(arena, app.toolAdvertisementSet(agent).registry, labels, call) orelse
                     try tool_presentation.readToolResultDisplayTarget(
                         arena,
                         app.toolAdvertisementSet(agent).registry,
@@ -6031,7 +6001,7 @@ pub fn Runtime(comptime App: type) type {
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
             defer mem_utils.deinit_arena(action_arena);
-            const action_target = historicalSessionTarget(action_arena.allocator(), labels, call) orelse
+            const action_target = historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call) orelse
                 try tool_presentation.readToolResultDisplayTarget(
                     action_arena.allocator(),
                     app.toolAdvertisementSet(agent).registry,
@@ -6983,10 +6953,7 @@ pub fn Runtime(comptime App: type) type {
                     next.history = history;
                     next.context_history_start = 0;
                     const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    if (owner.revision) |old| app.alloc.free(old);
-                    owner.state.deinit(app.alloc);
-                    owner.state = next;
-                    owner.revision = revision;
+                    owner.replaceCommitted(app.alloc, next, revision);
                     next_owned = false;
                 }
             }
@@ -7087,10 +7054,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
 
-            if (owner.revision) |old_revision| app.alloc.free(old_revision);
-            owner.state.deinit(app.alloc);
-            owner.state = next;
-            owner.revision = revision;
+            owner.replaceCommitted(app.alloc, next, revision);
             switch (checkpoint) {
                 .keep, .clear => {},
                 .set => |value| owner.saved_turn = value.turn,
@@ -8580,6 +8544,53 @@ test "js-host /new starts with what the closing session saved, not the workspace
     try std.testing.expectEqualStrings("resumed/model", fresh.preferences.model);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), fresh.preferences.effort);
     try std.testing.expectEqualStrings("resumed/model", app.agent().session_persistence.session_preferences.?.model);
+}
+
+test "js-host snapshot commits keep activeSessionId memory stable across a turn" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "test/model",
+        .user_global,
+        "test/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, (&app).agent(), null);
+
+    // Borrowed at turn start by `lifecycleContext` and held across mid-turn commits.
+    const borrowed = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    const expected = try alloc.dupe(u8, borrowed);
+    defer alloc.free(expected);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "turn_piece", .keep);
+    const after_snapshot = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_snapshot.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
+
+    try Runtime(TestApp).commitContextCompaction(
+        &app,
+        (&app).agent(),
+        .{ .summary = @constCast("summary"), .removed_turn_count = 0, .compaction_count = 1 },
+        null,
+        null,
+    );
+    const after_compaction = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_compaction.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
 }
 
 test "js-host preference changes snapshot the updated session preferences" {
@@ -16008,6 +16019,172 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "a resume report names the first open instance's session once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const ui_program_resume = @import("../../ui/terminal/program_resume.zig");
+    const Session = struct {
+        id_text: []const u8,
+
+        pub fn saved(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn id(self: *const @This()) []const u8 {
+            return self.id_text;
+        }
+
+        pub fn folderPath(_: *const @This(), _: std.mem.Allocator) ![]u8 {
+            return error.FolderUnavailable;
+        }
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        program_resume: ui_program_resume.Reporter = .{},
+        written: std.ArrayList(u8) = .empty,
+
+        pub fn programResumeToken() ?[]const u8 {
+            return "fx-test-resume-token-0123456789";
+        }
+
+        pub fn programResumeExecutable(_: anytype) ?[]const u8 {
+            return "/Users/example/bin/fx";
+        }
+
+        pub fn writeProgramResume(self: *@This(), bytes: []const u8) void {
+            self.written.appendSlice(self.alloc, bytes) catch unreachable;
+        }
+    };
+    var second: Child = .{ .agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "second-session" } } } };
+    var app: FakeApp = .{
+        .main_agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "first-session" } } },
+        .instances = .{ .first_open = false },
+    };
+    defer app.child_agents.deinit(alloc);
+    defer app.written.deinit(alloc);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).reportProgramResume(&app);
+
+    // The report carries its resume argument in base64, so the test looks for each ID's base64.
+    const base64 = std.base64.standard.Encoder;
+    var second_b64: [base64.calcSize("second-session".len)]u8 = undefined;
+    var first_b64: [base64.calcSize("first-session".len)]u8 = undefined;
+    _ = base64.encode(&second_b64, "second-session");
+    _ = base64.encode(&first_b64, "first-session");
+    try std.testing.expect(std.mem.find(u8, app.written.items, &second_b64) != null);
+    try std.testing.expect(std.mem.find(u8, app.written.items, &first_b64) == null);
+}
+
+test "the Rex resume rule notice reaches the open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const Outcome = enum { added, unchanged };
+    const RexRule = struct {
+        outcome: ?Outcome = null,
+
+        pub fn takeOutcome(self: *@This()) ?Outcome {
+            const outcome = self.outcome;
+            self.outcome = null;
+            return outcome;
+        }
+    };
+    const Child = struct { agent: agents.Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_rule: RexRule = .{},
+    };
+    var second: Child = .{ .agent = .{} };
+    var app: FakeApp = .{ .instances = .{ .first_open = false }, .rex_rule = .{ .outcome = .added } };
+    defer app.child_agents.deinit(alloc);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).noticeRexRule(&app);
+
+    try std.testing.expect(!app.main_agent.worker.hasPendingEvents());
+    var events = second.agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings("fx added its Rex resume rule", events.items[0].semantic_notice.body);
+}
+
+test "the Rex resume rule notice is dropped, and main takes none, when no instance is open" {
+    const alloc = std.testing.allocator;
+    const Outcome = enum { added, unchanged };
+    const RexRule = struct {
+        outcome: ?Outcome = null,
+
+        pub fn takeOutcome(self: *@This()) ?Outcome {
+            const outcome = self.outcome;
+            self.outcome = null;
+            return outcome;
+        }
+    };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*struct { agent: agents.Agent }) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_rule: RexRule = .{},
+    };
+    var app: FakeApp = .{ .instances = .{ .first_open = false }, .rex_rule = .{ .outcome = .added } };
+    defer app.child_agents.deinit(alloc);
+
+    Runtime(FakeApp).noticeRexRule(&app);
+
+    try std.testing.expect(!app.main_agent.worker.hasPendingEvents());
+}
+
+test "the Rex rule takes its state folder from the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const Session = struct {
+        store: struct { home: []const u8 },
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_resume_rule_enabled: bool = false,
+        rex_rule: struct {
+            state_dir: ?[]u8 = null,
+
+            pub fn start(self: *@This(), start_alloc: std.mem.Allocator, args: @import("../rex_rule/installer.zig").StartArgs) void {
+                self.state_dir = start_alloc.dupe(u8, args.state_dir) catch unreachable;
+            }
+        } = .{},
+    };
+    var second: Child = .{ .agent = .{ .session_persistence = .{ .v2 = .{ .store = .{ .home = "/Users/example/.fx" } } } } };
+    var app: FakeApp = .{ .instances = .{ .first_open = false } };
+    defer app.child_agents.deinit(alloc);
+    defer if (app.rex_rule.state_dir) |dir| alloc.free(dir);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).startRexRule(&app, "/Users/example/.fx/sessions/second-session");
+
+    const expected = try profile_paths.rootPath(alloc, "/Users/example/.fx", &.{Runtime(FakeApp).rex_state_dir_name});
+    defer alloc.free(expected);
+    try std.testing.expect(app.rex_rule.state_dir != null);
+    try std.testing.expectEqualStrings(expected, app.rex_rule.state_dir.?);
 }
 
 test "app_session_runtime says again that persistence is degraded when the warning could not be written" {

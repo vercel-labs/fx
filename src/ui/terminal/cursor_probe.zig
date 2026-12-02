@@ -150,14 +150,17 @@ pub const Parser = struct {
         return resumed_measurement;
     }
 
+    /// Whether `poll` acts at `now_ms`: a probe or its late window has
+    /// reached its deadline.
+    pub fn due(self: *const Parser, now_ms: i64) bool {
+        return switch (self.mode) {
+            .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => false,
+            .waiting, .discarding_late => now_ms >= self.deadline_ms,
+        };
+    }
+
     pub fn poll(self: *Parser, now_ms: i64) PollResult {
-        if (self.mode == .idle or
-            self.mode == .waiting_for_paste_end or
-            self.mode == .discarding_late_for_paste_end)
-        {
-            return .none;
-        }
-        if (now_ms < self.deadline_ms) return .none;
+        if (!self.due(now_ms)) return .none;
 
         return switch (self.mode) {
             .idle, .waiting_for_paste_end, .discarding_late_for_paste_end => unreachable,
@@ -526,6 +529,20 @@ fn appendForwarded(
             break :blk null;
         },
     };
+}
+
+test "a cursor probe is due at its deadline and at its late window's end" {
+    var probe = Parser{};
+    try std.testing.expect(!probe.due(std.math.maxInt(i64)));
+    try probe.begin(.ansi_tagged, 100);
+    try std.testing.expect(!probe.due(99));
+    try std.testing.expectEqual(PollResult.none, probe.poll(99));
+    try std.testing.expect(probe.due(100));
+    try std.testing.expectEqual(PollResult.probe_timed_out, probe.poll(100));
+    try std.testing.expect(!probe.due(100));
+    try std.testing.expect(probe.due(std.math.maxInt(i64)));
+    try std.testing.expectEqual(PollResult.late_window_expired, probe.poll(std.math.maxInt(i64)));
+    try std.testing.expect(!probe.due(std.math.maxInt(i64)));
 }
 
 test "private cursor probe preserves arbitrary backlog before the response" {

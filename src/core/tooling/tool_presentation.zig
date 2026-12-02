@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const command_lex = @import("../shell_command/command_lex.zig");
 const command_policy = @import("command_policy.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
@@ -367,24 +368,95 @@ fn largeReadArguments(alloc: Allocator) ![]u8 {
     return args.toOwnedSlice();
 }
 
-test "a started command's row reads the call's own command, and a call with no command names none" {
+test "a started command's row reads the call's own command, and a call that acts on a session names the session" {
     const alloc = std.testing.allocator;
     const registry = test_builtin_tools.advertisement_set.registry;
     const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json =
         \\{"action":"run","command":"API_KEY=FAKEVALUE1 python3 /work/rexboard/board.py send 925 \"hi\""}
     };
-    switch (startedCommandRow(alloc, registry, "/work", 1, run)) {
+    switch (startedCommandRow(alloc, registry, "/work", null, run)) {
         .named => |row| {
             defer alloc.free(row.display);
             try std.testing.expectEqualStrings("API_KEY=FAKEVALUE1 python3 ./rexboard/board.py send 925 \"hi\"", row.display);
             try std.testing.expectEqualStrings("Ran", row.action_label);
         },
-        .no_command, .unnamed => return error.TestExpectedNamedRow,
+        else => return error.TestExpectedNamedRow,
     }
-    const interact: ToolCall = .{ .id = "interact", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
-    try std.testing.expect(startedCommandRow(alloc, registry, "/work", 1, interact) == .no_command);
+    // With no live session, as in a resumed session, a call that acts on a
+    // session gives its verb for the caller's recorded label, whatever its
+    // arguments say of a command: strict-schema models send null for the
+    // fields an action does not use.
+    const session_cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":null}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"command\":\"\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .label = "Stopped" },
+    };
+    for (session_cases) |case| {
+        const call: ToolCall = .{ .id = "session", .name = "shell", .arguments_json = case.arguments_json };
+        switch (startedCommandRow(alloc, registry, "/work", null, call)) {
+            .session => |label| try std.testing.expectEqualStrings(case.label, label),
+            else => return error.TestExpectedSessionRow,
+        }
+    }
+    // A `command` key alone does not make a command row.
+    const read: ToolCall = .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"notes.md\",\"command\":\"rm -rf /\"}" };
+    try std.testing.expect(startedCommandRow(alloc, registry, "/work", null, read) == .none);
     const cut: ToolCall = .{ .id = "cut", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls" };
-    try std.testing.expect(startedCommandRow(alloc, registry, "/work", 1, cut) == .unnamed);
+    try std.testing.expect(startedCommandRow(alloc, registry, "/work", null, cut) == .unnamed);
+}
+
+test "a call that acts on a live session names the session's command, whatever its arguments say of a command" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    var executions = managed_execution.Runtime.init(alloc);
+    defer executions.deinit();
+    var terminal_client: terminal_client_runtime.Runtime = .{};
+    const command = "printf LABEL";
+    const admission = @import("../permissions/command_admission.zig");
+    var started = try executions.startCaptured(alloc, .{
+        .execution_id = "shell-label",
+        .command = command,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = .{ .shell_allowed = .{
+            .fingerprint = .init(admission.CommandContext{
+                .command = command,
+                .resolved_cwd = "/tmp",
+                .target_os = builtin.target.os.tag,
+                .environment = .legacy,
+            }),
+            .source = .yolo,
+        } },
+        .max_output_bytes = 4096,
+        .timeout_ms = 2_000,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+    });
+    defer started.deinit(alloc);
+    try executions.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    var completed = try executions.wait(alloc, "shell-label", 2_000, null);
+    defer completed.deinit(alloc);
+    try executions.commitDelivery(completed.snapshot.execution_id, completed.reservation_id);
+
+    const sessions: LiveSessions = .{ .terminal_client = &terminal_client, .managed_executions = &executions };
+    const cases = [_]struct { arguments_json: []const u8, label: []const u8 }{
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-label\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-label\",\"command\":null}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-label\",\"command\":\"\"}", .label = "Observed" },
+        .{ .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-label\",\"command\":\"null\"}", .label = "Stopped" },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "session", .name = "shell", .arguments_json = case.arguments_json };
+        switch (startedCommandRow(alloc, test_tool_registry, "/tmp", sessions, call)) {
+            .named => |row| {
+                defer alloc.free(row.display);
+                try std.testing.expectEqualStrings(command, row.display);
+                try std.testing.expectEqualStrings(case.label, row.action_label);
+            },
+            else => return error.TestExpectedNamedRow,
+        }
+    }
 }
 
 test "a row's line leaves only itself in the caller's arena, not the parse of the call" {
@@ -1434,9 +1506,10 @@ fn projectRunCommandActivitySource(
 fn stripNoopCurrentDirectoryPrefix(command: []const u8) []const u8 {
     const prefix = "cd . &&";
     if (!std.mem.startsWith(u8, command, prefix)) return command;
-    if (command.len == prefix.len or !std.ascii.isWhitespace(command[prefix.len])) return command;
+    // Only the shell's blanks end the `&&`: after `\r`, the next word starts with it.
+    if (command.len == prefix.len or !command_lex.is_whitespace(command[prefix.len])) return command;
 
-    const remainder = std.mem.trimStart(u8, command[prefix.len..], " \t\r\n");
+    const remainder = std.mem.trimStart(u8, command[prefix.len..], command_lex.whitespace);
     return if (remainder.len > 0) remainder else command;
 }
 
@@ -1495,70 +1568,118 @@ pub fn isAdvertisedDynamicMcpName(registry: tool_dispatch.Registry, name: []cons
     return false;
 }
 
-/// Returns a borrowed static label when the call is a captured command.
-pub fn runCommandCompletedActionLabel(
-    alloc: Allocator,
-    registry: tool_dispatch.Registry,
-    call: ToolCall,
-) !?[]const u8 {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{});
-    defer parsed.deinit();
-    if (parsed.value != .object or !isCapturedCommandCall(registry, call, parsed.value.object)) return null;
-    const command = tool_args.optionalStringArg(parsed.value.object, "command") orelse return null;
-    return if (try tool_dispatch.matchRunCommandCompatibility(registry, command)) |matched|
-        matched.tool.completed_action_label
-    else
-        "Ran";
-}
-
 /// What a started call's transcript row says of its command. Every view
-/// that draws live rows reads it the same way (R1.4), and a resumed session
-/// reads the saved call alike (`attachCommandDisplay` in
-/// src/core/app/app_session_runtime.zig).
+/// that draws rows reads it here (R1.4): the TUI and `fx ask` while a call
+/// runs, and a resumed session from the saved call (`attachCommandDisplay`
+/// in src/core/app/app_session_runtime.zig).
 pub const StartedCommandRow = union(enum) {
-    /// The arguments hold no `command`, as for a terminal session's
-    /// interact, whose row its caller may name from the session.
-    no_command,
+    /// The call neither runs a command nor acts on a terminal session.
+    none,
+    /// The call acts on a terminal session, such as an interact or a stop,
+    /// and no live session names its command, as in a resumed session, whose
+    /// caller names the row from the session's recorded label. The value,
+    /// static, is the verb the finished row puts first, such as "Stopped".
+    session: []const u8,
     /// The command has no name the row can use; the trace says why.
     unnamed,
     /// `display`, owned by the caller, is the command as its status line
     /// shows it, bounded for reflow; `action_label`, static, is the verb
     /// its finished row puts first, such as "Ran".
-    named: struct { display: []u8, action_label: []const u8 },
+    named: struct { display: []const u8, action_label: []const u8 },
 };
 
-/// The row a started `call` names, read from its own arguments, as core's
-/// status line reads them: a masked command never ends that line, so the
-/// row would keep the raw line. `turn_id` only names the call in the trace.
+/// Where a running terminal session's launch command is read, for the row
+/// of a call that acts on the session, such as an interact or a stop.
+pub const LiveSessions = struct {
+    terminal_client: *terminal_client_runtime.Runtime,
+    managed_executions: *managed_execution.Runtime,
+};
+
+/// The row a started `call` names. What the call does decides it, by the
+/// rules core's status line reads it with (`isCapturedCommandCall`,
+/// `terminalSessionCompletedActionLabel`), never which keys its arguments
+/// hold: a strict-schema model sends `"command": null`, `""` or `"null"` on
+/// an interact or a stop, and the tool drops those fields before it runs.
+/// A call that runs a command names that command, read from its own
+/// arguments as core's status line reads them: a masked command never ends
+/// that line, so the row would keep the raw line. A call that acts on a
+/// terminal session names the command the session runs, read from
+/// `sessions`.
 pub fn startedCommandRow(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
-    turn_id: u64,
+    sessions: ?LiveSessions,
     call: ToolCall,
 ) StartedCommandRow {
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
-        debug_trace.logf("ui_activity", "command metadata parse failed turn_id={d} err={s}", .{ turn_id, @errorName(err) });
+        debug_trace.logf("ui_activity", "command metadata parse failed call={s} err={s}", .{ call.id, @errorName(err) });
         return .unnamed;
     };
     defer parsed.deinit();
     if (parsed.value != .object) return .unnamed;
-    const command = parsed.value.object.get("command") orelse return .no_command;
-    if (command != .string) return .unnamed;
-    const display = formatRunCommandDetailBounded(alloc, command.string, workspace_root, max_run_command_reflow_bytes) catch |err| {
-        debug_trace.logf("ui_activity", "command display unavailable turn_id={d} err={s}", .{ turn_id, @errorName(err) });
+    if (isCapturedCommandCall(registry, call, parsed.value.object))
+        return capturedCommandRow(alloc, registry, workspace_root, call, parsed.value.object);
+    const session_label = terminalSessionCompletedActionLabel(registry, call) catch |err| {
+        debug_trace.logf("ui_activity", "session command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
         return .unnamed;
-    } orelse {
-        debug_trace.logf("ui_activity", "command display withheld turn_id={d}", .{turn_id});
+    } orelse return .none;
+    const live = sessions orelse return .{ .session = session_label };
+    return sessionCommandRow(alloc, registry, workspace_root, live, call, session_label);
+}
+
+/// The row of a call that runs a command: the command as its status line
+/// shows it, bounded for reflow, with the verb its finished row puts first.
+fn capturedCommandRow(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    call: ToolCall,
+    args: std.json.ObjectMap,
+) StartedCommandRow {
+    const command = tool_args.optionalStringArg(args, "command") orelse {
+        debug_trace.logf("ui_activity", "command missing call={s}", .{call.id});
         return .unnamed;
     };
-    const action_label = runCommandCompletedActionLabel(alloc, registry, call) catch |err| {
-        alloc.free(display);
-        debug_trace.logf("ui_activity", "command action label unavailable turn_id={d} err={s}", .{ turn_id, @errorName(err) });
+    const matched = tool_dispatch.matchRunCommandCompatibility(registry, command) catch |err| {
+        debug_trace.logf("ui_activity", "command action label unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    };
+    const display = formatRunCommandDetailBounded(alloc, command, workspace_root, max_run_command_reflow_bytes) catch |err| {
+        debug_trace.logf("ui_activity", "command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
         return .unnamed;
     } orelse {
-        alloc.free(display);
-        debug_trace.logf("ui_activity", "command action label withheld turn_id={d}", .{turn_id});
+        debug_trace.logf("ui_activity", "command display withheld call={s}", .{call.id});
+        return .unnamed;
+    };
+    const action_label = if (matched) |compatible| compatible.tool.completed_action_label else "Ran";
+    return .{ .named = .{ .display = display, .action_label = action_label } };
+}
+
+/// The row of a call that acts on a running terminal session: the
+/// session's launch command, bounded for reflow, as the call's status line
+/// names it (`resolveToolActionDisplayTarget`), with `action_label`.
+fn sessionCommandRow(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    sessions: LiveSessions,
+    call: ToolCall,
+    action_label: []const u8,
+) StartedCommandRow {
+    const display = resolveTerminalDisplayTargetBounded(
+        alloc,
+        registry,
+        workspace_root,
+        sessions.terminal_client,
+        sessions.managed_executions,
+        call,
+        max_run_command_reflow_bytes,
+    ) catch |err| {
+        debug_trace.logf("ui_activity", "session command display unavailable call={s} err={s}", .{ call.id, @errorName(err) });
+        return .unnamed;
+    } orelse {
+        debug_trace.logf("ui_activity", "session command display withheld call={s}", .{call.id});
         return .unnamed;
     };
     return .{ .named = .{ .display = display, .action_label = action_label } };
@@ -1652,12 +1773,24 @@ fn terminalDisplayTargetSessionId(
 ) ?[]const u8 {
     const spec = registry.lookup(call.name) orelse return null;
     if (spec.executor_kind != .terminal) return null;
-    const args = tool_args.parseToolArgsObject(
-        scratch,
-        call.arguments_json,
-    ) catch return null;
-    const presentation = tool_dispatch.presentationForArgs(spec.*, args);
-    if (presentation.label_arg_kind != .session_id) return null;
+    return sessionTargetId(scratch, registry, call);
+}
+
+/// The session a call acts on, such as a shell interact or stop or a
+/// monitor stop: its `session_id` argument, read only when the call's
+/// presentation names a session target, as its status line does. Any other
+/// call acts on no session, whatever its arguments hold: a shell `run`
+/// drops a strict-schema model's `"session_id": "null"` before it runs
+/// (src/tools/shell/shell.zig elideKnownNullFields), and a `read_file`
+/// ignores a `session_id` it does not take. Borrows from `scratch`.
+pub fn sessionTargetId(
+    scratch: Allocator,
+    registry: tool_dispatch.Registry,
+    call: ToolCall,
+) ?[]const u8 {
+    const spec = registry.lookup(call.name) orelse return null;
+    const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return null;
+    if (tool_dispatch.presentationForArgs(spec.*, args).label_arg_kind != .session_id) return null;
     return tool_args.optionalStringArg(args, "session_id");
 }
 
@@ -1713,7 +1846,7 @@ pub fn resolveTerminalDisplayTarget(
 /// status line keeps the compact activity bound; the transcript stores the
 /// reflow-bound variant so group projection can reclip to the live width.
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn resolveTerminalDisplayTargetBounded(
+fn resolveTerminalDisplayTargetBounded(
     alloc: Allocator,
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
@@ -2132,7 +2265,10 @@ fn runCommandCompatibilitySource(
     return .{ .tool = matched.tool, .command = command };
 }
 
-fn isCapturedCommandCall(
+/// Whether `call` runs a command, such as a shell `run`, which can start a
+/// session. A call that acts on a running session, such as an interact or a
+/// stop, does not, whatever its arguments say of a command.
+pub fn isCapturedCommandCall(
     registry: tool_dispatch.Registry,
     call: ToolCall,
     args: std.json.ObjectMap,
@@ -2452,6 +2588,9 @@ test "run command activity hides only a leading no-op current directory prefix" 
         .{ .command = "cd . || pwd", .expected = "cd . || pwd" },
         .{ .command = "printf 'cd . && pwd'", .expected = "printf 'cd . && pwd'" },
         .{ .command = "cd . &&", .expected = "cd . &&" },
+        // `\r` is not a blank to the shell, so the next command's name starts
+        // with it and the prefix stays. The detail shows the `\r` as a space.
+        .{ .command = "cd . &&\rzig build", .expected = "cd . && zig build" },
     };
 
     for (cases) |case| {
@@ -2540,6 +2679,11 @@ test "tool presentation formats permission labels" {
     defer alloc.free(assigned);
     try expectContains(assigned, "risk: command may remove files forcefully");
     try expectContains(assigned, "safer: inspect targets first");
+
+    // Nor does a comment with a `)` inside a substitution in the value.
+    const commented = try formatRunCommandPermissionLabel(alloc, "CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x");
+    defer alloc.free(commented);
+    try expectContains(commented, "risk: command may remove files forcefully");
 }
 
 test "tool presentation preserves plain action fallbacks" {
@@ -2724,6 +2868,33 @@ test "terminal session completed action label matches the interact and stop pres
         .arguments_json = "{\"path\":\"note.txt\"}",
     };
     try std.testing.expect(try terminalSessionCompletedActionLabel(test_tool_registry, read) == null);
+}
+
+test "a call acts on the session its presentation names, whatever session_id its arguments hold" {
+    var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const registry = tool_dispatch.Registry{ .tools = &[_]tool_dispatch.Tool{
+        test_builtin_tools.shell,
+        test_builtin_tools.read_file,
+        test_builtin_tools.monitor,
+    } };
+    const cases = [_]struct { name: []const u8, arguments_json: []const u8, expected: ?[]const u8 }{
+        .{ .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}", .expected = "shell-1" },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"command\":\"null\"}", .expected = "shell-1" },
+        .{ .name = "monitor", .arguments_json = "{\"action\":\"stop\",\"session_id\":\"monitor-1\"}", .expected = "monitor-1" },
+        // A run takes no session id, and a read acts on no session.
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"null\"}", .expected = null },
+        .{ .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\",\"session_id\":\"shell-1\"}", .expected = null },
+        .{ .name = "read_file", .arguments_json = "{\"path\":\"notes.md\",\"session_id\":\"shell-1\"}", .expected = null },
+    };
+    for (cases) |case| {
+        const call: ToolCall = .{ .id = "call", .name = case.name, .arguments_json = case.arguments_json };
+        const got = sessionTargetId(scratch, registry, call);
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, got orelse return error.TestExpectedSession);
+        } else try std.testing.expect(got == null);
+    }
 }
 
 test "terminal display target is call-local across a cold inspect projection update" {

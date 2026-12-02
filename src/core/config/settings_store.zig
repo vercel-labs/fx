@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const host_target = @import("../hosts/target.zig");
@@ -1066,7 +1067,7 @@ fn removablePath(path: []const u8) bool {
     const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
     // A map's entries are free-form; only a tool's placement is one fx sets.
     if (key.map) return tool_placement.toolOfKey(path) != null;
-    return dot == null or key.children.len > 0;
+    return dot == null or key.children().len > 0;
 }
 
 /// Removes `path` and reports whether it was set. A parent object left empty
@@ -2111,7 +2112,7 @@ test "configured model preference keys survive their producer frame" {
     Producer.overwrite_stack();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(std.json.Value{ .object = root }, .{}, &output.writer);
+    try text_utils.writeJsonCompact(std.json.Value{ .object = root }, &output.writer);
     try std.testing.expectEqualStrings("{\"models\":{\"workspace-only-connection\":\"opaque-model\"}}", output.written());
 }
 
@@ -2268,7 +2269,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         .bool => |boolean| try writer.writeAll(if (boolean) "true" else "false"),
         .integer => |integer| try writer.print("{d}", .{integer}),
         .float => |float| try writer.print("{d}", .{float}),
-        .string => |string| try std.json.Stringify.value(string, .{}, writer),
+        .string => |string| try text_utils.writeJsonCompact(string, writer),
         .array => |array| {
             try writer.writeByte('[');
             for (array.items, 0..) |item, index| {
@@ -2284,7 +2285,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
             while (it.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonValue(writer, entry.value_ptr.*);
             }
@@ -4658,11 +4659,11 @@ test "workspace directory capacity compaction uses observed source identities" {
     var fixture: std.Io.Writer.Allocating = .init(alloc);
     defer fixture.deinit();
     try fixture.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(primary, .{}, &fixture.writer);
+    try text_utils.writeJsonCompact(primary, &fixture.writer);
     try fixture.writer.writeAll(":{\"additional_directories\":[");
     for (aliases, 0..) |alias, index| {
         if (index > 0) try fixture.writer.writeByte(',');
-        try std.json.Stringify.value(alias, .{}, &fixture.writer);
+        try text_utils.writeJsonCompact(alias, &fixture.writer);
     }
     try fixture.writer.writeAll("]}}}\n");
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());
@@ -4730,11 +4731,11 @@ test "workspace directory add compacts saved aliases before applying effective c
     var fixture: std.Io.Writer.Allocating = .init(alloc);
     defer fixture.deinit();
     try fixture.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(primary, .{}, &fixture.writer);
+    try text_utils.writeJsonCompact(primary, &fixture.writer);
     try fixture.writer.writeAll(":{\"additional_directories\":[");
     for (aliases, 0..) |alias, index| {
         if (index > 0) try fixture.writer.writeByte(',');
-        try std.json.Stringify.value(alias, .{}, &fixture.writer);
+        try text_utils.writeJsonCompact(alias, &fixture.writer);
     }
     try fixture.writer.writeAll("]}}}\n");
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());

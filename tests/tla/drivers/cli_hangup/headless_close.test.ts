@@ -23,6 +23,8 @@ import { join } from "node:path";
 import { TLA_ROOT, runTlc } from "../lib/tlc";
 import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 
+const { parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
+
 const TIMEOUT = 30_000;
 const RESUMED_TEXT = "ASK_TURN_RESUMED";
 
@@ -72,12 +74,11 @@ function newestRecord(log: string): Record | null {
 }
 
 // How the log ended its turn: the reason of its `turn_interrupted` line,
-// "completed" for `turn_completed`, or null for a turn left open.
+// "completed" for `turn_completed`, or null for a turn left open. fx handled
+// the signal and closed the log itself, so a torn last line is a bug.
 function turnEnd(log: string): string | null {
   let end: string | null = null;
-  for (const line of log.split("\n")) {
-    if (!line) continue;
-    const entry = JSON.parse(line);
+  for (const entry of parseEndedJsonlLines(log) as any[]) {
     if (entry.kind === "turn_started") end = null;
     if (entry.kind === "turn_interrupted") end = entry.reason;
     if (entry.kind === "turn_completed") end = "completed";

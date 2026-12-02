@@ -165,7 +165,7 @@ pub fn carriedCall(arena: Allocator, name: []const u8, arguments_json: []const u
     if (parsed.object.get("arguments")) |value| {
         const object = (try runArguments(arena, value)) orelse return null;
         from_text = value == .string;
-        std.json.Stringify.value(object, .{}, &arguments.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(object, &arguments.writer) catch return error.OutOfMemory;
     } else arguments.writer.writeAll("{}") catch return error.OutOfMemory;
     return .{ .name = target.string, .arguments_json = arguments.written(), .arguments_from_text = from_text };
 }

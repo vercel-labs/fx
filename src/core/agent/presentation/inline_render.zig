@@ -6,6 +6,7 @@ const tu = @import("text_util.zig");
 const unicode_classes = @import("unicode_classes.zig");
 const payload = @import("payload.zig");
 const shared_theme = @import("../../shared/theme.zig");
+const sort_utils = @import("../../shared/sort_utils.zig");
 const build_options = @import("build_options");
 const host_target = @import("../../hosts/target.zig");
 
@@ -573,7 +574,7 @@ fn closeLeftOpeners(
     defer left.deinit(alloc);
     try left.appendSlice(alloc, unspent);
     for (stack) |entry| try left.append(alloc, entry.token);
-    std.mem.sort(u32, left.items, {}, laterTokenFirst);
+    sort_utils.sort(u32, left.items, {}, laterTokenFirst);
     for (left.items) |token_index| {
         const opener = &tokens[token_index].delimiter;
         while (opener.remaining > 0) {

@@ -1021,6 +1021,39 @@ const api_tests = struct {
         return ids;
     }
 
+    /// Holds that `items` names exactly `expected`, in that order, once each:
+    /// a count alone would let a wrong session, or a repeated one, pass.
+    fn expectListedExactly(items: anytype, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, items.len);
+        for (expected, 0..) |id, i| try testing.expectEqualStrings(id, items[i].id);
+    }
+
+    /// `expectIdSet` for a page's rows rather than a list of ids.
+    fn expectListedSet(items: anytype, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, items.len);
+        for (expected) |id| {
+            var seen: usize = 0;
+            for (items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+
+    /// Holds that `ids` names exactly `expected`, once each, in any order: the
+    /// count as well as the membership, so an extra row or a repeated one
+    /// fails too.
+    fn expectIdSet(ids: []const []const u8, expected: []const []const u8) !void {
+        try testing.expectEqual(expected.len, ids.len);
+        for (expected) |id| {
+            var seen: usize = 0;
+            for (ids) |listed| if (std.mem.eql(u8, listed, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
+    }
+
     fn freeIds(ids: [][]const u8) void {
         for (ids) |id| gpa.free(id);
         gpa.free(ids);
@@ -1115,6 +1148,8 @@ const api_tests = struct {
         {
             var page = try m.list(gpa, .all, null, 10);
             defer page.deinit();
+            try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(id, page.items[0].id);
             try testing.expectEqual(@as(u64, 1), page.items[0].turns);
         }
 
@@ -1153,6 +1188,7 @@ const api_tests = struct {
         }
         const ids = try listIds(m, .all);
         defer freeIds(ids);
+        try testing.expectEqual(@as(usize, 6), ids.len);
         try testing.expectEqualStrings("1786460757753-tie-a", ids[0]);
         // Paged two at a time, through the tie, the order is the same.
         var cursor: ?ListCursor = null;
@@ -1465,6 +1501,10 @@ const api_tests = struct {
         defer f.deinit();
         const m = f.manager;
         const p = try m.openNew(.{ .workspace = "/w", .host = .app });
+        // Released below, once the listing has been checked; an assertion that
+        // fails first must not leak the handle.
+        var released = false;
+        defer if (!released) p.release();
         _ = try p.append(&.{ .turn_started, piece, .turn_committed });
         const p_id = try gpa.dupe(u8, p.id());
         defer gpa.free(p_id);
@@ -1484,11 +1524,15 @@ const api_tests = struct {
         // Children are never listed.
         const ids = try listIds(m, .all);
         defer freeIds(ids);
-        try testing.expectEqual(@as(usize, 2), ids.len);
+        // The parent and the fork are listed, once each and nothing else, and
+        // the child never is. Their order is not fixed here: a fork carries
+        // the times of the turns it copied, so it can sort below its source.
+        try expectIdSet(ids, &.{ p_id, fork_id });
         for (ids) |id| try testing.expect(!std.mem.eql(u8, id, c_id));
 
         try testing.expectError(error.Busy, m.delete(p_id));
         p.release();
+        released = true;
         try m.delete(p_id);
         try testing.expectError(error.NotFound, m.read(gpa, c_id, .start, .forward, 1));
         const after = try listIds(m, .all);
@@ -1637,6 +1681,8 @@ const api_tests = struct {
         // The list shows the original times, not the time of the conversion (D20).
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings("1786460757753-v1", listed.items[0].id);
         try testing.expectEqual(@as(u64, 1000), listed.items[0].created_ms);
         try testing.expectEqual(@as(u64, 3000), listed.items[0].updated_ms);
     }
@@ -1788,6 +1834,8 @@ const api_tests = struct {
         r.release();
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(first.created_ms, listed.items[0].created_ms);
         try testing.expectEqual(first.updated_ms, listed.items[0].updated_ms);
 
@@ -1835,6 +1883,8 @@ const api_tests = struct {
         _ = try s.append(&.{.{ .turn_interrupted = .cancel }});
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
         try testing.expect(listed.items[0].updated_ms > before);
@@ -1980,6 +2030,7 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(@as(u64, 40), listed.items[0].turns);
     }
 
@@ -2040,13 +2091,13 @@ const api_tests = struct {
         // wanted a write. A bound tied to the wait itself, not to what the
         // first listing happened to cost, so a slow machine cannot pass it
         // for the wrong reason.
-        const one = try timeList(m, kept, &.{});
+        const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
             defer gpa.free(path);
             try f.tmp.dir.deleteTree(io, path);
         }
-        const many = try timeList(m, kept, &.{ gone[0], gone[1], gone[2] });
+        const many = try timeList(m, &.{kept}, &.{ gone[0], gone[1], gone[2] });
         releaseIndexLockOfTest(m, lock);
         held = false;
 
@@ -2054,19 +2105,17 @@ const api_tests = struct {
         try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
     }
 
-    /// Times one listing and holds it to what it must answer: the session
-    /// that is still there, and none of the folders that are gone.
-    fn timeList(m: *api.Manager, kept: []const u8, gone: []const []const u8) !u64 {
+    /// Times one listing and holds it to what it must answer: exactly these
+    /// sessions, once each, and none of `gone`.
+    fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
         const started = std.Io.Timestamp.now(io, .awake);
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
-        var found = false;
+        try expectListedSet(page.items, expected);
         for (page.items) |item| {
-            if (std.mem.eql(u8, item.id, kept)) found = true;
             for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
         }
-        try testing.expect(found);
         return elapsed;
     }
 
@@ -2088,6 +2137,8 @@ const api_tests = struct {
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
+            try testing.expectEqual(@as(usize, 1), listed.items.len);
+            try testing.expectEqualStrings(empty, listed.items[0].id);
             try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
             try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
         }
@@ -2109,6 +2160,8 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         // The turn ran until the close interrupted it.
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expect(listed.items[0].updated_ms > running.updated_ms);
         try testing.expectEqual(try newestTs(m, id), listed.items[0].updated_ms);
 
@@ -2149,9 +2202,8 @@ const api_tests = struct {
             if (pass == 1) _ = try m.rebuild();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
-            try testing.expectEqualStrings(newer, listed.items[0].id);
+            try expectListedExactly(listed.items, &.{ newer, older });
             try testing.expectEqual(@as(u64, 5000), listed.items[0].updated_ms);
-            try testing.expectEqualStrings(older, listed.items[1].id);
             try testing.expectEqual(@as(u64, 2000), listed.items[1].updated_ms);
         }
         // Neither the import nor an open with no turn is the app's work.
@@ -2165,7 +2217,7 @@ const api_tests = struct {
         }
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
-        try testing.expectEqualStrings(older, listed.items[0].id);
+        try expectListedExactly(listed.items, &.{ older, newer });
         try testing.expect(listed.items[0].updated_ms > 5000);
         const after_turn = (try m.lastOpened(gpa, "/w", .app)).?;
         defer gpa.free(after_turn);

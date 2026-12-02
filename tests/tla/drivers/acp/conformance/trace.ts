@@ -137,12 +137,18 @@ export class Acp {
     return found;
   }
 
-  async close(): Promise<{ exit: number; stderr: string }> {
+  /// Closes stdin and waits for fx. `killed` is true only when the 5-second
+  /// timeout SIGKILLed fx, so the log of a clean exit is complete, and a killed one may end torn.
+  async close(): Promise<{ exit: number; stderr: string; killed: boolean }> {
     if (!this.closed) (this.proc.stdin as any).end();
-    const timer = setTimeout(() => this.proc.kill("SIGKILL"), 5_000);
+    let killed = false;
+    const timer = setTimeout(() => {
+      killed = true;
+      this.proc.kill("SIGKILL");
+    }, 5_000);
     const exit = await this.exited;
     clearTimeout(timer);
-    return { exit, stderr: this.stderr };
+    return { exit, stderr: this.stderr, killed };
   }
 }
 

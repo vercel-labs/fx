@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
@@ -55,7 +56,7 @@ fn fetch(
 
     var headers_json: std.Io.Writer.Allocating = .init(alloc);
     defer headers_json.deinit();
-    std.json.Stringify.value(headers.items, .{}, &headers_json.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(headers.items, &headers_json.writer) catch return error.OutOfMemory;
 
     const response_cap = 4 * 1024 * 1024;
     const response = try alloc.alloc(u8, response_cap);

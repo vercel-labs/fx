@@ -334,6 +334,37 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
+  // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
+  for (const [name, path] of [
+    ["a CR LF", "/v1\r\nX-Injected: 1"],
+    ["a space", "/v1 x"],
+  ] as const) {
+    test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+        {
+          cwd: root.workspace,
+          env: envWithBaseUrl(root.home, gateway, `${gateway.baseUrl}${path}`),
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${gateway.baseUrl}/v1`);
+      expect(warnings[0]).toContain(" is ignored: it is not a valid URL. fx uses the default gateway;");
+      expect(result.stderr).not.toContain("\r");
+      expect(result.stderr.split("\n").some((line) => line.startsWith("X-Injected"))).toBe(false);
+      expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+    }, TIMEOUT);
+  }
+
   async function askWithBaseUrl(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Quiet.\n")]);
@@ -828,6 +859,83 @@ describe("fx ask presentation", () => {
       }
     },
     TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY stdout names a session's interact and stop by the program the session runs, not its secret",
+    async () => {
+      // A background command with a secret before it, longer than a row, then
+      // an interact and a stop on its session: their status lines name the
+      // session's launch command, and the rows name its program, as the TUI's
+      // do.
+      const secret = "FAKEVALUE" + "1234567890".repeat(5);
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
+        fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
+        fakeGatewayFinalText("The sleep is stopped."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Start a sleep, then stop it."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 100,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const rows = scrollback
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /^[●├└] /.test(line));
+      // The interact and the stop act on one session, so one row counts them.
+      expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 2 calls"]);
+      expect(scrollback).not.toContain("FAKEVALUE");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY stdout names a session's interact and stop by the session's program also when they send a null or empty command",
+    async () => {
+      // Strict-schema models send null, "" or "null" for the fields an action
+      // does not use, and the shell tool drops them before it runs, so these
+      // calls act on the session as the ones above do.
+      const secret = "FAKEVALUE" + "1234567890".repeat(5);
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("check_null", "shell", { action: "interact", session_id: "shell-1", command: null, yield_time_ms: 200 }),
+        fakeGatewayToolCall("check_empty", "shell", { action: "interact", session_id: "shell-1", command: "", yield_time_ms: 200 }),
+        fakeGatewayToolCall("stop_text_null", "shell", { action: "stop", session_id: "shell-1", command: "null" }),
+        fakeGatewayFinalText("The sleep is stopped."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Start a sleep, then stop it."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 40,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const rows = scrollback
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /^[●├└] /.test(line));
+      expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 3 calls"]);
+      expect(scrollback).not.toContain("FAKEVALUE");
+    },
+    TIMEOUT,
   );
 
   test.skipIf(!tmuxAvailable())(

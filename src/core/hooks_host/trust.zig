@@ -7,6 +7,7 @@ const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
@@ -549,7 +550,7 @@ pub fn namedFiles(
         try appendOwned(alloc, &result, named.path);
     }
 
-    std.mem.sort([]u8, result.items, {}, lessThanPath);
+    sort_utils.sort([]u8, result.items, {}, sort_utils.lessThanOwnedBytes);
 
     var kept: usize = 0;
     for (result.items) |item| {

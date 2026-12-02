@@ -1154,7 +1154,8 @@ fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]
     var fields: [4]?[]const u8 = .{ null, null, null, null };
     const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
     if (!json) fields = .{ null, null, null, null };
-    const code: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const decoded: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const code = std.mem.trim(u8, decoded, &std.ascii.whitespace);
     const shown = code.len != 0 and for (code) |byte| {
         if (byte < 0x20 or byte == 0x7f) break false;
     } else true;

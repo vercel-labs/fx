@@ -13,6 +13,7 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const transcript_painter = @import("transcript/painter.zig");
 const transcript_runtime = @import("transcript/runtime.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
+const tooling_presentation = @import("../core/tooling/tool_presentation.zig");
 const ui_render = @import("render.zig");
 const ui_terminal = @import("terminal/terminal.zig");
 const terminal_hangup = @import("../core/shared/terminal_hangup.zig");
@@ -32,6 +33,8 @@ const outside_prompt_terminal_sequence = "\x1b[?7h";
 pub const CommandRows = struct {
     registry: tool_dispatch.Registry,
     workspace_root: []const u8,
+    /// The run's terminal sessions, for the row of a call that acts on one.
+    sessions: tooling_presentation.LiveSessions,
 };
 
 pub const Runtime = struct {
@@ -222,7 +225,7 @@ pub const Runtime = struct {
             return;
         };
         if (self.command_rows) |rows| switch (event) {
-            .authoritative_started => |started| _ = self.shell.nameStartedCommand(self.alloc, rows.registry, rows.workspace_root, started),
+            .authoritative_started => |started| self.shell.nameStartedCommand(self.alloc, rows.registry, rows.workspace_root, rows.sessions, started),
             else => {},
         };
         self.render() catch |err| return self.failWith(err);

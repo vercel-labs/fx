@@ -15,6 +15,7 @@ const token_pass_team = @import("../gateway/token_pass_team.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 const State = token_pass_check.State;
@@ -224,6 +225,7 @@ pub fn Runtime(comptime App: type) type {
         /// model for its team: the Token Pass default with Token Pass, the
         /// built-in default otherwise. Saves nothing.
         fn applyStartModel(app: *App) !void {
+            if (!app_agents_runtime.Runtime(App).firstOpen(app)) return;
             const state = &app.token_pass_check;
             if (state.start_settled) return;
             if (state.start_model_source != .compiled_default) return;
@@ -254,6 +256,7 @@ pub fn Runtime(comptime App: type) type {
         /// default because the team has Token Pass, once that is known to be
         /// true (`State.shouldNoteDefault`).
         fn noteStartModel(app: *App) !void {
+            if (!app_agents_runtime.Runtime(App).firstOpen(app)) return;
             const state = &app.token_pass_check;
             const model_is_default = std.mem.eql(u8, provider_runtime.modelOf(app, &app.main_agent), token_pass.default_model);
             if (!state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, model_is_default)) return;
@@ -304,6 +307,68 @@ test "token pass check: a Token Pass notice that could not be written counts as 
     try Runtime(FakeApp).noteStartModel(&app);
     try std.testing.expectEqual(@as(usize, 1), app.notices);
     try std.testing.expect(app.token_pass_check.default_noted);
+}
+
+const ClosedFirstStartFakeApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    workspace_root: []const u8 = "/Users/example/project",
+    fast_mode: bool = false,
+    shell: struct {
+        render_requests: struct {
+            pub fn request(_: *@This(), _: anytype) void {}
+        } = .{},
+    } = .{},
+    token_pass_check: State = .{ .heard = true },
+    main_agent: @import("../agents/agents.zig").Agent = .{},
+    instances: struct {
+        first_open: bool = true,
+        seed: struct {
+            configured_model: []const u8 = "test/configured-model",
+            fast_mode: bool = false,
+        } = .{},
+    } = .{},
+    selected_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
+    selected_model: std.ArrayList(u8) = .empty,
+    model_cache: struct {
+        pub fn tokenPassStatus(_: *const @This()) token_pass.Status {
+            return .active;
+        }
+    } = .{},
+    notices: usize = 0,
+
+    pub fn writeDomainNotice(self: *@This(), _: anytype, _: bool) !void {
+        self.notices += 1;
+    }
+};
+
+test "token pass check: a closed first instance takes no start model" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{ .instances = .{ .first_open = false } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+
+    try std.testing.expectEqualStrings(app.instances.seed.configured_model, app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.token_pass_check.fx_moved_to_default);
+}
+
+test "token pass check: a closed first instance writes no start-model notice" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{
+        .instances = .{ .first_open = false },
+        .token_pass_check = .{ .heard = true, .fx_moved_to_default = true },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, token_pass.default_model);
+
+    try Runtime(ClosedFirstStartFakeApp).noteStartModel(&app);
+
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.token_pass_check.default_noted);
 }
 
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
