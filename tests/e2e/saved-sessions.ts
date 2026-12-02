@@ -53,17 +53,22 @@ export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
   return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
-/// The records of a log fx has stopped writing on its own. Unlike a live read or a read after a kill, a torn last line or a blank line here is a bug in fx, so it throws.
-export function parseEndedJsonlLines<T = LogLine>(text: string): T[] {
+/// The lines of a log fx has stopped writing on its own, as text, each without its newline. Unlike a live read or a read after a kill, a torn last line or a blank line here is a bug in fx, so it throws.
+export function endedJsonlLineTexts(text: string): string[] {
   if (text.length > 0 && !text.endsWith("\n")) {
     const tail = text.slice(text.lastIndexOf("\n") + 1);
     throw new Error(`torn last line in a log fx ended: ${JSON.stringify(tail.slice(0, 80))}`);
   }
-  const lines = text.split("\n");
-  for (let index = 0; index < lines.length - 1; index++) {
-    if (lines[index]!.trim().length === 0) throw new Error(`blank line in a log fx ended: line ${index + 1}`);
-  }
-  return parseCompleteJsonlLines<T>(text);
+  const lines = text.split("\n").slice(0, -1);
+  lines.forEach((line, index) => {
+    if (line.trim().length === 0) throw new Error(`blank line in a log fx ended: line ${index + 1}`);
+  });
+  return lines;
+}
+
+/// The records of a log fx has stopped writing on its own. A torn last line or a blank line throws, as in endedJsonlLineTexts.
+export function parseEndedJsonlLines<T = LogLine>(text: string): T[] {
+  return endedJsonlLineTexts(text).map((line) => JSON.parse(line));
 }
 
 /// The first complete line of a JSONL text, parsed, or null while line 1 is still being written.
@@ -105,10 +110,11 @@ function crc32c(bytes: Uint8Array): number {
 /// Writes session `id`'s log again with `edit` applied to each line's text
 /// before its checksum, each line sealed with its CRC32C again. `edit` must
 /// keep each line's length: snapshots record byte offsets into the log.
+/// Call it only after fx has stopped writing the log on its own.
 export function rewriteLogLines(home: string, id: string, edit: (head: string) => string) {
   const path = join(sessionDir(home, id), "log.jsonl");
   const marker = ',"crc":"';
-  const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+  const lines = endedJsonlLineTexts(readFileSync(path, "utf8"));
   const sealed = lines.map((text) => {
     const before = text.slice(0, text.lastIndexOf(marker));
     const head = edit(before);
