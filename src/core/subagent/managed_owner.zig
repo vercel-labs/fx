@@ -185,19 +185,34 @@ pub const WorkEnd = struct {
     /// `dropped_by_user` with it, since a notice names no work and carries no
     /// end facts.
     closed_by_user: bool = false,
-    /// Why the work never began, for one that failed because its slot could
-    /// not start or its child's worker refused its turn: its report names
-    /// the cause and says the message never ran.
-    start_failure: ?anyerror = null,
-    /// How many of the parent's messages that work carried, for the report of
-    /// one that failed because its slot could not start. 0 for a continuation
-    /// of a turn the upgrade restart stopped, which carries none.
-    start_messages: usize = 1,
-    /// With `start_failure`: the registry still held an earlier work for the
+    /// With `startFailure`: the registry still held an earlier work for the
     /// child when the work could not begin, so another message to it may be
     /// refused. The report then points the owner to `status`.
     start_held: bool = false,
+
+    /// The name of the error that kept the work from beginning, for one whose
+    /// turn never began: its slot could not start, or the child's worker
+    /// refused its turn, as it does while fx waits to restart. Its failure
+    /// says so (`start_failed_code`), and the finish saves the failure, so a
+    /// report posted after a restart names the same cause. Borrows `self`.
+    pub fn startFailure(self: *const WorkEnd) ?[]const u8 {
+        const failure = if (self.failure) |*value| value.view() else return null;
+        const prefix = start_failed_code ++ ": ";
+        if (!std.mem.startsWith(u8, failure, prefix)) return null;
+        return failure[prefix.len..];
+    }
+
+    /// How many of the parent's messages a work that never began carried: 0
+    /// for a continuation of a turn the upgrade restart stopped, which
+    /// carries none.
+    pub fn startMessages(self: *const WorkEnd) usize {
+        return self.end.unrun_messages orelse 1;
+    }
 };
+
+/// The failure code of a work whose turn never began
+/// (`WorkEnd.startFailure`).
+pub const start_failed_code = "start_failed";
 
 /// The host's hook for a work's end, called on the child's slot thread with
 /// no lock held. It returns true when it has installed the child's next
@@ -663,7 +678,8 @@ pub const Owner = struct {
     /// slot, and every message to the child meets `state_unavailable`.
     /// `owes_report` says whether its end may owe the parent a report: a
     /// work whose own call fails with the cause owes none, while a message
-    /// the parent was told was queued owes one under the child's rule.
+    /// the parent was told was queued owes one under the child's rule, and
+    /// that report counts the work's `messages`, after a restart too.
     /// `expected_work_id`, when given, must be the active work. Null when
     /// the work could not be ended, and the trace names the stage and the
     /// work. At `state_load`, `work_id`, `state_finish` and `state_save` the
@@ -681,6 +697,7 @@ pub const Owner = struct {
         expected_work_id: ?[]const u8,
         err: anyerror,
         owes_report: bool,
+        messages: usize,
     ) ?UnstartedEnd {
         var lock = self.state_store.acquireLock();
         defer lock.release();
@@ -706,8 +723,8 @@ pub const Owner = struct {
             return null;
         };
         const owed = owes_report and !self.tree_closed and reports.reportable(child.report_rule, active.started_by, .failed, false);
-        const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by } else .{};
-        registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue("start_failed", @errorName(err)), owed, end) catch |finish_err| {
+        const end: child_state.EndFacts = if (owed) .{ .started_by = active.started_by, .unrun_messages = messages } else .{};
+        registry.finishWithReport(self.alloc, child_id, work_id, .failed, execution.failureDiagnosticValue(start_failed_code, @errorName(err)), owed, end) catch |finish_err| {
             unstartedFailure(child_id, work_id, "state_finish", finish_err);
             self.alloc.free(work_id);
             return null;
@@ -1458,6 +1475,7 @@ fn slotMain(slot: *Slot) void {
         slot.continues_yielded = false;
         const end: child_state.EndFacts = .{
             .started_by = outcome.started_by,
+            .unrun_messages = outcome.unrun_messages,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -1494,8 +1512,6 @@ fn slotMain(slot: *Slot) void {
             .leftovers = slot.leftovers.items,
             .dropped_by_user = dropped_by_user,
             .closed_by_user = closed_by_user,
-            .start_failure = outcome.start_failure,
-            .start_messages = outcome.start_messages,
         }) else false;
         publish_test_controls.holdPublish(slot.child_id);
         owner.mutex.lockUncancelable(io_mod.getIo());
@@ -1523,11 +1539,10 @@ const OneOutcome = struct {
     started_by: reports.StartedBy = .parent,
     outcome: child_state.Outcome,
     failure: ?types.ModelFailureDiagnostic = null,
-    /// Why the work never began, as `WorkEnd.start_failure` says.
-    start_failure: ?anyerror = null,
-    /// How many of the parent's messages the work carried, as
-    /// `WorkEnd.start_messages` says.
-    start_messages: usize = 1,
+    /// How many of the parent's messages a work whose turn never began
+    /// carried (`child_state.EndFacts.unrun_messages`); null for one that
+    /// began.
+    unrun_messages: ?usize = null,
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -2066,9 +2081,8 @@ fn refusedStart(slot: *Slot, work_id: []u8, err: anyerror) OneOutcome {
     return .{
         .work_id = work_id,
         .outcome = .failed,
-        .failure = execution.failureDiagnosticValue("start_failed", @errorName(err)),
-        .start_failure = err,
-        .start_messages = messages,
+        .failure = execution.failureDiagnosticValue(start_failed_code, @errorName(err)),
+        .unrun_messages = messages,
     };
 }
 

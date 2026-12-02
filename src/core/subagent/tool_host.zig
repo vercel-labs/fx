@@ -2176,7 +2176,8 @@ pub const Runtime = struct {
     /// ends: it owes its report. Null when the end could not be recorded. The
     /// caller owns the end.
     fn endUnstartedContinue(self: *Runtime, child_id: []const u8, work_id: []const u8, err: anyerror) ?managed_owner.Owner.UnstartedEnd {
-        const end = self.managed.endUnstarted(child_id, work_id, err, true);
+        // A continuation carries none of the parent's messages.
+        const end = self.managed.endUnstarted(child_id, work_id, err, true, 0);
         debug_trace.eventf("mailbox", "start_failed", .{}, "child={s} work_id={s} error={s} ended={}", .{ child_id, work_id, @errorName(err), end != null });
         return end;
     }
@@ -2199,7 +2200,7 @@ pub const Runtime = struct {
         };
         for (pending) |item| {
             debug_trace.eventf("mailbox", "report_resumed", .{}, "session={s} child={s} work_id={s} outcome={s}", .{ parent.id(), item.child_id, item.work_id, @tagName(item.outcome) });
-            self.postReport(.{ .child_id = item.child_id, .work_id = item.work_id, .outcome = item.outcome, .report_owed = true, .end = item.end });
+            self.postReport(.{ .child_id = item.child_id, .work_id = item.work_id, .outcome = item.outcome, .failure = item.failure, .report_owed = true, .end = item.end });
         }
     }
 
@@ -2222,7 +2223,7 @@ pub const Runtime = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const notice = end.work_id.len == 0 and end.start_failure == null;
+        const notice = end.work_id.len == 0 and end.startFailure() == null;
         // A report reads the child's facts once, before its text. A work whose
         // start failed says to call status while the registry still holds a
         // work for the child: the same read that decides `idle`.
@@ -2235,7 +2236,7 @@ pub const Runtime = struct {
                 dropped.count,
             }) catch "")
         else
-            self.reportOutput(a, reported) catch (if (end.start_failure != null) start_failed_report_fallback else "");
+            self.reportOutput(a, reported) catch (if (end.startFailure() != null) start_failed_report_fallback else "");
         const agent = self.childName(a, end.child_id) catch |err| blk: {
             debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ end.child_id, @errorName(err) });
             break :blk end.child_id;
@@ -2294,7 +2295,7 @@ pub const Runtime = struct {
             facts.open = if (self.managed.state_store.load(a)) |loaded| open: {
                 var registry = loaded;
                 const child = registry.findById(end.child_id) orelse break :open false;
-                facts.holds_work = end.start_failure != null and child.active != null;
+                facts.holds_work = end.startFailure() != null and child.active != null;
                 break :open true;
             } else |err| unread: {
                 debug_trace.eventf("mailbox", "idle_unknown", .{}, "child={s} work_id={s} err={s}", .{ end.child_id, end.work_id, @errorName(err) });
@@ -2309,7 +2310,7 @@ pub const Runtime = struct {
     /// ended, with any text it had written.
     fn reportOutput(self: *Runtime, a: Allocator, end: managed_owner.WorkEnd) ![]const u8 {
         // A work that never began has no reply, and nothing it changed.
-        if (end.start_failure) |err| return startFailedReport(a, startCauseText(err), end.start_messages, end.start_held);
+        if (end.startFailure()) |cause| return startFailedReport(a, startCauseText(cause), end.startMessages(), end.start_held);
         const saved = if (end.reply) |reply|
             reply
         else
@@ -2650,11 +2651,9 @@ pub const Runtime = struct {
             .child_id = child_id,
             .work_id = failed.work_id,
             .outcome = .failed,
-            .failure = execution.failureDiagnosticValue("start_failed", @errorName(failed.err)),
+            .failure = execution.failureDiagnosticValue(managed_owner.start_failed_code, @errorName(failed.err)),
             .report_owed = failed.report_owed,
-            .end = failed.end,
-            .start_failure = failed.err,
-            .start_messages = failed.messages,
+            .end = endWithUnrun(failed.end, failed.messages),
             .start_held = failed.err == error.ChildBusy,
         });
         // No report of it went out: nothing took one, or none was owed. A
@@ -2727,7 +2726,7 @@ pub const Runtime = struct {
         };
         _ = self.managed.start(child_id, messages) catch |err| {
             debug_trace.eventf("mailbox", "start_failed", .{}, "child={s} error={s} messages={d}", .{ child_id, @errorName(err), messages });
-            const ended = self.managed.endUnstarted(child_id, null, err, true) orelse {
+            const ended = self.managed.endUnstarted(child_id, null, err, true, messages) orelse {
                 // The registry keeps the work running, and nothing can
                 // report it.
                 debug_trace.logf("mailbox", "waiting message lost child={s} messages={d} error={s}: its start failed and the failure could not be recorded", .{ child_id, messages, @errorName(err) });
@@ -4096,12 +4095,12 @@ pub const Runtime = struct {
                 // so the child is idle and takes the next message, and let
                 // the call say so. The call carries the failure, so no
                 // report is owed on top of it.
-                const ended = if (self.managed.endUnstarted(child_id, operation_id, err, false)) |end| done: {
+                const ended = if (self.managed.endUnstarted(child_id, operation_id, err, false, 1)) |end| done: {
                     end.deinit(self.alloc);
                     break :done true;
                 } else false;
                 debug_trace.eventf("mailbox", "start_failed", .{}, "child={s} work_id={s} error={s} ended={}", .{ child_id, operation_id, @errorName(err), ended });
-                admitted = .{ .start_failed = .{ .child_id = child_id, .cause = startCauseText(err), .ended = ended } };
+                admitted = .{ .start_failed = .{ .child_id = child_id, .cause = startCauseText(@errorName(err)), .ended = ended } };
                 return admitted;
             }
             if (admitted.ready.created) {
@@ -5970,7 +5969,7 @@ test "a message that joined a turn and was lost before the host got it is report
     try std.testing.expectEqual(@as(usize, 3), fixture.reportCount());
 }
 
-test "a work whose turn the child's worker refuses for fx's restart tells its parent that cause and that the message never ran" {
+test "a work whose turn the child's worker refuses for fx's restart tells its parent that cause and that the message never ran, after the restart too" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -5978,19 +5977,35 @@ test "a work whose turn the child's worker refuses for fx's restart tells its pa
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    var hosted_worker = worker_runtime.WorkerRuntime{};
-    defer hosted_worker.deinit(alloc);
-    var fixture = MailboxFixture{ .refuses_for_restart = true, .hosted = &hosted_worker };
-    defer fixture.deinit();
-    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
-    defer runtime.deinit();
+    const refused = "failed The subagent could not start the work your message made: fx is restarting for an upgrade. It never ran. Send the message again if it is still needed.";
+    {
+        var hosted_worker = worker_runtime.WorkerRuntime{};
+        defer hosted_worker.deinit(alloc);
+        var fixture = MailboxFixture{ .refuses_for_restart = true, .hosted = &hosted_worker };
+        defer fixture.deinit();
+        const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+        defer runtime.deinit();
 
-    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "start" } }, "call-1", null);
-    try waitUntilQuiet(runtime);
-    try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
-    const report = fixture.reports.items[0];
-    try std.testing.expect(std.mem.find(u8, report, " failed The subagent could not start the work your message made: fx is restarting for an upgrade. It never ran. Send the message again if it is still needed.") != null);
-    try std.testing.expectEqual(@as(usize, 0), fixture.begun.load(.seq_cst));
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "start" } }, "call-1", null);
+        try waitUntilQuiet(runtime);
+        try std.testing.expectEqual(@as(usize, 1), fixture.reportCount());
+        try std.testing.expect(std.mem.find(u8, fixture.reports.items[0], refused) != null);
+        try std.testing.expectEqual(@as(usize, 0), fixture.begun.load(.seq_cst));
+    }
+
+    // fx restarts before main reads the report, as it does once every turn
+    // has stopped. The next host posts it again from the log, with the same
+    // cause, and not as a failure whose reason is lost.
+    var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children2.deinit();
+    var fixture2 = MailboxFixture{};
+    defer fixture2.deinit();
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime2.deinit();
+    runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
+    runtime2.resumeReports(parent.parent);
+    try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
+    try std.testing.expect(std.mem.find(u8, fixture2.reports.items[0], refused) != null);
 }
 
 // Two messages joined the turn and only the second cannot be queued again: the
@@ -7538,7 +7553,7 @@ test "a failed start is ended only for the work it was told of" {
     try waitForRuns(&fixture, 1);
     const child_id = try reviewerId(runtime, arena);
     // The child runs a work the caller did not name, so nothing is ended.
-    try std.testing.expect(runtime.managed.endUnstarted(child_id, "a-work-it-does-not-run", error.ThreadSpawnFailed, false) == null);
+    try std.testing.expect(runtime.managed.endUnstarted(child_id, "a-work-it-does-not-run", error.ThreadSpawnFailed, false, 1) == null);
     const during = try reviewerPhase(runtime, arena);
     try std.testing.expect(during.has_work);
     try std.testing.expectEqual(child_state.Phase.running, during.phase);
@@ -7881,7 +7896,7 @@ test "the answer for a start whose end was not recorded fits the longest name an
     // name of the fourth.
     var longest: []const u8 = "";
     for ([_]anyerror{ error.OutOfMemory, error.OwnerClosed, error.ChildUnavailable, error.ThreadSpawnFailed }) |err| {
-        const cause = startCauseText(err);
+        const cause = startCauseText(@errorName(err));
         if (cause.len > longest.len) longest = cause;
     }
     const wanted_end = " needs an fx restart.";
@@ -10925,16 +10940,28 @@ test "a message's answer tells main not to wait and leaves a subagent free to" {
 
 const start_failed_result_bytes = 512 + domain.max_agent_name_bytes;
 
-/// Why a start failed, in words for the model.
-fn startCauseText(err: anyerror) []const u8 {
-    return switch (err) {
-        error.ThreadSpawnFailed => "fx could not start a thread for it",
-        error.OutOfMemory => "fx ran out of memory",
-        error.OwnerClosed => "fx is closing",
-        error.ChildBusy => "its record still holds an earlier work",
-        error.ReceiverRestarting => "fx is restarting for an upgrade",
-        else => @errorName(err),
+/// Why a start failed, in words for the model, from the name of its error,
+/// which the finish saves with the work, so a report posted after a restart
+/// says the same (`managed_owner.WorkEnd.startFailure`). An error with no
+/// words here is named as it is.
+fn startCauseText(name: []const u8) []const u8 {
+    const causes = [_]struct { []const u8, []const u8 }{
+        .{ @errorName(error.ThreadSpawnFailed), "fx could not start a thread for it" },
+        .{ @errorName(error.OutOfMemory), "fx ran out of memory" },
+        .{ @errorName(error.OwnerClosed), "fx is closing" },
+        .{ @errorName(error.ChildBusy), "its record still holds an earlier work" },
+        .{ @errorName(error.ReceiverRestarting), "fx is restarting for an upgrade" },
     };
+    for (causes) |cause| if (std.mem.eql(u8, name, cause[0])) return cause[1];
+    return name;
+}
+
+/// `end` with the count of the parent's messages its work carried when its
+/// turn never began.
+fn endWithUnrun(end: child_state.EndFacts, messages: usize) child_state.EndFacts {
+    var with = end;
+    with.unrun_messages = messages;
+    return with;
 }
 
 /// `message`'s answer when the subagent's slot could not start the work and
