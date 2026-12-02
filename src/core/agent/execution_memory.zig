@@ -1014,6 +1014,18 @@ test "display masking preserves benign secret-like words" {
     try std.testing.expectEqualStrings(input, masked);
 }
 
+test "redactToolArgumentsJson hides a web_fetch user name before a later ://" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactToolArgumentsJson(
+        alloc,
+        "web_fetch",
+        "{\"url\":\"user:SECRET@example.com/v1?cb=https://other.com\"}",
+    );
+    defer alloc.free(redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "SECRET") == null);
+    try std.testing.expect(std.mem.find(u8, redacted, "[redacted]@example.com/v1") != null);
+}
+
 test "redactToolArgumentsJson redacts credential keys without hiding benign metadata" {
     const alloc = std.testing.allocator;
     const arguments_json =
