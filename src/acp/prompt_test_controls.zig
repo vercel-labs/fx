@@ -158,6 +158,16 @@ pub fn noteHolderLetsGo() void {
     }
 }
 
+/// Set by a unit test. A reap that waits for a running turn to end marks `turn_waiting` each time it
+/// starts to wait (`reapSessionPrompt`). Null outside a test.
+pub var turn_waiting: ?*Gate = null;
+
+pub fn noteTurnWaiting() void {
+    if (comptime builtin.is_test) {
+        if (turn_waiting) |gate| gate.mark();
+    }
+}
+
 /// Set by a unit test. A caller of `disableSubagentHost` that has the session's subagent host in hand,
 /// and is about to stop it, adds one to `subagent_host_takes`, and the first such caller parks on
 /// `subagent_host_gate` (`parkFirst`). Null outside a test.
