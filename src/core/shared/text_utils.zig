@@ -1169,12 +1169,13 @@ fn isSegmentBreak(byte: u8) bool {
     return byte >= 0x80 or byte == '|';
 }
 
-/// The fewest spaces in a row that end a segment for `maskSecretPieces`: the
-/// gap between the columns of a borderless table grid (`renderBorderlessGrid`
-/// in transcript_blocks.zig). Words in prose and in one cell are one space
-/// apart, so they stay in one segment. The trace_report.zig test "trace masks
-/// every piece of a secret that a table wraps, in every layout and width" pins it.
-const column_gap_spaces = 2;
+/// The fewest spaces in a row that end a segment for `maskSecretPieces`: no
+/// more than the gap between the columns of a borderless table grid
+/// (`table_layout.borderless_gap_cells`). Words in prose and in one cell are
+/// one space apart, so they stay in one segment. The trace_report.zig test
+/// "trace masks every piece of a secret that a table wraps, in every layout and
+/// width" pins it.
+pub const column_gap_spaces = 2;
 
 /// A half-open byte range of a row.
 const ByteRange = struct {
