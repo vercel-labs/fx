@@ -243,7 +243,7 @@ const Run = struct {
     /// What the user's git tracks, and what the capture index held before.
     tracked: []const Staged = &.{},
     captured: []const Staged = &.{},
-    tracked_paths: collections.StringArrayMap(Staged) = .empty,
+    tracked_paths: std.StringHashMapUnmanaged(Staged) = .empty,
     selection: policy.Selection = undefined,
     /// fx's profile folder relative to the work tree when the work tree
     /// holds it (`findProfile`), which the capture never lists.
@@ -596,8 +596,8 @@ const Run = struct {
     /// The `paths` that HEAD's tree holds. With no HEAD, or when git cannot
     /// answer, none: every sensitive tracked file then counts as new, so the
     /// capture leaves it out.
-    fn headPaths(self: *Run, paths: []const []const u8) Allocator.Error!collections.StringArrayMap(void) {
-        var set: collections.StringArrayMap(void) = .empty;
+    fn headPaths(self: *Run, paths: []const []const u8) Allocator.Error!std.StringHashMapUnmanaged(void) {
+        var set: std.StringHashMapUnmanaged(void) = .empty;
         const head = self.facts.head orelse return set;
         const found = try safe_git.pathsInTree(self.arena, self.ready, self.canonical.work_tree, head, paths, self.limits()) orelse {
             debug_trace.logf("workspace", "event=workspace_capture_head_paths_failed paths={d} dropped=committed_sensitive_files", .{paths.len});
@@ -635,7 +635,7 @@ const Run = struct {
         const arena = self.arena;
         const selection = self.selection;
         {
-            var inherited: collections.StringArrayMap(Staged) = .empty;
+            var inherited: std.StringHashMapUnmanaged(Staged) = .empty;
             for (self.captured) |entry| if (entry.assume_unchanged or entry.skip_worktree) try inherited.put(arena, entry.path, entry);
             var assume: std.ArrayList([]const u8) = .empty;
             var skip: std.ArrayList([]const u8) = .empty;
@@ -1927,7 +1927,7 @@ fn listUntracked(
     facts: safe_git.RepositoryFacts,
     skip_folder: ?[]const u8,
     limits: safe_git.Limits,
-    tracked: *const collections.StringArrayMap(Staged),
+    tracked: *const std.StringHashMapUnmanaged(Staged),
     outcome: *Outcome,
 ) Allocator.Error!UntrackedListing {
     const io = io_mod.getIo();
@@ -1955,12 +1955,12 @@ fn listWithIndexer(
     facts: safe_git.RepositoryFacts,
     deadline: std.Io.Clock.Timestamp,
     cancel: ?*const std.atomic.Value(bool),
-    tracked: *const collections.StringArrayMap(Staged),
+    tracked: *const std.StringHashMapUnmanaged(Staged),
 ) Allocator.Error!?UntrackedListing {
     const io = io_mod.getIo();
     // Where git compares paths without case, a case-only rename shows up as
     // a new untracked spelling of a tracked file; git does not list it.
-    var folded: collections.StringArrayMap(void) = .empty;
+    var folded: std.StringHashMapUnmanaged(void) = .empty;
     if (facts.ignore_case) {
         var it = tracked.keyIterator();
         while (it.next()) |path| try folded.put(arena, try std.ascii.allocLowerString(arena, path.*), {});
@@ -2054,7 +2054,7 @@ const Disk = struct {
     io: std.Io,
     work_tree: []const u8,
     /// Parent folders already checked: true when a real folder.
-    parents: collections.StringArrayMap(bool) = .empty,
+    parents: std.StringHashMapUnmanaged(bool) = .empty,
 
     /// Fails only when the disk cannot answer, such as a folder without read
     /// permission, or on a cancel request, which is re-armed; a missing path
@@ -4709,7 +4709,7 @@ test "capture store: the untracked listing reports untracked_timeout at once whe
         .ok => |value| value,
         .failed => return error.TestExpectedFacts,
     };
-    var tracked: collections.StringArrayMap(Staged) = .empty;
+    var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
     var outcome: Outcome = .{ .status = .complete };
 
     // Control: with time left, the indexer lists the new file.
@@ -4749,7 +4749,7 @@ test "capture store: a cancel during the untracked listing reports cancelled, no
         .ok => |value| value,
         .failed => return error.TestExpectedFacts,
     };
-    var tracked: collections.StringArrayMap(Staged) = .empty;
+    var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
     var outcome: Outcome = .{ .status = .complete };
 
     // Time remains, but the cancel flag is already set, so the listing stops
@@ -4785,7 +4785,7 @@ test "capture store: a running untracked scan is ended at the deadline by its st
         .ok => |value| value,
         .failed => return error.TestExpectedFacts,
     };
-    var tracked: collections.StringArrayMap(Staged) = .empty;
+    var tracked: std.StringHashMapUnmanaged(Staged) = .empty;
 
     // With time left the indexer lists every file; the fastest of a few
     // runs is how long an unstopped listing takes.
