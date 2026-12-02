@@ -308,7 +308,7 @@ fn openNoFollowCandidate(arena: Allocator, workspace_root: []const u8, absolute_
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(std.Io.Dir.cwd().handle, absolute_match, flags, 0) catch |err| {
+    const fd = io_mod.openat(std.Io.Dir.cwd().handle, absolute_match, flags, 0) catch |err| {
         if (err == error.SymLinkLoop) return openResolvedCandidate(arena, workspace_root, absolute_match, .sym_link);
         logScanSkipped(absolute_match, err);
         return null;
