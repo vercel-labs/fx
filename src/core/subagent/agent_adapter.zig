@@ -331,7 +331,7 @@ pub fn run(
         .{
             .system_prompt = child_system_prompt,
             .model_prompt_overlay = config.model_prompt_overlay,
-            .skill_catalog = config.skill_catalog,
+            .skill_catalog = try childSkillCatalog(arena_for_toolbox, config.skill_catalog),
             .toolbox_behind = child_behind,
             .toolbox_mcp_servers = try viewServerNames(
                 arena_for_toolbox,
@@ -490,6 +490,26 @@ pub fn childFunctions(
     var kept: std.ArrayList(model_tool_schema.FunctionSchema) = .empty;
     for (functions) |function| if (childSees(registry, shown, function.name)) try kept.append(alloc, function);
     return kept.items;
+}
+
+/// Skills a model-started subagent may discover: omits manual-only skills
+/// (`disable-model-invocation: true`) so assistant-authored delegation cannot
+/// discover or trigger them. The returned slice is owned by `alloc`, and its
+/// elements borrow `catalog.skills`.
+pub fn childSkillCatalog(
+    alloc: Allocator,
+    catalog: skill_invocation.Catalog,
+) Allocator.Error!skill_invocation.Catalog {
+    var kept: std.ArrayList(skill_contract.Skill) = .empty;
+    errdefer kept.deinit(alloc);
+    for (catalog.skills) |skill| {
+        if (skill.disable_model_invocation) continue;
+        try kept.append(alloc, skill);
+    }
+    return .{
+        .skills = try kept.toOwnedSlice(alloc),
+        .diagnostics = catalog.diagnostics,
+    };
 }
 
 fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
@@ -1204,4 +1224,26 @@ test "a profile that replaces the system prompt still leaves a child its role" {
     try std.testing.expect(std.mem.startsWith(u8, prompt, "Review only.\n\n<subagent_role>\n"));
     try std.testing.expect(std.mem.find(u8, prompt, "You are the subagent \"helper\", started by \"lead\".") != null);
     try std.testing.expect(std.mem.find(u8, prompt, "base prompt") == null);
+}
+
+test "childSkillCatalog omits disable-model-invocation skills and keeps diagnostics" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_contract.Skill{
+        .{ .name = "visible", .description = "Visible.", .path = "/skills/visible", .source = .workspace_fx },
+        .{ .name = "manual-only", .description = "Manual.", .path = "/skills/manual-only", .source = .workspace_fx, .disable_model_invocation = true },
+        .{ .name = "other", .description = "Other.", .path = "/skills/other", .source = .global_fx },
+    };
+    const diagnostics = [_]skill_contract.SkillDiagnostic{.{
+        .path = "/skills/broken",
+        .source = .workspace_fx,
+        .scope = .candidate,
+        .cause = .{ .invalid_metadata = .invalid_boolean },
+    }};
+    const filtered = try childSkillCatalog(alloc, .{ .skills = &skills, .diagnostics = &diagnostics });
+    defer alloc.free(filtered.skills);
+
+    try std.testing.expectEqual(@as(usize, 2), filtered.skills.len);
+    try std.testing.expectEqualStrings("visible", filtered.skills[0].name);
+    try std.testing.expectEqualStrings("other", filtered.skills[1].name);
+    try std.testing.expectEqual(@as(usize, 1), filtered.diagnostics.len);
 }

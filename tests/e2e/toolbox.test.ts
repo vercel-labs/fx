@@ -867,4 +867,57 @@ describe("toolbox", () => {
     // Nothing changed before the third turn, so it adds no note.
     expect(JSON.stringify(body(raws[2]!).prompt).split(TOOLBOX_CHANGE_NOTE).length - 1).toBe(1);
   }, 120_000);
+
+  test("disable-model-invocation hides a skill from toolbox discovery while keeping explicit invocation and resource reads working", async () => {
+    const root = createRoot();
+    const hiddenDir = join(root.home, ".fx", "skills", "manual-deploy");
+    mkdirSync(join(hiddenDir, "references"), { recursive: true });
+    writeFileSync(
+      join(hiddenDir, "SKILL.md"),
+      "---\nname: manual-deploy\ndescription: Deploy manually only.\ndisable-model-invocation: true\n---\n\nMANUAL_DEPLOY_BODY\n",
+    );
+    writeFileSync(join(hiddenDir, "references", "checklist.md"), "MANUAL_DEPLOY_CHECKLIST\n");
+
+    // Normal prompt: omitted from toolbox menu and toolbox search.
+    const activeDiscovery = start([
+      fakeGatewayToolCall("search_hidden", "toolbox", { search: "manual-deploy" }),
+      fakeGatewayFinalText("DISCOVERY_DONE"),
+    ]);
+    const discoveryRun = await runFx(["ask", "--no-save", "--json", "--auto", "Search for deploy skills."], {
+      cwd: root.workspace,
+      env: env(root, activeDiscovery),
+      timeoutMs: 30_000,
+    });
+    expect(discoveryRun.code).toBe(0);
+    expect(JSON.parse(discoveryRun.stdout).output).toBe("DISCOVERY_DONE");
+    const discoveryRaws = modelRequests(activeDiscovery);
+    expect(discoveryRaws.length).toBe(2);
+    expectEveryRequestExtendsThePrevious(discoveryRaws);
+    const firstSystem = JSON.stringify(body(discoveryRaws[0]!).prompt.filter((m) => m.role === "system"));
+    expect(firstSystem).toContain("demo-review");
+    expect(firstSystem).not.toContain("manual-deploy");
+    expect(resultValue(body(discoveryRaws[1]!), "search_hidden")).not.toContain("manual-deploy");
+    activeDiscovery.stop();
+    gateway = null;
+
+    // Explicit user invocation: skill instructions load and bundled resource opens via toolbox.
+    const activeExplicit = start([
+      fakeGatewayToolCall("open_resource", "toolbox", { open: "manual-deploy", resource: "references/checklist.md" }),
+      fakeGatewayFinalText("EXPLICIT_DONE"),
+    ]);
+    const explicitRun = await runFx(["ask", "--no-save", "--json", "--auto", "$manual-deploy run checklist"], {
+      cwd: root.workspace,
+      env: env(root, activeExplicit),
+      timeoutMs: 30_000,
+    });
+    expect(explicitRun.code).toBe(0);
+    expect(JSON.parse(explicitRun.stdout).output).toBe("EXPLICIT_DONE");
+    const explicitRaws = modelRequests(activeExplicit);
+    expect(explicitRaws.length).toBe(2);
+    expectEveryRequestExtendsThePrevious(explicitRaws);
+    const explicitSystem = JSON.stringify(body(explicitRaws[0]!).prompt.filter((m) => m.role === "system"));
+    expect(explicitSystem).not.toContain("manual-deploy");
+    expect(JSON.stringify(body(explicitRaws[0]!).prompt)).toContain("MANUAL_DEPLOY_BODY");
+    expect(resultValue(body(explicitRaws[1]!), "open_resource")).toContain("MANUAL_DEPLOY_CHECKLIST");
+  }, 40_000);
 });

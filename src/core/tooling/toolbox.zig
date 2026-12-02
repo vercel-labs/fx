@@ -88,7 +88,10 @@ fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, tar
     const catalog = if (locations) |value| value.* else skill_contract.Locations{};
     const is_location = std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
     if (!is_location) {
-        for (catalog.skills) |skill| if (std.mem.eql(u8, skill.name, target)) return skill.name;
+        for (catalog.skills) |skill| {
+            if (skill.disable_model_invocation) continue;
+            if (std.mem.eql(u8, skill.name, target)) return skill.name;
+        }
         return null;
     }
     const path = catalog.resolve(arena, target) catch |err| switch (err) {
@@ -340,6 +343,33 @@ test "an open or search is decided as the tool it replaced" {
         } else try std.testing.expect(lookup == null);
     }
     try std.testing.expect(try lookupOf(arena, .{ .id = "2", .name = "read_file", .arguments_json = "{\"open\":\"workflow\"}" }, &locations, &servers, registry) == null);
+}
+
+test "a disable-model-invocation skill does not shadow an MCP server or built-in tool in lookupOf" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = @import("../../builtins/tools.zig").registry;
+    const skills = [_]skill_contract.Skill{
+        .{ .name = "linear", .description = "", .path = "/skills/linear", .source = .global_fx, .disable_model_invocation = true },
+        .{ .name = "manual-only", .description = "", .path = "/skills/manual-only", .source = .global_fx, .disable_model_invocation = true },
+    };
+    const locations: skill_contract.Locations = .{ .namespace = 7, .roots = &.{"/skills"}, .skills = &skills };
+    const servers = [_][]const u8{"linear"};
+
+    // Without kind, a hidden skill does not shadow the listed MCP server.
+    const server_open = (try lookupOf(arena, .{ .id = "1", .name = tool_name, .arguments_json = "{\"open\":\"linear\"}" }, &locations, &servers, registry)).?;
+    try std.testing.expectEqualStrings("mcp_select_tool", server_open.permission);
+    try std.testing.expectEqualStrings("linear", server_open.target);
+
+    // Explicit kind="skill" or a standalone hidden skill still goes through skill permission rules.
+    const kind_skill = (try lookupOf(arena, .{ .id = "2", .name = tool_name, .arguments_json = "{\"open\":\"linear\",\"kind\":\"skill\"}" }, &locations, &servers, registry)).?;
+    try std.testing.expectEqualStrings("skill", kind_skill.permission);
+    try std.testing.expectEqualStrings("linear", kind_skill.target);
+
+    const standalone = (try lookupOf(arena, .{ .id = "3", .name = tool_name, .arguments_json = "{\"open\":\"manual-only\",\"resource\":\"guide.md\"}" }, &locations, &servers, registry)).?;
+    try std.testing.expectEqualStrings("skill", standalone.permission);
+    try std.testing.expectEqualStrings("manual-only", standalone.target);
 }
 
 test "a toolbox run carries the tool it names and that tool's arguments" {

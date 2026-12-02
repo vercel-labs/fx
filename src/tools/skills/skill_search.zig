@@ -93,6 +93,7 @@ fn renderProjectedSearch(
     defer listed.deinit(alloc);
     var document_count: usize = 0;
     for (skills) |*skill| {
+        if (skill.disable_model_invocation) continue;
         if (!try tool_result_limits.modelProjectionPreservesText(identity_scratch, skill.name) or
             !try tool_result_limits.modelProjectionPreservesText(identity_scratch, skill.path))
         {
@@ -377,4 +378,31 @@ test "skill search projection releases every allocation failure" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{});
+}
+
+test "skill search omits disable-model-invocation skills" {
+    const alloc = std.testing.allocator;
+    const skills = [_]skill_runtime.Skill{
+        .{ .name = "visible-deploy", .description = "Visible deploy workflow", .path = "/skills/visible-deploy", .source = .workspace_fx },
+        .{
+            .name = "manual-deploy",
+            .description = "Manual deploy workflow",
+            .path = "/skills/manual-deploy",
+            .source = .workspace_fx,
+            .disable_model_invocation = true,
+        },
+    };
+    for ([_][]const u8{ "manual-deploy", "deploy", "" }) |raw_query| {
+        const query = try lexical_relevance.prepare(raw_query);
+        var result = try renderProjectedSearch(
+            alloc,
+            alloc,
+            .{ .query = &query, .kind = .skill, .limit = capability_retrieval.default_limit },
+            &skills,
+            (context_limits.Values{}).skill_description_bytes,
+            4096,
+        );
+        defer result.deinit(alloc);
+        try std.testing.expect(std.mem.find(u8, result.model_output, "manual-deploy") == null);
+    }
 }

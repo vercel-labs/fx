@@ -1463,6 +1463,12 @@ pub fn Runtime(comptime App: type) type {
                 // The vision fallback is offered as a tool, so a run not
                 // admitted with `vision` is not offered it.
                 if (!admittedTool(run, "vision")) config.provider_capabilities.vision_fallback = false;
+                if (run.startedByParent()) {
+                    config.skill_catalog = try subagent_agent_adapter.childSkillCatalog(
+                        child_tools.allocator(),
+                        config.skill_catalog,
+                    );
+                }
             }
             const process_result = agent_runtime.processAgentPrompt(&agent.session.agent, &deps, semantic_presentation, lifecycleContext(app, agent), config, job);
             try process_result;

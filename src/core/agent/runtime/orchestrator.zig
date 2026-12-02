@@ -7575,6 +7575,7 @@ fn appendSkillEntries(
     var listed: std.ArrayList(skill_runtime.Skill) = .empty;
     var descriptions_limited: usize = 0;
     for (skills) |skill| {
+        if (skill.disable_model_invocation) continue;
         // Listed once, as in the skill catalog the menu replaces, though the
         // copies still share their name, so that name opens by location.
         if (skill_runtime.listsSameSkill(listed.items, skill)) continue;
@@ -7710,6 +7711,66 @@ test "the toolbox menu lists a skill copied into two folders once" {
     var kept_entries: std.ArrayList(toolbox.Entry) = .empty;
     _ = try appendSkillEntries(arena, &kept_entries, &section, .{}, true);
     try std.testing.expectEqual(toolbox.entriesHash(entries.items), toolbox.entriesHash(kept_entries.items));
+}
+
+test "the toolbox menu omits disable-model-invocation skills and keeps its hash stable" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const visible_only = [_]skill_runtime.Skill{
+        .{ .name = "review", .description = "Review a change.", .path = "/workspace/.fx/skills/review", .source = .workspace_fx },
+    };
+    const with_hidden = [_]skill_runtime.Skill{
+        visible_only[0],
+        .{
+            .name = "manual-deploy",
+            .description = text_utils.repeat("x", 300),
+            .path = "/workspace/.fx/skills/manual-deploy",
+            .source = .workspace_fx,
+            .disable_model_invocation = true,
+        },
+    };
+    var base_section = try skill_runtime.buildSkillPrompt(alloc, &visible_only, &.{}, .{}, null, null);
+    defer base_section.deinit(alloc);
+    var hidden_section = try skill_runtime.buildSkillPrompt(alloc, &with_hidden, &.{}, .{}, null, null);
+    defer hidden_section.deinit(alloc);
+
+    var base_entries: std.ArrayList(toolbox.Entry) = .empty;
+    const base_limited = try appendSkillEntries(arena, &base_entries, &base_section, .{}, false);
+    var hidden_entries: std.ArrayList(toolbox.Entry) = .empty;
+    const hidden_limited = try appendSkillEntries(arena, &hidden_entries, &hidden_section, .{}, false);
+    var kept_entries: std.ArrayList(toolbox.Entry) = .empty;
+    _ = try appendSkillEntries(arena, &kept_entries, &hidden_section, .{}, true);
+
+    try std.testing.expectEqual(@as(usize, 0), base_limited);
+    try std.testing.expectEqual(@as(usize, 0), hidden_limited);
+    try std.testing.expectEqual(@as(usize, 1), hidden_entries.items.len);
+    try std.testing.expectEqualStrings("review", hidden_entries.items[0].name);
+    try std.testing.expectEqual(toolbox.entriesHash(base_entries.items), toolbox.entriesHash(hidden_entries.items));
+    try std.testing.expectEqual(toolbox.entriesHash(hidden_entries.items), toolbox.entriesHash(kept_entries.items));
+
+    const base_menu = try toolbox.render(arena, base_entries.items, .{});
+    const hidden_menu = try toolbox.render(arena, hidden_entries.items, .{});
+    try std.testing.expectEqualStrings(base_menu, hidden_menu);
+    try std.testing.expect(std.mem.find(u8, hidden_menu, "manual-deploy") == null);
+
+    // When a visible skill and a hidden skill share a name across roots, only
+    // the visible skill is listed and it opens by its catalog location.
+    const colliding = [_]skill_runtime.Skill{
+        .{ .name = "deploy", .description = "Visible deploy.", .path = "/workspace/.fx/skills/deploy", .source = .workspace_fx },
+        .{ .name = "deploy", .description = "Manual deploy.", .path = "/home/.fx/skills/deploy", .source = .global_fx, .disable_model_invocation = true },
+    };
+    var colliding_section = try skill_runtime.buildSkillPrompt(alloc, &colliding, &.{}, .{}, null, null);
+    defer colliding_section.deinit(alloc);
+    var colliding_entries: std.ArrayList(toolbox.Entry) = .empty;
+    _ = try appendSkillEntries(arena, &colliding_entries, &colliding_section, .{}, false);
+    try std.testing.expectEqual(@as(usize, 1), colliding_entries.items.len);
+    try std.testing.expectEqualStrings("Visible deploy.", colliding_entries.items[0].description);
+    try std.testing.expect(colliding_entries.items[0].open_as != null);
+    const resolved = try colliding_section.locations.resolve(arena, colliding_entries.items[0].open_as.?);
+    try std.testing.expectEqualStrings("/workspace/.fx/skills/deploy", resolved);
 }
 
 test "an unconfigured skill description is cut to the catalog's 200 characters in the menu" {

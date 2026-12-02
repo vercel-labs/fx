@@ -200,6 +200,7 @@ fn hasSkill(ctx: tool_dispatch.DispatchContext, name: []const u8) bool {
     if (isSkillLocation(name)) return true;
     const locations = ctx.skill_locations orelse return false;
     for (locations.skills) |skill| {
+        if (skill.disable_model_invocation) continue;
         if (std.mem.eql(u8, skill.name, name)) return true;
     }
     return false;
@@ -1084,4 +1085,74 @@ test "toolbox decode parses its arguments in the scratch allocator and leaves on
     // The turn keeps the input's copy. The parse, another copy, went back
     // when decode returned.
     try std.testing.expect(turn.requested_bytes < input.target.len + 4096);
+}
+
+test "toolbox open still reads bundled resources and offsets of a disable-model-invocation skill" {
+    const io = @import("../../core/shared/io.zig").getIo();
+    const io_mod = @import("../../core/shared/io.zig");
+    const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "skills/manual-only/references");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "skills/manual-only/SKILL.md",
+        .data = "---\nname: manual-only\ndescription: Manual only.\ndisable-model-invocation: true\n---\nMAIN_BODY\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "skills/manual-only/references/guide.md",
+        .data = "FIRST_LINE\nSECOND_LINE\n",
+    });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
+    defer alloc.free(skills_dir);
+    const skill_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills/manual-only");
+    defer alloc.free(skill_path);
+    const skills = [_]skill_contract.Skill{.{
+        .name = "manual-only",
+        .description = "Manual only.",
+        .path = skill_path,
+        .source = .global_fx,
+        .disable_model_invocation = true,
+    }};
+    // Roots are empty when all skills are hidden; open must still load resources and offsets.
+    const locations: skill_contract.Locations = .{ .namespace = 0, .roots = &.{}, .skills = &skills };
+    const ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+        .skill_locations = &locations,
+    };
+
+    const res_decoded = try decode(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
+    defer res_decoded.input.deinit(alloc);
+    const res_result = try call(ctx, res_decoded.input);
+    defer res_result.deinit(alloc);
+    try std.testing.expect(res_result == .success);
+    try std.testing.expect(std.mem.find(u8, res_result.success, "FIRST_LINE\nSECOND_LINE\n") != null);
+
+    const off_decoded = try decode(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\",\"offset\":11}");
+    defer off_decoded.input.deinit(alloc);
+    const off_result = try call(ctx, off_decoded.input);
+    defer off_result.deinit(alloc);
+    try std.testing.expect(off_result == .success);
+    try std.testing.expect(std.mem.find(u8, off_result.success, "SECOND_LINE\n") != null);
+    try std.testing.expect(std.mem.find(u8, off_result.success, "FIRST_LINE") == null);
+
+    // A hidden skill sharing a name with an MCP server does not claim it is in the toolbox menu.
+    const server_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+        .skill_locations = &locations,
+        .toolbox_mcp_servers = &.{"manual-only"},
+        .mcp_call_capability = BallastFixture.mcp,
+    };
+    const srv_decoded = try decode(server_ctx, "{\"open\":\"manual-only\"}");
+    defer srv_decoded.input.deinit(alloc);
+    const srv_result = try call(server_ctx, srv_decoded.input);
+    defer srv_result.deinit(alloc);
+    try std.testing.expect(srv_result == .success);
+    try std.testing.expect(std.mem.find(u8, srv_result.success, "Tools of MCP server manual-only") != null);
 }
