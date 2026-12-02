@@ -1325,6 +1325,9 @@ test "terminalPreview keeps each ESC row's bytes and drops only the escape" {
         .{ .input = "\x1b\x7f", .expected = "" },
         .{ .input = "\x1b\x80", .expected = "\x80" },
         .{ .input = "\x1b", .expected = "" },
+        .{ .input = "a\x7fb", .expected = "a?b" },
+        .{ .input = "a\x01b", .expected = "a?b" },
+        .{ .input = "a\tb", .expected = "a b" },
     };
     for (rows) |row| {
         var buf: [64]u8 = undefined;
