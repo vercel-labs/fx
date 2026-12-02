@@ -376,14 +376,16 @@ For a client that lists `subagents`:
 - A child's permission request goes to every client that has the parent session open, as "Permission requests" says. It stays with the child: when the child's work stops, fx cancels the request with `$/cancel_request`, and it never moves to the parent.
 - A child isn't in `session/list`, and a client doesn't load, resume, or close a child.
 
-When a client loads or resumes the parent, fx replays each child's `subagent_update` and history with the child's own session id, before the response. It doesn't send a recorded permission request again, but a request that still waits goes out as current, and fx sends each child's current state.
+When a client loads the parent, fx replays each child's `subagent_update` and history with the child's own session id, before the response. The replay doesn't send a recorded permission request again. The response is the freshness boundary: before it, a child's state and capabilities are history that grants no mutation. After the response, fx sends each child's current state and its capabilities, and each request that still waits goes out as a live request.
+
+When a client resumes the parent, `session/resume` replays no history. fx sends each child's `subagent_update`, its current state and its capabilities, and each request that still waits.
 
 #### Messages to a subagent
 
-ACP lets an Agent allow more on a child than `cancel`, child by child. fx allows a client to send a child messages, as fx's subagent view does: for a client that lists `sh.fx/subagentPrompts`, each child's `capabilities._meta` holds `sh.fx/prompt`. The client then sends `session/prompt` with the child's session id, and the message works as on any fx session:
+ACP lets an Agent allow more on a child than `cancel`, child by child. fx allows a client to send a child messages, as fx's subagent view does: for a client that lists `sh.fx/subagentPrompts`, each child's `capabilities._meta` holds `sh.fx/prompt`. Its value is an object with a key for each delivery the child accepts, `steer` or `queue`, each `{}`, and it holds at least one key. The client then sends `session/prompt` with the child's session id, and the prompt follows the rules of "Steering and queued prompts" for any session:
 
-- While the child works, the message is a steer, as "Steering and queued prompts" says: it stops a reply the child is writing, waits for a tool the child runs, and runs as the child's next turn if the child's work ends before it takes the steer.
-- While the child is idle, the message starts the child's work.
+- A prompt to an idle child starts the child's work, whatever its delivery.
+- A prompt to a running child needs `sh.fx/delivery` in its `_meta`, with `"steer"` or `"queue"` that the child lists in `sh.fx/prompt`. Without it the prompt fails with `-32600`, as "Steering and queued prompts" says. A steer stops a reply the child is writing, waits for a tool the child runs, and runs as the child's next turn if the child's work ends before it takes the steer. A queued prompt runs as the child's next turn, in the order the child received it.
 
 As in fx today, the child's report goes to the parent, where it joins the parent's turn as a steer, or runs as the parent's next turn.
 
@@ -404,9 +406,9 @@ As in fx today, the child's report goes to the parent, where it joins the parent
 }
 ```
 
-`tests/tla/acp/AcpSubagents.tla` models these rules. TLC checks that a client reads a child's announcement before any of its work, that every update and request of a child carries the child's id, that each child's work and each request it waits on reach the client, and that a child's request ends with the child. It also checks that a child that isn't running sends no work, that a `session/cancel` of a child stops it and makes its report, and that stopping a child leaves the parent's turn running. Stopping the parent stops its children, unless a message waits for them. A message to a child runs as its next turn when its work stops with the message waiting. No message to a child and no child's report is lost. A reload replays each child's announcement, history, and waiting request. Its `Today` configs show where fx breaks these rules now.
+`tests/tla/acp/AcpSubagents.tla` models these rules. TLC checks that a client reads a child's announcement before any of its work, that every update and request of a child carries the child's id, that each child's work and each request it waits on reach the client, and that a child's request ends with the child. It also checks that a child that isn't running sends no work, that a `session/cancel` of a child stops it and makes its report, and that stopping a child leaves the parent's turn running. Stopping the parent stops its children, unless a message waits for them. A message to a child runs as its next turn when its work stops with the message waiting. No message to a child and no child's report is lost. A reload replays each child's announcement and history before its response, then sends each request that still waits after it, and no request before it. Its `Today` configs show where fx breaks these rules now.
 
-The model leaves out these parts of this section: several clients, which `AcpSharedSession.tla` covers, so a child's permission request goes to the one client; capability gating for `subagents` and `sh.fx/subagentPrompts`, and what a client that lists neither sees; the fields of `subagent_update`; that a child isn't in `session/list` and that a client doesn't load, resume, or close a child; each child's current state on a reload, where the model sends a child's history as one message; the codes of a refused child id, since the model records only the refusal; a reload while the client has unread messages; and how a steer stops a reply or waits for a tool, which `AcpPromptDelivery.tla` covers.
+The model leaves out these parts of this section: several clients, which `AcpSharedSession.tla` covers, so a child's permission request goes to the one client; capability gating for `subagents` and `sh.fx/subagentPrompts`, and what a client that lists neither sees; the fields of `subagent_update`; that a child isn't in `session/list` and that a client doesn't load, resume, or close a child; each child's current state on a reload, where the model sends a child's history as one message; the codes of a refused child id, since the model records only the refusal; a reload while the client has unread messages; and how a steer stops a reply or waits for a tool, and a `queue` prompt to a child, which `AcpPromptDelivery.tla` covers.
 
 ## Names in use today
 
@@ -490,7 +492,7 @@ The keys and capabilities move with the method names, under the same rules: for 
 | `ClientId` | The id that fx gives a connection: `sh.fx/clientId`, `sh.fx/client`, and the `clientId` of a session client |
 | `SessionClient` | One entry of the list of clients that have a session open |
 | `ClientsUpdateParams` | The params of `_sh.fx/session/clients_update` |
-| `SubagentPrompt` | The value of `sh.fx/prompt` in a child's `capabilities._meta`: the deliveries the child accepts |
+| `SubagentPrompt` | The value of `sh.fx/prompt` in a child's `capabilities._meta`: the deliveries the child accepts, at least one |
 | `SessionState` | The value of `sh.fx/state`: `running`, `requires_action`, or `idle` |
 | `SessionStateUpdate` | The `update` of `_sh.fx/session/state_update`, a part of ACP's `StateUpdate` |
 | `SessionStateUpdateParams` | The params of `_sh.fx/session/state_update` |
