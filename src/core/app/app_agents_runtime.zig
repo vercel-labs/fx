@@ -1607,11 +1607,10 @@ pub fn Runtime(comptime App: type) type {
         fn viewHookHoldsPick(app: *App, borrower: *const AppAgent) bool {
             if (comptime !@hasField(App, "hook_gate")) return false;
             const key = app.hook_gate.heldPickAgent() orelse return false;
-            if (key == @intFromPtr(borrower)) return true;
-            for (app.child_agents.items) |child| {
-                if (@intFromPtr(&child.agent) == key) return lendsTo(app, child, borrower);
-            }
-            return false;
+            const agent = openAgentAt(app, key) orelse return false;
+            if (agent == borrower) return true;
+            const child = hostedOf(app, agent) orelse return false;
+            return lendsTo(app, child, borrower);
         }
 
         /// Whether the `/model` picker the view opened for `child`'s wait is
@@ -4203,8 +4202,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            // A clipboard read it started finishes without it, as `dropHosted` forgets a launched one.
-            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(first);
+            forgetAgent(app, first);
         }
 
         /// An instance closed while fx keeps running is not the one to resume:
@@ -4336,6 +4334,29 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// What an agent that leaves takes with it, in the one step both
+        /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
+        /// can take its address: a clipboard read it started finishes without
+        /// it, and a hook check it started stops, so its answer is dropped and
+        /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
+        /// HeldOnlyWhileOpen).
+        fn forgetAgent(app: *App, agent: *AppAgent) void {
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
+            if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
+        }
+
+        /// The open agent at address `key`: the first instance's while it is
+        /// open, or a subagent's or another instance's in the list. Null once
+        /// it closed. The one lookup of the agent a hook check belongs to
+        /// (`app_agent_runtime.gatedAgent`, `viewHookHoldsPick`).
+        pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
+            if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
+            for (app.child_agents.items) |child| {
+                if (@intFromPtr(&child.agent) == key) return &child.agent;
+            }
+            return null;
+        }
+
         /// Tears down hosted agent `child`, which no one else holds once its
         /// run's slot thread lets go, and drops it from the list. The slot
         /// thread still reads the agent's worker while it detaches from it, so
@@ -4370,9 +4391,7 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
-            // A clipboard read it started finishes without it, before a new
-            // agent can take its address.
-            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(&child.agent);
+            forgetAgent(app, &child.agent);
             if (!released) return;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);
