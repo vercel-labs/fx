@@ -10,7 +10,8 @@
 #
 # DOWNLOAD_ATTEMPTS (default 5) sets the number of attempts, and
 # DOWNLOAD_RETRY_DELAY_SECONDS (default 2) the first wait, which doubles
-# after each failed attempt.
+# after each failed attempt. A cancelled run leaves no partial file.
+# It uses sha256sum, or shasum on hosts without it, such as macOS.
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
@@ -24,7 +25,11 @@ attempts=${DOWNLOAD_ATTEMPTS:-5}
 delay_seconds=${DOWNLOAD_RETRY_DELAY_SECONDS:-2}
 
 digest_of() {
-  sha256sum "$1" | cut -d ' ' -f 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | cut -d ' ' -f 1
+  else
+    shasum -a 256 "$1" | cut -d ' ' -f 1
+  fi
 }
 
 if [ -f "$output" ] && [ "$(digest_of "$output")" = "$digest" ]; then
@@ -33,6 +38,12 @@ if [ -f "$output" ] && [ "$(digest_of "$output")" = "$digest" ]; then
 fi
 
 partial="$output.partial"
+# A signal exits through the EXIT trap, so a cancelled run removes the
+# partial file too.
+trap 'rm -f "$partial"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 attempt=1
 while :; do
   rm -f "$partial"
@@ -48,7 +59,6 @@ while :; do
     echo "::warning::$url: attempt $attempt failed"
   fi
   if [ "$attempt" -ge "$attempts" ]; then
-    rm -f "$partial"
     echo "::error::$url: no verified download after $attempts attempts"
     exit 1
   fi
