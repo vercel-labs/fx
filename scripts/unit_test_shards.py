@@ -37,6 +37,8 @@ import re
 import sys
 from collections import defaultdict
 
+from scripts.check_libfx_boundary import import_paths
+
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src"
 BUILD_ZIG = REPO_ROOT / "build.zig"
@@ -264,9 +266,6 @@ def imports_problems(src: pathlib.Path = SRC, files: dict[str, int] | None = Non
     return found
 
 
-_ZIG_IMPORT = re.compile(r'@import\("([^"]+\.zig)"\)')
-
-
 # A string on one line, which a comment marker may sit inside, or a Zig `//`
 # line comment. An unclosed string runs to the line's end: a closed-only
 # pattern would retry from each quote inside it, which is quadratic.
@@ -308,8 +307,11 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
             reachable.add(current.relative_to(src_resolved).as_posix())
         except ValueError:
             continue
-        code = _without_comments(current.read_text(encoding="utf-8", errors="replace"), _ZIG_COMMENT)
-        for rel in _ZIG_IMPORT.findall(code):
+        # The same reader as the libfx boundary check, so space, comments, and
+        # zig fmt's trailing comma inside the call never hide an import.
+        for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
+            if not rel.endswith(".zig"):
+                continue
             target = (current.parent / rel).resolve()
             if target not in seen and target.is_file():
                 queue.append(target)
