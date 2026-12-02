@@ -33,23 +33,43 @@ fi
 
 # One step out: a file the folder imports may not import src/ui or main.zig
 # itself, so the folder never holds a type through an app runtime that owns
-# the screen.
-one_step=""
+# the screen. Each import line is path:line:@import("target"). A path may
+# hold a colon, and a target never holds a quote (the reader escapes it), so
+# the path is what comes before the line's last :line:@import(" and the
+# target what comes after it.
+sources=()
+targets=()
 while IFS= read -r match; do
   [[ -z "$match" ]] && continue
-  source_file="${match%%:*}"
-  relative="${match#*@import(\"}"
+  source_file="${match%:[0-9]*:@import(\"*}"
+  relative="${match##*@import(\"}"
   relative="${relative%%\")*}"
   [[ "$relative" == *.zig ]] || continue
   target_dir="$(cd "$(dirname "$source_file")/$(dirname "$relative")" 2>/dev/null && pwd -P)" || continue
   target="$target_dir/$(basename "$relative")"
   [[ -f "$target" ]] || continue
   case "$target" in "$repo_root/$folder/"*) continue ;; esac
-  target_imports="$(zig_imports_in "$target")"
-  if saved_imports "$target_imports" | grep -E '@import\("([^"]*/)?ui/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' >/dev/null; then
-    one_step+="${source_file} imports ${target#"$repo_root"/}, which imports src/ui or main.zig"$'\n'
-  fi
+  sources+=("$source_file")
+  targets+=("$target")
 done < <(saved_imports "$inside_imports" | grep -E '@import\("[^"]+\.zig"\)$')
+one_step=""
+if ((${#targets[@]} > 0)); then
+  # Every file the folder imports, read in one run of the reader.
+  unique=()
+  while IFS= read -r -d '' target; do
+    unique+=("$target")
+  done < <(printf '%s\0' "${targets[@]}" | sort -zu)
+  target_imports="$(zig_imports_in "${unique[@]}")"
+  reaching="$(saved_imports "$target_imports" | grep -E '@import\("([^"]*/)?ui/[^"]*"\)|@import\("([^"]*/)?main\.zig"\)' || true)"
+  for index in "${!targets[@]}"; do
+    target="${targets[$index]}"
+    while IFS= read -r line; do
+      [[ -n "$line" && "${line%:[0-9]*:@import(\"*}" == "$target" ]] || continue
+      one_step+="${sources[$index]} imports ${target#"$repo_root"/}, which imports src/ui or main.zig"$'\n'
+      break
+    done <<< "$reaching"
+  done
+fi
 if [[ -n "$one_step" ]]; then
   printf 'An agent reaches no screen through the files it imports:\n%s' "$one_step" >&2
   exit 1

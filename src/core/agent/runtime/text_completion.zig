@@ -303,6 +303,8 @@ pub const CompactorCaller = struct {
     conversation: ?agent_stream_provider.RequestData = null,
     /// Takes each request's record once it settles, for Ctrl+O.
     model_calls: ?model_call_record.Sink = null,
+    /// Accumulates reported token usage across compaction model calls when set.
+    usage_total: ?*types.Usage = null,
     /// Renews the credential once after the provider rejects it with 401, as
     /// an agent turn does (`credential_renewal.renewRejected`). Null when the
     /// caller cannot renew it. Must outlive the compaction.
@@ -514,6 +516,7 @@ pub const CompactorCaller = struct {
         const text = completion.content orelse "";
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
         compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
+        if (self.usage_total) |total| total.add(completion.usage);
         return .{ .reply = .{ .block = .{ .provider = try alloc.dupe(u8, self.provider.label()), .text = try alloc.dupe(u8, text), .parts_json = try alloc.dupe(u8, parts) } } };
     }
 
@@ -623,6 +626,7 @@ pub const CompactorCaller = struct {
             call.model,               call.after_conversation, usage.input_tokens, usage.cache_read_tokens,
             usage.cache_write_tokens, usage.output_tokens,
         });
+        if (self.usage_total) |total| total.add(usage);
         return switch (outcome) {
             .text => |text| .{ .text = text },
             .failed => |failure| .{ .failed = .{

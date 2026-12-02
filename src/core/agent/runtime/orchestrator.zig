@@ -865,6 +865,36 @@ const StepCancel = struct {
         return true;
     }
 
+    /// Takes the steering that waits at a boundary inside the step, such as
+    /// a message sent while the step compacted, as `observe_steering_boundary`
+    /// does. Steering that joins goes on in this request as after a cancel
+    /// (`steerInStep`): the calls a cut-off attempt started end as cancelled,
+    /// the text the stream holds, such as a resumed turn's earlier text,
+    /// joins the turn before the steering, and the resend the step planned
+    /// is dropped.
+    fn observeSteeringInStep(
+        self: *const StepCancel,
+        stream_ctx: *runtime_assistant_stream.StreamChunkContext,
+        result_alloc: Allocator,
+    ) !SteeringBoundaryAction {
+        const guidance = switch (try take_steering_boundary(self.deps, result_alloc, self.turn_id, .model)) {
+            .continue_turn => |messages| messages,
+            .handoff => return .handoff,
+            .none, .interrupt => return .none,
+        };
+        try stream_ctx.provisional_statuses.finishTrackedCancelled(self.deps, stream_ctx.alloc, self.arena, self.turn_id);
+        try runtime_assistant_stream.flushAssistantStream(stream_ctx);
+        const partial_assistant = stream_ctx.interruption_source_or("");
+        if (partial_assistant.len > 0) {
+            try self.within_turn_suffix.append(self.arena, .{ .role = .assistant, .content = try self.arena.dupe(u8, partial_assistant) });
+            try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
+        }
+        try append_steering_guidance(self.arena, self.within_turn_suffix, guidance);
+        stream_ctx.forgetInterruptedSource();
+        self.resend.drop();
+        return .continued;
+    }
+
     /// Steering that set the flag joins the turn after `partial_assistant`
     /// (`joinSteeringAfter`). It is the person's new request, so the resend
     /// the step planned is dropped. Returns false when none waits.
@@ -9786,6 +9816,10 @@ const StepExitScope = struct {
             if (set.*) self.stream_result.?.deinit(self.arena);
         }
         if (self.request_recovery) |rr| {
+            // `deinit` clears a status still shown on every exit; an error exit
+            // reports `failed` first, unless the person cancelled: an error that
+            // leaves the step after the cancel ends the request as cancelled
+            // (`tests/tla/compaction/CompactionCancel.tla` RecoveryNeverFailsOnCancel).
             if (self.on_error) {
                 self.finalization.request_closed = rr.isClosed();
                 if (self.cancel_flag.load(.seq_cst)) {
@@ -10333,7 +10367,7 @@ fn processQueuedPromptLoop(
             };
         }
 
-        while (true) {
+        attempt: while (true) {
             // Every attempt of the request starts here: the first, each
             // resend, and the rebuild after a compaction that finished as
             // the person cancelled. A cancel seen here builds and sends
@@ -10341,7 +10375,8 @@ fn processQueuedPromptLoop(
             // the cancel, and ends the turn and its request as cancelled
             // (`tests/tla/compaction/CompactionCancel.tla`
             // NothingSentAfterCancel and RecoveryNeverFailsOnCancel). A build
-            // that sees the cancel comes back here too.
+            // or a capability question that sees the cancel comes back here
+            // too.
             if (config.cancel_flag.load(.seq_cst)) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
                 .steered => continue :agent_steps_loop,
                 .interrupted => return,
@@ -10417,14 +10452,23 @@ fn processQueuedPromptLoop(
             var image_failure: ?image_route.FailReason = null;
             var notify_catalog_down = false;
             // Ends: the core asks for capabilities at most once per turn, and
-            // its reply never asks again (ImageRoute.tla ResolveOncePerTurn).
+            // its reply never asks again (ImageRoute.tla ResolveOncePerTurn),
+            // unless a cancel ends the question first
+            // (`tests/tla/image_route/design/DESIGN.md` L8).
+            const route_before_request = image_route_state;
             while (true) {
                 const image_out = image_route.step(image_route_state, image_event);
                 image_route_state = image_out.state;
                 var reply: ?image_route.Event = null;
                 for (image_out.effects()) |effect| switch (effect) {
                     .resolve_capabilities => {
-                        request_capabilities = try deps.resolve_model_capabilities(deps.ctx, overlay_arena, gateway_model);
+                        request_capabilities = deps.resolve_model_capabilities(deps.ctx, overlay_arena, gateway_model) catch |err| {
+                            if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
+                            // The question got no reply, so the route is as
+                            // before this request, and the next one asks again.
+                            image_route_state = route_before_request;
+                            continue :attempt;
+                        };
                         reply = .{ .capabilities_resolved = request_capabilities.image_input_support };
                     },
                     .notify_catalog_down => notify_catalog_down = true,
@@ -10980,7 +11024,7 @@ fn processQueuedPromptLoop(
                         skip_next_preflight_refresh = true;
                         // A message queued while the compaction ran must ride the
                         // rebuilt request, not wait for the reply after it.
-                        const post_compaction_action = try observe_steering_boundary(deps, arena, overlay_arena, &within_turn_suffix, turn_id, .model);
+                        const post_compaction_action = try step_cancel.observeSteeringInStep(&stream_ctx, overlay_arena);
                         if (post_compaction_action == .handoff) {
                             // The turn is saved with the text the stream holds,
                             // such as a resumed turn's earlier text.

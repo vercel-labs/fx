@@ -3,7 +3,7 @@
 //! and std.base64.standard.decoderWithIgnore(" \t\r\n") error and output semantics.
 const std = @import("std");
 
-pub const Error = std.base64.Error;
+const Error = std.base64.Error;
 
 const Variant = enum {
     standard,
@@ -39,7 +39,7 @@ pub const url_safe_no_pad = struct {
     pub const decode = decodeUrlSafeNoPad;
 };
 
-pub fn calcSizeStandard(source: []const u8) Error!usize {
+fn calcSizeStandard(source: []const u8) Error!usize {
     const base_len = source.len;
     if (base_len == 0) return 0;
     if (base_len % 4 != 0) return error.InvalidPadding;
@@ -55,7 +55,7 @@ pub fn calcSizeForSliceUrlSafeNoPad(source: []const u8) Error!usize {
     return (source.len / 4) * 3 + (rem * 3) / 4;
 }
 
-pub fn decodeStandard(dest: []u8, source: []const u8) Error!void {
+fn decodeStandard(dest: []u8, source: []const u8) Error!void {
     _ = try decodeCore(dest, source, .standard);
 }
 

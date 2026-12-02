@@ -63,6 +63,7 @@ const libfx_journal = @import("libfx_journal.zig");
 const journal_events = @import("../core/agent/runtime/journal.zig");
 const libfx_steering = @import("libfx_steering.zig");
 const session_child_store = @import("../core/session/session_child_store.zig");
+const result_store = @import("../core/session/result_store.zig");
 const session_runtime = @import("../core/session/session.zig");
 const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
 const subagent_domain = @import("../core/subagent/domain.zig");
@@ -1758,7 +1759,7 @@ pub fn handlePrompt(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
 ) !TerminalOutcome {
-    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null);
+    return handlePromptWithInputId(state, alloc, msg, captured_mode, captured_permission_mode, usage_total, null, null);
 }
 
 fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) void {
@@ -1770,6 +1771,245 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     v2.recordInputWithdrawn(id) catch |err| {
         debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ id, @errorName(err) });
     };
+}
+
+/// Pure, I/O-free check for a bare `/compact` ACP prompt. Rejects any prompt
+/// with non-text content blocks (images, resources, resource links, etc.) or
+/// recovery/rerun metadata (`continueRecovery`, `freshOutput`, `rerun`), and
+/// fast-paths out without JSON parsing when `"compact"` does not appear in
+/// `params_raw`, so the reader thread never touches the filesystem or decodes
+/// attachments (`RULES.md` R2.1, R2.4).
+pub fn isManualCompactParams(
+    state: *const server.ServerState,
+    session: *const server.ActiveSessionState,
+    alloc: Allocator,
+    params_raw: ?[]const u8,
+) Allocator.Error!bool {
+    if (comptime host_target.is_wasm) return false;
+    if (state.cfg.minimalKernel() or session.journal != null) return false;
+    const raw = params_raw orelse return false;
+    if (std.mem.find(u8, raw, "compact") == null) return false;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const obj = parsed.value.object;
+    if ((acp_types.fxMetaBool(obj, "continueRecovery") orelse false) or
+        (acp_types.fxMetaBool(obj, "freshOutput") orelse false) or
+        (acp_types.fxMetaBool(obj, "rerun") orelse false)) return false;
+    const prompt_arr = obj.get("prompt") orelse return false;
+    if (prompt_arr != .array or prompt_arr.array.items.len == 0) return false;
+
+    var matched = false;
+    for (prompt_arr.array.items) |block| {
+        if (block != .object) return false;
+        const kind = block.object.get("type") orelse return false;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) return false;
+        const content = block.object.get("text") orelse return false;
+        if (content != .string) return false;
+        const trimmed = std.mem.trim(u8, content.string, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (matched or !std.mem.eql(u8, trimmed, "/compact")) return false;
+        matched = true;
+    }
+    return matched;
+}
+
+fn noContextToCompactOutcome(session: *server.ActiveSessionState) TerminalOutcome {
+    if (session.session_rt.agent.compaction_requested) {
+        debug_trace.logf("agent", "dropping the requested compaction: /compact found nothing to compact", .{});
+        session.session_rt.agent.compaction_requested = false;
+    }
+    return .{ .rpc_error = .{
+        .code = ErrorCode.invalid_request,
+        .message = "No context to compact.",
+    } };
+}
+
+fn disarmManualCompactWarmer(raw_ctx: *anyopaque) anyerror!void {
+    const deps: *const agent_runtime.AgentRuntimeDeps = @ptrCast(@alignCast(raw_ctx));
+    const warmer = deps.cache_warmer orelse return;
+    warmer.disarm("manual_compaction");
+    const usage = warmer.takeUsage() orelse return;
+    const record = deps.record_usage orelse return;
+    record(deps.ctx, usage) catch |err| {
+        debug_trace.logf("cache_warming", "event=usage_not_saved err={s}", .{@errorName(err)});
+    };
+}
+
+fn manualCompactFailureMessage(err: anyerror) []const u8 {
+    if (err == error.SessionPersistenceUncertain or session_adapter.writeMayHaveLanded(err)) {
+        return "Compaction could not confirm saved context. Reopen the session before retrying.";
+    }
+    return switch (err) {
+        error.ContextCapacityExceeded => "Context is too large to compact. Choose a model with a larger context window.",
+        error.ContextCompactionUnavailable => "Compaction was not started. Check authentication.",
+        error.NothingToCompact => "No context to compact.",
+        else => "Compaction failed.",
+    };
+}
+
+fn handleManualCompact(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *server.ActiveSessionState,
+    captured_mode: []const u8,
+    captured_permission_mode: PermissionMode,
+    prompt_input: *const ParsedPromptInput,
+    usage_total: *types.Usage,
+) !TerminalOutcome {
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+    if (session.session_rt.historyLen() == 0) {
+        return noContextToCompactOutcome(session);
+    }
+
+    session.pending_prompt_id = msg.id;
+    defer session.pending_prompt_id = null;
+
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .state = state,
+        .session_id = session.session_id,
+        .user_turn_id = nextPromptTurnId(),
+        .captured_mode = captured_mode,
+        .captured_permission_mode = captured_permission_mode,
+    };
+    defer ctx.deinitPublishedToolCalls();
+
+    var hook_bridge: libfx_hooks.Bridge = undefined;
+    if (session.observer_hooks) |hook_config| {
+        hook_bridge.init(alloc, &state.writer, session.session_id, prompt_input.turn_id, hook_config);
+        if (hook_bridge.enabled) {
+            ctx.observer = &hook_bridge.observer;
+            ctx.observer.?.beginTurn("/compact", false);
+        }
+    }
+    var observer_outcome: observation.TurnOutcome = .failed;
+    defer if (ctx.observer) |observer| observer.endTurn(
+        if (session.cancel_flag.load(.seq_cst) and observer_outcome != .completed) .cancelled else observer_outcome,
+        null,
+    );
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var sign_in = try TurnSignIn.capture(alloc, state, session);
+    defer sign_in.deinit(alloc);
+
+    const history = try session.session_rt.snapshotHistory(alloc);
+    defer types.freeHistoryTurnSlice(alloc, history);
+
+    const deps = agentRuntimeDeps(&ctx);
+    const provider_capabilities = state.cfg.provider_set.select(session.provider).capabilities;
+    const capabilities = deps.available_model_capabilities(deps.ctx, session.model);
+    var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, session.effort, session.fast_mode);
+    provider_options.prompt_caching = provider_capabilities.gateway_prompt_caching;
+
+    var compact_usage: types.Usage = .{};
+    defer {
+        if (compact_usage.input_tokens != null or
+            compact_usage.output_tokens != null or
+            compact_usage.cache_read_tokens != null or
+            compact_usage.cache_write_tokens != null or
+            compact_usage.reasoning_tokens != null)
+        {
+            usage_total.add(compact_usage);
+            recordUsage(@ptrCast(&ctx), compact_usage) catch |err| {
+                debug_trace.logf("session", "event=manual_compact_usage_record_failed surface=acp err={s}", .{@errorName(err)});
+            };
+        }
+    }
+
+    var summary_model: agent_runtime.CompactorCaller = .{
+        .observer = ctx.observer,
+        .stream_provider = deps.agent_stream_provider,
+        .provider = session.provider,
+        .model = session.model,
+        .api_key = sign_in.api_key,
+        .credential_source = sign_in.credential_source,
+        .account_id = sign_in.account_id,
+        .gateway_team = sign_in.gateway_team,
+        .session_id = session.session_id,
+        .retry_count = state.cfg.gateway_retry_count,
+        .provider_options = provider_options,
+        .max_output_tokens = model_capabilities.requestOutputTokens(capabilities),
+        .capabilities_context = deps.ctx,
+        .capabilities_fn = deps.available_model_capabilities,
+        .usage_total = &compact_usage,
+        .renewal_deps = &deps,
+    };
+    defer summary_model.deinit();
+
+    if (comptime !host_target.is_wasm) {
+        if (state.hooksRuntime()) |hooks_runtime| hooks_runtime.refresh();
+    }
+    var user_hooks = runtime_user_hooks.TurnHooks.init(.{
+        .view = state.lifecycle_view,
+        .scope = .{
+            .kind = .acp,
+            .workspace_root = session.workspace_root,
+            .session_id = session.session_id,
+        },
+        .outcome_allocator = alloc,
+        .user_hooks = state.hooksRuntime(),
+        .trust_required = true,
+        .libfx = state.cfg.minimalKernel(),
+    }, &deps, ctx.user_turn_id, &session.cancel_flag);
+    user_hooks.mode = captured_permission_mode;
+    const pre_compact = user_hooks.preCompact(arena, "manual");
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+    if (pre_compact.blocked_notice) |notice| {
+        deps.pushHookNotice(.warning, notice) catch |err| {
+            debug_trace.logf("hooks", "compaction block notice dropped: {s}", .{@errorName(err)});
+        };
+        return .{ .rpc_error = .{
+            .code = ErrorCode.invalid_request,
+            .message = "Compaction blocked by hook.",
+        } };
+    }
+
+    const refold = try agent_runtime.keptReasoningToRefold(arena, deps.agent_stream_provider, history);
+    const toolbox_menu = try session.session_rt.agent.compactionToolboxMenu(alloc, arena, history);
+    // The summary works in `c_allocator` under the arena, which frees as the
+    // summary goes (`compactor.compact`).
+    var result = agent_runtime.compactContext(arena, std.heap.c_allocator, &deps, .{
+        .activity_origin = .manual,
+        .before_summary = .{ .context = @ptrCast(@constCast(&deps)), .run_fn = disarmManualCompactWarmer },
+        .instructions = pre_compact.instructions,
+        .compactor = .{
+            .history = history,
+            .append_messages = session_runtime.appendHistoryChatMessages,
+            .size = agent_runtime.compactionSize(&session.session_rt.agent, capabilities, state.auto_compact_percent, session.model),
+            .caller = summary_model.caller(),
+            .records = if (sessionChildCapability(session)) |capability| result_store.compactorStore(capability) else null,
+            .cancel_flag = &session.cancel_flag,
+            .trace_ctx = .{ .turn_id = ctx.user_turn_id },
+            .toolbox_menu = toolbox_menu,
+            .fold_every_turn = refold != null,
+        },
+    }) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        if (err == error.Cancelled and session.cancel_flag.load(.seq_cst)) {
+            return .{ .stop_reason = .cancelled };
+        }
+        return .{ .rpc_error = .{
+            .code = if (err == error.NothingToCompact) ErrorCode.invalid_request else ErrorCode.internal_error,
+            .message = manualCompactFailureMessage(err),
+        } };
+    };
+    if (result) |*outcome| {
+        defer outcome.deinit();
+        user_hooks.postCompact(arena, "manual", outcome.cut.turns, outcome.model_text.len);
+        session.context_used.store(0, .release);
+        observer_outcome = .completed;
+        return .{ .stop_reason = .end_turn };
+    }
+    if (session.cancel_flag.load(.seq_cst)) return .{ .stop_reason = .cancelled };
+    return noContextToCompactOutcome(session);
 }
 
 const PromptExitScope = struct {
@@ -1841,6 +2081,7 @@ pub fn handlePromptWithInputId(
     captured_permission_mode: PermissionMode,
     usage_total: *types.Usage,
     v2_input_id: ?u64,
+    preclassified_manual_compact: ?bool,
 ) !TerminalOutcome {
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
@@ -1949,6 +2190,14 @@ pub fn handlePromptWithInputId(
                 .message = "Empty prompt",
             },
         };
+    }
+
+    const is_manual_compact = preclassified_manual_compact orelse
+        try isManualCompactParams(state, session, alloc, msg.params_raw);
+    if (is_manual_compact) {
+        withdrawUnusedV2Input(session, scope.unused_v2_input_id);
+        scope.unused_v2_input_id = null;
+        return handleManualCompact(state, alloc, msg, session, captured_mode, captured_permission_mode, &prompt_input, usage_total);
     }
 
     // The prompt's attached files stay out of the instructions: the runtime
@@ -9567,6 +9816,64 @@ test "B2118 T3: live_authority != null never merges main session.session_grants"
         .max_tool_result_bytes = 64 * 1024,
     }));
     try std.testing.expectEqual(@as(usize, 2), responder.prompts_seen);
+}
+
+test "ACP isManualCompactParams matches only bare text /compact on native non-journaled sessions" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var state: server.ServerState = .{
+        .alloc = alloc,
+        .cfg = .{
+            .default_model = "m",
+            .default_agent_step_limit = 1,
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+            .gateway_models_path = "",
+            .gateway_provider = test_builtin_gateway.provider,
+            .provider_set = provider_set.gateway_only(test_builtin_gateway.provider_bundle),
+            .secret_store = host.unavailable_secret_store,
+            .prompt_policy = .{ .system_prompt = "" },
+            .ignored_list_entries = &.{},
+            .max_list_entries = 0,
+            .max_read_file_bytes = 0,
+            .max_read_file_lines = 0,
+            .max_read_file_line_len = 0,
+            .max_command_output_bytes = 0,
+            .max_tool_result_bytes = 1024,
+            .max_history_turns = 10,
+            .context_registry = undefined,
+            .mode_registry = undefined,
+        },
+        .writer = undefined,
+    };
+    var session: server.ActiveSessionState = .{
+        .session_id = @constCast("s1"),
+        .model = @constCast("test/model"),
+        .api_key = @constCast(""),
+        .mode = "ask",
+        .workspace_root = @constCast("/Users/example/work"),
+        .agent_step_limit = 1,
+        .max_tool_result_bytes = 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = .init(false),
+        .pending_prompt_id = null,
+    };
+    const bare = "{\"prompt\":[{\"type\":\"text\",\"text\":\"  /compact \\n\"}]}";
+    try std.testing.expect(try isManualCompactParams(&state, &session, alloc, bare));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact keep plan\"}]}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"freshOutput\":true}}}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"}],\"_meta\":{\"fx\":{\"rerun\":true}}}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"resource_link\",\"uri\":\"file:///Users/example/work/a.txt\",\"name\":\"a.txt\"}]}"));
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, "{\"prompt\":[{\"type\":\"text\",\"text\":\"/compact\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"AA==\"}]}"));
+
+    state.cfg.minimal_kernel = true;
+    try std.testing.expect(!try isManualCompactParams(&state, &session, alloc, bare));
 }
 
 test "FXC-2262: grantsForAdmission matches inline session-grant merge for null and non-null live_authority" {

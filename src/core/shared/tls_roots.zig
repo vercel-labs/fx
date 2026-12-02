@@ -135,7 +135,9 @@ fn addPemCertificates(gpa: std.mem.Allocator, bundle: *Bundle, file_reader: *std
     // decoded bytes, as std does. The read stops at `size`: the capacity can be
     // larger, and a file that grew after `getSize` would otherwise give more
     // text than the room reserved for its decoded bytes.
-    const decoded_size_upper_bound = size / 4 * 3;
+    const size_u32 = std.math.cast(u32, size) orelse
+        return error.CertificateAuthorityBundleTooBig;
+    const decoded_size_upper_bound: u64 = base64_decode.calcSizeUpperBoundIgnoringWs(size_u32);
     const needed_capacity = std.math.cast(u32, decoded_size_upper_bound + size) orelse
         return error.CertificateAuthorityBundleTooBig;
     try bundle.bytes.ensureUnusedCapacity(gpa, needed_capacity);

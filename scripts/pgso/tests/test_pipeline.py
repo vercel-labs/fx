@@ -8,6 +8,7 @@ import os
 import pathlib
 import tempfile
 import types
+import time
 import unittest
 from unittest import mock
 
@@ -169,6 +170,23 @@ class PgsoPipelineTests(unittest.TestCase):
                 validate_temporal_link_map(link_map, self.paths.profile_use_object, names)
         with self.assertRaises(PgsoError):
             validate_temporal_link_map(link_map, self.root / "other.o", ("_alpha",))
+
+    def test_link_map_and_minos_fields_stay_on_their_line(self) -> None:
+        obj = self.paths.profile_use_object
+        good = (
+            f"# Object files:\n[ 1] {obj}\n# Sections:\n0x1000 0x8 __TEXT __text\n"
+            "# Symbols:\n0x1000 0x8 [ 1] _alpha\n"
+        )
+        self.assertEqual(1, validate_temporal_link_map(good, obj, ("_alpha",))["ordered_sections"])
+        for invalid in (
+            good.replace("0x1000 0x8 __TEXT __text\n", "0x1000\n0x8\n__TEXT\n__text\n"),
+            good.replace(f"[ 1] {obj}\n", f"[\n 1] {obj}\n"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                validate_temporal_link_map(invalid, obj, ("_alpha",))
+        self.assertEqual("26.0", macos._parse_minos("      minos 26.0\n"))
+        with self.assertRaises(PgsoError):
+            macos._parse_minos("      minos\n 26.0\n")
 
     def test_apple_ld_system_stub_drops_only_arm64e_x1_targets(self) -> None:
         stub = (
@@ -1909,6 +1927,20 @@ else:
 
         with self.assertRaisesRegex(PgsoError, "profile section alignment"):
             validate_profile_section_alignment(good.replace("2^14", "2^3", 1))
+        # otool -l indents each field under its "Section" line.
+        validate_profile_section_alignment("\n".join(
+            f"Section\n  sectname {name}\n   segname __DATA\n     align 2^14 (16384)\n    reloff 0"
+            for name in ("__llvm_prf_cnts", "__llvm_prf_data", "__llvm_prf_bits")
+        ))
+        # A field and its value stay on one line, and a name matches whole.
+        for invalid in (
+            good.replace("sectname __llvm_prf_cnts", "sectname\n__llvm_prf_cnts"),
+            good.replace("align 2^14 (16384)", "align\n2^14 (16384)", 1),
+            good.replace("align 2^14 (16384)", "align 2^14\n(16384)", 1),
+            good.replace("sectname __llvm_prf_cnts", "sectname __llvm_prf_cnts_x"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "profile section alignment"):
+                validate_profile_section_alignment(invalid)
 
     def good_candidate_metadata(self) -> CandidateMetadata:
         return CandidateMetadata(
@@ -1941,6 +1973,49 @@ else:
         ):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 parse_macos_link_contract(invalid)
+
+    def test_link_contract_fields_stay_on_their_line(self) -> None:
+        commands = self.good_candidate_metadata().load_commands
+        for invalid in (
+            commands.replace("platform 1", "platform\n1"),
+            commands.replace("sdk 26.4\n", "sdk\n26.4\n"),
+            commands.replace("stacksize 16777216", "stacksize\n 16777216"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                parse_macos_link_contract(invalid)
+
+    def test_link_contract_reading_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        commands = self.good_candidate_metadata().load_commands + " \n" * 40_000
+        start = time.perf_counter()
+        self.assertEqual(self.good_link_contract(), parse_macos_link_contract(commands))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
+    def zig_env_sdk(self, output: str) -> tuple[pathlib.Path, str]:
+        with mock.patch.object(macos, "_capture", return_value=output):
+            return macos._zig_darwin_sdk(pathlib.Path("zig"))
+
+    def zig_lib_dir(self) -> pathlib.Path:
+        lib_dir = self.root / "zig-lib"
+        sdk = lib_dir / "libc" / "darwin"
+        sdk.mkdir(parents=True)
+        (sdk / "libSystem.tbd").write_text("stub\n", encoding="utf-8")
+        (sdk / "SDKSettings.json").write_text('{"Version": "15.5"}', encoding="utf-8")
+        return lib_dir
+
+    def test_zig_lib_dir_is_read_from_its_own_line(self) -> None:
+        lib_dir = self.zig_lib_dir()
+        line = f"    .lib_dir = {json.dumps(str(lib_dir))},\n"
+        self.assertEqual((lib_dir.resolve() / "libc" / "darwin", "15.5"), self.zig_env_sdk(".{\n" + line + "}\n"))
+        start = time.perf_counter()
+        self.assertEqual("15.5", self.zig_env_sdk(" \n" * 40_000 + "}\n" + line)[1])
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        # A quoted path never runs past its line.
+        with self.assertRaisesRegex(PgsoError, "one lib_dir"):
+            self.zig_env_sdk('    .lib_dir = "/a\n/b",\n')
 
     def test_candidate_metadata_rejects_library_version_drift(self) -> None:
         metadata = self.good_candidate_metadata()

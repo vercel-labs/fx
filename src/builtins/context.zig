@@ -93,7 +93,7 @@ var embedded_prompt_buf: [embedded_prompt_len]u8 = undefined;
 /// The base prompt for hosts that present fx inside another application
 /// rather than a terminal. Built lazily into `.bss` storage from
 /// `gateway_system_prompt` so the binary ships one copy of the shared text.
-pub fn embeddedSystemPrompt() []const u8 {
+fn embeddedSystemPrompt() []const u8 {
     if (embedded_prompt_ready.load(.acquire)) return &embedded_prompt_buf;
     const io = io_mod.getIo();
     embedded_prompt_mutex.lockUncancelable(io);
@@ -116,7 +116,7 @@ pub fn embeddedSystemPrompt() []const u8 {
     return &embedded_prompt_buf;
 }
 
-pub fn modelPromptOverlay(model: []const u8) ?[]const u8 {
+fn modelPromptOverlay(model: []const u8) ?[]const u8 {
     _ = model;
     return null;
 }

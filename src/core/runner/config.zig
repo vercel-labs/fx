@@ -349,7 +349,7 @@ fn parseRules(
     };
     const rules = try arena.alloc(Rule, items.len);
     for (items, 0..) |item, index| {
-        const label = try arena.print("rules[{d}]", .{index});
+        const label = try indexLabel(arena, "rules", index);
         rules[index] = try parseRule(arena, diagnostic, profiles, item, label);
     }
     return rules;

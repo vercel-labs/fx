@@ -1579,6 +1579,40 @@ describe("cli: closed terminal", () => {
 });
 
 describe("cli: status", () => {
+  // A refused FX_GATEWAY_BASE_URL is a warning on every surface (`ConfigDiagnostic.isWarning`), as `fx ask` and the
+  // TUI show it, and the JSON on stdout stays clean.
+  test("status labels a refused FX_GATEWAY_BASE_URL as a warning on stderr", async () => {
+    const root = mkdtempSync(join(tmpdir(), "fx-e2e-status-base-url-warning-"));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    mkdirSync(join(home, ".fx"), { recursive: true, mode: 0o700 });
+    mkdirSync(workspace);
+    try {
+      const env = {
+        HOME: realpathSync(home),
+        AI_GATEWAY_API_KEY: "status-base-url-warning-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_GATEWAY_BASE_URL: "https://example.com/v1",
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+        FX_TEST_GATEWAY_MODELS_URL: "http://127.0.0.1:9/coding-agent/v1/models",
+      };
+      const cwd = realpathSync(workspace);
+      for (const args of [["status"], ["status", "--json"]]) {
+        const result = await runFx(args, { cwd, env });
+        expect(result.code).toBe(0);
+        const lines = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+        expect(lines).toEqual([
+          "fx: warning: FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        ]);
+        if (args.includes("--json")) expect(JSON.parse(result.stdout).kind).toBe("status");
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test(
     "status and doctor expose the MCP profile error that blocks ask startup",
     async () => {
@@ -9333,11 +9367,11 @@ const PICKER_TEAMS: PickerTeam[] = [
 ];
 
 /// Answers a Vercel sign-in and its team list with `teams`. `onTeams` runs as fx asks for the list, before the list is sent.
-function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
+function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void | Promise<void>) {
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
-    fetch(request) {
+    async fetch(request) {
       const url = new URL(request.url);
       const issuer = `http://127.0.0.1:${server.port}`;
       if (url.pathname === "/.well-known/openid-configuration") {
@@ -9368,7 +9402,7 @@ function startTeamPickerIssuer(teams: PickerTeam[], onTeams: () => void) {
         });
       }
       if (url.pathname === "/v2/teams") {
-        onTeams();
+        await onTeams();
         return Response.json({ teams });
       }
       return new Response("not found", { status: 404 });
@@ -9530,13 +9564,25 @@ describe("fx login team picker on a hung-up terminal", () => {
     mkdirSync(dir);
     const gateway = startLoginGateway();
     let pty: PtySession | null = null;
+    let resolvePty!: (session: PtySession) => void;
+    let rejectPty!: (err: unknown) => void;
+    const ptyReady = new Promise<PtySession>((resolve, reject) => {
+      resolvePty = resolve;
+      rejectPty = reject;
+    });
+    ptyReady.catch(() => {});
     // fx asks for the teams once the sign-in is done, so the hang-up comes right before the team choice.
-    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {
-      if (!pty) throw new Error("fx asked for the teams before its terminal was open");
-      pty.hangUp();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, async () => {
+      (await ptyReady).hangUp();
     });
     try {
-      pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+      try {
+        pty = await PtySession.launch({ bin: FX_BIN, args: ["login", "vercel"], env: loginEnv(home, issuer.issuerUrl, gateway.baseUrl), cwd: home, dir });
+        resolvePty(pty);
+      } catch (err) {
+        rejectPty(err);
+        throw err;
+      }
       expect(await pty.waitForExit(45_000)).toEqual({ code: 129, signal: null });
       expect(pty.stderr()).toBe("");
       expect(pty.output()).not.toContain("Select a Vercel team");

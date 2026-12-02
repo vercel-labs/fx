@@ -222,6 +222,40 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const a = @import("x.zig\n);\n'), [])
         self.assertEqual(unused('const a = @import("x.zig\\"\n);\n'), [])
 
+    def test_a_quoted_name_is_read_with_its_escapes_decoded(self) -> None:
+        # Zig compares names after decoding, so these all name one import.
+        self.assertEqual(unused('const @"a b" = @import("std");\nconst t = @"a\\x20b".mem;\n'), [])
+        self.assertEqual(unused('const ab = @import("x.zig");\nconst t = @"a\\x62".f;\n'), [])
+        self.assertEqual(unused('const @"a\\u{62}" = @import("x.zig");\nconst t = ab.f;\n'), [])
+        self.assertEqual(unused('const @"a\\x20b" = @import("x.zig");\n'), ["a b"])
+
+    def test_a_quoted_name_spelled_like_the_import_builtin_is_not_an_import(self) -> None:
+        # Only the builtin @import starts an import; a function named @"@import" does not.
+        for call in ('@"@import"', '@"\\x40import"'):
+            with self.subTest(call=call):
+                source = 'fn @"@import"(p: []const u8) u8 {\n    _ = p;\n    return 0;\n}\nconst x = ' + call + '("a.zig");\n'
+                self.assertEqual(unused(source), [])
+
+    def test_a_quoted_name_is_never_a_keyword_or_punctuation(self) -> None:
+        # @"break", @"while" and @"." are names, however they are spelled, so
+        # they do not make the name next to them a label or a member.
+        cases = {
+            "field named break": ('const S = struct {\n    {q}: N.mem.Allocator,\n};\n', ('@"break"', '@"\\x62reak"')),
+            "sentinel named while": ('const {q0} = 0;\nconst T = [N:{q}]u8;\n', ('@"while"', '@"\\x77hile"')),
+            "label named dot": ('fn f() u8 {\n    return {q}: {\n        break :{q} N.v;\n    };\n}\n', ('@"."', '@"\\x2e"')),
+        }
+        for label, (body, spellings) in cases.items():
+            for quoted in spellings:
+                with self.subTest(case=label, spelling=quoted):
+                    source = 'const N = @import("x.zig");\n' + body.replace("{q0}", spellings[0]).replace("{q}", quoted)
+                    self.assertEqual(unused(source), [])
+
+    def test_an_import_with_a_quoted_field_is_an_import(self) -> None:
+        for field in ('@"f"', '@"\\x66"', '@"a b"'):
+            with self.subTest(field=field):
+                self.assertEqual(unused('const a = @import("a.zig").' + field + ';\n'), ["a"])
+                self.assertEqual(unused('const a = @import("a.zig").' + field + '.g;\nconst t = a.h;\n'), [])
+
     def test_a_closed_quoted_name_is_a_name(self) -> None:
         self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
         self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])

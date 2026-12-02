@@ -326,6 +326,8 @@ pub fn refreshCredentialForAccount(
     }
 
     var credential = (loadCredentialForRefresh(alloc, transport, source, mode, rejected_token) catch |err| {
+        // A cancel ends the refresh quietly: it is not a failure (see prepareCredential).
+        if (err == error.Cancelled) return error.Cancelled;
         debug_trace.logf(
             "auth",
             "credential refresh provider failed source={t} mode={t} err={s}",
@@ -767,6 +769,11 @@ test "a cancel during an expired Codex login refresh stays a cancel through prep
         .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
         .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
     });
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
 
     try std.testing.expectError(error.Cancelled, prepareCredential(
         alloc,
@@ -775,6 +782,45 @@ test "a cancel during an expired Codex login refresh stays a cancel through prep
         .codex,
         null,
     ));
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "credential preparation failed") == null);
+}
+
+test "a cancel during an expired login refresh logs no refresh failure" {
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("expired-access", "team_fixture", 1);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    try std.testing.expectError(error.Cancelled, refreshCredentialForAccount(
+        CancelledCredentialTransport.provider,
+        alloc,
+        .fx_login,
+        .if_needed,
+        null,
+        null,
+    ));
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "credential refresh provider failed") == null);
+}
+
+/// The trace log's text, or empty when nothing was written to it.
+fn traceText(alloc: Allocator, path: []const u8) ![]u8 {
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer file.close(zio);
+    return io_mod.readFileToEnd(alloc, &file, 8192);
 }
 
 test "a cancelled credential load is never a failure in prepareResolvedCredential" {

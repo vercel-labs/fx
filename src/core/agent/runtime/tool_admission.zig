@@ -227,7 +227,6 @@ pub const TerminalValidationRetryState = struct {
     ) Allocator.Error!void {
         if (!std.mem.eql(u8, call.name, "shell")) return;
         if (try tool_result_errors.inspectTerminalActionFieldCorrection(
-            alloc,
             model_output,
         ) == null) return;
 

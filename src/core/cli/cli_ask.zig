@@ -2174,9 +2174,16 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
                 startup.credential_source_preference
             else
                 null;
+            // The same Ctrl-C rule as the startup refresh above: it ends a
+            // resumed session's refresh that has not sent.
+            var routed_transport: oauth_transport.Cancellable = .{
+                .inner = cfg.gateway_provider.oauth_transport,
+                .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
+                .cancel_until_sent = true,
+            };
             routed_credential = try auth_runtime.prepareCredential(
                 alloc,
-                cfg.gateway_provider.oauth_transport,
+                routed_transport.provider(),
                 cfg.secret_store,
                 ctx.provider,
                 preferred_source,

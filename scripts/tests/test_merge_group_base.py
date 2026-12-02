@@ -237,8 +237,8 @@ class MergeGroupBaseTests(unittest.TestCase):
         for detector, (workflow_name, name_line, _, _) in DETECTORS.items():
             with self.subTest(detector):
                 script = run_block((WORKFLOWS / workflow_name).read_text(encoding="utf-8"), name_line)
-                self.assertRegex(script, r'(?m)^\s*base="\$\(scripts/ci-diff-base\.sh\)"$')
-                self.assertNotRegex(re.sub(r"(?m)^\s*#.*$", "", script), r"HEAD\^1")
+                self.assertRegex(script, r'(?m)^[ \t]*base="\$\(scripts/ci-diff-base\.sh\)"$')
+                self.assertNotRegex(re.sub(r"(?m)^[ \t]*#.*$", "", script), r"HEAD\^1")
 
 
 if __name__ == "__main__":
