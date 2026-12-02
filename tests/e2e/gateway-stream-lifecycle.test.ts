@@ -97,7 +97,7 @@ function allReports(raw: string): Record<string, unknown>[] {
   }
   return out;
 }
-const DEFAULT_MODEL = "spacexai/grok-4.7";
+const DEFAULT_MODEL = "google/gemini-4-neon";
 /** What fx says when it cannot connect to the model catalog and drops fast
  * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
