@@ -4959,11 +4959,13 @@ describe("gateway stream lifecycle", () => {
       expect(resumedJson.tool_calls).toEqual([]);
 
       // The resume appends its turn and rewrites nothing before it. fx exited
-      // on its own, so a torn last line is a bug.
+      // on its own, so a torn last line is a bug, and so is a blank line: the
+      // raw lines are the records and one empty text after the last newline.
       const logAfterResume = readFileSync(logPath);
       expect(logAfterResume.subarray(0, logBeforeResume.length)).toEqual(logBeforeResume);
-      const appendedKinds = parseEndedJsonlLines<{ kind: string }>(logAfterResume.subarray(logBeforeResume.length).toString("utf8"))
-        .map((line) => line.kind);
+      const appended = logAfterResume.subarray(logBeforeResume.length).toString("utf8");
+      const appendedKinds = parseEndedJsonlLines<{ kind: string }>(appended).map((line) => line.kind);
+      expect(appended.split("\n")).toHaveLength(appendedKinds.length + 1);
       expect(appendedKinds).toContain("turn_committed");
     } finally {
       gateway.stop();
