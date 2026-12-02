@@ -184,7 +184,7 @@ function lastRecordClean(home: string, saved: any): boolean {
   if (!existsSync(saved.storeRoot(home))) return false;
   for (const id of saved.savedSessionIds(home)) {
     const text = readFileSync(join(saved.sessionDir(home, id), "log.jsonl"), "utf8");
-    for (const entry of saved.parseCompleteJsonlLines(text)) {
+    for (const entry of saved.parseEndedJsonlLines(text)) {
       if (entry.kind !== "item" || entry.type !== "recovery") continue;
       const hex = entry.data?.record;
       last = typeof hex === "string" && (Buffer.from(hex, "hex")[2]! & 1) !== 0;

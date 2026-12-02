@@ -56,7 +56,7 @@ import { readTapeFrames } from "./render-lab/tape";
 import { startModernMcpHttpFixture } from "./fixtures/mcp-modern-http";
 import { textReply } from "./gemini-review-fake";
 import { commandReplays, logLines, onlySessionId, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot } from "./saved-sessions";
-import { parseCompleteJsonlLines } from "./saved-sessions";
+import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
 const UPGRADE_TIMEOUT = TIMEOUT * 2;
@@ -16877,7 +16877,7 @@ function unfinishedRootTurns(home: string): string[] {
   const found: string[] = [];
   if (!existsSync(storeRoot(home))) return found;
   for (const id of rootSessionIds(home)) {
-    const lines = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = parseEndedJsonlLines<any>(readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8"));
     const started = lines.filter((line) => line.kind === "turn_started").length;
     const ended = lines.filter((line) => line.kind === "turn_committed" || line.kind === "turn_interrupted").length;
     if (started > ended) found.push("open");
