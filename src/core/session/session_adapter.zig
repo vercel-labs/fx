@@ -19211,6 +19211,241 @@ test "a fork's report lines leave out its source's subagents from before the for
     try testing.expectEqualStrings(kept_id, source_lines[1].finished.child);
 }
 
+fn reportChild(line: ReportLine) []const u8 {
+    return switch (line) {
+        .spawned => |l| l.child,
+        .finished => |l| l.child,
+        .taken => |l| l.child,
+    };
+}
+
+/// Seq of the `child_finished` line about `child` in session `id`'s log.
+fn childFinishedSeq(t: *TestHome, id: []const u8, child: []const u8) !u64 {
+    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1000);
+    defer page.deinit();
+    var found: ?u64 = null;
+    for (page.entries) |entry| {
+        const body = entry.body orelse continue;
+        switch (body) {
+            .child_finished => |line| if (std.mem.eql(u8, line.child, child)) {
+                found = entry.seq;
+            },
+            else => {},
+        }
+    }
+    return found orelse error.TestExpectedChildFinished;
+}
+
+/// The seq of the source line a fork was made at, from its line 1.
+fn forkOriginSeq(t: *TestHome, id: []const u8) !u64 {
+    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1);
+    defer page.deinit();
+    return page.entries[0].body.?.session_created.forked_from.?.seq;
+}
+
+/// Spawns `child_id` in its own turn of `parent`, runs it to one committed
+/// turn, and finishes it with its report owed, then commits that turn.
+fn delegateInTurn(t: *TestHome, parent: *Session, model: []u8, child_id: []const u8, work_id: []const u8) !void {
+    try parent.beginTurn();
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = work_id, .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+    {
+        const child = try Session.openChild(testing.allocator, &t.store, parent.id(), child_id, "/w", childSeed(model, "Be brief."));
+        defer child.close();
+        try child.commitTurn(assistantTurn("task", "done"), types.ConversationLanguage.default());
+    }
+    try parent.appendChildLines(&.{.{ .finished = .{ .child = child_id, .work_id = work_id, .outcome = .ok, .data = "{\"report\":true}" } }});
+    try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+}
+
+test "a subagent copy whose cut lands on its own subagent's child_finished line leaves that line out" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    const kid_id = "1786460757753-kept";
+    const grand_id = "1786460757753-grand";
+    try parent.beginTurn();
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = kid_id, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+    // Stays open until the fork: closing it writes a `closed` line that can
+    // fall before the fork point and become the cut instead of the finish.
+    const kid = try Session.openChild(alloc, &t.store, parent.id(), kid_id, "/w", childSeed(&model, "Be brief."));
+    defer kid.close();
+    try kid.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
+    // Outside a turn, after a committed turn: the kid's own subagent runs and finishes.
+    try kid.appendChildLines(&.{.{ .spawned = .{ .child = grand_id, .work_id = "g1", .data = "{\"fingerprint\":\"cd\",\"report\":\"final\"}" } }});
+    {
+        const grand = try Session.openChild(alloc, &t.store, kid.id(), grand_id, "/w", childSeed(&model, "Be brief."));
+        defer grand.close();
+        try grand.commitTurn(assistantTurn("task two", "done two"), types.ConversationLanguage.default());
+    }
+    try kid.appendChildLines(&.{.{ .finished = .{ .child = grand_id, .work_id = "g1", .outcome = .ok, .data = "{\"report\":true}" } }});
+    // The kid's last line is its grandchild's finish, written before the parent's fork point.
+    try parent.appendChildLines(&.{.{ .finished = .{ .child = kid_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
+    try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+
+    var forked = try forkSession(&t.store, alloc, parent.id());
+    defer forked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), forked.copied_agents);
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    const copies = try fork.children(alloc);
+    defer freeChildren(alloc, copies);
+    try testing.expectEqual(@as(usize, 1), copies.len);
+    const copy_id = copies[0].id;
+    // The copy's fork point is the kid's own child_finished line for the grandchild.
+    try testing.expectEqual(try childFinishedSeq(&t, kid_id, grand_id), try forkOriginSeq(&t, copy_id));
+
+    const copy = try Session.openChild(alloc, &t.store, fork.id(), copy_id, "/w", testSeed(&model));
+    defer copy.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const copy_lines = try copy.reportLines(arena.allocator());
+    for (copy_lines) |line| try testing.expect(!std.mem.eql(u8, grand_id, reportChild(line)));
+
+    // The kid itself still reads its grandchild's spawn and finish.
+    const own_lines = try kid.reportLines(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), own_lines.len);
+    try testing.expectEqualStrings(grand_id, own_lines[0].spawned.child);
+    try testing.expectEqualStrings(grand_id, own_lines[1].finished.child);
+}
+
+test "a fork's report lines keep its own owed reports and leave out the source's" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    const kid_a = "1786460757753-kept";
+    try delegateInTurn(&t, parent, &model, kid_a, "w1");
+
+    var forked = try forkSession(&t.store, alloc, parent.id());
+    defer forked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), forked.copied_agents);
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    const owned = try fork.children(alloc);
+    defer freeChildren(alloc, owned);
+    try testing.expectEqual(@as(usize, 1), owned.len);
+    const copy_a = owned[0].id;
+
+    const kid_b = "1786460757753-bee";
+    try delegateInTurn(&t, fork, &model, kid_b, "w2");
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = try fork.reportLines(a);
+    var spawned_b = false;
+    var finished_b = false;
+    for (lines) |line| {
+        const child = reportChild(line);
+        try testing.expect(!std.mem.eql(u8, kid_a, child));
+        try testing.expect(std.mem.eql(u8, kid_b, child) or std.mem.eql(u8, copy_a, child));
+        switch (line) {
+            .spawned => |l| if (std.mem.eql(u8, kid_b, l.child)) {
+                spawned_b = true;
+            },
+            .finished => |l| if (std.mem.eql(u8, kid_b, l.child)) {
+                finished_b = true;
+            },
+            .taken => {},
+        }
+    }
+    try testing.expect(spawned_b and finished_b);
+
+    const source_lines = try parent.reportLines(a);
+    try testing.expectEqual(@as(usize, 2), source_lines.len);
+    try testing.expectEqualStrings(kid_a, source_lines[0].spawned.child);
+    try testing.expectEqualStrings(kid_a, source_lines[1].finished.child);
+}
+
+test "a fork of a fork leaves out both earlier sessions' subagents" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const source = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer source.close();
+    const kid_a = "1786460757753-kept";
+    try delegateInTurn(&t, source, &model, kid_a, "w1");
+
+    var first_fork = try forkSession(&t.store, alloc, source.id());
+    defer first_fork.deinit(alloc);
+    const first = try Session.resumeSession(alloc, &t.store, .{ .id = first_fork.id }, "/w", .ask);
+    defer first.close();
+    const first_owned = try first.children(alloc);
+    defer freeChildren(alloc, first_owned);
+    try testing.expectEqual(@as(usize, 1), first_owned.len);
+    const copy_a = first_owned[0].id;
+
+    const kid_b = "1786460757753-bee";
+    try delegateInTurn(&t, first, &model, kid_b, "w2");
+
+    var second_fork = try forkSession(&t.store, alloc, first.id());
+    defer second_fork.deinit(alloc);
+    // B finished before the second fork's point, so the test covers a child of the first fork.
+    try testing.expect(try childFinishedSeq(&t, first.id(), kid_b) < try forkOriginSeq(&t, second_fork.id));
+    const second = try Session.resumeSession(alloc, &t.store, .{ .id = second_fork.id }, "/w", .ask);
+    defer second.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const lines = try second.reportLines(arena.allocator());
+    for (lines) |line| {
+        const child = reportChild(line);
+        try testing.expect(!std.mem.eql(u8, kid_a, child));
+        try testing.expect(!std.mem.eql(u8, kid_b, child));
+        try testing.expect(!std.mem.eql(u8, copy_a, child));
+    }
+}
+
+test "a fork's pre-fork lines past the first read page are left out too" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const source = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer source.close();
+    for (0..110) |_| try source.commitTurn(assistantTurn("question", "answer"), types.ConversationLanguage.default());
+    const kid_a = "1786460757753-late";
+    try delegateInTurn(&t, source, &model, kid_a, "w1");
+
+    var forked = try forkSession(&t.store, alloc, source.id());
+    defer forked.deinit(alloc);
+    // A's spawn must sit past the first 256-line read page of the fork's log.
+    var page = try t.store.manager.read(alloc, forked.id, .start, .forward, 1000);
+    defer page.deinit();
+    var spawned_at: ?usize = null;
+    for (page.entries, 0..) |entry, index| {
+        const body = entry.body orelse continue;
+        switch (body) {
+            .child_spawned => |line| if (std.mem.eql(u8, kid_a, line.child)) {
+                spawned_at = index;
+            },
+            else => {},
+        }
+    }
+    const index = spawned_at orelse return error.TestExpectedChildSpawned;
+    try testing.expect(index > 300);
+    try testing.expect(index >= replay_page_lines);
+
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const lines = try fork.reportLines(arena.allocator());
+    for (lines) |line| try testing.expect(!std.mem.eql(u8, kid_a, reportChild(line)));
+    // The source reads its own A lines from the same page, so the page is real.
+    const source_lines = try source.reportLines(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), source_lines.len);
+}
+
 test "forkSession refuses missing, invalid, child, and corrupt sessions" {
     const alloc = testing.allocator;
     const io = io_mod.getIo();
