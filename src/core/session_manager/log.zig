@@ -33,7 +33,7 @@ const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 /// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
 /// 8") on other targets. Every line of a resume and every page read is
 /// checked, so this is on the hot path.
-pub fn crc32c(bytes: []const u8) u32 {
+fn crc32c(bytes: []const u8) u32 {
     if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
         var c: u32 = 0xFFFF_FFFF;
         var i: usize = 0;
@@ -185,7 +185,7 @@ pub const Verdict = union(enum) {
 /// Feed complete lines in file order, then `finish` with the length of any
 /// bytes after the last newline. This is the one place that decides torn
 /// versus corrupt.
-pub const Scanner = struct {
+const Scanner = struct {
     /// Expected seq of the next line; null until the first good line when
     /// the scan starts in the middle of a file.
     next_seq: ?u64,
@@ -239,7 +239,7 @@ pub const Scanner = struct {
 };
 
 /// Pure: scans a whole byte range that starts at a line boundary.
-pub fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
+fn scanBytes(bytes: []const u8, base_offset: u64, next_seq: ?u64) struct { scanner: Scanner, verdict: Verdict } {
     var sc: Scanner = .init(base_offset, next_seq);
     var at: usize = 0;
     while (std.mem.findScalarPos(u8, bytes, at, '\n')) |nl| {

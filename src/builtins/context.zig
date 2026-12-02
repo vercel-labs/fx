@@ -31,7 +31,7 @@ const workspace_access = @import("../core/workspace/workspace_access.zig");
 const sort_utils = @import("../core/shared/sort_utils.zig");
 const shell_resolver = @import("../core/terminal/shell_resolver.zig");
 
-pub const gateway_system_prompt = @embedFile("system_prompt.md");
+const gateway_system_prompt = @embedFile("system_prompt.md");
 
 const terminal_identity = "You are fx, a local coding CLI assistant with tool access.";
 const embedded_identity = "You are fx, a coding agent with tool access. A client application hosts this conversation and displays your replies; do not describe yourself as running in a terminal.";
