@@ -65,6 +65,7 @@ import {
   tokenPassCatalog,
   turnSettled,
 } from "./tmux-helpers";
+import { CHILD_STEERING_DONE, CHILD_STEERING_FEEDBACK, CHILD_STEERING_PROMPT, startChildSteeringGateway } from "./child-steering";
 import {
   MODERN_HTTP_TOOL_RESULT,
   MODERN_MCP_VERSION,
@@ -2144,6 +2145,24 @@ function acpRulesBlock(folder: string, rules: string): string {
 
 function acpRulesReminder(folder: string): string {
   return `<scoped-rules-reminder from="${folder}/AGENTS.md" scope="${folder}">The rules fx added earlier for this folder still apply.</scoped-rules-reminder>`;
+}
+
+/// Starts a client with a full-access session for the script of
+/// `child-steering.ts`, with a trace of the child's worker, tools and shell.
+async function childSteeringClient(
+  root: ReturnType<typeof createIsolatedRoot>,
+  gateway: ReturnType<typeof startChildSteeringGateway>["gateway"],
+  tracePath: string,
+) {
+  const client = await AcpClient.create({
+    cwd: root.workspace,
+    env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,worker,tool,subagent,shell" },
+  });
+  await client.request("initialize", { protocolVersion: 1 }, 1);
+  await client.request("session/new", { mcpServers: [] }, 2);
+  await client.readLine(); // consume session/update notification
+  await client.request("session/set_mode", { modeId: "full-access" }, 3);
+  return client;
 }
 
 async function startAutoSession(client: AcpClient, hooks = false) {
@@ -17155,6 +17174,35 @@ describe("acp: model-independent", () => {
       } finally {
         await client?.close();
         gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // A parent's message to a working subagent is steering, as in the TUI
+  // (`tui-gateway-stream-lifecycle.test.ts`, "a parent's stop of a subagent
+  // turn stops the command its steering moved to the background"): the
+  // subagent's running command returns to its model with the steering notice
+  // and goes on running in the background.
+  test(
+    "ACP: a parent's message makes its subagent's running command yield",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-child-steered-yield-");
+      const run = startChildSteeringGateway(join(root.workspace, "child-command.pid"), FAKE_GATEWAY_MODEL);
+      try {
+        client = await childSteeringClient(root, run.gateway, join(root.root, "trace.log"));
+        const result = await runPrompt(client, CHILD_STEERING_PROMPT, 60_000);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.stringify(result.messages)).toContain(CHILD_STEERING_DONE);
+        expect(run.state.steeredChildBody).toContain("steering_notice");
+        expect(run.state.steeredChildBody).toContain(CHILD_STEERING_FEEDBACK);
+        expect(run.state.aliveWhenSteered).toBe(true);
+        expect(run.state.childCalls).toBe(2);
+        expect(client.stderr).not.toContain("panic");
+      } finally {
+        await client?.close();
+        run.cleanup();
         rmSync(root.root, { recursive: true, force: true });
       }
     },
