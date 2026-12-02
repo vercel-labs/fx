@@ -23,9 +23,9 @@
 # design and must pass. response-language-today.cfg is the guard before this
 # change: a digit before a word, as in "2what", made a clause English, so the
 # request was read as English and its reply in another script was dropped
-# (RequestedLanguageAccepted). response-language-limit.cfg admits the one case
-# design section 7 keeps as an assumption (AllowUnmarked), which the guard still
-# rejects (RequestedLanguageAccepted). Each response-language-mutation-*.cfg
+# (RequestedLanguageAccepted). response-language-limit.cfg admits, as an
+# assumption (AllowUnmarked), the one case that no text rule can remove, and the
+# guard still rejects it (RequestedLanguageAccepted). Each response-language-mutation-*.cfg
 # plants one defect, and the property it names must catch it:
 #
 #   ascii-ignored          rule a is not checked                           RequestedLanguageAccepted
