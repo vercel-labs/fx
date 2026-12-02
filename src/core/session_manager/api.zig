@@ -1500,7 +1500,16 @@ const api_tests = struct {
         // Children are never listed.
         const ids = try listIds(m, .all);
         defer freeIds(ids);
-        try expectIdsExactly(ids, &.{ fork_id, p_id });
+        // The parent and the fork are listed, once each, and the child never
+        // is. Their order is not fixed here: a fork carries the times of the
+        // turns it copied, so it can sort below its source.
+        for ([_][]const u8{ p_id, fork_id }) |id| {
+            var seen: usize = 0;
+            for (ids) |listed| if (std.mem.eql(u8, listed, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         for (ids) |id| try testing.expect(!std.mem.eql(u8, id, c_id));
 
         try testing.expectError(error.Busy, m.delete(p_id));
