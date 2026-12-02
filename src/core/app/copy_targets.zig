@@ -493,22 +493,26 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
     var pos: usize = 0;
     var column: usize = 0;
     // An item's block starts after its task box, as `scan` reads it, and a
-    // fence that opens there keeps that column until it closes.
+    // fence that opens there strips each body line to the column that
+    // `fenceBodyColumn` picks, until it closes.
     var item_fence: ?block.CodeFence = null;
-    var fence_column: usize = 0;
+    var fence_body_column: usize = 0;
     while (pos < source.len) {
         const start = pos;
         const line = nextLine(source, &pos);
         const item_column = if (indentation(line) == base_indent) listContentColumn(line) else null;
         var body: []const u8 = undefined;
         if (item_fence) |open| {
-            body = block.stripFenceIndent(line, fence_column);
+            body = block.stripFenceIndent(line, fence_body_column);
             if (block.closesCodeFence(line, open)) item_fence = null;
         } else if (item_column) |next_column| {
             column = next_column;
             body = listContent(line).?;
             item_fence = block.parseCodeFence(body);
-            fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+            if (item_fence) |open| {
+                const fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                fence_body_column = fenceBodyColumn(source[pos..], open, column, fence_column);
+            }
         } else {
             body = block.stripFenceIndent(line, column);
         }
@@ -516,6 +520,20 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
         try out.appendSlice(alloc, source[start + line.len .. pos]);
     }
     return out.toOwnedSlice(alloc);
+}
+
+// A fence after a task box sits right of the item's column. Its body can sit
+// at the fence or nearer the item, so strip the least indentation of its
+// nonblank lines, kept between the two columns, to keep the code's own.
+fn fenceBodyColumn(rest: []const u8, open: block.CodeFence, item_column: usize, fence_column: usize) usize {
+    var least = fence_column;
+    var pos: usize = 0;
+    while (pos < rest.len) {
+        const line = nextLine(rest, &pos);
+        if (block.closesCodeFence(line, open)) break;
+        if (!text_util.isBlankMarkdownLine(line)) least = @min(least, indentation(line));
+    }
+    return @max(least, item_column);
 }
 
 // Remove only Markdown indentation; preserve each original line ending.
@@ -877,6 +895,17 @@ test "task list items open fences and headings like other list items" {
     try std.testing.expectEqualStrings("# Task Heading\n", findTarget(targets, "heading_task_heading").?.text);
     try std.testing.expectEqualStrings("two space body\n", findTarget(targets, "code_two_space_body").?.text);
     for (targets) |target| try std.testing.expect(!std.mem.startsWith(u8, target.name, "code_task"));
+}
+
+test "a task list fence keeps the indentation inside its body" {
+    const reply = "- [X] ```python\n  def f():\n\n      return 1\n  ```\n" ++
+        "- [ ] ```\n    four\n      six\n    ```\n" ++
+        "- [x] ```\n      flush\n        nested\n      ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("def f():\n\n    return 1\n", findTarget(targets, "code_def_f").?.text);
+    try std.testing.expectEqualStrings("four\n  six\n", findTarget(targets, "code_four").?.text);
+    try std.testing.expectEqualStrings("flush\n  nested\n", findTarget(targets, "code_flush").?.text);
 }
 
 test "collect keeps at most max_targets targets" {

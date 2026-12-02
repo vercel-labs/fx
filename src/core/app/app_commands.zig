@@ -21,6 +21,7 @@ const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const copy_targets = @import("copy_targets.zig");
+const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
@@ -1598,7 +1599,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            var buffer: [3][]const u8 = undefined;
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
             if (replies.len == 0) {
                 try app.writeDomainNotice(.{
@@ -2751,7 +2752,7 @@ const ClipboardCommandFakeApp = struct {
     const Session = struct {
         replies: []const []const u8 = &.{},
 
-        fn copyReplies(self: *const Session, buffer: *[3][]const u8) []const []const u8 {
+        fn copyReplies(self: *const Session, buffer: [][]const u8) []const []const u8 {
             var count: usize = 0;
             var i = self.replies.len;
             while (i > 0 and count < buffer.len) {
