@@ -57,8 +57,18 @@ export const EXPECT: Record<string, Expect> = {
 export type Need = { op: Op["op"]; name?: string; ans?: string; ekind?: string; eby?: string };
 
 export const NEEDS: Record<string, Need[]> = {
-  "sdk-registered": [{ op: "call", name: "lookup" }, { op: "run", ekind: "file", eby: "hostTool" }],
-  "sdk-registered-onpermission": [{ op: "call", name: "lookup" }, { op: "run", ekind: "file", eby: "hostTool" }],
+  "sdk-registered": [
+    { op: "call", name: "lookup" },
+    { op: "ask" },
+    { op: "answer", ans: "yes" },
+    { op: "run", ekind: "file", eby: "hostTool" },
+  ],
+  "sdk-registered-onpermission": [
+    { op: "call", name: "lookup" },
+    { op: "ask" },
+    { op: "answer", ans: "yes" },
+    { op: "run", ekind: "file", eby: "hostTool" },
+  ],
   "sdk-unregistered": [{ op: "call", name: "missing" }, { op: "error" }],
   "sdk-provider": [{ op: "call", name: "web_search" }, { op: "run", ekind: "network", eby: "hostPower" }],
   "sdk-builtin": [{ op: "call", name: "read_file" }, { op: "error" }],
