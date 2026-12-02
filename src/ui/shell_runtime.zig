@@ -246,13 +246,17 @@ pub const TerminalState = struct {
         var len: usize = 0;
 
         while (len < buf.len) {
+            // Past the deadline, bytes that already wait are still read: a
+            // reply that came in time was only read late. The loop ends when
+            // none wait.
             const now_ms = io_mod.milliTimestamp();
-            if (now_ms >= deadline_ms) break;
-
-            const remaining_ms: i32 = @intCast(deadline_ms - now_ms);
+            const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
             const poll = try self.pollInput(remaining_ms);
             if (poll.closed()) break;
-            if (!poll.readable) continue;
+            if (!poll.readable) {
+                if (remaining_ms == 0) break;
+                continue;
+            }
 
             const n = try self.read(buf[len .. len + 1]);
             if (n == 0) break;
@@ -875,6 +879,29 @@ fn writeTestByte(fd: std.posix.fd_t, byte: u8) !void {
 fn testByteWaits(fd: std.posix.fd_t) !bool {
     var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     return try std.posix.poll(&fds, 0) == 1;
+}
+
+test "the startup cursor query reads a reply that waited past its deadline" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+    for ("\x1b[12;5R") |byte| try writeTestByte(stdin_pipe[1], byte);
+
+    const position = try terminal.readCursorPositionUntilDeadline(0);
+    try std.testing.expectEqual(@as(u16, 12), position.row);
+    try std.testing.expectEqual(@as(u16, 5), position.col);
+}
+
+test "the startup cursor query ends at its deadline when nothing waits" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try testNonblockingPipe();
+    defer closeTestPipe(stdin_pipe);
+    const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    const started = io_mod.milliTimestamp();
+    if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
 }
 
 test "inputWaiting and peekInput see the bytes stdin holds without waiting" {
