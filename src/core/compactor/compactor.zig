@@ -570,12 +570,12 @@ test "a kept turn's reasoning counts as bound only when its model's provider bin
     const caller: ModelCaller = .{
         .context = &unused,
         .vtable = &AnthropicBinds.vtable,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .provider = .gateway,
         .credential_source = null,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     var claude_steps = [_]types.ToolExecutionStep{.{ .provider_replay = claude }};
     var gemini_steps = [_]types.ToolExecutionStep{.{ .provider_replay = gemini }};
     const plain: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a") } };
@@ -598,12 +598,12 @@ test "a finished turn counts as bound when only one of its tool steps holds boun
     const caller: ModelCaller = .{
         .context = &unused,
         .vtable = &AnthropicBinds.vtable,
-        .model = "google/gemini-3-pro",
+        .model = "google/gemini-3-flash",
         .provider = .gateway,
         .credential_source = null,
     };
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     var steps = [_]types.ToolExecutionStep{ .{ .provider_replay = gemini }, .{ .provider_replay = claude } };
     // The answer's own replay does not bind, so only the second tool step
     // makes the turn bound.
@@ -623,7 +623,7 @@ test "turns fx's own summary kept with reasoning a provider binds are found, and
     };
     const binds: AnthropicOnly = .{};
     const claude: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-sonnet-4.6" }, .parts_json = "[]" };
-    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-pro" }, .parts_json = "[]" };
+    const gemini: types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "google/gemini-3-flash" }, .parts_json = "[]" };
     const signed: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = claude } };
     const unbound: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("q") }, .assistant = @constCast("a"), .provider_replay = gemini } };
     const fx_summary = "fx-compactor-v1\n{\"earlier\":\"e\"}";
@@ -673,7 +673,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
         .caller = .{
             .context = &unused,
             .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
-            .model = "google/gemini-3-pro",
+            .model = "google/gemini-3-flash",
             .provider = .gateway,
             .credential_source = .ai_gateway_api_key,
         },
@@ -693,7 +693,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
         .caller = .{
             .context = &unused,
             .vtable = &.{ .capabilities = Refusing.capabilities, .send = Refusing.send },
-            .model = "google/gemini-3-pro",
+            .model = "google/gemini-3-flash",
             .provider = .gateway,
             .credential_source = .ai_gateway_api_key,
         },

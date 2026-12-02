@@ -1249,11 +1249,11 @@ test "a provider's replies bind where its compaction policy compacts, unless it 
         }
     };
     const compacting: Provider = .{ .stream_fn = Policy.stream, .provider_compaction_fn = Policy.compaction };
-    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.1"));
-    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-pro"));
+    try std.testing.expect(compacting.bindsReasoning("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!compacting.bindsReasoning("google/gemini-3-flash"));
     // A host that writes no compaction block says which replies bind itself.
     const host: Provider = .{ .stream_fn = Policy.stream, .binds_reasoning_fn = Policy.bindsAll };
-    try std.testing.expect(host.bindsReasoning("google/gemini-3-pro"));
+    try std.testing.expect(host.bindsReasoning("google/gemini-3-flash"));
     const neither: Provider = .{ .stream_fn = Policy.stream };
-    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.1"));
+    try std.testing.expect(!neither.bindsReasoning("anthropic/claude-opus-5.5"));
 }

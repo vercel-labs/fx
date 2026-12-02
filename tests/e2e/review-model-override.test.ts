@@ -323,7 +323,7 @@ describe("review model override", () => {
   test(
     "review_model set to another gateway chat model keeps the gateway path with that model id",
     async () => {
-      const root = createIsolatedRoot({ review_model: "openai/gpt-5-alt" });
+      const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
@@ -347,7 +347,7 @@ describe("review model override", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("openai/gpt-5-alt");
+      ).toBe("openai/test-review-model");
       expect(jev.requests).toHaveLength(0);
     },
     TIMEOUT,
