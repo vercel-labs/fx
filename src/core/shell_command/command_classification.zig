@@ -1,8 +1,9 @@
 const std = @import("std");
 const lex = @import("command_lex.zig");
 
-/// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
-const whitespace = " \t\n";
+/// The shell's blanks and newline, from the lexer, so both read words alike.
+const whitespace = lex.whitespace;
+const is_whitespace = lex.is_whitespace;
 
 /// The bytes after which a new word starts, so a `#` there starts a comment:
 /// the shell's blanks and its operators.
@@ -371,10 +372,6 @@ fn ansiCQuoteEnd(input: []const u8, start: usize) ?usize {
         }
     }
     return null;
-}
-
-fn is_whitespace(ch: u8) bool {
-    return std.mem.findScalar(u8, whitespace, ch) != null;
 }
 
 pub fn is_env_assignment(token: []const u8) bool {
