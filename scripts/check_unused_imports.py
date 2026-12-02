@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from collections import Counter
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -42,22 +43,27 @@ from pathlib import Path
 
 ROOT_DIR = "src"
 
-STRING = r'"(?:[^"\\\n]|\\.)*"'
-# One step of reading Zig source, tried in this order at each position.
+# A string, char literal, or quoted name that is not closed on its line runs
+# to the line's end, where Zig reports it, so the next line is read as code. A
+# closed-only pattern would retry from each quote in the line, which is
+# quadratic.
+STRING = r'"(?:[^"\\\n]|\\.?)*(?:"|$)'
+# One step of reading Zig source, tried in this order at each position. No
+# token runs past its line, except a run of space.
 TOKEN = re.compile(
     rf"""
     (?P<comment>//[^\n]*)
     | (?P<multiline>\\\\[^\n]*)
     | (?P<quoted>@{STRING})
     | (?P<string>{STRING})
-    | (?P<char>'(?:[^'\\\n]|\\.)*')
+    | (?P<char>'(?:[^'\\\n]|\\.?)*(?:'|$))
     | (?P<builtin>@[A-Za-z_][A-Za-z0-9_]*)
     | (?P<number>[0-9][A-Za-z0-9_]*)
     | (?P<ident>[A-Za-z_][A-Za-z0-9_]*)
     | (?P<space>\s+)
     | (?P<punct>.)
     """,
-    re.VERBOSE | re.DOTALL,
+    re.VERBOSE | re.MULTILINE,
 )
 
 
@@ -84,7 +90,9 @@ def tokens(source: str) -> list[Token]:
         kind = match.lastgroup or "punct"
         text = match.group()
         if kind == "quoted":
-            out.append(Token("ident", text[2:-1], line))
+            # An unclosed quoted name names nothing; Zig rejects it.
+            if len(text) > 2 and text.endswith('"'):
+                out.append(Token("ident", text[2:-1], line))
         elif kind in ("ident", "builtin", "punct", "string"):
             out.append(Token(kind, text, line))
         line += text.count("\n")
@@ -174,16 +182,17 @@ def is_use(toks: list[Token], i: int) -> bool:
 
 def unused_in(path: str, source: str) -> list[UnusedImport]:
     toks = tokens(source)
-    unused: list[UnusedImport] = []
-    for decl in top_level_imports(toks):
-        name = toks[decl]
-        used = any(
-            j != decl and tok.kind == "ident" and tok.text == name.text and is_use(toks, j)
-            for j, tok in enumerate(toks)
-        )
-        if not used:
-            unused.append(UnusedImport(path, name.line, name.text))
-    return unused
+    decls = top_level_imports(toks)
+    names = {toks[decl].text for decl in decls}
+    declared = set(decls)
+    # One pass counts the uses of every imported name, so a file with many
+    # imports is still read once.
+    uses = Counter(
+        tok.text
+        for j, tok in enumerate(toks)
+        if tok.kind == "ident" and tok.text in names and j not in declared and is_use(toks, j)
+    )
+    return [UnusedImport(path, toks[decl].line, toks[decl].text) for decl in decls if uses[toks[decl].text] == 0]
 
 
 def tracked_zig_files(root: Path) -> list[str]:
