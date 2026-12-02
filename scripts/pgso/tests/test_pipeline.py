@@ -8,6 +8,7 @@ import os
 import pathlib
 import tempfile
 import types
+import time
 import unittest
 from unittest import mock
 
@@ -1903,6 +1904,49 @@ else:
         ):
             with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
                 parse_macos_link_contract(invalid)
+
+    def test_link_contract_fields_stay_on_their_line(self) -> None:
+        commands = self.good_candidate_metadata().load_commands
+        for invalid in (
+            commands.replace("platform 1", "platform\n1"),
+            commands.replace("sdk 26.4\n", "sdk\n26.4\n"),
+            commands.replace("stacksize 16777216", "stacksize\n 16777216"),
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(PgsoError):
+                parse_macos_link_contract(invalid)
+
+    def test_link_contract_reading_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        commands = self.good_candidate_metadata().load_commands + " \n" * 40_000
+        start = time.perf_counter()
+        self.assertEqual(self.good_link_contract(), parse_macos_link_contract(commands))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+
+    def zig_env_sdk(self, output: str) -> tuple[pathlib.Path, str]:
+        with mock.patch.object(macos, "_capture", return_value=output):
+            return macos._zig_darwin_sdk(pathlib.Path("zig"))
+
+    def zig_lib_dir(self) -> pathlib.Path:
+        lib_dir = self.root / "zig-lib"
+        sdk = lib_dir / "libc" / "darwin"
+        sdk.mkdir(parents=True)
+        (sdk / "libSystem.tbd").write_text("stub\n", encoding="utf-8")
+        (sdk / "SDKSettings.json").write_text('{"Version": "15.5"}', encoding="utf-8")
+        return lib_dir
+
+    def test_zig_lib_dir_is_read_from_its_own_line(self) -> None:
+        lib_dir = self.zig_lib_dir()
+        line = f"    .lib_dir = {json.dumps(str(lib_dir))},\n"
+        self.assertEqual((lib_dir.resolve() / "libc" / "darwin", "15.5"), self.zig_env_sdk(".{\n" + line + "}\n"))
+        start = time.perf_counter()
+        self.assertEqual("15.5", self.zig_env_sdk(" \n" * 40_000 + "}\n" + line)[1])
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        # A quoted path never runs past its line.
+        with self.assertRaisesRegex(PgsoError, "one lib_dir"):
+            self.zig_env_sdk('    .lib_dir = "/a\n/b",\n')
 
     def test_candidate_metadata_rejects_library_version_drift(self) -> None:
         metadata = self.good_candidate_metadata()

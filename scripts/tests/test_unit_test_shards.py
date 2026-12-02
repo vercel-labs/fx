@@ -30,7 +30,7 @@ def unit_cache_keys(workflow: str) -> list[str]:
     """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
     or without a trailing comment; keys built from an expression are left out."""
     keys = []
-    for value in re.findall(r"(?m)^\s+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
+    for value in re.findall(r"(?m)^[ \t]+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
         value = re.sub(r"[ \t]+#.*$", "", value).strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
@@ -390,6 +390,15 @@ class UnitTestShardTests(unittest.TestCase):
                 self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
         self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
         self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
+
+    def test_reading_unit_cache_keys_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        workflow = " \n" * 40_000 + "        with:\n          cache-key: ci-unit-ReleaseSafe\n"
+        start = time.perf_counter()
+        self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(workflow))
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
 
     def test_a_yaml_workflow_is_checked_for_unit_cache_keys_too(self) -> None:
         # GitHub runs .yaml workflows as well, so the key check reads them.

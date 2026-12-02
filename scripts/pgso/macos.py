@@ -73,7 +73,9 @@ def check_host() -> str:
 
 def _zig_darwin_sdk(zig: pathlib.Path) -> tuple[pathlib.Path, str]:
     output = _capture((str(zig), "env"), "Zig environment")
-    matches = re.findall(r'^\s*\.lib_dir = ("(?:[^"\\]|\\.)*"),\s*$', output, re.MULTILINE)
+    # Every part stays on its line: an indent or a path that may cross lines
+    # retries the later lines from each line start, which is quadratic.
+    matches = re.findall(r'^[ \t]*\.lib_dir = ("(?:[^"\\\n]|\\.)*"),[ \t]*$', output, re.MULTILINE)
     if len(matches) != 1:
         raise PgsoError("Zig environment must contain one lib_dir")
     try:
@@ -699,7 +701,7 @@ def _version_tuple(value: str) -> tuple[int, int, int]:
 def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
     commands: dict[str, list[str]] = {}
     for block in re.split(r"(?m)^Load command \d+\n", load_commands):
-        command = re.findall(r"(?m)^\s*cmd (LC_[A-Z0-9_]+)\s*$", block)
+        command = re.findall(r"(?m)^[ \t]*cmd (LC_[A-Z0-9_]+)[ \t]*$", block)
         if len(command) == 1:
             commands.setdefault(command[0], []).append(block)
 
@@ -709,8 +711,9 @@ def parse_macos_link_contract(load_commands: str) -> MacosLinkContract:
             raise PgsoError(f"Mach-O requires exactly one {kind}")
         return blocks[0]
 
+    # A field and its value stay on one line, as otool prints them.
     def field(block: str, key: str, pattern: str) -> str:
-        values = re.findall(rf"(?m)^\s*{re.escape(key)}\s+({pattern})\s*$", block)
+        values = re.findall(rf"(?m)^[ \t]*{re.escape(key)}[ \t]+({pattern})[ \t]*$", block)
         if len(values) != 1:
             raise PgsoError(f"invalid Mach-O {key}")
         return values[0]

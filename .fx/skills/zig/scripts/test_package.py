@@ -160,7 +160,7 @@ class Package(unittest.TestCase):
         toolchain = read("references", "toolchain.md")
         for needle in ("ziglang.org/download/index.json", "shasum -a 256", "zig-aarch64-macos-0.17.1.tar.xz"):
             self.assertIn(needle, toolchain)
-        self.assertNotRegex(toolchain, r"(?m)^\s*brew (upgrade|link|unlink) zig")
+        self.assertNotRegex(toolchain, r"(?m)^[ \t]*brew (upgrade|link|unlink) zig")
 
     def test_eisconn_gotcha_names_its_trigger(self):
         toolchain = read("references", "toolchain.md")
