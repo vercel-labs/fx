@@ -39,7 +39,7 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first"
+    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded"
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
@@ -54,7 +54,8 @@ ASSUME Mutant \in {
     "a2_marker_later",
     "a2_withdraw_before_composer",
     "a2_handback_withdraws",
-    "a2_merge_withdraw_first"
+    "a2_merge_withdraw_first",
+    "a2_waiting_unrecorded"
 }
 
 Prompts == 1..MaxPrompts
@@ -309,7 +310,11 @@ MergeGroup(new) ==
                    inFlightAccept, inFlightWithdraw, pendingRestoreWithdraw,
                    pendingRestoreComposer>>
 
-(* User submits prompt id (allowed whether turnOpen is TRUE or FALSE).      *)
+(* User submits prompt id (allowed whether turnOpen is TRUE or FALSE). In   *)
+(* fx acp a steer that arrives after the turn stopped taking input, and a   *)
+(* queued prompt, arrive this way while a turn is open and wait for the     *)
+(* next one. Mutant a2_waiting_unrecorded takes such an input with no       *)
+(* accepted record, as fx acp did, and the client still sees it taken.      *)
 Submit(id) ==
     /\ ~crashed
     /\ inSession
@@ -328,7 +333,9 @@ Submit(id) ==
               ELSE /\ log' = Append(log, LogRec("accepted", "none", id))
                    /\ UNCHANGED <<pendingFile, inFlightAccept>>
          [] Design = "a2" ->
-            /\ log' = Append(log, LogRec("accepted", "none", id))
+            /\ IF Mutant = "a2_waiting_unrecorded" /\ turnOpen
+                 THEN UNCHANGED log
+                 ELSE log' = Append(log, LogRec("accepted", "none", id))
             /\ UNCHANGED <<pendingFile, inFlightAccept>>
          [] Design = "b" ->
             /\ pendingFile' = Append(pendingFile, id)
@@ -402,7 +409,7 @@ ShowAccepted(id) ==
     /\ id \notin screen
     /\ CASE Design = "current" -> TRUE
          [] Design = "a"       -> (Mutant = "a_show_before_write" \/ HasAccepted(log, id))
-         [] Design = "a2"      -> (HasAccepted(log, id) \/ id \in failedAccept)
+         [] Design = "a2"      -> (HasAccepted(log, id) \/ id \in failedAccept \/ Mutant = "a2_waiting_unrecorded")
          [] Design = "b"       -> InSeq(pendingFile, id)
     /\ screen' = screen \cup {id}
     /\ everShown' = everShown \cup {id}
