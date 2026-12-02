@@ -332,4 +332,17 @@ DurableStops DurableStops-mutant-halt-late-others -
 DurableStops DurableStops-witness-halted NoHalted
 DurableStops DurableStops-witness-stuck NoStuck
 VERDICTS
+
+# DurableClose.tla: a close of the agent ends. It waits for the turns it runs
+# up to the hand-off budget, then cuts them off as handOff() does, and a later
+# open resumes them. The planted bug is today's unbounded wait: it fails
+# CloseEnds (a temporal property), and its -others run holds the hand-off
+# invariants. The witness reaches a closed state.
+echo "== DurableClose"
+tlc_verdicts <<'VERDICTS' || status=1
+DurableClose DurableClose -
+DurableClose DurableClose-unbounded temporal
+DurableClose DurableClose-unbounded-others -
+DurableClose DurableClose-witness-closed NotClosed
+VERDICTS
 exit "$status"
