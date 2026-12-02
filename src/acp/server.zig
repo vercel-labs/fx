@@ -13879,6 +13879,34 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     try std.testing.expectEqualSlices(u64, &.{joined}, pending.ids);
 }
 
+test "a session opens with its store's home as its capture home while workspace captures are on, and with none while they are off" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    test_host.store = try session_adapter.Store.open(alloc, home);
+    for ([_]bool{ true, false }) |captures| {
+        var state = ServerState{
+            .alloc = alloc,
+            .host = &test_host,
+            .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
+            .connection_id = 1,
+        };
+        defer state.deinit();
+        state.workspace_capture = captures;
+        const session = try openSession(&state, try acceptedInputTestSession(alloc, "s-capture", null), null);
+        if (captures) {
+            try std.testing.expectEqualStrings(test_host.store.?.home, session.capture_home orelse return error.TestExpectedCaptureHome);
+        } else {
+            try std.testing.expect(session.capture_home == null);
+        }
+    }
+}
+
 /// A saved v2 session with one committed turn and an open one, for the lock tests below.
 const LockTestLog = struct {
     tmp: std.testing.TmpDir,

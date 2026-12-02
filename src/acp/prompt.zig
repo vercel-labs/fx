@@ -52,6 +52,7 @@ const sessions = @import("sessions.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
 const agent_runtime = @import("../core/agent/agent_runtime.zig");
+const libfx = @import("../libfx/lib.zig");
 const runtime_user_hooks = @import("../core/agent/runtime/user_hooks.zig");
 const agent_execution_memory = @import("../core/agent/execution_memory.zig");
 const diff_mod = @import("../core/output/diff.zig");
@@ -7781,6 +7782,153 @@ test "ACP deps validate malformed registered calls" {
         .arguments_json = "{\"url\":1}",
     });
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
+}
+
+/// ACP's socket as `agentRuntimeDeps` built it by hand before the shared
+/// builder. L15 changes no field of it.
+fn handBuiltAcpSocket(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
+    const session = ctx.session;
+    var deps: agent_runtime.AgentRuntimeDeps = .{
+        .ctx = @ptrCast(ctx),
+        .observer = ctx.observer,
+        .agent_stream_provider = server.streamProviderFor(ctx.host, ctx.turn.provider),
+        .report_usage = reportUsage,
+        .flush_assistant_stream_per_content_chunk = host_target.is_wasm,
+        .render_assistant_text = false,
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.host.cfg.context_registry,
+        .context_enabled = ctx.session.context_enabled,
+        .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeSteeringBoundary,
+        // The web core's host keeps its steering queue, so the core asks it
+        // while a reply streams whether a steer should cut it short.
+        .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
+        .append_runtime_context = appendRuntimeContext,
+        .append_static_context = appendStaticContext,
+        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
+        .snapshot_mcp_definition = snapshotMcpDefinition,
+        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
+        .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
+        .resolve_tool_action_display_target = if (ctx.host.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
+        .describe_tool_action = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
+        .describe_tool_action_denied = describeToolActionDenied,
+        .permission_target_for_call = permissionTargetForCall,
+        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
+        .execute_tool_call = executeToolCall,
+        .publish_committed_file_handoff = publishCommittedFileHandoff,
+        .publish_deferred_tool_completion = publishDeferredToolCompletion,
+        .propagate_history_turn = propagateHistoryTurn,
+        .append_turn_piece = if (session.v2 != null)
+            appendTurnPiece
+        else if (session.journal != null)
+            appendJournalToolIntent
+        else
+            null,
+        // ACP leaves a refused or failed turn out of the history, and the host
+        // that holds the turn ends it: a libfx journal in `endJournalTurn`, and
+        // native `fx acp`'s v2 log in `dropRefusedV2Turn` and `dropFailedV2Turn`
+        // (`tests/tla/acp/AcpStopReasons.tla` dropped_failure).
+        .session_log_turns = false,
+        .record_usage = if (session.v2 != null) recordUsage else null,
+        .cache_warmer = acpCacheWarmer(ctx.host, session),
+        .save_prompt_images = if (session.v2 != null) savePromptImages else null,
+        .start_workspace_capture = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) startWorkspaceCapture else null,
+        .reach_workspace = if (comptime !turn_capture.supported) null else if (session.v2 != null and session.capture_home != null) reachWorkspace else null,
+        .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .recovery_checkpoint = if (session.journal != null)
+            .{
+                .set = setJournalProgress,
+                .clear = clearJournalProgress,
+            }
+        else
+            null,
+        .propagate_grant = retainAcpGrant,
+        // Bound on every turn: a member that does not list session.compaction still gets the done line.
+        .compaction_activity = .{
+            .begin = compactionBegin,
+            .running = compactionRunning,
+            .settle = compactionSettle,
+        },
+        .emit_event = emitEvent,
+        .save_route_recovery_status = saveRouteRecoveryStatus,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .model_catalog_failure = modelCatalogFailure,
+        .format_tool_execution_error = formatToolExecutionError,
+        .record_tool_call_rejected = recordToolCallRejected,
+        .record_tool_call_failed = recordToolCallFailed,
+    };
+    if (ctx.host.cfg.allowsNativeTools()) deps.release_agent_terminal_lease = releaseAgentTerminalLease;
+    return deps;
+}
+
+/// Fails when ACP's socket, or the shared builder's from ACP's parts, differs
+/// from the hand-built one.
+fn expectAcpSocketIsBuilders(ctx: *AcpContext) !void {
+    try libfx.socket.expectSameSocket(handBuiltAcpSocket(ctx), agentRuntimeDeps(ctx));
+    try libfx.socket.expectSameSocket(
+        handBuiltAcpSocket(ctx),
+        libfx.socket.build(acpSocketCore(ctx), acpSocketConfig(ctx), acpSocketOptions(ctx)),
+    );
+}
+
+test "ACP's socket is the shared builder's, field for field, with no saved session, a v2 log, a libfx journal, both, captures on, and native tools on and off" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    // Declared before the state, so the state closes its session before the store ends.
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, home, .auto);
+    defer state.deinit();
+    const Silent = struct {
+        fn write(_: ?*anyopaque, _: []const u8) !void {}
+    };
+    state.writer = frame_writer.Writer.initCallback(null, Silent.write);
+    const session = server.firstSession(&state).?;
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = session.session_id, .updates = turnUpdates(alloc, session, session.session_id) };
+
+    for ([_]bool{ true, false }) |native_tools| {
+        test_host.cfg.allow_native_tools = native_tools;
+        try expectAcpSocketIsBuilders(&ctx);
+    }
+    test_host.cfg.allow_native_tools = true;
+    const without_log = agentRuntimeDeps(&ctx);
+
+    session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+        .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    try expectAcpSocketIsBuilders(&ctx);
+    // The comparison sees the session log.
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_log, agentRuntimeDeps(&ctx)));
+
+    session.capture_home = home;
+    defer session.capture_home = null;
+    try expectAcpSocketIsBuilders(&ctx);
+
+    session.journal = .{ .writer = &session.client_writer };
+    defer session.journal = null;
+    try expectAcpSocketIsBuilders(&ctx);
+
+    const v2 = session.v2;
+    session.v2 = null;
+    defer session.v2 = v2;
+    try expectAcpSocketIsBuilders(&ctx);
 }
 
 test "a content filter block after a kept failed turn keeps end_turn" {
