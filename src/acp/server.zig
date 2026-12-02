@@ -2132,7 +2132,9 @@ pub fn closeSession(state: *ServerState, session: *ActiveSessionState) void {
 }
 
 /// Ends every membership this connection holds as `fx acp` exits. A session it left while another
-/// member still leads stays open: only this membership goes.
+/// member still leads stays open: only this membership goes. A session it left with no member closes
+/// only when this connection holds it last (`releaseMembershipAt`), so of two connections whose
+/// members both left it, one closes it and the other lets go.
 fn closeAllSessions(state: *ServerState) void {
     while (state.memberships.items.len > 0) {
         const index = state.memberships.items.len - 1;
@@ -2140,30 +2142,20 @@ fn closeAllSessions(state: *ServerState) void {
         switch (standing(membership)) {
             .follows => detachFollowerAt(state, index, .left),
             .led => closeSession(state, membership.session),
-            .left => if (sessionHasMembers(membership.session)) {
-                removeMembershipAt(state, index);
-            } else {
-                closeSession(state, membership.session);
-            },
+            .left => releaseMembershipAt(state, index, .left),
         }
     }
 }
 
 /// Whether this connection's end closes the session `membership` names: it leads the session, or it
-/// has left and no member remains. A follow is not closed here, and neither is a session another member leads.
+/// has left, no member remains, nobody closed it, and this connection holds it last. A follow is not
+/// closed here, and neither is a session another member leads or another holder closes.
 fn endsSession(membership: Membership) bool {
     return switch (standing(membership)) {
         .led => true,
         .follows => false,
-        .left => !sessionHasMembers(membership.session),
+        .left => lastHolderOfEmpty(membership.session),
     };
-}
-
-/// Whether a live member remains in `session`. Takes `audience_mutex`.
-fn sessionHasMembers(session: *ActiveSessionState) bool {
-    var audience = lockAudience(session);
-    defer audience.unlock();
-    return session.members.items.len > 0;
 }
 
 /// Closes every open session where the connection holds one, before it
@@ -2712,6 +2704,20 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
     closeSession(state, membership.session);
 }
 
+/// Whether the caller's hold is the last one on `session`, which nobody closed and which has no member
+/// left. The caller holds `audience_mutex`.
+fn lastHolderOfEmptyLocked(session: *const ActiveSessionState) bool {
+    return !session.closed and session.holders == 1 and session.members.items.len == 0;
+}
+
+/// `lastHolderOfEmptyLocked` under `audience_mutex`. A look only: the answer can change once the
+/// lock is let go, so a holder that closes or lets go on it decides in `keepIfLastHolder`.
+fn lastHolderOfEmpty(session: *ActiveSessionState) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    return lastHolderOfEmptyLocked(session);
+}
+
 /// Why a holder looks at whether it holds a session last: as it leaves, or again after it waited
 /// for the kept work, when a client may have joined meanwhile.
 const HolderLook = enum { not_last, joined_during_wait };
@@ -2726,7 +2732,7 @@ const HolderLook = enum { not_last, joined_during_wait };
 fn keepIfLastHolder(state: *ServerState, index: usize, look: HolderLook) bool {
     const session = state.memberships.items[index].session;
     var audience = lockAudience(session);
-    if (!session.closed and session.holders == 1 and session.members.items.len == 0) {
+    if (lastHolderOfEmptyLocked(session)) {
         audience.unlock();
         return true;
     }
