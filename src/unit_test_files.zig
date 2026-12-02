@@ -666,6 +666,7 @@ test {
     _ = @import("hooks/match.zig");
     _ = @import("hooks/merge.zig");
     _ = @import("hooks/protocol.zig");
+    _ = @import("libfx/lib.zig");
     _ = @import("main.zig");
     _ = @import("mcp/auth/client.zig");
     _ = @import("mcp/auth/discovery.zig");

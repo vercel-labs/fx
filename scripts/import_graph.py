@@ -56,6 +56,7 @@ DOORS = {
     "src/core/indexer": "src/core/indexer/indexer.zig",
     "src/core/recovery": "src/core/recovery/recovery.zig",
     "src/core/session_manager": "src/core/session_manager/api.zig",
+    "src/libfx": "src/libfx/lib.zig",
 }
 
 Edge = tuple[str, str]
