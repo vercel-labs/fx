@@ -24,7 +24,12 @@
 (*   line lock. Its last answers follow outside it.                        *)
 (* - reapSessionPrompt takes a finished turn out of the slot and marks it  *)
 (*   joining under the lock. It joins and frees the turn outside the lock, *)
-(*   then clears joining and wakes the waiters.                            *)
+(*   then clears joining and wakes the waiters. A reap that waits (a       *)
+(*   close, or the last holder's wait for a kept turn in                   *)
+(*   ServerState.deinit) leaves a turn that still runs in the slot, and    *)
+(*   takes it only once it is done, so a cancel or a close of another      *)
+(*   client still finds it. This model has no input end, so it shows that  *)
+(*   order through the close.                                              *)
 (* - promptFromFollower keeps a follower's session in use while its        *)
 (*   request runs (SharedSessions.retain, released after it), then runs    *)
 (*   handleSessionPrompt with the follower as the sender.                  *)
@@ -36,7 +41,8 @@
 (* - startClose sets closing under the line lock, unregisters the session  *)
 (*   from the shared table, and waits until no connection holds a use of   *)
 (*   it. closeSession then runs cancelAndReapPrompt, which answers the     *)
-(*   waiting input with -32800, stops the turn, and reaps it.              *)
+(*   waiting input with -32800, stops the turn, waits for it to end in its *)
+(*   slot, and reaps it.                                                   *)
 (*   destroySession drops the followers and frees the session.             *)
 (* - dispatch and dispatchNotification call reapPrompts first. It reaps    *)
 (*   the connection's own sessions only.                                   *)
@@ -487,11 +493,13 @@ CloseCancel ==
     /\ UNCHANGED <<slot, tcount, tstate, joins, tfreed, ptr, kind, reqs, users,
                    closing, registered, closeBegun, freed, joining, claimAfterClose>>
 
-\* The slot's turn is taken for the join. Design: the slot is cleared under the
-\* line lock. Today: it stays set until the free.
+\* The slot's turn is taken for the join. Design: the close waits while the turn
+\* runs, and takes it only once it is done (reapSessionPrompt with wait), clearing
+\* the slot under the line lock. Today: it takes the turn at once and the slot
+\* stays set until the free.
 CloseTakeSlot ==
     /\ pc[Owner] = "cTake"
-    /\ SlotStatus # "none"
+    /\ IF Rules THEN SlotStatus = "done" ELSE SlotStatus # "none"
     /\ ptr' = [ptr EXCEPT ![Owner] = slot]
     /\ slot' = IF Rules THEN 0 ELSE slot
     /\ pc' = [pc EXCEPT ![Owner] = "cJoin"]
@@ -628,6 +636,13 @@ NoLeakedWorker ==
 \* Once a close has begun, a new prompt is refused, not started. A claim made
 \* before the close is still reaped by the close (CloseTakeSlot).
 NoClaimAfterClose == ~claimAfterClose
+
+\* Forbids a turn that runs, or waits for its spawn, outside the slot. A turn stays
+\* in the slot from its claim until it is done, so a cancel or a close of another
+\* client, which reads the slot under the line lock, still finds the running turn.
+\* Today sets the slot only after the spawn, so this holds for the design only.
+RunningTurnStaysInSlot ==
+    Rules => \A t \in Turns : (tstate[t] \in {"claimed", "spawned"}) => (slot = t)
 
 \* A started close reaches the freed session.
 CloseFinishes == closeBegun ~> freed
