@@ -39,8 +39,9 @@ pub const Error = Allocator.Error || error{
 
 /// What a checkpoint records about the agent that saved it, so a resume can
 /// tell when it continues with another libfx, other tools, or another model.
-/// Each field is the host's opaque text, at most `max_meta_field_bytes`;
-/// empty when it gave none. Older checkpoints carry none, and readers that
+/// Each field is the host's opaque text, empty when it gave none: the model
+/// at most `durable_model.max_bytes`, the others at most
+/// `max_meta_field_bytes`. Older checkpoints carry none, and readers that
 /// predate it ignore it.
 pub const Meta = struct {
     libfx_version: []const u8 = "",
@@ -101,8 +102,8 @@ pub const Decoded = struct {
     }
 };
 
-/// `meta` is recorded when any of its fields is set; each must fit
-/// `max_meta_field_bytes`. The checkpoint holds every image's bytes.
+/// `meta` is recorded when any of its fields is set; each must fit its bound
+/// (`Meta.fits`). The checkpoint holds every image's bytes.
 pub fn encode(
     alloc: Allocator,
     history: []const types.HistoryTurn,
