@@ -167,6 +167,8 @@ pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
+    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
+    if (url_authority.hasSpaceOrControl(url)) return false;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
@@ -717,6 +719,22 @@ test "a loopback endpoint override refuses a bracketed host with text after it, 
     for ([_][]const u8{ "http://[::1]:43123/token", "http://127.0.0.1:43123/token", "http://localhost:43123/token" }) |url| {
         try std.testing.expect(isLoopbackHttpUrl(url));
     }
+}
+
+test "a loopback endpoint override refuses a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/token\r\nX-Injected: 1",
+        "http://127.0.0.1:43123/to\nken",
+        "http://127.0.0.1:43123/to ken",
+        "http://localhost:43123/to\tken",
+        "http://[::1]:43123/to\x7fken",
+    }) |url| {
+        std.testing.expect(!isLoopbackHttpUrl(url)) catch |err| {
+            std.debug.print("url {f}\n", .{std.zig.fmtString(url)});
+            return err;
+        };
+    }
+    try std.testing.expect(isLoopbackHttpUrl("http://127.0.0.1:43123/to%20ken"));
 }
 
 test "OAuth form codec preserves encoding and first-value query semantics" {

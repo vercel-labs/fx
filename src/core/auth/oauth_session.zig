@@ -705,6 +705,8 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
+    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
+    if (url_authority.hasSpaceOrControl(url)) return false;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
@@ -2002,6 +2004,24 @@ test "oauth E2E issuer override refuses a bracketed host with text after it" {
         error.InvalidE2EOAuthEndpoint,
         validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]evil.test:43123/oauth/token"),
     );
+}
+
+test "oauth E2E endpoint refuses a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/oauth/token\r\nX-Injected: 1",
+        "http://127.0.0.1:43123/oauth/to\nken",
+        "http://127.0.0.1:43123/oauth/to ken",
+        "http://localhost:43123/oauth/to\tken",
+        "http://[::1]:43123/oauth/to\x7fken",
+    }) |endpoint| {
+        validateE2EEndpoint("http://127.0.0.1:43123", endpoint) catch |err| {
+            try std.testing.expectEqual(error.InvalidE2EOAuthEndpoint, err);
+            continue;
+        };
+        std.debug.print("endpoint {f}\n", .{std.zig.fmtString(endpoint)});
+        return error.TestUnexpectedResult;
+    }
+    try validateE2EEndpoint("http://127.0.0.1:43123", "http://127.0.0.1:43123/oauth/to%20ken");
 }
 
 test "saving and loading an auth session gives back no block that still holds its tokens" {
