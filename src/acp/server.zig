@@ -2694,10 +2694,15 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
     if (!keepIfLastHolder(state, index, .not_last)) return;
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
-        const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
-        // Each call takes the line lock first, with no other lock of the session held.
-        if (!keeps and sessionPromptRunning(membership.session)) handleCancel(membership.session, false);
-        traceLastInputEnd(membership.session, keeps);
+        // Each call takes the line lock first, with no other lock of the session held. The stdio
+        // connection's end loop has already decided, and traced, what its input end does with a
+        // running turn, and its reap has ended the turn by the time it gets here, so only a running
+        // turn is decided and traced, once for each input end.
+        if (sessionPromptRunning(membership.session)) {
+            const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
+            if (!keeps) handleCancel(membership.session, false);
+            traceLastInputEnd(membership.session, keeps);
+        }
         reapSessionPrompt(membership.session, true);
         // A client that joined during the wait keeps the session: this holder only lets go of it, and
         // that client's leave closes it later (`tests/tla/acp/AcpSessionStaysOpen.tla`
@@ -3380,8 +3385,9 @@ fn runServer(
         const own_member = ownMember(&state, session);
         if (isOnlyMember(session, own_member.connection_id)) {
             const keeps = keepsTurns(own_member) or runningTurnKeeps(session);
+            const running = sessionPromptRunning(session);
             if (!keeps) handleCancel(session, false);
-            traceLastInputEnd(session, keeps);
+            if (running) traceLastInputEnd(session, keeps);
             if (!keeps) {
                 // The client can't answer any more, so what the turn waits on ends before the turn is awaited.
                 endClientInput(&state);
@@ -3400,7 +3406,8 @@ fn keepsTurns(member: *const Member) bool {
 }
 
 /// Traces what the last member's input end did with the session's running turn: `keep=true` lets it
-/// finish, and `keep=false` has stopped it, to be saved as interrupted. The line comes after the stop.
+/// finish, and `keep=false` has stopped it, to be saved as interrupted. The line comes after the stop,
+/// once for each input end that finds a running turn.
 fn traceLastInputEnd(session: *const ActiveSessionState, keeps: bool) void {
     debug_trace.logf("acp", "event=last_input_end session={s} keep={s}", .{ session.session_id, if (keeps) "true" else "false" });
 }
