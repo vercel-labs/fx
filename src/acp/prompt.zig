@@ -497,8 +497,9 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// The mode and permission policy the turn started with. They shape the
+    /// offers made at its start (the tool list and the MCP catalog). Permission
+    /// decisions read the session's live mode.
     captured_mode: ?[]const u8 = null,
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
@@ -1234,14 +1235,17 @@ const AcpContext = struct {
                 .gateway_chat_url = self.host.cfg.gateway_chat_url,
             });
         }
-        return self.toolContextWithGrants(grants_copy);
+        // A root turn's tools read the session's mode now, under the lock above, as its
+        // actions do. A subagent turn keeps the mode its admission captured.
+        const permission_mode = if (self.isSubagentTurn()) self.captured_permission_mode orelse session.permission_mode else session.permission_mode;
+        return self.toolContextWithGrants(grants_copy, permission_mode);
     }
 
     /// The tool context a call uses, with a grants slice the caller already
     /// owns: a subagent's turn passes an empty one, which
     /// `subagent_agent_adapter.run` replaces with `admission.grants`. The
     /// sign-in is the turn's own copy (`TurnSettings`).
-    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant) tool_runtime.Context {
+    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant, permission_mode: PermissionMode) tool_runtime.Context {
         const fourth_main_record = server.holdMain(self.session);
         defer fourth_main_record.drop();
         const fifth_main_record = server.holdMain(self.session);
@@ -1279,7 +1283,7 @@ const AcpContext = struct {
             .ultrafast_mode = self.turn.ultrafast_mode,
             .effort = self.turn.effort,
             .first_call_tool_choice = session.first_call_tool_choice,
-            .permission_mode = self.captured_permission_mode orelse session.permission_mode,
+            .permission_mode = permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
@@ -2627,7 +2631,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
         .provider_set = state.host.cfg.provider_set,
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -7948,7 +7952,7 @@ test "a tool context sends its turn's own copy of the sign-in" {
     // its admission's. Nothing is allocated here, so `std.testing.allocator`
     // would report a leak if this path copied the sign-in into memory nobody
     // frees.
-    const tool_ctx = ctx.toolContextWithGrants(&.{});
+    const tool_ctx = ctx.toolContextWithGrants(&.{}, ctx.session.permission_mode);
     try std.testing.expectEqualStrings(turn_settings.api_key, tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == turn_settings.api_key.ptr);
 }
