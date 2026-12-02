@@ -2571,7 +2571,7 @@ fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: Fo
             debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
         };
     }
-    // The audience lock is held, and no section that holds `session_write_mutex` takes it.
+    // Under the audience lock: this write takes only the log's own locks.
     withdrawLeavingSteers(session, taken.late.items);
     for (taken.late.items) |steer| {
         traceWaitingInputDropped(session, steer.request_id, leave);
@@ -4314,13 +4314,12 @@ fn withdrawQueuedSteer(state: *ServerState, session: *ActiveSessionState, from: 
 
 /// Withdraws the late steer or queued prompt that `from` sent as `requested` from the line, and
 /// first marks withdrawn the session log record a late steer carries, as `withdrawQueuedSteer`
-/// does: a log write that fails keeps it waiting. The caller holds the line lock.
+/// does: a log write that fails keeps it waiting. The caller holds the line lock, which keeps the
+/// steer from the next turn while the record is written, so no other lock is taken.
 fn withdrawWaitingLocked(state: *ServerState, session: *ActiveSessionState, from: ConnectionId, requested: jsonrpc.RequestId) bool {
     if (comptime has_v2_session_store) {
         if (session.waiting_prompts.lateInputIdLocked(from, requested)) |input_id| {
             if (session.v2) |v2| {
-                session.session_write_mutex.lockUncancelable(io_mod.getIo());
-                defer session.session_write_mutex.unlock(io_mod.getIo());
                 v2.recordInputWithdrawn(input_id) catch |err| {
                     debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
                     return false;
@@ -5854,7 +5853,12 @@ fn clearYieldRequest(session: *ActiveSessionState) void {
 /// running: a closing session's, ones dropped for lack of memory, and ones whose turn could not
 /// start or whose sender left. A failed write is traced; the steer's answer still says it never
 /// ran, and a later load at worst reports it again. Writes in chunks, so it allocates nothing.
-/// The caller holds neither the line lock nor `session_write_mutex`.
+///
+/// It takes no lock of the session's own, only the log's (`session_adapter.Session` orders its
+/// writes). Each steer has already left the steering runtime or the line under their locks, so no
+/// turn can deliver it. A follower's leave calls this under the audience lock, which is taken after
+/// `session_write_mutex` (a load's replay holds both), so taking `session_write_mutex` here could
+/// wait on itself.
 fn withdrawLeavingSteers(session: *ActiveSessionState, steers: []const libfx_steering.Steer) void {
     if (comptime !has_v2_session_store) return;
     const v2 = session.v2 orelse return;
@@ -5866,8 +5870,6 @@ fn withdrawLeavingSteers(session: *ActiveSessionState, steers: []const libfx_ste
             count += 1;
         }
         if (count == 0 or (count < chunk_buf.len and index + 1 < steers.len)) continue;
-        session.session_write_mutex.lockUncancelable(io_mod.getIo());
-        defer session.session_write_mutex.unlock(io_mod.getIo());
         v2.recordInputsWithdrawn(chunk_buf[0..count]) catch |err| {
             debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ count, @errorName(err) });
         };
@@ -13607,6 +13609,139 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqualSlices(u64, &.{joined}, pending.ids);
+}
+
+/// A saved v2 session with one committed turn and an open one, for the lock tests below.
+const LockTestLog = struct {
+    tmp: std.testing.TmpDir,
+    home_path: []u8,
+    store: session_adapter.Store,
+    v2: *session_adapter.Session = undefined,
+
+    fn init(self: *LockTestLog, alloc: Allocator) !void {
+        self.tmp = std.testing.tmpDir(.{});
+        try self.tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+        self.home_path = try io_mod.dirRealpathAlloc(alloc, self.tmp.dir, "home");
+        self.store = try session_adapter.Store.open(alloc, self.home_path);
+        var model = "m".*;
+        self.v2 = try session_adapter.Session.create(alloc, &self.store, "/tmp", .acp, .{
+            .preferences = .{ .provider = .gateway, .model = &model, .effort = .auto, .fast_mode = false },
+            .language = session_runtime.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+        try self.v2.commitTurn(.{ .assistant = .{
+            .user = .{ .text = @constCast("initial turn") },
+            .assistant = @constCast("initial reply"),
+        } }, session_runtime.ConversationLanguage.default());
+    }
+
+    fn deinit(self: *LockTestLog, alloc: Allocator) void {
+        self.store.deinit(alloc);
+        alloc.free(self.home_path);
+        self.tmp.cleanup();
+    }
+
+    fn pendingCount(self: *LockTestLog, alloc: Allocator) !usize {
+        var pending = try self.v2.pendingAcceptedInputs(alloc);
+        defer pending.deinit(alloc);
+        return pending.ids.len;
+    }
+};
+
+// A load holds `session_write_mutex` and then the audience lock, and a follower can leave
+// inside that hold (`joinSession`'s list of clients drops a follower whose write fails). The
+// leave's withdrawal must not wait for `session_write_mutex`, or it waits on itself. The test
+// thread holds that lock across the leave, so a withdrawal that takes it never returns.
+test "a follower's leave withdraws its waiting steer while session_write_mutex is held" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var log: LockTestLog = undefined;
+    try log.init(alloc);
+    defer log.deinit(alloc);
+
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openSession(&state, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
+    try joinMemberForTest(session, &follower);
+    try log.v2.beginTurn();
+    session.steering.open(alloc);
+    _ = try deliverSteerForTest(&follower, session, 7, "follower steer");
+    try std.testing.expectEqual(@as(usize, 1), try log.pendingCount(alloc));
+
+    {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        try std.testing.expect(leaveMember(&follower, session, .left));
+    }
+    try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
+    try std.testing.expect(session.steering.findQueuedRequest(follower.connection_id, .{ .integer = 7 }) == null);
+}
+
+// `$/cancel_request` for a late steer writes its withdrawal under the line lock alone. The
+// test thread holds `session_write_mutex` across the call, so a withdrawal that takes it
+// never returns.
+test "$/cancel_request withdraws a late steer's record without session_write_mutex" {
+    if (comptime host_target.is_wasm) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var log: LockTestLog = undefined;
+    try log.init(alloc);
+    defer log.deinit(alloc);
+
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    const session = try openSession(&state, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
+    try log.v2.beginTurn();
+    session.steering.open(alloc);
+    _ = try deliverSteerForTest(&state, session, 9, "late steer");
+
+    // The turn ends without taking it, and the line holds it, with its record, for the next turn.
+    const finished = finished: {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        break :finished try session.steering.finishTurn(alloc, alloc, "turn_finished");
+    };
+    defer {
+        libfx_steering.freeSenders(alloc, finished.absorbed);
+        alloc.free(finished.absorbed);
+        alloc.free(finished.untaken);
+    }
+    {
+        session.waiting_prompts.lock();
+        defer session.waiting_prompts.unlock();
+        try session.waiting_prompts.handBackLocked(alloc, finished.untaken);
+    }
+    try std.testing.expectEqual(@as(usize, 1), try log.pendingCount(alloc));
+
+    const from = ownMember(&state, session).connection_id;
+    {
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        session.waiting_prompts.lock();
+        defer session.waiting_prompts.unlock();
+        try std.testing.expect(withdrawWaitingLocked(&state, session, from, .{ .integer = 9 }));
+    }
+    try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
 }
 
 test "eb03: $/cancel_request traces unqueued steering cancellation" {

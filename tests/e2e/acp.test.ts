@@ -21978,6 +21978,115 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a follower's leave, a stop that hands steers back, and a withdrawn steer at the same time never hang, and each accepted input ends once in the log",
+    async () => {
+      // Three threads touch the waiting steers at once: the follower's connection leaves, the
+      // owner's session/cancel ends the turn and hands its untaken steers to the next turn, and the
+      // owner's $/cancel_request withdraws one of them. Every order is allowed. None may hang, and
+      // the log must end each accepted input once, delivered or withdrawn (RULES.md R3.4).
+      const root = createShortIsolatedRoot("fx-acp-steer-race-");
+      const tool = heldShellTool(root.root);
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        tool.response,
+        finalText("NEXT_TURN_DONE"),
+        finalText("SPARE_ONE"),
+        finalText("SPARE_TWO"),
+      ]);
+      const pick = <T,>(items: T[]): T => items[Math.floor(Math.random() * items.length)]!;
+      const plan = { order: pick(["leave-first", "stop-first", "withdraw-first"]), gapMs: pick([0, 0, 1, 3]) };
+      console.log(`steer race plan ${JSON.stringify(plan)}`);
+      let owner: AcpClient | undefined;
+      let follower: LeaderSocketClient | undefined;
+      try {
+        const started = await ownerWithSession(root, gateway);
+        owner = started.owner;
+        const sessionId = started.sessionId;
+        const mode = (await owner.request("session/set_mode", { sessionId, modeId: "full-access" }, 9)) as any;
+        expect(mode.error).toBeUndefined();
+        follower = await followSession(started.socket, sessionId, root);
+
+        sendPrompt(owner, 10, "RUNNING_PROMPT");
+        // A shell tool runs, so every steer waits.
+        await tool.waitUntilRunning();
+        follower.start("session/prompt", {
+          sessionId,
+          prompt: [{ type: "text", text: "FOLLOWER_STEER" }],
+          _meta: { "sh.fx/delivery": "steer" },
+        });
+        await expectRefusedWhileRunning(follower, sessionId);
+        for (const [id, text] of [[11, "OWNER_STEER_A"], [12, "OWNER_STEER_B"]] as const) {
+          owner.send({
+            jsonrpc: "2.0",
+            id,
+            method: "session/prompt",
+            params: { sessionId, prompt: [{ type: "text", text }], _meta: { "sh.fx/delivery": "steer" } },
+          });
+        }
+        const barrier = (await owner.request("session/set_mode", { sessionId, modeId: "full-access" }, 13)) as any;
+        expect(barrier.error).toBeUndefined();
+
+        const leave = () => follower!.close();
+        const stop = () => owner!.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        const withdraw = () => owner!.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 11 } });
+        const steps =
+          plan.order === "leave-first" ? [leave, stop, withdraw] : plan.order === "stop-first" ? [stop, withdraw, leave] : [withdraw, leave, stop];
+        for (const step of steps) {
+          step();
+          if (plan.gapMs > 0) await Bun.sleep(plan.gapMs);
+        }
+        tool.release();
+
+        const answers = await readUntilResponses(owner, [10, 11, 12], TIMEOUT);
+        expect(answers.responses.get(10)!.result.stopReason).toBe("cancelled");
+        // The untaken steer runs as the next turn.
+        expect(answers.responses.get(12)!.result.stopReason).toBe("end_turn");
+        const ranText = (text: string) => gateway.requests.some((request) => request.body.includes(text));
+        expect(ranText("OWNER_STEER_B")).toBe(true);
+        // The withdrawn steer is answered -32800 and never runs, or the next turn took it first.
+        const steerA = answers.responses.get(11)!;
+        if (steerA.error) {
+          expect(steerA.error.code).toBe(-32800);
+          expect(ranText("OWNER_STEER_A")).toBe(false);
+        } else {
+          expect(steerA.result.stopReason).toBe("end_turn");
+          expect(ranText("OWNER_STEER_A")).toBe(true);
+        }
+        // fx still answers.
+        const after = (await owner.request("session/set_mode", { sessionId, modeId: "full-access" }, 14)) as any;
+        expect(after.error).toBeUndefined();
+
+        // Each accepted input ends once: delivered by the turn that ran it, or withdrawn.
+        const unresolved = () => {
+          const events = readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8")
+            .trimEnd()
+            .split("\n")
+            .filter((line) => line.length > 0)
+            .map((line) => JSON.parse(line));
+          const ends = (id: number) =>
+            events.filter((event) => (event.kind === "input_delivered" || event.kind === "input_withdrawn") && event.id === id).length;
+          return events
+            .filter((event) => event.kind === "input_accepted")
+            .map((event) => ({ id: event.id, text: event.text, ends: ends(event.id) }))
+            .filter((input) => input.ends !== 1);
+        };
+        const deadline = Date.now() + 5_000;
+        while (unresolved().length > 0 && Date.now() < deadline) await Bun.sleep(50);
+        expect(unresolved()).toEqual([]);
+        console.log(`steer race outcome A=${steerA.error ? "withdrawn" : "ran"} follower=${ranText("FOLLOWER_STEER") ? "ran" : "withdrawn"}`);
+        expect(owner.stderr).toBe("");
+      } finally {
+        tool.release();
+        follower?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a steer sent before the held reply's first byte cuts the request short, and a session/close answers the steer the turn took with cancelled",
     async () => {
       // Once fx has sent the model request and no tool call has started, a steer stops it, even
