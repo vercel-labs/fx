@@ -436,8 +436,9 @@ const AcpContext = struct {
     history_committed: bool = false,
     auto_classifier: permission_auto_classifier.Classifier =
         permission_auto_classifier.Classifier.disabled(),
-    /// Mode and permission policy captured at prompt dispatch so mid-turn
-    /// session/set_mode changes never mutate a running turn.
+    /// The mode and permission policy the turn started with. They shape the
+    /// offers made at its start (the tool list and the MCP catalog). Permission
+    /// decisions read the session's live mode.
     captured_mode: ?[]const u8 = null,
     captured_permission_mode: ?PermissionMode = null,
     current_prompt_input: ?*ParsedPromptInput = null,
@@ -586,14 +587,17 @@ const AcpContext = struct {
                 .gateway_chat_url = self.host.cfg.gateway_chat_url,
             });
         }
-        return self.toolContextWithGrants(grants_copy);
+        // A root turn's tools read the session's mode now, under the lock above, as its
+        // actions do. A subagent turn keeps the mode its admission captured.
+        const permission_mode = if (self.isSubagentTurn()) self.captured_permission_mode orelse session.permission_mode else session.permission_mode;
+        return self.toolContextWithGrants(grants_copy, permission_mode);
     }
 
     /// The tool context a call uses, with a grants slice the caller already
     /// owns: a subagent's turn passes an empty one, which
     /// `subagent_agent_adapter.run` replaces with `admission.grants`. The
     /// sign-in is the turn's own copy (`TurnSettings`).
-    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant) tool_runtime.Context {
+    fn toolContextWithGrants(self: *AcpContext, permission_grants: []const PermissionGrant, permission_mode: PermissionMode) tool_runtime.Context {
         const fourth_main_record = server.holdMain(self.session);
         defer fourth_main_record.drop();
         const fifth_main_record = server.holdMain(self.session);
@@ -631,7 +635,7 @@ const AcpContext = struct {
             .ultrafast_mode = self.turn.ultrafast_mode,
             .effort = self.turn.effort,
             .first_call_tool_choice = session.first_call_tool_choice,
-            .permission_mode = self.captured_permission_mode orelse session.permission_mode,
+            .permission_mode = permission_mode,
             .permission_grants = permission_grants,
             .permission_rules = session.permission_rules,
             .tool_registry = self.toolRegistry(),
@@ -1916,7 +1920,7 @@ pub fn runSubagentChild(
     return subagent_agent_adapter.run(.{
         .toolbox_behind = child_projection.toolbox_builtins,
         .host = subagent_host,
-        .tool_context = ctx.toolContextWithGrants(&.{}),
+        .tool_context = ctx.toolContextWithGrants(&.{}, ctx.captured_permission_mode orelse ctx.session.permission_mode),
         .provider_set = state.host.cfg.provider_set,
         .system_prompt = state.host.cfg.prompt_policy.systemPromptFor(state.terminal_ui),
         .model_prompt_overlay = state.host.cfg.prompt_policy.modelPromptOverlay(admission.model),
@@ -1931,6 +1935,7 @@ pub fn runSubagentChild(
         .workspace_capture = childCaptureTarget(active),
         .user_hooks = active.hooksRuntime(),
         .hooks_trust_required = true,
+        .root_permission_mode = .{ .context = &ctx, .snapshot = acpSnapshotRootPermissionMode },
     }, turn, message, admission, cancel);
 }
 
@@ -2065,6 +2070,72 @@ test "libfx inline prompt source references survive capture without a filesystem
     try with_store.captureImagesInline(alloc);
     try std.testing.expectEqualStrings("host:original", with_store.images[0].source_ref.?);
     try std.testing.expectEqual(@as(usize, 0), attachments.taken);
+}
+
+test "a queued prompt's record text is the text its turn's parse gives" {
+    const alloc = std.testing.allocator;
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+    const image = "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"" ++ png ++ "\"}";
+    const cases = [_][]const u8{
+        // Text only.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"one\"},{\"type\":\"text\",\"text\":\"two\"}]}",
+        // Image only.
+        "{\"prompt\":[" ++ image ++ "]}",
+        // Text and an image.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"look\"}," ++ image ++ "]}",
+        // Two images, with text between them.
+        "{\"prompt\":[" ++ image ++ ",{\"type\":\"text\",\"text\":\"and\"}," ++ image ++ "]}",
+        // An image a libfx host names by its source, with no bytes.
+        "{\"prompt\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"sourceRef\":\"host:original\"}]}",
+        // A resource's text, under its file line, and without a uri.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"see\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/a.txt\",\"text\":\"body\"}}]}",
+        "{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"uri\":\"https://example.com/a\",\"text\":\"remote\"}}," ++ image ++ "]}",
+        "{\"prompt\":[{\"type\":\"resource\",\"resource\":{\"text\":\"no uri\"}}]}",
+        // A resource with no text gives none.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"only\"},{\"type\":\"resource\",\"resource\":{\"uri\":\"file:///tmp/b.txt\"}}]}",
+        // Blocks the parse passes over give no text.
+        "{\"prompt\":[{\"type\":\"resource_link\",\"uri\":\"file:///tmp/c.txt\",\"name\":\"c\"},{\"type\":\"audio\",\"data\":\"AA==\",\"mimeType\":\"audio/wav\"},7,{\"text\":\"untyped\"},{\"type\":\"text\",\"text\":5},{\"type\":\"text\",\"text\":\"kept\"}]}",
+        // Empty text blocks still take their line.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"\"},{\"type\":\"text\",\"text\":\"after\"}]}",
+        // No blocks.
+        "{\"prompt\":[]}",
+    };
+    for (cases) |params| {
+        var parsed = try parsePromptInput(alloc, params);
+        defer parsed.deinit(alloc);
+        const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
+        defer json.deinit();
+        const queued = try queuedPromptText(alloc, json.value.object);
+        defer alloc.free(queued);
+        std.testing.expectEqualStrings(parsed.text, queued) catch |err| {
+            std.debug.print("prompt: {s}\n", .{params});
+            return err;
+        };
+    }
+}
+
+test "a queued prompt the turn's parse refuses keeps its text blocks only" {
+    const alloc = std.testing.allocator;
+    const cases = [_][]const u8{
+        // Bytes that are not canonical base64.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"Zh==\"}]}",
+        // An image with no media type.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"data\":\"AA==\"}]}",
+        // A host attachment, which only a libfx host's store holds.
+        "{\"prompt\":[{\"type\":\"text\",\"text\":\"keep\"},{\"type\":\"image\",\"mimeType\":\"image/png\",\"_meta\":{\"sh.fx/attachment\":3}}]}",
+    };
+    for (cases) |params| {
+        if (parsePromptInput(alloc, params)) |accepted| {
+            var kept = accepted;
+            kept.deinit(alloc);
+            return error.TestUnexpectedResult;
+        } else |_| {}
+        const json = try std.json.parseFromSlice(std.json.Value, alloc, params, .{});
+        defer json.deinit();
+        const queued = try queuedPromptText(alloc, json.value.object);
+        defer alloc.free(queued);
+        try std.testing.expectEqualStrings("keep", queued);
+    }
 }
 
 const PendingPromptImage = struct {
@@ -2281,6 +2352,73 @@ fn ownedCallIds(alloc: Allocator, value: std.json.Value) Allocator.Error![][]u8 
     return ids.toOwnedSlice(alloc);
 }
 
+/// A turn's text from its prompt's blocks: a text block's text, `[Image #N]` for each image, and
+/// a resource's text under its `File:` line, each on a line of its own. The turn's parse and a
+/// queued prompt's accepted record (`queuedPromptText`) both join it here.
+const PromptText = struct {
+    buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PromptText, alloc: Allocator) void {
+        self.buf.deinit(alloc);
+    }
+
+    fn startLine(self: *PromptText, alloc: Allocator) Allocator.Error!void {
+        if (self.buf.items.len > 0) try self.buf.append(alloc, '\n');
+    }
+
+    fn addText(self: *PromptText, alloc: Allocator, text: []const u8) Allocator.Error!void {
+        try self.startLine(alloc);
+        try self.buf.appendSlice(alloc, text);
+    }
+
+    fn addImage(self: *PromptText, alloc: Allocator, id: usize) Allocator.Error!void {
+        // Room for the longest id a usize holds.
+        var placeholder: [64]u8 = undefined;
+        try self.startLine(alloc);
+        try self.buf.appendSlice(alloc, image_attachments.formatImagePlaceholder(&placeholder, id) catch unreachable);
+    }
+
+    fn addResource(self: *PromptText, alloc: Allocator, uri: []const u8, text: []const u8) Allocator.Error!void {
+        try self.startLine(alloc);
+        if (uri.len > 0) {
+            try self.buf.appendSlice(alloc, "File: ");
+            try self.buf.appendSlice(alloc, uri);
+            try self.buf.append(alloc, '\n');
+        }
+        try self.buf.appendSlice(alloc, text);
+    }
+};
+
+/// The text a queued prompt's accepted record keeps: the text its turn's parse gives `params`,
+/// with its images numbered from 1, so a prompt with only an image still has a record. A prompt
+/// the parse refuses keeps its text blocks only, and its turn refuses it when it runs. The parse
+/// reads no host attachments here: only a libfx host has them, and the turn takes them. Caller
+/// owns the text.
+pub fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var parsed = parsePromptValue(alloc, .{ .object = params }, 1, null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return textBlocksText(alloc, params),
+    };
+    defer parsed.deinit(alloc);
+    return alloc.dupe(u8, parsed.text);
+}
+
+/// The text blocks of `params`'s prompt, joined as a turn joins them. Caller owns the text.
+fn textBlocksText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var text: PromptText = .{};
+    errdefer text.deinit(alloc);
+    const prompt = params.get("prompt") orelse return text.buf.toOwnedSlice(alloc);
+    if (prompt != .array) return text.buf.toOwnedSlice(alloc);
+    for (prompt.array.items) |block| {
+        if (block != .object) continue;
+        const kind = block.object.get("type") orelse continue;
+        const value = block.object.get("text") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) continue;
+        try text.addText(alloc, value.string);
+    }
+    return text.buf.toOwnedSlice(alloc);
+}
+
 fn parsePromptInputWithFirstImageId(
     alloc: Allocator,
     params_json: []const u8,
@@ -2291,33 +2429,44 @@ fn parsePromptInputWithFirstImageId(
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{}) catch
         return .{ .text = try alloc.dupe(u8, "") };
     defer parsed.deinit();
+    return parsePromptValue(alloc, parsed.value, first_image_id, attachments);
+}
 
-    if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
+/// `parsePromptInputWithFirstImageId` on params that are already parsed. `first_image_id` is at
+/// least 1. The result owns copies of what it keeps from `params`.
+fn parsePromptValue(
+    alloc: Allocator,
+    params: std.json.Value,
+    first_image_id: usize,
+    attachments: ?host_attachments.Store,
+) !ParsedPromptInput {
+    std.debug.assert(first_image_id != 0);
+    if (params != .object) return .{ .text = try alloc.dupe(u8, "") };
 
-    const continue_recovery = acp_types.metaBool(parsed.value.object, "sh.fx/continueRecovery") orelse false;
-    const fresh_output = acp_types.metaBool(parsed.value.object, "sh.fx/freshOutput") orelse false;
-    const input_id: ?[]const u8 = if (acp_types.metaField(parsed.value.object, "sh.fx/inputId")) |value|
+    const continue_recovery = acp_types.metaBool(params.object, "sh.fx/continueRecovery") orelse false;
+    const fresh_output = acp_types.metaBool(params.object, "sh.fx/freshOutput") orelse false;
+    const input_id: ?[]const u8 = if (acp_types.metaField(params.object, "sh.fx/inputId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
     else
         null;
-    const input_accepted = acp_types.metaBool(parsed.value.object, "sh.fx/inputAccepted") orelse false;
-    const turn_id: ?[]const u8 = if (acp_types.metaField(parsed.value.object, "sh.fx/turnId")) |value|
+    const input_accepted = acp_types.metaBool(params.object, "sh.fx/inputAccepted") orelse false;
+    const turn_id: ?[]const u8 = if (acp_types.metaField(params.object, "sh.fx/turnId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
     else
         null;
-    const rerun_value = acp_types.metaField(parsed.value.object, "sh.fx/rerun");
+    const rerun_value = acp_types.metaField(params.object, "sh.fx/rerun");
     // A JavaScript host gives a time it can hold as a number.
-    const yield_at_ms: ?i64 = if (acp_types.metaInteger(parsed.value.object, "sh.fx/yieldAt")) |ms|
+    const yield_at_ms: ?i64 = if (acp_types.metaInteger(params.object, "sh.fx/yieldAt")) |ms|
         if (ms > 0 and ms <= max_host_time_ms) ms else null
     else
         null;
 
-    const prompt_arr = parsed.value.object.get("prompt") orelse
+    const prompt_arr = params.object.get("prompt") orelse
         return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
     if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
 
-    var text_buf: std.ArrayList(u8) = .empty;
-    defer text_buf.deinit(alloc);
+    var prompt_text: PromptText = .{};
+    defer prompt_text.deinit(alloc);
     var targets: std.ArrayList(context_contract.ApplicableTarget) = .empty;
     defer {
         for (targets.items) |target| alloc.free(@constCast(target.path));
@@ -2342,10 +2491,7 @@ fn parsePromptInputWithFirstImageId(
 
         if (std.mem.eql(u8, block_type.string, "text")) {
             if (block.object.get("text")) |text_val| {
-                if (text_val == .string) {
-                    if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-                    try text_buf.appendSlice(alloc, text_val.string);
-                }
+                if (text_val == .string) try prompt_text.addText(alloc, text_val.string);
             }
         } else if (std.mem.eql(u8, block_type.string, "image")) {
             const media_type_value = block.object.get("mimeType") orelse return error.InvalidPromptImage;
@@ -2374,11 +2520,7 @@ fn parsePromptInputWithFirstImageId(
 
             const image_id = std.math.add(usize, first_image_id, pending_images.items.len) catch
                 return error.ImageIdOverflow;
-            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-            var placeholder: std.Io.Writer.Allocating = .init(alloc);
-            defer placeholder.deinit();
-            try image_attachments.writeImagePlaceholder(&placeholder.writer, image_id);
-            try text_buf.appendSlice(alloc, placeholder.writer.buffered());
+            try prompt_text.addImage(alloc, image_id);
 
             const media_type = try alloc.dupe(u8, media_type_value.string);
             errdefer alloc.free(media_type);
@@ -2425,15 +2567,7 @@ fn parsePromptInputWithFirstImageId(
                         }
                     }
                     if (resource.object.get("text")) |text_val| {
-                        if (text_val == .string) {
-                            if (text_buf.items.len > 0) try text_buf.append(alloc, '\n');
-                            if (uri.len > 0) {
-                                try text_buf.appendSlice(alloc, "File: ");
-                                try text_buf.appendSlice(alloc, uri);
-                                try text_buf.append(alloc, '\n');
-                            }
-                            try text_buf.appendSlice(alloc, text_val.string);
-                        }
+                        if (text_val == .string) try prompt_text.addResource(alloc, uri, text_val.string);
                     }
                 }
             }
@@ -2441,7 +2575,7 @@ fn parsePromptInputWithFirstImageId(
     }
 
     var result = ParsedPromptInput{
-        .text = try alloc.dupe(u8, text_buf.items),
+        .text = try alloc.dupe(u8, prompt_text.buf.items),
         .continue_recovery = continue_recovery,
         .fresh_output = fresh_output,
         .input_accepted = input_accepted,
@@ -2521,6 +2655,14 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
     return session.session_rt.cacheWarmer();
 }
 
+/// The session's permission mode now. `selectSessionMode` writes it under
+/// `subagent_authority_mutex`, so this read takes that lock too and holds nothing else.
+/// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
+fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    return server.liveSessionPermissionMode(ctx.host, ctx.session);
+}
+
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     const session = ctx.session;
     session.capture_home = if (!ctx.session.workspace_capture)
@@ -2558,6 +2700,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
@@ -2952,12 +3095,13 @@ test "a tool call a finished turn left open reads as the turn's outcome" {
 
 fn appendRuntimeContext(raw_ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) !void {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const session = ctx.session;
     try ctx.host.cfg.context_registry.appendDefaultTransient(.{
         .workspace_root = ctx.session.workspace_root,
         .access_scope = ctx.session.workspace.access.scope(ctx.session.workspace_root),
         .interactive = false,
-        .permission_mode = ctx.captured_permission_mode orelse session.permission_mode,
+        // The mode now, as the TUI's note reads it (`src/core/app/app_agent_runtime.zig`), so a
+        // change made during the turn shows in the next request.
+        .permission_mode = acpSnapshotRootPermissionMode(raw_ctx),
         .model = model,
         // ACP's turns have no id here, so its list is read afresh at each
         // step; its reports never join a turn, so a change shows at once.
@@ -2995,7 +3139,7 @@ fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agen
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
-    const mode = ctx.captured_mode orelse ctx.session.mode;
+    const mode = server.liveSessionModeId(ctx.host, ctx.session);
     if (try ctx.host.cfg.mode_registry.toolPolicyDeniedJson(arena, activeToolSet(ctx.session), mode, call.name)) |reason| {
         return .{ .result = .{ .failure = reason } };
     }
@@ -6764,7 +6908,7 @@ test "a tool context sends its turn's own copy of the sign-in" {
     // its admission's. Nothing is allocated here, so `std.testing.allocator`
     // would report a leak if this path copied the sign-in into memory nobody
     // frees.
-    const tool_ctx = ctx.toolContextWithGrants(&.{});
+    const tool_ctx = ctx.toolContextWithGrants(&.{}, ctx.session.permission_mode);
     try std.testing.expectEqualStrings(turn_settings.api_key, tool_ctx.api_key);
     try std.testing.expect(tool_ctx.api_key.ptr == turn_settings.api_key.ptr);
 }
@@ -7541,18 +7685,49 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expectEqualStrings("ACP registry context 1", AcpContextRegistryFixture.static_context.?);
     try std.testing.expectEqual(@as(usize, 1), AcpContextRegistryFixture.transient_calls);
     try std.testing.expectEqual(
-        PermissionMode.auto,
+        PermissionMode.ask,
         AcpContextRegistryFixture.transient_permission_mode orelse return error.TestExpectedEqual,
     );
 
     const tool_context = try ctx.toolContext(arena);
-    try std.testing.expectEqual(PermissionMode.auto, tool_context.permission_mode);
+    try std.testing.expectEqual(PermissionMode.ask, tool_context.permission_mode);
     try std.testing.expectEqualStrings("test.acp_context", tool_context.context_registry.defaultProvider().id);
 
     ctx.session.context_enabled = false;
     try std.testing.expectEqualStrings("", ctx.modelVisibleProjectContext());
     try std.testing.expect(!(try ctx.toolContext(arena)).context_enabled);
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
+}
+
+test "ACP's turn reads the session's live permission mode at each action" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    try refreshProjectContext(state.host, session, alloc);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = session.session_id,
+        .captured_permission_mode = .ask,
+        .updates = turnUpdates(alloc, session, session.session_id),
+    };
+    const deps = agentRuntimeDeps(&ctx);
+    const live_mode = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+
+    session.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.yolo, live_mode(deps.ctx));
+    session.permission_mode = .auto;
+    try std.testing.expectEqual(PermissionMode.auto, live_mode(deps.ctx));
 }
 
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {

@@ -13,9 +13,9 @@ const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const io_mod = @import("../shared/io.zig");
-const permission_request = @import("../permissions/permission_request.zig");
+const permission_request = @import("../../libfx/lib.zig").permission_request;
 const text_utils = @import("../shared/text_utils.zig");
 const shared_theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
@@ -6416,7 +6416,7 @@ const FlushApp = struct {
         return &self.main_agent;
     }
 
-    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) @import("../tooling/tool_set.zig").ToolSet {
+    pub fn toolAdvertisementSet(_: *const @This(), _: anytype) @import("../../libfx/lib.zig").tool_set.ToolSet {
         return @import("../../builtins/tools.zig").advertisement_set;
     }
 

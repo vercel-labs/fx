@@ -85,6 +85,15 @@ pub const Config = struct {
     user_hooks: ?*runtime_lifecycle.UserHooksRuntime = null,
     /// Whether only hooks a person trusted may run here. Always true in production; the default is the safe value.
     hooks_trust_required: bool = true,
+    /// The root session's permission mode as its host reads it now, which the child's hooks and its
+    /// action check follow. Null when the host has none, so the child uses only what its authority gives.
+    root_permission_mode: ?RootPermissionMode = null,
+};
+
+/// Reads the root session's live permission mode: `snapshot(context)`, once per action.
+pub const RootPermissionMode = struct {
+    context: *anyopaque,
+    snapshot: *const fn (*anyopaque) types.PermissionMode,
 };
 
 const Context = struct {
@@ -493,6 +502,12 @@ pub fn childFunctions(
     return kept.items;
 }
 
+fn snapshotRootPermissionMode(raw: *anyopaque) types.PermissionMode {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const root = context.config.root_permission_mode.?;
+    return root.snapshot(root.context);
+}
+
 fn runtimeDeps(context: *Context) agent_runtime.AgentRuntimeDeps {
     return libfx.socket.build(childSocketCore(context), childSocketConfig(context), childSocketOptions(context));
 }
@@ -543,6 +558,7 @@ fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
     return .{
         .store = .{ .child_log = recordUsage },
         .catalog_failure = if (parent_resolver != null and parent_resolver.?.catalog_failure_fn != null) childModelCatalogFailure else null,
+        .live_root_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
         .route_recovery_status = saveRouteRecoveryStatus,
         .child = .{
             .live_tool_authority = context.turn.liveToolAuthorityProvider(),
@@ -731,6 +747,7 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
+        .snapshot_root_permission_mode = if (context.config.root_permission_mode != null) snapshotRootPermissionMode else null,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,

@@ -58,7 +58,7 @@ const app_process_runtime = @import("core/app/app_process_runtime.zig");
 const managed_execution = @import("core/execution/managed_execution.zig");
 const prompt_history_runtime = @import("core/app/prompt_history_runtime.zig");
 const app_agent_runtime = @import("core/app/app_agent_runtime.zig");
-const skill_loading = @import("core/skills/skill_loading.zig");
+const skill_loading = @import("libfx/lib.zig").skill_loading;
 const app_render_runtime = @import("core/app/app_render_runtime.zig");
 const app_session_runtime = @import("core/app/app_session_runtime.zig");
 const app_upgrade_runtime = @import("core/app/app_upgrade_runtime.zig");
@@ -109,29 +109,29 @@ const debug_trace = @import("core/shared/debug_trace.zig");
 const display_width = @import("core/shared/display_width.zig");
 const file_index_mod = @import("core/workspace/file_index.zig");
 const mcp_host = @import("core/mcp_host/host.zig");
-const mcp_access_policy = @import("core/mcp/access_policy.zig");
+const mcp_access_policy = @import("libfx/lib.zig").mcp_access_policy;
 const app_mcp_runtime = @import("core/app/app_mcp_runtime.zig");
 const app_hook_job_runtime = @import("core/app/app_hook_job_runtime.zig");
 const app_hook_gate_runtime = @import("core/app/app_hook_gate_runtime.zig");
 const app_mods_runtime = if (build_options.libfx) struct {} else @import("core/app/app_mods_runtime.zig");
-const skill_commands = @import("core/skills/skill_commands.zig");
-const skill_runtime = @import("core/skills/skill_runtime.zig");
+const skill_commands = @import("libfx/lib.zig").skill_commands;
+const skill_runtime = @import("libfx/lib.zig").skill_runtime;
 const cli_surface = @import("core/cli/cli_surface.zig");
 const hooks = @import("core/hooks/hooks.zig");
 const github_publish = @import("core/github/github_publish.zig");
-const subagent_domain = @import("core/subagent/domain.zig");
-const subagent_execution = @import("core/subagent/execution.zig");
-const subagent_reports = @import("core/subagent/reports.zig");
+const subagent_domain = @import("libfx/lib.zig").subagent_domain;
+const subagent_execution = @import("libfx/lib.zig").subagent_execution;
+const subagent_reports = @import("libfx/lib.zig").subagent_reports;
 const agent_frame = @import("core/shared/agent_frame.zig");
-const subagent_tool_host = @import("core/subagent/tool_host.zig");
+const subagent_tool_host = @import("libfx/lib.zig").subagent_tool_host;
 const types = @import("core/shared/types.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
 const clipboard_read_mod = @import("core/images/clipboard_read.zig");
-const permissions = @import("core/permissions/permissions.zig");
+const permissions = @import("libfx/lib.zig").permissions;
 const shell_snapshot = @import("core/terminal/shell_snapshot.zig");
 const command_runner = @import("core/execution/command_runner.zig");
-const command_admission = @import("core/permissions/command_admission.zig");
+const command_admission = @import("libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("core/permissions/auto_classifier.zig");
 const auto_classifier_context = @import("core/permissions/auto_classifier_context.zig");
 const agent_runtime = @import("core/agent/agent_runtime.zig");
@@ -155,14 +155,14 @@ const shell_projection = @import("builtins/shell_projection.zig");
 const browser_workspace_tools = @import("builtins/browser_workspace_tools.zig");
 const browser_capabilities = @import("core/hosts/browser_capabilities.zig");
 const tool_admission = @import("core/tooling/tool_admission.zig");
-const tool_projection = @import("core/tooling/tool_projection.zig");
-const command_output_content = @import("core/tooling/command_output_content.zig");
-const tool_dispatch = @import("core/tooling/tool_dispatch.zig");
-const tool_set_contract = @import("core/tooling/tool_set.zig");
-const tool_mcp_runtime = @import("core/tooling/tool_mcp_runtime.zig");
-const tool_runtime = @import("core/tooling/tool_runtime.zig");
-const web_fetch_runtime = @import("core/tooling/web_fetch_runtime.zig");
-const web_search_runtime = @import("core/tooling/web_search_runtime.zig");
+const tool_projection = @import("libfx/lib.zig").tool_projection;
+const command_output_content = @import("libfx/lib.zig").command_output_content;
+const tool_dispatch = @import("libfx/lib.zig").tool_dispatch;
+const tool_set_contract = @import("libfx/lib.zig").tool_set;
+const tool_mcp_runtime = @import("libfx/lib.zig").tool_mcp_runtime;
+const tool_runtime = @import("libfx/lib.zig").tool_runtime;
+const web_fetch_runtime = @import("libfx/lib.zig").web_fetch_runtime;
+const web_search_runtime = @import("libfx/lib.zig").web_search_runtime;
 const worker_runtime = @import("core/agent/worker_runtime.zig");
 const continuation = @import("core/continuation/continuation.zig");
 const question_prompt = @import("core/agent/question_prompt.zig");
@@ -191,7 +191,7 @@ const transcript_runtime = @import("ui/transcript/runtime.zig");
 const resume_projection = @import("ui/transcript/resume_projection.zig");
 const assistant_pacer = @import("ui/assistant/pacer.zig");
 const approval_prompt = @import("core/permissions/approval_prompt.zig");
-const permission_request = @import("core/permissions/permission_request.zig");
+const permission_request = @import("libfx/lib.zig").permission_request;
 
 const Allocator = std.mem.Allocator;
 const Layout = types.Layout;
@@ -408,7 +408,7 @@ const app_secret_store = if (host_target.is_wasm)
     host.unavailable_secret_store
 else
     native_host.secret_store;
-const wasm_skill_root_policy: @import("core/skills/skill_contract.zig").RootPolicy = .{
+const wasm_skill_root_policy: @import("libfx/lib.zig").skill_contract.RootPolicy = .{
     .managed_root_source = null,
 };
 fn currentBuild() update_target.CurrentBuild {
@@ -5189,7 +5189,7 @@ fn fullEntryConfig(auth_mode: credentials.AuthMode) app_entry_runtime.Config {
         .max_read_file_lines = max_read_file_lines,
         .max_read_file_line_len = max_read_file_line_len,
         .max_command_output_bytes = max_command_output_bytes,
-        .max_tool_result_bytes = @import("core/tooling/tool_result_limits.zig").default_max_tool_result_bytes,
+        .max_tool_result_bytes = @import("libfx/lib.zig").tool_result_limits.default_max_tool_result_bytes,
         .max_history_turns = max_history_turns,
         .context_registry = default_context_registry,
         .mode_registry = builtin_modes.registry,
@@ -6051,7 +6051,7 @@ test {
     _ = @import("core/mcp_host/mcp_call_client.zig");
     _ = @import("core/mcp_host/verbs.zig");
     _ = @import("core/mcp_host/login_words.zig");
-    _ = @import("core/mcp/tool_lookup.zig");
+    _ = @import("libfx/lib.zig").mcp_tool_lookup;
     _ = @import("core/recovery/recovery.zig");
     _ = @import("core/flight_recorder/flight_recorder.zig");
     _ = @import("core/rex_rename/rex_rename.zig");
@@ -6133,7 +6133,7 @@ test {
     _ = @import("ui/footer/surface_frame.zig");
     _ = @import("ui/footer/paint_plan.zig");
     _ = @import("ui/render_request.zig");
-    _ = @import("core/skills/skill_loading.zig");
+    _ = @import("libfx/lib.zig").skill_loading;
     _ = @import("core/app/app_session_runtime.zig");
     _ = @import("core/session/session_persistence.zig");
     _ = @import("core/app/app_upgrade_runtime.zig");
@@ -6270,16 +6270,16 @@ test {
     _ = @import("core/execution/router.zig");
     _ = @import("core/runner/runner.zig");
     _ = @import("core/execution/command_runner.zig");
-    _ = @import("core/permissions/direct_command.zig");
+    _ = @import("libfx/lib.zig").direct_command;
     _ = @import("core/permissions/auto_classifier.zig");
-    _ = @import("core/permissions/review_record.zig");
-    _ = @import("core/permissions/command_admission.zig");
-    _ = @import("core/mcp/tool_result.zig");
-    _ = @import("core/mcp/tool_search.zig");
-    _ = @import("core/mcp/http_config.zig");
-    _ = @import("core/mcp/project_config.zig");
+    _ = @import("libfx/lib.zig").review_record;
+    _ = @import("libfx/lib.zig").command_admission;
+    _ = @import("libfx/lib.zig").mcp_tool_result;
+    _ = @import("libfx/lib.zig").mcp_tool_search;
+    _ = @import("libfx/lib.zig").http_config;
+    _ = @import("libfx/lib.zig").mcp_project_config;
     _ = @import("acp/mcp_servers.zig");
-    _ = @import("core/mcp/elicitation_interaction.zig");
+    _ = @import("libfx/lib.zig").mcp_elicitation_interaction;
     _ = @import("core/config/model_capabilities.zig");
     _ = @import("core/output/output_contracts.zig");
     _ = @import("core/output/session_list_text.zig");
@@ -6287,8 +6287,8 @@ test {
     _ = @import("core/workspace/current_branch.zig");
     _ = @import("core/workspace/repo_root.zig");
     _ = @import("core/workspace/statusline_identity.zig");
-    _ = @import("core/permissions/permission_gate.zig");
-    _ = @import("core/permissions/permissions.zig");
+    _ = @import("libfx/lib.zig").permission_gate;
+    _ = @import("libfx/lib.zig").permissions;
     _ = @import("core/execution/process_identity.zig");
     _ = @import("core/execution/process_provider.zig");
     _ = @import("core/execution/managed_execution_contract.zig");
@@ -6307,16 +6307,16 @@ test {
     _ = @import("core/session/prompt_history_store.zig");
     _ = @import("core/app/prompt_history_runtime.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
-    _ = @import("core/skills/skill_runtime.zig");
-    _ = @import("core/subagent/domain.zig");
-    _ = @import("core/subagent/child_state.zig");
-    _ = @import("core/subagent/managed_owner.zig");
-    _ = @import("core/subagent/execution.zig");
-    _ = @import("core/subagent/agent_adapter.zig");
-    _ = @import("core/subagent/tool_host.zig");
-    _ = @import("core/subagent/authority.zig");
-    _ = @import("core/subagent/approval_registry.zig");
-    _ = @import("core/subagent/reports.zig");
+    _ = @import("libfx/lib.zig").skill_runtime;
+    _ = @import("libfx/lib.zig").subagent_domain;
+    _ = @import("libfx/lib.zig").subagent_child_state;
+    _ = @import("libfx/lib.zig").subagent_managed_owner;
+    _ = @import("libfx/lib.zig").subagent_execution;
+    _ = @import("libfx/lib.zig").subagent_agent_adapter;
+    _ = @import("libfx/lib.zig").subagent_tool_host;
+    _ = @import("libfx/lib.zig").subagent_authority;
+    _ = @import("libfx/lib.zig").subagent_approval_registry;
+    _ = @import("libfx/lib.zig").subagent_reports;
     _ = @import("core/shared/agent_frame.zig");
     _ = @import("core/terminal/contracts.zig");
     _ = @import("core/terminal/operation.zig");
@@ -6334,19 +6334,19 @@ test {
     _ = @import("core/shared/text_utils.zig");
     _ = @import("core/shared/wildcard.zig");
     _ = @import("core/shared/testing_listener.zig");
-    _ = @import("core/tooling/tool_projection.zig");
-    _ = @import("core/tooling/tool_dispatch.zig");
-    _ = @import("core/tooling/tool_set.zig");
+    _ = @import("libfx/lib.zig").tool_projection;
+    _ = @import("libfx/lib.zig").tool_dispatch;
+    _ = @import("libfx/lib.zig").tool_set;
     _ = @import("core/hosts/js_host_workspace.zig");
     _ = @import("core/hosts/js_host_clipboard.zig");
     _ = @import("core/hosts/js_host_url_opener.zig");
     _ = @import("core/hosts/browser_capabilities.zig");
-    _ = @import("core/tooling/tool_args.zig");
-    _ = @import("core/tooling/tool_result_errors.zig");
-    _ = @import("core/tooling/shell_result_notice.zig");
-    _ = @import("core/tooling/tool_runtime.zig");
-    _ = @import("core/tooling/tool_specs.zig");
-    _ = @import("core/tooling/toolbox.zig");
+    _ = @import("libfx/lib.zig").tool_args;
+    _ = @import("libfx/lib.zig").tool_result_errors;
+    _ = @import("libfx/lib.zig").shell_result_notice;
+    _ = @import("libfx/lib.zig").tool_runtime;
+    _ = @import("libfx/lib.zig").tool_specs;
+    _ = @import("libfx/lib.zig").toolbox;
     _ = @import("builtins/commands.zig");
     _ = @import("builtins/mcp.zig");
     _ = @import("builtins/modes.zig");
@@ -6354,10 +6354,10 @@ test {
     _ = @import("builtins/tools.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("builtins/browser_workspace_tools.zig");
-    _ = @import("core/tooling/model_request_budget.zig");
-    _ = @import("core/tooling/web_fetch_runtime.zig");
-    _ = @import("core/tooling/web_search_policy.zig");
-    _ = @import("core/tooling/web_search_runtime.zig");
+    _ = @import("libfx/lib.zig").model_request_budget;
+    _ = @import("libfx/lib.zig").web_fetch_runtime;
+    _ = @import("libfx/lib.zig").web_search_policy;
+    _ = @import("libfx/lib.zig").web_search_runtime;
     _ = @import("gateway/web_search.zig");
     _ = @import("gateway/web_search_types.zig");
     _ = @import("tools/web/http_fetch.zig");
@@ -7008,7 +7008,7 @@ test "the per-step refresh of an MCP tool takes the rules of the mode of the age
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -7105,7 +7105,7 @@ test "one catalog adapter: with no MCP host the TUI's toolbox search says what A
 test "one catalog adapter: a subagent whose MCP view the servers changed under hears why in the TUI too" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
 
     var f: Fixture = undefined;
     try f.init();
@@ -7122,7 +7122,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
     defer app.mcp.host = null;
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     var view = try mcp.catalog.snapshotAccessView(alloc, "child-1", "main-session");
     view.runtime_generation +%= 1;
@@ -7145,7 +7145,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
 test "one catalog adapter: a search keeps the limits its caller narrowed in the TUI too" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -7181,7 +7181,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
     const alloc = std.testing.allocator;
     const Permission = app_permission_runtime.Runtime(App);
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -7224,7 +7224,7 @@ test "one catalog adapter: the per-step refresh of an MCP tool keeps the servers
 test "one catalog adapter: a context asks the host there is when an operation runs, and gives it back" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     const lexical_relevance = @import("core/shared/lexical_relevance.zig");
 
     var f: Fixture = undefined;
@@ -8136,7 +8136,7 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     turn.child_name = null;
     turn.begin_context = null;
     turn.begin_fn = null;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var post: app_agents_runtime.Post = .{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     // A held run stays the post's own.
     defer if (post.run) |*run| run.deinit(alloc);
@@ -8373,7 +8373,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
     defer app.child_handoffs.posts.clearAndFree(std.heap.c_allocator);
     const first = try addTestChildAgent(&app, "first");
     const second = try addTestChildAgent(&app, "second");
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
 
     var turns: [2]subagent_execution.TurnContext = undefined;
     turns[0].child_id = first.id;
@@ -8418,7 +8418,7 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
     var children: [count]*app_agents_runtime.ChildAgent = undefined;
     var name: [32]u8 = undefined;
     for (&children, 0..) |*slot, index| slot.* = try addTestChildAgent(&app, try std.mem.print(&name, "child-{d}", .{index}));
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     app.shell.pending_session_scrollback_handoff = test_pending_handoff;
     defer app.shell.pending_session_scrollback_handoff = null;
 
@@ -8505,7 +8505,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer app.child_handoffs.posts.clearAndFree(std.heap.c_allocator);
     const child = try addTestChildAgent(&app, "child-0");
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const Refused = struct {
         fn begin(_: *anyopaque) bool {
             return false;
@@ -8668,7 +8668,7 @@ test "a turn that starts on screen during a pending handoff lets the hidden agen
     // its session change still has rows to hand off.
     app.main_agent.session_persistence.pending_live_session_policy = .carry_forward;
     defer app.main_agent.session_persistence.pending_live_session_policy = null;
-    app.main_agent.session_persistence.pending_live_session_wait = .{ .geometry = @import("core/mcp/operation_control.zig").monotonicMillis(io_mod.getIo()) };
+    app.main_agent.session_persistence.pending_live_session_wait = .{ .geometry = @import("libfx/lib.zig").mcp_operation_control.monotonicMillis(io_mod.getIo()) };
     defer app.main_agent.session_persistence.pending_live_session_wait = null;
     app.shell.pending_session_scrollback_handoff = test_pending_handoff;
     defer app.shell.pending_session_scrollback_handoff = null;
@@ -9928,9 +9928,9 @@ const BusySubagentCrash = struct {
 /// A subagent host whose children never run, for tests that use only its
 /// locks.
 const IdleSubagentHost = struct {
-    const authority = @import("core/subagent/authority.zig");
+    const authority = @import("libfx/lib.zig").subagent_authority;
 
-    fn create(alloc: Allocator, parent: *@import("core/subagent/child_state.zig").TestParent) !*subagent_tool_host.Runtime {
+    fn create(alloc: Allocator, parent: *@import("libfx/lib.zig").subagent_child_state.TestParent) !*subagent_tool_host.Runtime {
         return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run });
     }
 
@@ -9948,7 +9948,7 @@ const IdleSubagentHost = struct {
 /// says what it could not read.
 fn expectCrashReportSkipsBusySubagent(on_screen: bool) !void {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     const testing_event = @import("core/shared/testing_event.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10261,7 +10261,7 @@ test "a crash report masks the secrets in an always-approved command" {
 
 test "a crash report does not wait on a busy subagent host while the subagent's worker is free" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -10311,7 +10311,7 @@ test "a crash report does not wait on a busy subagent host while the subagent's 
 test "a crash report does not wait for a real MCP host to read the saved logins" {
     const alloc = std.testing.allocator;
     const Fixture = @import("core/mcp_host/fake_server.zig").Fixture;
-    const mcp_contract = @import("core/mcp/mcp_contract.zig");
+    const mcp_contract = @import("libfx/lib.zig").mcp_contract;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -10687,7 +10687,7 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
 
 test "attaching a subagent's session restores only that agent's conversation" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     const session_adapter = @import("core/session/session_adapter.zig");
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
@@ -10726,7 +10726,7 @@ test "attaching a subagent's session restores only that agent's conversation" {
 
 test "closing a subagent whose slot thread does not let go closes its session but keeps its agent whole" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     const session_adapter = @import("core/session/session_adapter.zig");
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
@@ -10812,7 +10812,7 @@ test "a child agent's worker thread starts for that agent and stops at shutdown"
 
 fn testChildRun(
     alloc: Allocator,
-    resolver: *@import("core/subagent/authority.zig").Resolver,
+    resolver: *@import("libfx/lib.zig").subagent_authority.Resolver,
     ultrafast_mode: bool,
     credential: ?credentials.Credential,
 ) !agents.ChildRun {
@@ -10845,7 +10845,7 @@ test "a subagent's run ends only once the turn carrying its work id is saved" {
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var completion: agents.ChildRunCompletion = .{};
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
@@ -10882,7 +10882,7 @@ test "a subagent turn a cut reply failed tells its parent output_limit, and a pr
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var completion: agents.ChildRunCompletion = .{};
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
@@ -10915,7 +10915,7 @@ test "a turn's end gives a subagent's row and its parent's work one outcome, for
     const app = &fixture.app;
     const child = try addTestChildAgent(app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
 
     const Work = agents.ChildRunCompletion.Outcome;
     const LastEnd = @TypeOf(child.last_end);
@@ -10993,7 +10993,7 @@ test "each agent keeps its own fast mode across switches, and a run leaves the s
 
     // A run main sends keeps the subagent's fast mode.
     app.main_agent.worker.agent_turn_settings.fast_mode = false;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.fast_mode);
 }
@@ -11006,7 +11006,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.subagent_id = 7;
     App.AgentsAppRuntime.installChildRun(&app, child, child_run);
@@ -11337,7 +11337,7 @@ test "a subagent's turn is stamped with its run's model, permissions, credential
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const credential = credentials.Credential{
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
@@ -11371,7 +11371,7 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     // A subagent whose own subagent reports to it.
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const credential = credentials.Credential{
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
@@ -11423,7 +11423,7 @@ test "a subagent's message to an agent that stops for fx's restart is refused be
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11443,7 +11443,7 @@ fn addReportTarget(
     app: *App,
     id: []const u8,
     reporter: *subagent_tool_host.Runtime,
-    resolver: *@import("core/subagent/authority.zig").Resolver,
+    resolver: *@import("libfx/lib.zig").subagent_authority.Resolver,
 ) !*app_agents_runtime.ChildAgent {
     const child = try addTestChildAgent(app, id);
     const credential = credentials.Credential{
@@ -11472,7 +11472,7 @@ test "a report or message in the hand-off waits for its own agent until the main
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11504,9 +11504,9 @@ test "a report or message in the hand-off waits for its own agent until the main
 
 test "a subagent's message keeps who started its turn when the turn ends before the main loop delivers it" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
-    const authority = @import("core/subagent/authority.zig");
-    const model_contract = @import("core/subagent/model_contract.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
+    const authority = @import("libfx/lib.zig").subagent_authority;
+    const model_contract = @import("libfx/lib.zig").subagent_model_contract;
     const session_language = @import("core/session/session.zig").ConversationLanguage;
     // A subagent that answers each message at once.
     const Child = struct {
@@ -11595,8 +11595,8 @@ test "a subagent's message keeps who started its turn when the turn ends before 
 /// A subagent named "reviewer" that answers each message at once, on a real
 /// host, for the tests below.
 const AnsweringReviewer = struct {
-    const authority = @import("core/subagent/authority.zig");
-    const model_contract = @import("core/subagent/model_contract.zig");
+    const authority = @import("libfx/lib.zig").subagent_authority;
+    const model_contract = @import("libfx/lib.zig").subagent_model_contract;
     const session_language = @import("core/session/session.zig").ConversationLanguage;
 
     fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11645,7 +11645,7 @@ const AnsweringReviewer = struct {
 
 test "the restart's queued-work check names the subagent on screen while its parent's message waits for it" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11692,7 +11692,7 @@ test "the restart's queued-work check names the subagent on screen while its par
 
 test "a message to a persistent subagent not opened in this process is refused while fx waits to restart" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11737,7 +11737,7 @@ test "the hand-off wait waits for a report that can still join the turn, up to i
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11763,7 +11763,7 @@ test "the hand-off wait ends at once, as delivered, for a report that cannot joi
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11787,7 +11787,7 @@ test "the hand-off wait ends at once, as delivered, for a report that cannot joi
 }
 
 /// The lines of a saved session's log that hold `needle`.
-fn countLogLines(alloc: Allocator, tp: *@import("core/subagent/child_state.zig").TestParent, needle: []const u8) !usize {
+fn countLogLines(alloc: Allocator, tp: *@import("libfx/lib.zig").subagent_child_state.TestParent, needle: []const u8) !usize {
     const log_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", tp.parent.id(), "log.jsonl" });
     defer alloc.free(log_path);
     const bytes = try tp.tmp.dir.readFileAlloc(io_mod.getIo(), log_path, alloc, .limited(1 << 20));
@@ -11803,7 +11803,7 @@ fn countLogLines(alloc: Allocator, tp: *@import("core/subagent/child_state.zig")
 /// subagent during turn N.
 fn runReportBetweenFinishAndCommit(
     alloc: Allocator,
-    tp: *@import("core/subagent/child_state.zig").TestParent,
+    tp: *@import("libfx/lib.zig").subagent_child_state.TestParent,
     gated: bool,
     spawn_child: bool,
 ) !void {
@@ -11813,7 +11813,7 @@ fn runReportBetweenFinishAndCommit(
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11862,7 +11862,7 @@ fn runReportBetweenFinishAndCommit(
 
 test "a report that missed a finished turn starts no turn until the loop commits it, and the log shows no superseded turn" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var tp: child_state.TestParent = undefined;
     try tp.init(alloc);
     defer tp.deinit();
@@ -11890,7 +11890,7 @@ test "a report that missed a finished turn starts no turn until the loop commits
 
 test "the same turns written without the gate supersede each other, which the log shows" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var tp: child_state.TestParent = undefined;
     try tp.init(alloc);
     defer tp.deinit();
@@ -11907,7 +11907,7 @@ test "installing a subagent's run sets its effort, keeps ultrafast only when mai
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     app.main_agent.worker.agent_turn_settings.effort = types.ReasoningEffort.literal("low");
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = false;
     app.main_agent.worker.agent_turn_settings.max_tool_result_bytes = 4321;

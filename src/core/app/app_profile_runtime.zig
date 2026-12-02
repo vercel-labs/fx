@@ -3,8 +3,8 @@
 
 const std = @import("std");
 const profiles = @import("../profiles/profiles.zig");
-const tool_set = @import("../tooling/tool_set.zig");
-const toolbox = @import("../tooling/toolbox.zig");
+const tool_set = @import("../../libfx/lib.zig").tool_set;
+const toolbox = @import("../../libfx/lib.zig").toolbox;
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const types = @import("../shared/types.zig");
