@@ -21898,6 +21898,65 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a follower's answer that names an option the question did not offer grants nothing",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-unoffered-");
+      const target = join(root.external, "unoffered.txt");
+      writeFileSync(
+        join(root.home, ".fx", "settings.json"),
+        JSON.stringify({ permission: { edit: { [`${root.external}/**`]: "ask" } } }),
+      );
+      const gateway = startFakeGateway([
+        finalText("TURN_ONE"),
+        fileToolCall("unoffered_call_1", target, "written\n"),
+        finalText("UNOFFERED_DONE"),
+      ]);
+      let owner: AcpClient | undefined;
+      let follower: LeaderSocketClient | undefined;
+      try {
+        owner = await AcpClient.create({ cwd: root.workspace, env: leaderEnv(root, gateway) });
+        const { sessionId } = await publishLedSession(owner, "TURN_ONE_PROMPT");
+        const socket = (JSON.parse(sessionLock(root.home, sessionId)) as { socket: string }).socket;
+        const asked = (await owner.request(
+          "session/set_config_option",
+          { sessionId, configId: "mode", value: "ask" },
+          20,
+        )) as any;
+        expect(asked.error).toBeUndefined();
+        // The owner leaves its question unanswered, so only the follower answers it.
+        owner.holdPermissionRequests();
+        follower = await followSession(socket, sessionId, root);
+
+        sendPrompt(owner, 10, "WRITE_NEEDS_APPROVAL");
+        await follower.waitForMessage(
+          (message) => message.method === "session/request_permission",
+          "the permission question",
+        );
+        const question = follower.received.find((message) => message.method === "session/request_permission");
+        // The question the follower gets does not offer allow_always, because only the sender may grant it.
+        expect(question.params.options.map((option: any) => option.optionId)).not.toContain("allow_always");
+        follower.respond(question.id, { outcome: { outcome: "selected", optionId: "allow_always" } });
+
+        // The core refuses an answer that names an option the question did not offer to this client,
+        // and a refused answer does not decide the question: it stays open for the sender.
+        await Bun.sleep(1000);
+        expect(gateway.requests.length).toBe(2);
+        expect(existsSync(target)).toBe(false);
+        const ownerQuestion = parsedLines(owner).find((message) => message.method === "session/request_permission");
+        owner.send({ jsonrpc: "2.0", id: ownerQuestion.id, result: { outcome: { outcome: "selected", optionId: "reject_once" } } });
+        expect((await readResponse(owner, 10)).result.stopReason).toBe("end_turn");
+        expect(existsSync(target)).toBe(false);
+      } finally {
+        follower?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a prompt that the client cancels as it sends it ends with stopReason cancelled, not an error",
     async () => {
       const root = createShortIsolatedRoot("fx-acp-cancel-answer-");
