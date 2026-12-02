@@ -13865,14 +13865,14 @@ test "a follower's leave withdraws its waiting steer while session_write_mutex i
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer state.deinit();
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -13907,7 +13907,7 @@ test "$/cancel_request withdraws a late steer's record without session_write_mut
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer state.deinit();
@@ -13959,14 +13959,14 @@ test "a late steer and a queued prompt get accepted records as they arrive, and 
     var state = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer state.deinit();
     var follower = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 2,
     };
     defer follower.deinit();
@@ -14029,13 +14029,13 @@ const DropFixture = struct {
         self.owner = .{
             .alloc = alloc,
             .host = &self.test_host,
-            .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+            .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
             .connection_id = 1,
         };
         self.follower = .{
             .alloc = alloc,
             .host = &self.test_host,
-            .writer = transport.Writer.initCallback(self, write),
+            .writer = frame_writer.Writer.initCallback(self, write),
             .connection_id = 2,
             .extensions = .initMany(&.{.session_clients}),
         };
