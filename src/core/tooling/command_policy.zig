@@ -1004,6 +1004,15 @@ test "semantic annotation reads line continuations as the shell does" {
     try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
 }
 
+test "semantic annotation reads a redirection to stdout as part of the command" {
+    // `2>&1` sends errors to stdout and starts no background job, so `grep` ran last.
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar 2>&1", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar &>out", 1, "").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b <&0", 1, "").?);
+    // `>|` writes the file `grep`, so `ls` ran last and its exit means nothing here.
+    try std.testing.expect(semantic_exit_annotation("ls >| grep", 1, "") == null);
+}
+
 test "command risk note sees a substitution opened across a line continuation" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$\\\n(echo a b) rm -rf /tmp/x").?);
 }
