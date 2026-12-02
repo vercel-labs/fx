@@ -1444,6 +1444,38 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a call that carries a session_id it does not act on keeps its own row, live and after resume",
+  async () => {
+    // A strict-schema model sends "null" for a run's unused session_id, and
+    // the shell drops it, so the run still starts session shell-1 and joins
+    // its stop's row. A read that carries shell-1 reads its file, and its
+    // row names the file, never the session's launch command.
+    const secret = "FAKEVALUE" + "1234567890".repeat(5);
+    const finalText = "The sleep is stopped.";
+    const { root, gateway, session, pane } = await runStory(
+      [
+        { at: 0, calls: [{ name: "shell", input: { action: "run", command: `API_KEY=${secret} sleep 30`, session_id: "null", yield_time_ms: 500 } }] },
+        { at: 1, calls: [{ name: "read_file", input: { path: "desktop/src/main.ts", session_id: "shell-1" } }] },
+        { at: 2, calls: [{ name: "shell", input: { action: "stop", session_id: "shell-1" } }] },
+        { at: 3, text: finalText },
+      ],
+      { prompt: "start a sleep, read main.ts, then stop the sleep", finalText, width: 40 },
+    );
+    const rows = (lines: string[]) => lines.filter((line) => /^[●├└] /.test(line));
+    const live = rows(paneLines(pane));
+    expect(live).toEqual(["● Ran a command, read a file", "├ Stopped sleep · 2 calls", "└ Read main.ts"]);
+    expect(pane).not.toContain("FAKEVALUE");
+
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const { lines } = await resumeStory(root, gateway, finalText, undefined, { ready: /The sleep is stopped\./, width: 40 });
+    expect(rows(lines)).toEqual(live);
+    expect(lines.join("\n")).not.toContain("FAKEVALUE");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a file outside the project shows by its name, also after resume",
   async () => {
     const root = createStoryRoot();
