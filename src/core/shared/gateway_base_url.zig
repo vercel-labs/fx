@@ -78,7 +78,8 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
     const shown = try alloc.print("{f}", .{text_utils.terminalSafeTextLine(redacted.items)});
     defer alloc.free(shown);
 
-    const cut = cutAtCharBoundary(shown, max_shown_bytes);
+    // `shown` is valid UTF-8, because `terminalSafeTextLine` escapes every invalid byte.
+    const cut = text_utils.utf8BackwardBoundary(shown, max_shown_bytes);
     const ellipsis: []const u8 = if (cut < shown.len) "…" else "";
     return alloc.print(
         "{s}={s}{s} is ignored: {s}. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
@@ -89,10 +90,14 @@ pub fn warningText(alloc: Allocator, value: []const u8, refusal: Refusal) error{
 /// Everything after the scheme separator, up to and including the last `@`, is replaced by `[redacted]@`. That hides a
 /// user name and password even when they hold `/`, `?`, or `#`. The query and fragment of what is left are then
 /// redacted as well. Over-redaction is on purpose: `http://127.0.0.1:8080/a?t=x@y` shows as `http://[redacted]@y`,
-/// which is safe. A value with no `@` shows as it is, with its query and fragment redacted. Without `://` the cut
-/// starts at the first byte, so a value that does not parse as a URL is redacted the same way.
+/// which is safe. A value with no `@` shows as it is, with its query and fragment redacted. When the value does not
+/// start with a scheme and `://`, the cut starts at the first byte, so a `://` later in a password or a query
+/// (`user:pw@host?next=https://x`) cannot move the cut past a secret.
 fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) error{OutOfMemory}!void {
-    const scheme_end = if (std.mem.find(u8, value, "://")) |at| at + "://".len else 0;
+    const scheme_end = if (std.mem.find(u8, value, "://")) |at|
+        (if (isScheme(value[0..at])) at + "://".len else 0)
+    else
+        0;
     try out.appendSlice(alloc, value[0..scheme_end]);
     var rest_start = scheme_end;
     if (std.mem.findScalarLast(u8, value[scheme_end..], '@')) |at| {
@@ -100,6 +105,15 @@ fn appendRedacted(alloc: Allocator, out: *std.ArrayList(u8), value: []const u8) 
         rest_start = scheme_end + at + 1;
     }
     try appendQueryRedacted(alloc, out, value[rest_start..]);
+}
+
+/// RFC 3986 section 3.1: scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ).
+fn isScheme(text: []const u8) bool {
+    if (text.len == 0 or !std.ascii.isAlphabetic(text[0])) return false;
+    for (text[1..]) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and byte != '+' and byte != '-' and byte != '.') return false;
+    }
+    return true;
 }
 
 /// `rest` with its query, from the first `?` or `#`, redacted: `?[redacted]`, then `#[redacted]` when a fragment follows.
@@ -115,15 +129,6 @@ fn appendQueryRedacted(alloc: Allocator, out: *std.ArrayList(u8), rest: []const 
     } else {
         try out.appendSlice(alloc, "#[redacted]");
     }
-}
-
-/// The longest prefix of `text` that is at most `max` bytes and ends on a UTF-8 character boundary. `text` is valid
-/// UTF-8, because `appendTerminalSafeText` escapes every invalid byte.
-fn cutAtCharBoundary(text: []const u8, max: usize) usize {
-    if (text.len <= max) return text.len;
-    var end = max;
-    while (end > 0 and (text[end] & 0xc0) == 0x80) end -= 1;
-    return end;
 }
 
 fn tagOf(decision: Decision) std.meta.Tag(Decision) {
@@ -180,6 +185,23 @@ test "decide names the reason for each refused value" {
     for (cases) |case| {
         switch (decide(case.value)) {
             .refused => |refusal| try std.testing.expectEqual(case.refusal, refusal),
+            else => return error.TestExpectedRefused,
+        }
+    }
+}
+
+test "decide names the credentials, not a bad URL, for a user and password before a host with no port" {
+    const cases = [_]struct { value: []const u8, refusal: Refusal }{
+        .{ .value = "http://user:pw@127.0.0.1", .refusal = .has_credentials },
+        .{ .value = "https://user:pw@example.com/v1", .refusal = .not_http },
+        .{ .value = "http://user:pw@[::1]", .refusal = .has_credentials },
+    };
+    for (cases) |case| {
+        switch (decide(case.value)) {
+            .refused => |refusal| std.testing.expectEqual(case.refusal, refusal) catch |err| {
+                std.debug.print("value {s} refused as {t}\n", .{ case.value, refusal });
+                return err;
+            },
             else => return error.TestExpectedRefused,
         }
     }
@@ -255,6 +277,39 @@ test "warningText shows a value with no at sign as it is, with its query and fra
     );
 }
 
+test "warningText hides credentials and a query before a later ://, when no scheme starts the value" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { value: []const u8, shown: []const u8 }{
+        .{ .value = "user:SECRET_ALPHA@example.com/v1?cb=https://other.com", .shown = "[redacted]@example.com/v1?[redacted]" },
+        .{ .value = "https:/example.com/v1?token=SECRET_BETA&next=https://other.com", .shown = "https:/example.com/v1?[redacted]" },
+        .{ .value = "user:SECRET_GAMMA://ss@127.0.0.1:8080", .shown = "[redacted]@127.0.0.1:8080" },
+    };
+    for (cases) |case| {
+        const refusal = switch (decide(case.value)) {
+            .refused => |refusal| refusal,
+            else => return error.TestExpectedRefused,
+        };
+        const text = try warningText(alloc, case.value, refusal);
+        defer alloc.free(text);
+        std.testing.expect(std.mem.find(u8, text, "SECRET_") == null) catch |err| {
+            std.debug.print("value {s} shown as {s}\n", .{ case.value, text });
+            return err;
+        };
+        const prefix = try alloc.print("{s}={s} is ignored: ", .{ env_name, case.shown });
+        defer alloc.free(prefix);
+        try std.testing.expect(std.mem.startsWith(u8, text, prefix));
+    }
+}
+
+test "warningText keeps a real scheme, whatever its letters, digits, plus, minus, or dots" {
+    try expectWarning(
+        "Svn+SSH.v-2://user:pw@example.com/x?k=1",
+        .not_http,
+        "FX_GATEWAY_BASE_URL=Svn+SSH.v-2://[redacted]@example.com/x?[redacted] is ignored: it is not an http:// address." ++ warning_tail,
+        &.{ "user:pw", "k=1" },
+    );
+}
+
 test "warningText escapes control and invalid bytes, and stays on one line" {
     const alloc = std.testing.allocator;
     const text = try warningText(alloc, "https://example.com/\x1b[31m\nx\xff", .not_http);
@@ -282,4 +337,62 @@ test "warningText caps a long value at 200 bytes on a character boundary" {
     // a continuation byte, so the cut falls back to 199 bytes before the ellipsis.
     try std.testing.expectEqual(@as(usize, 199 + "…".len), shown.len);
     try std.testing.expect(std.mem.endsWith(u8, shown, "…"));
+}
+
+test "decide and warningText keep their rules on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzGatewayBaseUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "http://127.0.0.1:8080",
+            "http://user:pw@127.0.0.1",
+            "user:pw@host?next=https://x",
+            "https:/example.com/v1?token=abc&next=https://other.com",
+            "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
+            "Svn+SSH.v-2://u@h/x?k#f",
+        }) ++ @import("fuzz_corpus").gateway_base_url.*),
+    });
+}
+
+test "every saved input of the gateway_base_url fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_base_url);
+}
+
+const fuzz_secret = "Q7SECRETQ7";
+
+fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [256]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+
+    switch (decide(raw)) {
+        // The gateway client trusts an accepted value with the bearer token, so it is a loopback http URL that
+        // std.http can write into a request line as it is.
+        .accepted => |value| {
+            try std.testing.expectEqualStrings(raw, value);
+            try std.testing.expect(!url_authority.hasSpaceOrControl(value));
+            try std.testing.expect(std.ascii.startsWithIgnoreCase(value, "http://"));
+        },
+        .refused => |refusal| {
+            const text = try warningText(alloc, raw, refusal);
+            defer alloc.free(text);
+            try expectOneSafeLine(text);
+        },
+        .unset => {},
+    }
+
+    // A secret before the value's last `@` never shows, whatever comes before it: a scheme, no scheme, or a `://` in
+    // a password or a query. The secret holds no `:`, `/`, or `@`, so it cannot form or move either cut.
+    if (std.mem.find(u8, raw, fuzz_secret) != null) return;
+    const split = smith.index(raw.len + 1);
+    const with_secret = try std.mem.concat(alloc, u8, &.{ raw[0..split], fuzz_secret, "@", raw[split..] });
+    defer alloc.free(with_secret);
+    const text = try warningText(alloc, with_secret, .invalid_url);
+    defer alloc.free(text);
+    try expectOneSafeLine(text);
+    try std.testing.expect(std.mem.find(u8, text, fuzz_secret) == null);
+}
+
+fn expectOneSafeLine(text: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    for (text) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
 }

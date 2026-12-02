@@ -5594,11 +5594,21 @@ describe("acp: model-independent", () => {
   async function acpGatewayWarningLines(
     root: ReturnType<typeof createIsolatedRoot>,
     env: Record<string, string | undefined>,
+    options: { notices?: boolean; loadFirst?: string } = {},
   ): Promise<string[]> {
     const client = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
     try {
-      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
-      for (const id of [2, 3]) {
+      const clientCapabilities = options.notices === false ? {} : { session: { notices: {} } };
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities }, 1);
+      if (options.loadFirst !== undefined) {
+        const loaded = (await client.request(
+          "session/load",
+          { sessionId: options.loadFirst, cwd: root.workspace, mcpServers: [] },
+          2,
+        )) as any;
+        expect(loaded.error).toBeUndefined();
+      }
+      for (const id of [3, 4]) {
         const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, id)) as any;
         expect(created.error).toBeUndefined();
       }
@@ -5625,6 +5635,65 @@ describe("acp: model-independent", () => {
       expect(update.title).toBe(
         "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
       );
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP sends no gateway warning to a client that does not take session notices", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-warning-no-notices-");
+    const gateway = startFakeGateway([]);
+    try {
+      const lines = await acpGatewayWarningLines(
+        root,
+        {
+          ...fakeGatewayEnv(root, gateway),
+          FX_GATEWAY_BASE_URL: "https://example.com/v1",
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+        },
+        { notices: false },
+      );
+      expect(lines).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP sends the refused FX_GATEWAY_BASE_URL warning once when the first session is a session/load", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-warning-load-first-");
+    const gateway = startFakeGateway([finalText("SAVED_FOR_LOAD")]);
+    const env = {
+      ...fakeGatewayEnv(root, gateway),
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    };
+    try {
+      // A chat saved by an earlier process with no refused value.
+      const saver = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+      let sessionId = "";
+      try {
+        await saver.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = (await saver.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        sessionId = saved.result.sessionId as string;
+        sendPrompt(saver, 3, "Save this chat.");
+        expect((await readResponse(saver, 3)).result.stopReason).toBe("end_turn");
+      } finally {
+        await saver.close();
+      }
+
+      const lines = await acpGatewayWarningLines(
+        root,
+        { ...env, FX_GATEWAY_BASE_URL: "https://example.com/v1" },
+        { loadFirst: sessionId },
+      );
+      expect(lines).toHaveLength(1);
+      const update = JSON.parse(lines[0]!).params.update;
+      expect(update.sessionUpdate).toBe("notice");
+      expect(update.severity).toBe("warning");
+      expect(JSON.parse(lines[0]!).params.sessionId).toBe(sessionId);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
