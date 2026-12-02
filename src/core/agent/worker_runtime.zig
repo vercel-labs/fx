@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
@@ -695,7 +696,7 @@ pub const WorkerRuntime = struct {
     /// after an answer does. Guarded by `worker_mutex`.
     began_work: bool = false,
     active_turn_id: u64 = 0,
-    active_tool_calls: std.StringHashMapUnmanaged(void) = .empty,
+    active_tool_calls: collections.StringArrayMap(void) = .empty,
     /// Allocator used for active call IDs. Allocator handles are capabilities,
     /// not comparable identities; callers guarantee compatible ownership.
     active_tool_allocator: ?std.mem.Allocator = null,

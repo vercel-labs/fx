@@ -1215,7 +1215,7 @@ fn projected_read_tool_result_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = request }, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -1315,7 +1315,7 @@ fn projectLegacyTerminalExecArguments(
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(run, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(run, &out.writer) catch
         return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -1681,7 +1681,7 @@ fn project_subagent_result_content(
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(compact, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(compact, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -2117,7 +2117,7 @@ fn normalized_terminal_request_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(args, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(args, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -2154,7 +2154,7 @@ fn normalized_subagent_request_arguments(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(std.json.Value{ .object = request }, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(std.json.Value{ .object = request }, &out.writer) catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
 
@@ -12071,7 +12071,7 @@ fn processQueuedPromptLoop(
                         malformed_tool_call_feedbacks += 1;
                         const feedback = malformed_tool_call_feedbacks <= malformed_tool_call_max_feedbacks;
                         const tool_name = malformedCallToolName(deps.tool_registry, attempt_completion);
-                        debug_trace.eventf("agent", if (feedback) "malformed_tool_call_feedback" else "malformed_tool_call_failed", step_ctx, "count={d} tool={s} tool_call_count={d}", .{
+                        debug_trace.eventfDynamic("agent", if (feedback) "malformed_tool_call_feedback" else "malformed_tool_call_failed", step_ctx, "count={d} tool={s} tool_call_count={d}", .{
                             malformed_tool_call_feedbacks,
                             tool_name orelse "",
                             attempt_completion.tool_calls.len,
@@ -12905,7 +12905,7 @@ fn processQueuedPromptLoop(
                 // One nudge per stall, and never past the step limit
                 // (`tests/tla/agent_runtime/EmptyReply.tla` NoDoubleNudge, StepsBounded).
                 const nudge = !empty_reply_nudged and agent_steps.allowsStep(config.agent_step_limit, step + 1);
-                debug_trace.eventf("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
+                debug_trace.eventfDynamic("agent", if (nudge) "empty_reply_nudge" else "empty_reply_failed", step_ctx, "provider_finish_reason={s} after_nudge={s}", .{
                     provider_reason,
                     if (empty_reply_nudged) "true" else "false",
                 });

@@ -64,6 +64,8 @@
 //! taken as it is; its worktree key includes the work tree, so two folders
 //! that point at it never share a capture index or a ref.
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -1563,7 +1565,7 @@ pub fn encodeRecord(alloc: Allocator, phase: Phase, outcome: Outcome) EncodeErro
     };
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
-    std.json.Stringify.value(record, .{}, &writer.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(record, &writer.writer) catch return error.OutOfMemory;
     return writer.toOwnedSlice();
 }
 
@@ -2233,7 +2235,7 @@ fn copyStoreRefs(
     };
     const Source = struct { worktree: []const u8, oid: []const u8 };
     var sources: std.ArrayList(Source) = .empty;
-    var existing: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var existing: collections.StringArrayMap([]const u8) = .empty;
     var lines = std.mem.splitScalar(u8, listing, '\n');
     while (lines.next()) |line| {
         const parsed = parseRefLine(line) orelse continue;

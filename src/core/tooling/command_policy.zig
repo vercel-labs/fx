@@ -799,6 +799,24 @@ test "command risk note keeps a carriage return inside a top-level word" {
     try std.testing.expect(command_risk_note_for("CI=x\rrm -rf /tmp/x") == null);
 }
 
+test "command risk note sees a removal after an unspaced operator" {
+    // The shell runs the removal after each operator, with or without a space
+    // or a `\r` before it.
+    for ([_][]const u8{
+        "CI=a;rm -rf /tmp/x",
+        "CI=a&rm -rf /tmp/x",
+        "CI=a\r;rm -rf /tmp/x",
+        "CI=a\r&&rm -rf /tmp/x",
+        "CI=a\r|rm -rf /tmp/x",
+        "env CI=a\r;rm -rf /tmp/x",
+        "nice -n 5\r;rm -rf /tmp/x",
+        "stdbuf -oL\r;rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>out rm -rf /tmp/x").?);
+}
+
 test "command risk note detects quoted su command payload" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'rm -rf /tmp'").?);
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c \"git reset --hard\"").?);
@@ -934,6 +952,13 @@ test "semantic annotation sees past operators inside substitutions" {
 
 test "semantic annotation reads the last command before a trailing comment line" {
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n# note", 1, "").?);
+}
+
+test "semantic annotation reads line continuations as the shell does" {
+    // A line of only a continuation runs nothing, so `diff` ran last.
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n\\\n# note", 1, "").?);
+    // `|\<newline>|` is `||`, which gets no note, as `||` does: the exit can come from either side.
+    try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
 }
 
 test "command risk note sees a substitution opened across a line continuation" {

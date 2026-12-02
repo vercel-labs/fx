@@ -103,6 +103,7 @@ fn traceUnavailable(
     stage: []const u8,
     err: anyerror,
 ) void {
+    if (!debug_trace.isScopeEnabled("undo")) return;
     var path_buf: [256]u8 = undefined;
     const path = debug_trace.terminalPreview(path_buf[0..], op.path);
     debug_trace.eventf(

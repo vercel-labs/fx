@@ -1979,7 +1979,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             var wrote = false;
             if (payload.provider) |provider| {
                 try writer.writeAll("\"provider\":");
-                try std.json.Stringify.value(provider, .{}, writer);
+                try text_utils.writeJsonCompact(provider, writer);
                 wrote = true;
             }
             if (payload.model) |model| {
@@ -2052,7 +2052,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             });
             try writeHexString(writer, &payload.chunk_sha256);
             try writer.writeAll(",\"base64\":\"");
-            try std.base64.standard.Encoder.encodeWriter(writer, payload.bytes);
+            try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, payload.bytes);
             try writer.writeAll("\"}");
         },
         .state_replacement_committed => |payload| {
@@ -2231,11 +2231,12 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 "base64",
             });
             const encoded = try requireString(object, "base64");
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            const decoder = @import("../shared/base64_decode.zig").standard;
+            const decoded_len = decoder.calcSizeForSlice(encoded) catch
                 return error.InvalidEventFrame;
             const bytes = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(bytes);
-            std.base64.standard.Decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
+            decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
             break :blk .{ .state_replacement_chunk = .{
                 .replacement_id = try parseIdentifier(try requireString(object, "replacement_id")),
                 .chunk_index = try requireU64(object, "chunk_index"),
@@ -2319,7 +2320,7 @@ fn writePreferences(
         try writer.writeAll(",\"ultrafast_mode\":true");
     }
     try writer.writeAll(",\"provider\":");
-    try std.json.Stringify.value(preferences.provider, .{}, writer);
+    try text_utils.writeJsonCompact(preferences.provider, writer);
     try writer.writeByte('}');
 }
 
@@ -2417,7 +2418,7 @@ fn writeHexString(writer: *std.Io.Writer, bytes: []const u8) !void {
 }
 
 fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
-    try std.json.Stringify.value(bytes, .{}, writer);
+    try text_utils.writeJsonCompact(bytes, writer);
 }
 
 fn sha256(bytes: []const u8) Digest {
@@ -3597,7 +3598,7 @@ test "a tool result piece refuses the fields a v2 session saves as items of thei
     written.opened_record = .{ .kind = .read, .target = "src/client.rs" };
     written.display_output = "plain";
     var out: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(written, .{}, &out.writer);
+    try text_utils.writeJsonCompact(written, &out.writer);
     const again = try json_decode.parseFromSliceLeaky(ConversationToolResult, arena, out.written(), .{});
     try std.testing.expectEqualStrings("c", again.call_id);
     try std.testing.expect(again.opened_record == null and !again.subagent_started and again.display_output == null);

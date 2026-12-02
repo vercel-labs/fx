@@ -874,7 +874,7 @@ fn answerMultiSelect(
     try out.writer.writeByte('[');
     for (selected.items, 0..) |value, index| {
         if (index > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value, &out.writer);
     }
     try out.writer.writeByte(']');
     return .{ .value = try out.toOwnedSlice() };
@@ -985,7 +985,7 @@ fn buildAcceptedFormResponse(alloc: Allocator, values: []const FieldValue) Error
     for (values) |value| {
         const json = value.json orelse continue;
         if (wrote) try out.writer.writeByte(',');
-        try std.json.Stringify.value(value.name, .{}, &out.writer);
+        try text_utils.writeJsonCompact(value.name, &out.writer);
         try out.writer.writeByte(':');
         try out.writer.writeAll(json);
         wrote = true;
@@ -1035,7 +1035,7 @@ fn buildReviewQuestion(
 fn stringifyString(alloc: Allocator, value: []const u8) Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(value, .{}, &out.writer);
+    try text_utils.writeJsonCompact(value, &out.writer);
     return out.toOwnedSlice();
 }
 

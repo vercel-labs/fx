@@ -2,6 +2,7 @@ const std = @import("std");
 const block = @import("../agent/presentation/block_parse.zig");
 const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
+const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Target = struct {
@@ -14,8 +15,8 @@ const max_name_len = 48;
 const suffix_group_len = max_name_len - 1 - 20 - 1;
 
 const Names = struct {
-    used: std.StringHashMap(void),
-    next_suffix: std.StringHashMap(usize),
+    used: collections.StringArrayMap(void) = .empty,
+    next_suffix: collections.StringArrayMap(usize) = .empty,
     /// The most targets to keep; `collect` sets `max_targets`.
     limit: usize = std.math.maxInt(usize),
 };
@@ -34,9 +35,9 @@ pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target 
         }
         targets.deinit(alloc);
     }
-    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc), .limit = max_targets };
-    defer names.used.deinit();
-    defer names.next_suffix.deinit();
+    var names: Names = .{ .limit = max_targets };
+    defer names.used.deinit(alloc);
+    defer names.next_suffix.deinit(alloc);
     try add(alloc, &targets, &names, "all", "", if (replies.len == 0) "" else replies[0]);
 
     for (replies) |reply| try scan(alloc, &targets, &names, reply, 0);
@@ -572,7 +573,7 @@ fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names,
         // Every truncated suffix collision shares this prefix, even as digit counts grow.
         const stored = entry.key_ptr.*;
         const group = stored[0..@min(stored.len, suffix_group_len)];
-        const next = try names.next_suffix.getOrPut(group);
+        const next = try names.next_suffix.getOrPut(alloc, group);
         if (!next.found_existing) next.value_ptr.* = 2;
         while (true) {
             const number = next.value_ptr.*;
@@ -594,7 +595,7 @@ fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names,
     errdefer alloc.free(owned_name);
     const owned_text = try alloc.dupe(u8, text);
     errdefer alloc.free(owned_text);
-    try names.used.put(owned_name, {});
+    try names.used.put(alloc, owned_name, {});
     errdefer _ = names.used.remove(owned_name);
     try targets.append(alloc, .{ .name = owned_name, .text = owned_text });
 }
@@ -1559,10 +1560,10 @@ test "list retains nested items continuation blanks and nested fences" {
 test "truncated names share a collision counter" {
     const alloc = std.testing.allocator;
     var targets: std.ArrayList(Target) = .empty;
-    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc) };
+    var names: Names = .{};
     defer {
-        names.next_suffix.deinit();
-        names.used.deinit();
+        names.next_suffix.deinit(alloc);
+        names.used.deinit(alloc);
         for (targets.items) |target| {
             alloc.free(target.name);
             alloc.free(target.text);

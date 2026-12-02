@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const managed_execution = @import("../core/execution/managed_execution.zig");
@@ -1750,7 +1751,7 @@ fn publishLegacyUrlCompletion(state: *ServerState, id: []u8) void {
     var params: std.Io.Writer.Allocating = .init(state.alloc);
     defer params.deinit();
     params.writer.writeAll("{\"elicitationId\":") catch return;
-    std.json.Stringify.value(id, .{}, &params.writer) catch return;
+    text_utils.writeJsonCompact(id, &params.writer) catch return;
     params.writer.writeByte('}') catch return;
     state.writer.writeNotification(
         state.alloc,

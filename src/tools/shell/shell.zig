@@ -1075,7 +1075,7 @@ fn withJsonStringField(
     errdefer out.deinit();
     out.writer.writeAll(body[0 .. body.len - 1]) catch return error.OutOfMemory;
     out.writer.writeAll(",\"" ++ name ++ "\":") catch return error.OutOfMemory;
-    std.json.Stringify.value(value, .{}, &out.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('}') catch return error.OutOfMemory;
     return try out.toOwnedSlice();
 }
@@ -2438,7 +2438,7 @@ fn cloneTerminalFailure(
     if (result == .success) return runtimeFailure(ctx, error.InvalidTerminalResult);
     var out: std.Io.Writer.Allocating = .init(ctx.allocator);
     errdefer out.deinit();
-    std.json.Stringify.value(result, .{}, &out.writer) catch
+    text_utils.writeJsonCompact(result, &out.writer) catch
         return error.OutOfMemory;
     return .{ .failure = try out.toOwnedSlice() };
 }

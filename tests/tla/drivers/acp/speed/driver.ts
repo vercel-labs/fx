@@ -217,9 +217,12 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
           const shownModel = observations.findLast((observation) => observation.hasView)?.view.model ?? null;
           const firstRequest = gatewayLog.length;
           const response = await acp.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "speed check" }] });
+          // Steps count from 1, as in trace.ts, explain.ts, and AcpSpeedTrace.tla.
+          const step = observations.length + 1;
           for (const entry of gatewayLog.slice(firstRequest)) {
             if (entry.model !== shownModel) {
-              modelMismatches.push(`step ${observations.length}: request ${entry.n} named ${entry.model ?? "no model"}, the session shows ${shownModel}`);
+              // An empty header names no model, as a missing one does.
+              modelMismatches.push(`step ${step}: request ${entry.n} named ${entry.model || "no model"}, the session shows ${shownModel}`);
             }
           }
           const ok = !response.error && response.result?.stopReason === "end_turn";

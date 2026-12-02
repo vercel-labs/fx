@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const oauth = @import("../auth/oauth.zig");
 const io = @import("../shared/io.zig");
@@ -93,16 +94,16 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var entropy: [32]u8 = undefined;
         try io.getIo().randomSecure(&entropy);
         var verifier_buf: [43]u8 = undefined;
-        const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &entropy);
+        const verifier = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&verifier_buf, &entropy);
         defer std.crypto.secureZero(u8, @volatileCast(verifier_buf[0..]));
         defer std.crypto.secureZero(u8, @volatileCast(entropy[0..]));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
         var challenge_buf: [43]u8 = undefined;
-        const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
+        const challenge = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&challenge_buf, &digest);
         try io.getIo().randomSecure(&entropy);
         var state_buf: [43]u8 = undefined;
-        const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
+        const state = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
         // Checked before the message, so a hung-up terminal ends quietly with no output and no browser.
         try failIfTerminalsHungUp();
@@ -142,7 +143,7 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     const identity = try request(alloc, transport, .post_form, identity_url, "", authorization);
     try validate_identity(alloc, identity, &record, if (action == .refresh) previous else null);
     var serialized: std.Io.Writer.Allocating = .init(alloc);
-    try std.json.Stringify.value(record, .{}, &serialized.writer);
+    try text_utils.writeJsonCompact(record, &serialized.writer);
     try io.durableReplaceVerified(alloc, &dir, "installation.json", serialized.written());
     saved = true;
     return snapshot(action, record);

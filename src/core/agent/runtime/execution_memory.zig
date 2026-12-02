@@ -1261,8 +1261,8 @@ fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8,
 }
 
 fn testEncodedToolImage(arena: Allocator, bytes: []const u8, mime_type: []const u8) !types.ToolImage {
-    const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    const encoded = try arena.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     return .{ .data = encoded, .mime_type = try arena.dupe(u8, mime_type) };
 }
 
@@ -1371,7 +1371,7 @@ test "request image notices keep clipped source references as JSON text" {
     }
 
     var writer: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(output, .{}, &writer.writer);
+    try text_utils.writeJsonCompact(output, &writer.writer);
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, writer.written(), .{});
     try std.testing.expect(parsed.value == .string);
     try std.testing.expectEqualStrings(output, parsed.value.string);

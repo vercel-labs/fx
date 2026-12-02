@@ -7195,7 +7195,7 @@ fn appendFullSemanticArguments(
             var fallback: std.Io.Writer.Allocating = .init(alloc);
             defer fallback.deinit();
             try fallback.writer.writeAll("arguments: ");
-            try std.json.Stringify.value(parsed.value, .{}, &fallback.writer);
+            try text_utils.writeJsonCompact(parsed.value, &fallback.writer);
             try appendTerminalSafeToolOutputInterruptible(
                 writer,
                 alloc,
@@ -7225,7 +7225,7 @@ fn appendFullSemanticArguments(
         try line.writer.print("{s}: ", .{entry.key_ptr.*});
         switch (value) {
             .string => |text| try line.writer.writeAll(text),
-            else => try std.json.Stringify.value(value, .{}, &line.writer),
+            else => try text_utils.writeJsonCompact(value, &line.writer),
         }
         try appendTerminalSafeToolOutputInterruptible(
             writer,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const child_state = @import("child_state.zig");
 const domain = @import("domain.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
@@ -244,10 +245,10 @@ pub const ProfileCache = struct {
     roots: LoadRoots,
     mutex: std.Io.Mutex = .init,
     /// Keyed by child id, owned. Entries live until `deinit`.
-    entries: std.array_hash_map.String(*profiles.Held) = .empty,
+    entries: collections.StringArrayMap(*profiles.Held) = .empty,
     /// Why the profile of a child could not be loaded the last time it was
     /// tried, keyed by child id, owned. A later load that works removes it.
-    failures: std.array_hash_map.String([]u8) = .empty,
+    failures: collections.StringArrayMap([]u8) = .empty,
 
     /// The profile `child_id` runs in, taking `saved` or else loading `name`
     /// the first time. A profile that cannot be loaded fails closed: the child

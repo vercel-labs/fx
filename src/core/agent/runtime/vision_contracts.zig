@@ -210,7 +210,7 @@ pub fn build_provider_response_schema(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(schema, .{}, &out.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
@@ -417,11 +417,11 @@ fn write_vision_result_json(
         switch (image.outcome) {
             .ok => |evidence| {
                 try writer.writeAll("\"status\":\"ok\",\"summary\":");
-                try std.json.Stringify.value(evidence.summary, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.summary, writer);
                 try writer.writeAll(",\"visible_text\":");
-                try std.json.Stringify.value(evidence.visible_text, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.visible_text, writer);
                 try writer.writeAll(",\"details\":");
-                try std.json.Stringify.value(evidence.details, .{}, writer);
+                try text_utils.writeJsonCompact(evidence.details, writer);
             },
             .failed => |failure| {
                 try writer.writeAll("\"status\":\"failed\",\"error\":");
@@ -438,38 +438,34 @@ fn write_failure_diagnostic(
     failure: VisionFailure,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("{\"code\":");
-    try std.json.Stringify.value(@tagName(failure.code()), .{}, writer);
+    try text_utils.writeJsonCompact(@tagName(failure.code()), writer);
     try writer.writeAll(",\"message\":");
     switch (failure) {
-        .image_unavailable => try std.json.Stringify.value(
+        .image_unavailable => try text_utils.writeJsonCompact(
             "Vision could not safely load or verify this image.",
-            .{},
             writer,
         ),
-        .provider_response_invalid => try std.json.Stringify.value(
+        .provider_response_invalid => try text_utils.writeJsonCompact(
             "Vision received an invalid provider response after one retry.",
-            .{},
             writer,
         ),
         .output_limit_exceeded => |limit| try writer.print(
             "\"Vision produced {d} bytes; the configured budget is {d} bytes.\"",
             .{ limit.observed_bytes, limit.configured_bytes },
         ),
-        .vision_unavailable => try std.json.Stringify.value(
+        .vision_unavailable => try text_utils.writeJsonCompact(
             "Vision could not obtain a usable provider response.",
-            .{},
             writer,
         ),
-        .missing_provider_record => try std.json.Stringify.value(
+        .missing_provider_record => try text_utils.writeJsonCompact(
             "Vision returned no record for this image.",
-            .{},
             writer,
         ),
     }
     try writer.writeAll(",\"retryable\":");
     try writer.writeAll(if (failure.retryable()) "true" else "false");
     try writer.writeAll(",\"suggestion\":");
-    try std.json.Stringify.value(failure.suggestion(), .{}, writer);
+    try text_utils.writeJsonCompact(failure.suggestion(), writer);
     try writer.writeByte('}');
 }
 
