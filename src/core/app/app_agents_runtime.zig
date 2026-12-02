@@ -1685,7 +1685,7 @@ pub fn Runtime(comptime App: type) type {
             app.model_choice_target = null;
             // The person left the picker without a choice: the card comes
             // back, and so does the draft the picker borrowed the composer for.
-            if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraft(app.alloc);
+            if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
             debug_trace.eventf("host", "model_picker_target_cleared", .{}, "", .{});
         }
 
@@ -3128,7 +3128,7 @@ pub fn Runtime(comptime App: type) type {
                     for (set) |entry| {
                         if (target != &entry.agent) continue;
                         app.model_choice_target = null;
-                        if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraft(app.alloc);
+                        if (comptime @hasField(App, "input_runtime")) _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
                         break;
                     }
                 }

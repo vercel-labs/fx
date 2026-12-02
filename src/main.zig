@@ -13271,6 +13271,40 @@ test "every model picker that sets the draft aside gives it back once on Esc, an
     }
 }
 
+test "the end of an agent's model choice leaves a newer Ctrl+P picker's draft set aside" {
+    const alloc = std.testing.allocator;
+    const session_commands = @import("core/session/session_commands.zig");
+    // A hook held a card's pick while the person opened Ctrl+P over a new
+    // draft; the pick then ends, refused or applied, or its agent is gone.
+    const End = enum { aborted_pick, tick_settle };
+    for (std.enums.values(End)) |end| {
+        var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        defer sink.close(io_mod.getIo());
+        var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+        defer app.shell.deinit(alloc);
+        defer app.pacer.deinit(alloc);
+        defer app.input_runtime.deinit(alloc);
+        defer App.AgentsAppRuntime.deinitChildren(&app);
+        const waiting = try addTestChildAgent(&app, "waiting-id");
+        waiting.name = try alloc.dupe(u8, "waiting");
+        try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+        app.input_runtime.setDraftAsideForModelPicker(.ctrl_p);
+        app.model_cache.menu.active = true;
+        try app.input_runtime.textReplacementState().replace(alloc, "gpt");
+        app.model_choice_target = &waiting.agent;
+
+        switch (end) {
+            .aborted_pick => session_commands.Commands(App).finishAbortedModelPick(&app),
+            .tick_settle => App.AgentsAppRuntime.settleModelChoiceTarget(&app),
+        }
+
+        errdefer std.debug.print("end={t} held={?} composer=\"{s}\"\n", .{ end, app.input_runtime.modelPickerHoldingDraft(), app.input_runtime.edit_state.input.items });
+        try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == .ctrl_p);
+        try std.testing.expectEqualStrings("gpt", app.input_runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("keep my draft", app.input_runtime.model_picker_draft.?.draft.edit.input.items);
+    }
+}
+
 test "Ctrl+C, Ctrl+D or Esc that closes a query menu or help traces the close once, with its own reason" {
     const alloc = std.testing.allocator;
     // `settings_with_model` is `/settings` with its `/model` list open.

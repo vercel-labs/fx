@@ -1320,7 +1320,7 @@ pub fn Commands(comptime App: type) type {
         /// opened the picker for a subagent (`openModelPickerForAgent`).
         fn restoreCardModelPickerDraft(app: *App) void {
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.giveBackModelPickerDraft(app.alloc);
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while

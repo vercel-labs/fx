@@ -197,6 +197,14 @@ pub const Runtime = struct {
         return set_aside.picker;
     }
 
+    /// As `giveBackModelPickerDraft`, only when `picker` set the draft aside:
+    /// the end of one picker's choice never gives back a draft a newer
+    /// picker set aside, which would land in that picker's query box.
+    pub fn giveBackModelPickerDraftOf(self: *Runtime, alloc: Allocator, picker: ModelPicker) bool {
+        if (self.modelPickerHoldingDraft() != picker) return false;
+        return self.giveBackModelPickerDraft(alloc);
+    }
+
     /// Gives the set-aside draft back verbatim, text, cursor and selection,
     /// and drops whatever the picker left in the composer. False when no
     /// draft waits.
