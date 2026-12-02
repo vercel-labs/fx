@@ -158,6 +158,19 @@ pub fn noteHolderLetsGo() void {
     }
 }
 
+/// Set by a unit test. A caller of `disableSubagentHost` that has the session's subagent host in hand,
+/// and is about to stop it, adds one to `subagent_host_takes`, and the first such caller parks on
+/// `subagent_host_gate` (`parkFirst`). Null outside a test.
+pub var subagent_host_takes: ?*std.atomic.Value(usize) = null;
+pub var subagent_host_gate: ?*Gate = null;
+
+pub fn noteSubagentHostTaken() void {
+    if (comptime builtin.is_test) {
+        if (subagent_host_takes) |count| _ = count.fetchAdd(1, .seq_cst);
+        if (subagent_host_gate) |gate| gate.parkFirst();
+    }
+}
+
 /// Set by a unit test. Each `closeSession` adds one. Null outside a test.
 pub var session_closes: ?*std.atomic.Value(usize) = null;
 

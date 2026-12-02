@@ -3190,6 +3190,7 @@ pub fn disableSubagentHost(session: *ActiveSessionState) void {
     // The host is never created when native tools are off, so libfx's kernel has nothing to free.
     if (comptime build_options.libfx_kernel) return;
     if (session.subagent_host) |host| {
+        prompt_test_controls.noteSubagentHostTaken();
         host.deinit();
         session.subagent_host = null;
     }
@@ -11416,11 +11417,16 @@ const LastLeaveWorker = struct {
     release: std.atomic.Value(bool) = .init(false),
     took_any: bool = false,
     took: ?i64 = null,
+    /// Whether the turn was stopped (its cancel) before the wait ran out.
+    stopped: bool = false,
 
     fn run(self: *LastLeaveWorker) void {
         var waited: u64 = 0;
         while (waited < lock_cycle_timeout_ms) : (waited += 1) {
-            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) break;
+            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) {
+                self.stopped = true;
+                break;
+            }
             if (self.release.load(.acquire)) break;
             io_mod.sleep(std.time.ns_per_ms);
         }
@@ -11501,6 +11507,51 @@ test "a last member that leaves as a follower after a stale read still runs its 
     // The turn was stopped, and the follower's prompt ran after it, before the session closed.
     try std.testing.expect(worker.took_any);
     try std.testing.expectEqual(@as(?i64, 7), worker.took);
+    test_host.shared.mutex.lockUncancelable(io_mod.getIo());
+    defer test_host.shared.mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
+}
+
+// The gate's mutant M5 of X103's fix. The last member's input ends while it reads its standing as a
+// follower, so its end detaches it as a follower (`releaseMembershipAt`), not through `runServer`'s end
+// loop, which stops an unkept turn on its own. Nobody kept the running turn, so that leave must stop it
+// (`tests/tla/acp/AcpSessionStaysOpen.tla` LastLeaveStopsUnkeptTurn).
+test "a last member that leaves as a follower after a stale read stops the running turn that nobody kept" {
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var follower_wire = AnswerWire{ .alloc = alloc };
+    defer follower_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openAnswerSession(alloc, &state, &follower);
+
+    try claimTurnForTest(&state, alloc, session);
+    var worker = LastLeaveWorker{ .session = session, .wait_for_cancel = true };
+    session.prompt.?.thread = try std.Thread.spawn(.{}, LastLeaveWorker.run, .{&worker});
+
+    try std.testing.expect(leaveMember(&state, session, .left));
+    releaseMembershipForSession(&state, session, .left);
+    detachFollower(&follower, "session_answers", .left);
+
+    try std.testing.expect(worker.stopped);
     test_host.shared.mutex.lockUncancelable(io_mod.getIo());
     defer test_host.shared.mutex.unlock(io_mod.getIo());
     try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
