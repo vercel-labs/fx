@@ -20,11 +20,11 @@ import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
 import { FX_BIN, fxChildEnv, REPO_ROOT, runFx, pinnedClientVersions } from "../evals/eval-helpers";
 import { closeStatusPanel, panelAuth, readStatusPanel, waitForStatusPanel } from "./info-panel";
-import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, shellQuote } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 import { equivalentPngEncodings, solidPng } from "./fixtures/image-encoding";
 import { rotateFxLogin, startFakeIssuer, storedFxLoginToken, writeFxLogin } from "./fx-login-fakes";
-import { rootSessionIds, savedText, sessionDir } from "./saved-sessions";
+import { parseCompleteJsonlLines, rootSessionIds, savedText, sessionDir } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -36,6 +36,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  turnSettled,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -413,7 +414,7 @@ async function startFx(
   launchArgs: string[] = [],
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", `'${resumeId}'`] : [])].join(" "),
+    cmd: [FX_BIN, ...launchArgs, ...(resumeId ? ["--resume", resumeId] : [])].map(shellQuote).join(" "),
     cwd,
     env: {
       HOME: testHome,
@@ -1558,6 +1559,7 @@ for (const provider of ["codex", "grok"] as const) {
       await session.waitForText("What can fx do differently?", TIMEOUT);
       release();
       await openProviderPicker(session);
+      await session.sendKeys("Down");
       await session.sendKeys("Down");
       if (provider === "grok") await session.sendKeys("Down");
       await session.sendKeys("Enter");
@@ -2768,11 +2770,12 @@ tmuxTest(
       (pane) => pane.includes(LOGIN_PROVIDER_QUESTION) && pane.includes("› 1. vercel"),
       TIMEOUT,
     );
-    for (const row of ["2. codex", "3. grok", "4. google"]) expect(question).toContain(row);
+    const rows = question.split("\n").map((line) => line.trim()).filter((line) => /^[›]?\s*\d\. /.test(line));
+    expect(rows).toEqual(["› 1. vercel", "2. google", "3. codex", "4. grok"]);
     expect(question).not.toContain("Code:");
 
     await session.sendKeys("Down");
-    await session.waitForPane((pane) => pane.includes("› 2. codex"), TIMEOUT);
+    await session.waitForPane((pane) => pane.includes("› 2. google"), TIMEOUT);
     await session.sendKeys("Escape");
     expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("fx login: no provider selected\n");
@@ -2796,7 +2799,7 @@ tmuxTest(
       FX_TEST_CHATGPT_ISSUER_URL: oauth.issuerUrl,
     }, undefined, undefined, ["login"]);
     await session.waitForText(LOGIN_PROVIDER_QUESTION, TIMEOUT);
-    await session.sendKeys("2");
+    await session.sendKeys("3");
     const codex = await session.waitForText("Open this URL to sign in with Codex:", TIMEOUT);
     expect(codex).not.toContain("Code:");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -4116,6 +4119,7 @@ tmuxTest(
       TIMEOUT,
     );
     await session.sendKeys("Down");
+    await session.sendKeys("Down");
     await session.sendKeys("Enter");
     const signInScreen = await session.waitForPane(
       (pane) =>
@@ -4308,6 +4312,7 @@ tmuxTest(
     await waitForTrace(tracePath, "prompt credential prewarm start outcome=started");
     await openProviderPicker(session);
     await session.sendKeys("Down");
+    await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await session.waitForText("Switched to Codex subscription", TIMEOUT);
 
@@ -4352,6 +4357,7 @@ tmuxTest(
     await session.sendText("/model openai/gpt-5.6-sol");
     await session.waitForText("Switched to openai/gpt-5.6-sol", TIMEOUT);
     await openProviderPicker(session);
+    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await session.waitForText("Sign in with Codex", TIMEOUT);
@@ -4461,6 +4467,7 @@ tmuxTest(
     expect(savedGateway.models.codex).toBe("gpt-5.6-sol");
     await openProviderPicker(session);
     await session.sendKeys("Down");
+    await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await session.waitForText("Switched to Codex subscription", TIMEOUT);
     const restoredCodex = JSON.parse(readFileSync(settingsPath, "utf8"));
@@ -4483,6 +4490,7 @@ tmuxTest(
       { slug: "gpt-5.6-luna", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "medium" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 272000 },
     ]);
     await openProviderPicker(session);
+    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await session.waitForText("Sign in with Codex", TIMEOUT);
@@ -4524,6 +4532,7 @@ tmuxTest(
       (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
       TIMEOUT,
     );
+    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     await completeDisplayedCodexLogin(session, chatgptOauth);
@@ -5006,7 +5015,7 @@ async function startFxWithoutAuth(
   cwd?: string,
 ): Promise<TmuxSession> {
   return TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd,
     env: {
       HOME: testHome,
@@ -6633,7 +6642,7 @@ function codexLogoutEnv(testHome: string, revokeUrl: string): Record<string, str
  */
 const FX_EXITED = "fx exited with";
 function startOnTerminal(args: string, env: Record<string, string | undefined>): Promise<TmuxSession> {
-  return TmuxSession.create({ cmd: `${FX_BIN} ${args}; echo "${FX_EXITED} $?"; sleep 60`, env });
+  return TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} ${args}; echo "${FX_EXITED} $?"; sleep 60`, env });
 }
 
 /**
@@ -7247,6 +7256,7 @@ tmuxTest(
       );
       await session.sendKeys("Down");
       await session.sendKeys("Down");
+      await session.sendKeys("Down");
       await session.sendKeys("Enter");
       const collapsed = await session.waitForPane(
         (pane) =>
@@ -7269,6 +7279,7 @@ tmuxTest(
       await session.waitForText("Switched to Vercel AI Gateway", TIMEOUT);
       const grokSwitches = await scrollbackCount(session, "Switched to Grok subscription with grok-4.20.");
       await openProviderPicker(session);
+      await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
@@ -7328,6 +7339,7 @@ tmuxTest(
         (pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"),
         TIMEOUT,
       );
+      await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
@@ -9410,7 +9422,7 @@ tmuxTest(
     expect(gateway.requests[3].headers.get("authorization")).toBe(`Bearer ${ACQUIRED_LOGIN_TOKEN}`);
     expect(JSON.parse(gateway.requests[3].body).tools ?? []).toHaveLength(0);
     expect(readFileSync(historyPath, "utf8").startsWith(before)).toBe(true);
-    const records = readFileSync(historyPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const records = parseCompleteJsonlLines(readFileSync(historyPath, "utf8"));
     expect(records.filter((record) => record.kind === "compacted")).toHaveLength(1);
     await session.sendKeys("C-u");
     await session.sendText("Continue after the manual compaction.");
@@ -9589,7 +9601,7 @@ tmuxTest(
     await session.sendKeys("C-u");
     await session.sendKeys("C-k");
     await session.waitForPane(
-      (pane) => pane.includes("fx login sign-in expired.") && !pane.includes("Thinking"),
+      (pane) => pane.includes("fx login sign-in expired.") && turnSettled(pane),
       TIMEOUT,
     );
     expect(oauth.requests.filter((request) => request.grantType === "refresh_token")).toHaveLength(1);
@@ -11420,8 +11432,6 @@ tmuxTest(
     );
     expect(providerList).not.toContain("Gemini API key");
 
-    await session.sendKeys("Down");
-    await session.sendKeys("Down");
     await session.sendKeys("Down");
     await session.sendKeys("Enter");
     const methodList = await session.waitForPane(

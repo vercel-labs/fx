@@ -13,6 +13,7 @@
 //! and the driver. Without hooks that code does not exist in the binary.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
 const Io = std.Io;
 
@@ -188,20 +189,43 @@ pub const Storage = struct {
         return .{ .handle = handle };
     }
 
-    /// Opens an existing regular file. A symlink or a folder is Refused.
+    /// Opens an existing regular file. A symlink, a folder, or any other kind
+    /// of file, such as a FIFO, is Refused. The open itself does not block: a
+    /// FIFO with no writer would hold a blocking open forever (RULES.md R3.1).
     pub fn openFile(s: Storage, dir: Dir, name: []const u8, access: Access) Error!File {
         try s.alive();
         assertComponent(name);
-        const handle = dir.handle.openFile(s.io, name, .{
-            .mode = switch (access) {
-                .read_only => .read_only,
-                .read_write => .read_write,
+        if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+            const handle = dir.handle.openFile(s.io, name, .{
+                .mode = switch (access) {
+                    .read_only => .read_only,
+                    .read_write => .read_write,
+                },
+                .allow_directory = false,
+                .follow_symlinks = false,
+                .resolve_beneath = true,
+            }) catch |err| return translate(err);
+            return .{ .handle = handle };
+        }
+        var flags: std.posix.O = .{
+            .ACCMODE = switch (access) {
+                .read_only => .RDONLY,
+                .read_write => .RDWR,
             },
-            .allow_directory = false,
-            .follow_symlinks = false,
-            .resolve_beneath = true,
-        }) catch |err| return translate(err);
-        return .{ .handle = handle };
+            .NOFOLLOW = true,
+            .NONBLOCK = true,
+        };
+        if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+        if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+        if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+        if (@hasField(std.posix.O, "RESOLVE_BENEATH")) flags.RESOLVE_BENEATH = true;
+        const fd = std.posix.openat(dir.handle.handle, name, flags, 0) catch |err| return translate(err);
+        const handle: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = true } };
+        errdefer handle.close(s.io);
+        const st = handle.stat(s.io) catch |err| return translate(err);
+        if (st.kind != .file) return error.Refused;
+        try clearNonblocking(fd);
+        return .{ .handle = .{ .handle = fd, .flags = .{ .nonblocking = false } } };
     }
 
     pub fn closeFile(s: Storage, file: File) void {
@@ -221,10 +245,30 @@ pub const Storage = struct {
         return file.handle.length(s.io) catch |err| translate(err);
     }
 
+    /// Stats an open file's own handle, so a name that another process
+    /// appends to cannot be swapped under the read. Size and modification
+    /// time together are what a reader uses to tell whether what it cached
+    /// from this file is still current.
+    pub fn statFile(s: Storage, file: File) Error!Stat {
+        try s.alive();
+        const st = file.handle.stat(s.io) catch |err| return translate(err);
+        return .{
+            .size = st.size,
+            .kind = switch (st.kind) {
+                .file => .file,
+                .directory => .directory,
+                else => .other,
+            },
+            .mode = st.permissions.toMode() & 0o777,
+            .mtime_ms = st.mtime.toMilliseconds(),
+        };
+    }
+
     /// Reads into `buffer` from `offset` until it is full or the file ends.
     /// Returns the number of bytes read.
     pub fn readAt(s: Storage, file: File, buffer: []u8, offset: u64) Error!usize {
         try s.alive();
+        if (hooks) if (s.fault) |f| if (f.takeReadFailure()) return f.fail_error;
         var done: usize = 0;
         while (done < buffer.len) {
             const n = file.handle.readPositional(s.io, &.{buffer[done..]}, offset + done) catch |err|
@@ -442,6 +486,28 @@ fn assertComponent(name: []const u8) void {
     std.debug.assert(!std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, ".."));
 }
 
+/// Makes reads and writes on `fd` wait again, once `openFile` knows it is a
+/// regular file.
+fn clearNonblocking(fd: std.posix.fd_t) Error!void {
+    const nonblock = @as(usize, 1) << @bitOffsetOf(std.posix.O, "NONBLOCK");
+    const current: usize = while (true) {
+        const rc = std.posix.system.fcntl(fd, std.posix.F.GETFL, @as(usize, 0));
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => break @intCast(rc),
+            .INTR => continue,
+            else => return error.Io,
+        }
+    };
+    while (true) {
+        const rc = std.posix.system.fcntl(fd, std.posix.F.SETFL, current & ~nonblock);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => return,
+            .INTR => continue,
+            else => return error.Io,
+        }
+    }
+}
+
 fn translate(err: anyerror) Error {
     return switch (err) {
         error.FileNotFound => error.NotFound,
@@ -496,6 +562,37 @@ test "folders are 0700 and files are 0600" {
     try testing.expectEqual(@as(std.posix.mode_t, folder_mode), (try s.stat(root, "session")).mode);
     try testing.expectEqual(@as(std.posix.mode_t, file_mode), (try s.stat(sub, "log.jsonl")).mode);
     try testing.expectEqual(Kind.directory, (try s.stat(root, "session")).kind);
+}
+
+test "a FIFO opens as Refused at once, read-only or read-write, and a regular file still reads and writes" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const fifo_c = struct {
+        extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+    };
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const s: Storage = .{ .io = testing.io };
+    const root = testRoot(&tmp);
+    const base = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(base);
+    var fifo_buf: [std.posix.PATH_MAX]u8 = undefined;
+    const fifo_path = try std.mem.printSentinel(&fifo_buf, "{s}/log.jsonl", .{base}, 0);
+    try testing.expectEqual(@as(c_int, 0), fifo_c.mkfifo(fifo_path, 0o600));
+    // No process writes or reads it, so a blocking open would never return.
+    try testing.expectError(error.Refused, s.openFile(root, "log.jsonl", .read_only));
+    try testing.expectError(error.Refused, s.openFile(root, "log.jsonl", .read_write));
+
+    // The handle of a regular file waits as before.
+    const created = try s.createFile(root, "plain");
+    try s.writeAt(created, "abc", 0);
+    s.closeFile(created);
+    const opened = try s.openFile(root, "plain", .read_write);
+    defer s.closeFile(opened);
+    try testing.expect(!opened.handle.flags.nonblocking);
+    try s.writeAt(opened, "d", 3);
+    var buffer: [4]u8 = undefined;
+    try testing.expectEqual(@as(usize, 4), try s.readAt(opened, &buffer, 0));
+    try testing.expectEqualStrings("abcd", &buffer);
 }
 
 test "a read-only file is written through its own handle and opens read-only only" {
@@ -695,6 +792,13 @@ test "a lock file with bytes that are not a PID reads as no PID" {
 
 test "lock pid parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
+}
+
+test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds" {
+    // The session manager imports nothing from fx, so this is `fuzz_seed.expectSavedSlices` in its own form.
+    for (@import("build_options").fuzz_corpus_session_lock_pid) |input| {
+        try testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4);
+    }
 }
 
 fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {

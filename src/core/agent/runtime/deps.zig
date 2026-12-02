@@ -16,6 +16,7 @@ const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_admission = @import("../../tooling/tool_admission.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
+const request_recovery = @import("request_recovery.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
 
@@ -30,6 +31,7 @@ const WorkerEvent = worker_runtime.WorkerEvent;
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
 const DiffEntryPayload = tool_contracts.DiffEntryPayload;
 const ToolCallValidationResult = tool_contracts.ToolCallValidationResult;
+const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const TransportPublicationOutcome = tool_contracts.TransportPublicationOutcome;
@@ -318,7 +320,7 @@ pub const AgentRuntimeDeps = struct {
     stop_steering_detached_commands: ?*const fn (ctx: *anyopaque, turn_id: u64) anyerror!void = null,
     append_runtime_context: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) anyerror!void,
     append_static_context: ?*const fn (ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) anyerror!void = null,
-    validate_tool_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationResult = null,
+    validate_tool_call_texts: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationTexts = null,
     snapshot_mcp_definition: ?*const fn (*anyopaque, Allocator, []const u8, types.McpToolBinding) anyerror!@import("../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot = null,
     /// Resolves a model call naming a live MCP tool that this step did not
     /// advertise. A returned definition is advertised before admission, so
@@ -353,6 +355,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// `append_turn_piece` writes to a session log, which keeps the turn
+    /// open until its end is written: a failure that ends the turn with no
+    /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
+    /// EndFail). False on a host whose store ends such a turn itself, as the
+    /// libfx journal does with `turn_progress_cleared`.
+    session_log_turns: bool = false,
     /// Marks the open turn as one that stopped between steps for its host,
     /// after its record was saved clean, so the next launch continues it as
     /// the same turn (`tests/tla/recovery/Resume.tla` Hold). Null on
@@ -468,12 +476,12 @@ pub const AgentRuntimeDeps = struct {
     /// cannot tell, and capability drops stay quiet.
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
-    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
     /// Records a call that reached the tool's own preflight/content checks and
     /// failed them (never denied, never fully executed its effect). Kept
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
-    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.
@@ -510,6 +518,9 @@ pub const AgentRuntimeDeps = struct {
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
+        // No tool starts once a close has saved the turn
+        // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+        request_recovery.RequestRecovery.holdWhileClosing();
         // No tool acts before the turn's start capture is saved (D98).
         if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
         if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);

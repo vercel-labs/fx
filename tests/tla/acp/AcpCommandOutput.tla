@@ -12,6 +12,11 @@
 (* bytes go out escaped before the call's final update. Empty text sends   *)
 (* no update.                                                              *)
 (*                                                                         *)
+(* A yielded card sends no Finish: its command still runs, so the held     *)
+(* bytes wait for the command's next chunk. When the turn ends (EndTurn),  *)
+(* every source that has not finished sends its held bytes escaped and     *)
+(* takes no more chunks, since fx detaches the turn's output first.        *)
+(*                                                                         *)
 (* Bytes are modeled by class: A is ASCII, C a continuation byte, L2, L3   *)
 (* and L4 lead bytes of 2-, 3- and 4-byte sequences, and X a byte that     *)
 (* never starts one, such as FF. In sent text, E is one escape. The        *)
@@ -103,8 +108,20 @@ Finish(s) ==
     /\ done' = [done EXCEPT ![s] = TRUE]
     /\ UNCHANGED sent
 
+(* The turn ends while some source still runs: every source that has not   *)
+(* finished sends its held bytes, escaped, and no source takes another      *)
+(* chunk.                                                                  *)
+EndTurn ==
+    /\ \E s \in Sources : ~done[s]
+    /\ text' = [s \in Sources |-> IF done[s] THEN text[s] ELSE text[s] \o Flushed(s)]
+    /\ valid' = valid /\ \A s \in Sources : done[s] \/ Valid(Flushed(s))
+    /\ pending' = [k \in Keys |-> <<>>]
+    /\ done' = [s \in Sources |-> TRUE]
+    /\ UNCHANGED sent
+
 Next == \E s \in Sources : \/ \E c \in Chunks : Chunk(s, c)
                            \/ Finish(s)
+                           \/ EndTurn
 
 Spec == Init /\ [][Next]_vars
 

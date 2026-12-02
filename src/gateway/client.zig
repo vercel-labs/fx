@@ -42,7 +42,15 @@ pub fn networkFailureEvidence(
     err: anyerror,
     delivery: DeliveryCertainty.State,
 ) ?agent_stream_provider.NetworkFailureEvidence {
-    const cause: agent_stream_provider.NetworkFailureCause = if (err == error.StreamStalled)
+    const cause = networkFailureCause(err) orelse return null;
+    return .{ .cause = cause, .delivery = delivery };
+}
+
+/// How a send that ended on `err` failed on the network, or null when `err`
+/// is no network failure. The main chat and the safety review both class
+/// errors through it.
+pub fn networkFailureCause(err: anyerror) ?agent_stream_provider.NetworkFailureCause {
+    return if (err == error.StreamStalled)
         .stream_stalled
     else if (isConnectivityFailure(err))
         .connectivity_lost
@@ -55,8 +63,7 @@ pub fn networkFailureEvidence(
     else if (isRetryableAgentNetworkError(err))
         .transport_interrupted
     else
-        return null;
-    return .{ .cause = cause, .delivery = delivery };
+        null;
 }
 
 /// Errors that prove the network path itself is down: nothing reached a

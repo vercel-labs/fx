@@ -19,6 +19,7 @@ import {
   fakeGatewayTitleDefault,
   fxChildEnv,
   isVolatileTokenStatusRow,
+  shellQuote,
   TITLE_GENERATION_MARKER,
   TMUX_NO_CONFIG,
 } from "../tmux-helpers";
@@ -305,7 +306,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(longLine(runId, "first"))}`,
+      `printf '%s\\n' ${shellQuote(longLine(runId, "first"))}`,
       "first-11",
       "shell-long-line-before-first",
     );
@@ -324,7 +325,7 @@ async function runSameShellRelaunch(outRoot: string, runNumber: number): Promise
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(longLine(runId, "second"))}`,
+      `printf '%s\\n' ${shellQuote(longLine(runId, "second"))}`,
       "second-11",
       "shell-long-line-between-launches",
     );
@@ -832,7 +833,7 @@ async function runTuiObservabilityGauntlet(
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(shellMarker)}`,
+      `printf '%s\\n' ${shellQuote(shellMarker)}`,
       shellMarker,
       "observability-shell-seed",
     );
@@ -1091,7 +1092,7 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n' ${shQuote(manifest.markers.shell[0]!)}`,
+      `printf '%s\\n' ${shellQuote(manifest.markers.shell[0]!)}`,
       manifest.markers.shell[0]!,
       "overflow-shell-start",
     );
@@ -1105,7 +1106,7 @@ async function runStartupOverflow(outRoot: string, runNumber: number): Promise<R
     await runShellCommand(
       context,
       session,
-      `printf '%s\\n%s\\n' ${shQuote(manifest.markers.shell[1]!)} ${shQuote(manifest.markers.shell[2]!)}`,
+      `printf '%s\\n%s\\n' ${shellQuote(manifest.markers.shell[1]!)} ${shellQuote(manifest.markers.shell[2]!)}`,
       manifest.markers.shell[2]!,
       "overflow-shell-end",
     );
@@ -1617,15 +1618,15 @@ async function launchFx(
   options: FxLaunchOptions = {},
 ): Promise<void> {
   const environment = [
-    options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shQuote(options.gatewayApiKey)}` : null,
-    options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shQuote(options.gatewayChatUrl)}` : null,
-    options.gatewayModelsUrl ? `FX_TEST_GATEWAY_MODELS_URL=${shQuote(options.gatewayModelsUrl)}` : null,
-    options.permissionMode ? `FX_PERMISSION_MODE=${shQuote(options.permissionMode)}` : null,
+    options.gatewayApiKey ? `AI_GATEWAY_API_KEY=${shellQuote(options.gatewayApiKey)}` : null,
+    options.gatewayChatUrl ? `FX_TEST_GATEWAY_CHAT_URL=${shellQuote(options.gatewayChatUrl)}` : null,
+    options.gatewayModelsUrl ? `FX_TEST_GATEWAY_MODELS_URL=${shellQuote(options.gatewayModelsUrl)}` : null,
+    options.permissionMode ? `FX_PERMISSION_MODE=${shellQuote(options.permissionMode)}` : null,
   ].filter((entry): entry is string => entry !== null).join(" ");
   const environmentPrefix = environment.length > 0 ? `${environment} ` : "";
-  const stderrRedirect = options.stderrPath ? ` 2>${shQuote(options.stderrPath)}` : "";
+  const stderrRedirect = options.stderrPath ? ` 2>${shellQuote(options.stderrPath)}` : "";
   await session.sendText(
-    `${environmentPrefix}FX_RECORD=${shQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shQuote(FX_BIN)}${stderrRedirect}`,
+    `${environmentPrefix}FX_RECORD=${shellQuote(context.manifest.tapePath)} FX_RECORD_INPUT=1 ${shellQuote(FX_BIN)}${stderrRedirect}`,
   );
   await capture(context, session, `${label}-fx-launch-requested`);
   await session.waitForPane((pane) => pane.includes("Run /help for commands"), 25_000);
@@ -2085,8 +2086,8 @@ export function renderLabPaneCommand(shell: string, assignments: Record<string, 
   return [
     "env",
     ...DEFAULT_UNSET_ENV_KEYS.flatMap((key) => ["-u", key]),
-    ...Object.entries(assignments).map(([key, value]) => `${key}=${shQuote(value)}`),
-    shQuote(shell),
+    ...Object.entries(assignments).map(([key, value]) => `${key}=${shellQuote(value)}`),
+    shellQuote(shell),
     // The fixture owns ZDOTDIR, so runner-global startup files must not run.
     "-d",
     "-i",
@@ -2400,8 +2401,8 @@ function writeReproScript(manifest: RenderLabManifest): void {
   const script = [
     "#!/usr/bin/env bash",
     "set -euo pipefail",
-    `cd ${shQuote(join(REPO_ROOT, "tests", "e2e"))}`,
-    `${shQuote(bunPath())} run render-lab -- ${scenarioArgs.map(shQuote).join(" ")} --out ${shQuote(dirname(manifest.artifactDir))}`,
+    `cd ${shellQuote(join(REPO_ROOT, "tests", "e2e"))}`,
+    `${shellQuote(bunPath())} run render-lab -- ${scenarioArgs.map(shellQuote).join(" ")} --out ${shellQuote(dirname(manifest.artifactDir))}`,
     "",
   ].join("\n");
   writeFileSync(join(manifest.artifactDir, "repro.sh"), script, { mode: 0o755 });
@@ -2609,10 +2610,6 @@ function tmux(args: string[], env?: NodeJS.ProcessEnv): string {
     stdio: ["ignore", "pipe", "pipe"],
     env: env ?? process.env,
   });
-}
-
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 function sleep(ms: number): Promise<void> {

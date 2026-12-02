@@ -26,7 +26,8 @@ jobs:
     name: TLA+ custom model connections model
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (contains(github.event.pull_request.labels.*.name, 'ci:tla-configured-provider') &&
+      (github.event.pull_request.state == 'open' &&
+      contains(github.event.pull_request.labels.*.name, 'ci:tla-configured-provider') &&
       (github.event.action != 'labeled' || github.event.label.name == 'ci:tla-configured-provider'))
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -41,7 +42,9 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: ci-tla-configured-provider
+          # The build job saves this cache on main for its ReleaseSafe fx
+          # build, so this job does not start from an empty cache.
+          cache-key: ci-build-ReleaseSafe
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
         with:

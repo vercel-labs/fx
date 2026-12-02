@@ -35,6 +35,7 @@ const process_tree = @import("../execution/process_tree.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const doctor_runtime = @import("doctor_runtime.zig");
 const child_status = @import("doctor_child_status.zig");
@@ -1029,6 +1030,10 @@ test "FXC-2261: doctor group probe retries PermissionDenied and settles on Proce
     try std.testing.expectEqual(true, try groupProbeSettled(error.ProcessNotFound));
 }
 
+test "FXC-2431: doctor group probe reports an unexpected kill error instead of settling" {
+    try std.testing.expectError(error.Unexpected, groupProbeSettled(error.Unexpected));
+}
+
 test "a child still running at the deadline is killed with its group and its waiter joined" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1046,19 +1051,64 @@ test "a child still running at the deadline is killed with its group and its wai
     try std.testing.expect(probe.term.? == .signal);
     // Nothing is left in the child's group, once the system reaps the
     // grandchild it killed.
+    const settle_max_polls = 200;
+    const settle_poll_ms = 5;
     var left = true;
-    for (0..200) |_| {
+    for (0..settle_max_polls) |_| {
         std.posix.kill(-probe.pid, @fromBackingInt(@intCast(0))) catch |err| {
             if (try groupProbeSettled(err)) {
                 left = false;
                 break;
             }
-            io_mod.sleep(5 * std.time.ns_per_ms);
+            io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
             continue;
         };
-        io_mod.sleep(5 * std.time.ns_per_ms);
+        io_mod.sleep(settle_poll_ms * std.time.ns_per_ms);
     }
     try std.testing.expect(!left);
+}
+
+/// Starts `probe` and returns the pid its script writes to `name` in `dir`. On an error, such as a pid that is
+/// not positive, it first stops the probe with what it started and joins its waiter, so a failed test leaves no
+/// check running and no waiter reading the test's stack.
+fn spawnAwaitingPid(alloc: Allocator, probe: *ProcessProbe, waiters: *std.Io.Group, dir: std.Io.Dir, name: []const u8) !std.posix.pid_t {
+    probe.spawn(waiters, null);
+    errdefer _ = wait(io_mod.milliTimestamp(), null, &.{probe}, waiters, null);
+    for (0..2_000) |_| {
+        if (dir.readFileAlloc(io_mod.getIo(), name, alloc, .limited(32))) |text| {
+            defer alloc.free(text);
+            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| {
+                if (pid <= 0) return error.PidNotPositive;
+                return pid;
+            } else |_| {}
+        } else |_| {}
+        io_mod.sleep(5 * std.time.ns_per_ms);
+    }
+    return error.PidNotWritten;
+}
+
+test "a check whose pid file holds a pid that is not positive is stopped and its waiter joined before the test fails" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.heap.c_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const cases = [_]struct { bad: []const u8, name: []const u8 }{ .{ .bad = "0", .name = "zero.pid" }, .{ .bad = "-1", .name = "minus.pid" } };
+    for (cases) |case| {
+        const pid_file = try std.Io.Dir.path.join(alloc, &.{ dir, case.name });
+        defer alloc.free(pid_file);
+        var waiters: std.Io.Group = .init;
+        var reader: ChildStatusReader = undefined;
+        reader.init();
+        // It writes the bad pid, then holds its stdout open in the probe's own group.
+        const probe = try ProcessProbe.create(alloc, "bad", &.{ "/bin/sh", "-c", "printf %s \"$1\" > \"$0\"; exec sleep 20", pid_file, case.bad }, &reader);
+        const started = io_mod.milliTimestamp();
+        try std.testing.expectError(error.PidNotPositive, spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, case.name));
+        try std.testing.expect(io_mod.milliTimestamp() - started < reap_grace_ms + 1_000);
+        try std.testing.expect(probe.done.load(.acquire));
+        try std.testing.expect(probe.term.? == .signal);
+    }
 }
 
 test "a waiter blocked by a process that left the group is cancelled after the grace and still reaps" {
@@ -1076,15 +1126,8 @@ test "a waiter blocked by a process that left the group is cancelled after the g
     var reader: ChildStatusReader = undefined;
     reader.init();
     const probe = try ProcessProbe.create(alloc, "escaped", &.{ "/bin/sh", "-c", script, pid_file }, &reader);
-    probe.spawn(&waiters, null);
     // The pid file is written after setsid, so the group kill then misses it.
-    const escaped: std.posix.pid_t = for (0..2_000) |_| {
-        if (tmp.dir.readFileAlloc(io_mod.getIo(), "escaped.pid", alloc, .limited(32))) |text| {
-            defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
-        } else |_| {}
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    } else return error.EscapedProcessDidNotStart;
+    const escaped = try spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, "escaped.pid");
     defer std.posix.kill(escaped, .KILL) catch {};
     const started = io_mod.milliTimestamp();
     try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
@@ -1399,15 +1442,9 @@ test "a check killed at the deadline takes with it what it started in a group of
     var reader: ChildStatusReader = undefined;
     reader.init();
     const probe = try ProcessProbe.create(alloc, "server", &.{ "/bin/sh", "-c", script, pid_file }, &reader);
-    probe.spawn(&waiters, null);
-    const server: std.posix.pid_t = for (0..2_000) |_| {
-        if (tmp.dir.readFileAlloc(io_mod.getIo(), "server.pid", alloc, .limited(32))) |text| {
-            defer alloc.free(text);
-            if (std.fmt.parseInt(std.posix.pid_t, text, 10)) |pid| break pid else |_| {}
-        } else |_| {}
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    } else return error.ServerDidNotStart;
-    defer std.posix.kill(server, .KILL) catch {};
+    const server = try spawnAwaitingPid(alloc, probe, &waiters, tmp.dir, "server.pid");
+    var server_alive = true;
+    defer if (server_alive) std.posix.kill(server, .KILL) catch {};
     const started = io_mod.milliTimestamp();
     try std.testing.expect(wait(started + 50, null, &.{probe}, &waiters, null) == null);
     // The pipe closed with the server, so no waiter needed the grace.
@@ -1416,6 +1453,7 @@ test "a check killed at the deadline takes with it what it started in a group of
     var gone = false;
     for (0..200) |_| {
         if (!try process_tree.processIsAlive(alloc, server)) {
+            server_alive = false;
             gone = true;
             break;
         }
@@ -1494,6 +1532,11 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     var processes: std.ArrayList(*ProcessProbe) = .empty;
     const first = try ProcessProbe.create(alloc, "first", &.{ "/bin/sh", "-c", "sleep 30" }, null);
     first.spawn(&waiters, null);
+    var waited = false;
+    // A test that fails before the stop must not return while a waiter still reads this stack.
+    errdefer if (!waited) {
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+    };
     // A test that fails before `wait` ends it leaves no `sleep` behind.
     defer if (!first.done.load(.acquire)) killStarted(&.{first.pid});
     try processes.append(alloc, first);
@@ -1508,7 +1551,9 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
     var watchdog: StopWatchdog = .{ .pids = &first_pids };
     try watchdog.arm();
     defer _ = watchdog.disarm();
-    try std.testing.expectEqual(std.posix.SIG.TERM, wait(started + 60_000, null, processes.items, &waiters, &servers).?);
+    const stopped_by = wait(started + 60_000, null, processes.items, &waiters, &servers);
+    waited = true;
+    try std.testing.expectEqual(std.posix.SIG.TERM, stopped_by.?);
     if (watchdog.disarm()) {
         std.debug.print(stop_path_hung_fmt, .{ "wait", stop_bound_ms });
         return error.StopPathHung;
@@ -1531,12 +1576,19 @@ test "no more server checks run at once than the cap, and the next starts when o
     var servers: ServerChecks = .{ .probes = processes.items, .cap = 2 };
     const far = io_mod.milliTimestamp() + 30_000;
     servers.startMore(&waiters, far);
+    var waited = false;
+    // A test that fails before the stop must not return while a waiter still reads this stack.
+    errdefer if (!waited) {
+        _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
+    };
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     // Both still run, so no slot is free.
     servers.startMore(&waiters, far);
     try std.testing.expectEqual(@as(usize, 2), servers.next);
     const started = io_mod.milliTimestamp();
-    try std.testing.expect(wait(far, null, processes.items, &waiters, &servers) == null);
+    const stopped_by = wait(far, null, processes.items, &waiters, &servers);
+    waited = true;
+    try std.testing.expect(stopped_by == null);
     for (processes.items) |p| {
         try std.testing.expect(!p.not_started and !p.stopped.load(.acquire));
         try std.testing.expect(p.term.? == .exited);
@@ -1766,7 +1818,7 @@ fn killForkerLeftovers(dir: std.Io.Dir, forkers: []const ?*ProcessProbe) void {
     }
     var it = dir.iterate();
     while (it.next(io_mod.getIo()) catch null) |entry| {
-        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        const pid = testing_pid.parse(entry.name) catch continue;
         // A check that cannot be read is killed too: it may be alive.
         if (process_tree.processIsAlive(std.heap.c_allocator, pid) catch true) killStarted(&.{pid});
     }
@@ -1898,6 +1950,13 @@ test "stopping a check that keeps starting processes in groups of their own leav
         const probe = try ProcessProbe.create(alloc, "forker", &argv, null);
         probe.spawn(&waiters, null);
         forker.* = probe;
+        var waited = false;
+        // A test that fails before the stop must not return while a waiter still reads this stack. `wait` is not
+        // used here: its stop path reaches `killTree`, whose `test_after_listing` hook holds this test's stop.
+        errdefer if (!waited) {
+            killStarted(&.{probe.pid});
+            waiters.cancel(io_mod.getIo());
+        };
         // Once it has started one, so the stop meets it while it starts more.
         // On a loaded machine that takes longer than any fixed wait.
         const started_one = for (0..1_000) |_| {
@@ -1916,6 +1975,7 @@ test "stopping a check that keeps starting processes in groups of their own leav
         try watchdog.arm();
         defer _ = watchdog.disarm();
         waiters.cancel(io_mod.getIo());
+        waited = true;
         if (watchdog.disarm()) {
             std.debug.print(stop_path_hung_fmt, .{ "cancelling the forker's waiter", stop_bound_ms });
             return error.StopPathHung;
@@ -1931,7 +1991,7 @@ test "stopping a check that keeps starting processes in groups of their own leav
     const reap_limit = io_mod.milliTimestamp() + forker_reap_ms;
     var it = tmp.dir.iterate();
     while (try it.next(io_mod.getIo())) |entry| {
-        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        const pid = testing_pid.parse(entry.name) catch continue;
         started += 1;
         while (try process_tree.processIsAlive(alloc, pid)) {
             if (io_mod.milliTimestamp() >= reap_limit) {

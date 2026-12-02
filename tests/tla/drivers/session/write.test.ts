@@ -18,10 +18,11 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { artifacts, binary, repetitions, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, repetitions, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { runTlc, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const helpers = await targetHelpers();
+const { firstCompleteJsonlLine, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 const MODEL = "openai/gpt-5";
 const SPEC_DIR = join(TLA_ROOT, "session");
 const SPECS = ["SessionWrite.tla", "SessionWriteTrace.tla"];
@@ -112,7 +113,7 @@ function isSummaryRequest(raw: string): boolean {
 /// The batches in main's log that list records, in log order: how many
 /// records each lists, and whose line follows them.
 function recordBatches(log: string): Array<{ writer: Writer; count: number }> {
-  const lines = log.split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = parseCompleteJsonlLines(log);
   const batches: Array<{ writer: Writer; count: number }> = [];
   let count = 0;
   let open = false;
@@ -145,8 +146,8 @@ function mainLog(home: string): string {
     const path = join(root, id, "log.jsonl");
     if (!existsSync(path)) continue;
     const text = readFileSync(path, "utf8");
-    const first = text.split("\n", 1)[0];
-    if (first && JSON.parse(first).role !== "child") return text;
+    const first = firstCompleteJsonlLine(text);
+    if (first && first.role !== "child") return text;
   }
   return "";
 }

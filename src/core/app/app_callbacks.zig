@@ -3,8 +3,6 @@ const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
@@ -30,7 +28,6 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
-const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
@@ -40,8 +37,6 @@ const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
-const result_store = @import("../session/result_store.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
@@ -325,7 +320,7 @@ pub fn Bindings(comptime App: type) type {
 
         pub fn finishPromptPresentation(app: *App, presentation: assistant_pacer.DeferredPresentation) assistant_pacer.FinishResult {
             if (presentation.save_failure) |failure| {
-                app_session_runtime.Runtime(App).writeSaveFailureNotice(app, failure) catch |err| {
+                app_session_runtime.Runtime(App).writeFinishedSaveFailureNotice(app, failure) catch |err| {
                     return .{ .presentation_failed = err };
                 };
             }
@@ -361,7 +356,6 @@ pub fn Bindings(comptime App: type) type {
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
-                .validate_tool_call = agentValidateToolCall,
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
                 .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) agentResolveUnselectedMcpTool else null,
                 .check_tool_availability = agentCheckToolAvailability,
@@ -420,6 +414,10 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null) agentSaveRecoveryRecord else null
                 else
                     null,
+                .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.v2 != null
+                else
+                    false,
                 .mark_turn_yielded = if (comptime agents.hasAgentField(App, "session_persistence"))
                     if (agent.session_persistence.v2 != null) agentMarkTurnYielded else null
                 else
@@ -478,6 +476,9 @@ pub fn Bindings(comptime App: type) type {
                     .removed = ui_render.diff_removed_marker_style,
                 },
             };
+            if (comptime @hasDecl(App, "validateToolCallTexts")) {
+                deps.validate_tool_call_texts = agentValidateToolCallTexts;
+            }
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
                 deps.release_agent_terminal_lease = agentReleaseTerminalLease;
             }
@@ -1052,8 +1053,10 @@ pub fn Bindings(comptime App: type) type {
             if (comptime !@hasDecl(App, "providerSet")) return .no_catalog;
             if (!app.providerSet().select(provider_runtime.providerOf(app, agent)).capabilities.authoritative_model_catalog) return .no_catalog;
             if (comptime @hasDecl(App, "resolveModelCapabilitiesForRequest")) {
-                // Wait out a still-loading catalog so early delegation does not
-                // skip matching. Only cancellation maps to passthrough.
+                // Wait a moment for a still-loading catalog so early delegation
+                // does not skip matching. Cancellation, and a catalog still
+                // loading after the wait, pass the override through unchecked,
+                // as a failed catalog does.
                 _ = app.resolveModelCapabilitiesForRequest(agent, raw_model) catch return .no_catalog;
             }
             if (comptime @hasDecl(App, "snapshotCachedModelIds")) {
@@ -1156,10 +1159,10 @@ pub fn Bindings(comptime App: type) type {
             return app.resolveUnselectedMcpTool(agent, arena, name);
         }
 
-        fn agentValidateToolCall(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
+        fn agentValidateToolCallTexts(ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
             const agent: *AppAgent = @ptrCast(@alignCast(ctx));
             const app = appOf(agent);
-            return app.validateToolCall(agent, arena, call);
+            return app.validateToolCallTexts(agent, arena, call);
         }
 
         fn agentCheckToolAvailability(ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -1219,6 +1222,7 @@ pub fn Bindings(comptime App: type) type {
             call: ToolCall,
             model_output: []const u8,
             _: ?[]const u8,
+            _: ?[]const u8,
         ) !void {
             _ = ctx;
             diagnostics.recordToolCallResult(.{
@@ -1236,6 +1240,7 @@ pub fn Bindings(comptime App: type) type {
             _: Allocator,
             call: ToolCall,
             model_output: []const u8,
+            _: ?[]const u8,
             _: ?[]const u8,
         ) !void {
             _ = ctx;
@@ -1934,16 +1939,14 @@ pub fn Bindings(comptime App: type) type {
                 const InputRuntime = @TypeOf(app.input_runtime);
                 if (comptime @hasField(InputRuntime, "model_picker_draft")) {
                     if (app.input_runtime.card_model_picker_draft != null) return;
-                    if (app.input_runtime.model_picker_draft != null) {
-                        // Main's own Ctrl+P picker already serves main's
-                        // worker. A hidden subagent's prompt takes the
-                        // composer, so the Ctrl+P flow gives its draft back.
-                        if (agent.role != .subagent) return;
-                        debug_trace.logf("input", "model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
-                        _ = app.input_runtime.restoreShortcutModelPickerDraft(app.alloc);
-                    }
+                    // Main's own Ctrl+P picker already serves main's worker.
+                    if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
                 input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
+                // A hidden subagent's prompt takes the composer, so a Ctrl+P
+                // flow gives its draft back once its query is cleared above,
+                // as `openModelPickerForAgent` does.
+                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }
@@ -2461,9 +2464,9 @@ const FakeApp = struct {
         };
     }
 
-    fn validateToolCall(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
+    pub fn validateToolCallTexts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
         _ = self;
-        return .{ .failure = try arena.print("invalid {s}", .{call.name}) };
+        return .{ .result = .{ .failure = try arena.print("invalid {s}", .{call.name}) } };
     }
 
     fn checkToolAvailability(self: *FakeApp, _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
@@ -2807,11 +2810,11 @@ test "agent deps forward app callbacks through core types" {
     try std.testing.expectEqual(@as(usize, 1), app.agent().worker.propagated_grants);
     try std.testing.expectEqual(@as(usize, 0), app.agent().worker.active_snapshot_transfers);
 
-    const validation = try (deps.validate_tool_call orelse return error.TestExpectedEqual)(deps.ctx, std.testing.allocator, .{
+    const validation = (try (deps.validate_tool_call_texts orelse return error.TestExpectedEqual)(deps.ctx, std.testing.allocator, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
-    });
+    })).result;
     defer std.testing.allocator.free(validation.failure);
     try std.testing.expectEqualStrings("invalid web_fetch", validation.failure);
 
@@ -2935,7 +2938,7 @@ test "agent deps record rejected tool calls in feedback diagnostics" {
         .id = "denied",
         .name = "run_command",
         .arguments_json = "{\"command\":\"touch /tmp/denied\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\",\"reason\":\"auto_denied\"}}", null, null);
 
     var buf: [1]diagnostics.ToolCallMetric = undefined;
     const n = diagnostics.snapshotToolCalls(&buf);
@@ -3658,8 +3661,8 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
             return &self.main_agent;
         }
         fn appendRuntimeContextMessage(_: *@This(), _: anytype, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) !void {}
-        fn validateToolCall(_: *@This(), _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-            return .{ .failure = try arena.print("invalid {s}", .{call.name}) };
+        pub fn validateToolCallTexts(_: *@This(), _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+            return .{ .result = .{ .failure = try arena.print("invalid {s}", .{call.name}) } };
         }
         fn checkToolAvailability(_: *@This(), _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
             return null;

@@ -30,14 +30,7 @@ test "a URL the elicitation rule shows is one the old engine rule showed" {
 }
 
 test "every saved input of the elicitation URL target starts with the length of the URL it holds" {
-    // The target's first read is a 4-byte little-endian length and then that many bytes (`sliceWeightedBytes`), so a plain URL
-    // replays as other bytes and checks nothing.
-    for (@import("fuzz_corpus").mcp_elicitation_url) |input| {
-        testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4) catch |err| {
-            std.debug.print("saved input {s}\n", .{input});
-            return err;
-        };
-    }
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation_url);
 }
 
 const url_schemes = [_][]const u8{ "https", "HTTPS", "http", "HTTP", "ftp" };
@@ -1107,9 +1100,11 @@ test "every saved input of the OAuth answers target holds the length of the body
 }
 
 /// What a token endpoint's answer can make the engine say or do, whatever its bytes and status: every reader
-/// returns, `tokenFailure` shows an error code only when it is printable, and `refreshRefusal` refuses a refresh only
-/// with one of fx's own codes, at the status it was given and a status that can refuse, and with a code that
-/// `tokenFailure` shows too. `error_description` is not part of it: every surface that shows it escapes it.
+/// returns, `tokenFailure` gives exactly the words `expectedTokenFailure` gives (the answer's error code when it is
+/// non-empty and printable, with its description after ": " when it has text, and otherwise fx's own phrase for
+/// that answer), and `refreshRefusal` refuses a refresh only with one of fx's own codes, at the status it was given
+/// and a status that can refuse, and with a code that `tokenFailure` shows too. The description is shown as the
+/// server sent it, because every surface that shows it escapes it.
 fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     const oauth = mcp.auth.oauth;
     var buffer: [1024]u8 = undefined;
@@ -1125,10 +1120,7 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
         error.OutOfMemory => return err,
     };
     const words = try oauth.tokenFailure(a, status, body);
-    // Every phrase of fx's own starts with "its "; anything else is the server's code, up to its description.
-    if (!std.mem.startsWith(u8, words, "its ")) {
-        for (words[0 .. std.mem.find(u8, words, ": ") orelse words.len]) |byte| try testing.expect(byte >= 0x20 and byte != 0x7f);
-    }
+    try testing.expectEqualStrings(try expectedTokenFailure(a, status, body), words);
     const refusal = oauth.refreshRefusal(status, body) orelse return;
     try testing.expectEqual(status, refusal.status);
     try testing.expect(status == 200 or (status >= 400 and status < 500 and status != 429));
@@ -1136,6 +1128,41 @@ fn fuzzOauthAnswers(_: void, smith: *testing.Smith) anyerror!void {
     for (oauth.refresh_refusals) |name| own = own or (refusal.code.ptr == name.ptr and refusal.code.len == name.len);
     try testing.expect(own);
     try testing.expect(std.mem.startsWith(u8, words, refusal.code));
+}
+
+/// The words `tokenFailure` gives for `body` at `status`, written again from its rules. A code may hold ": " or
+/// start with "its ", so only the body can say what the words must be.
+fn expectedTokenFailure(a: std.mem.Allocator, status: u16, body: []const u8) ![]const u8 {
+    var fields: [4]?[]const u8 = .{ null, null, null, null };
+    const json = if (wire.objectFields(body, &.{ "error", "error_description", "token_type", "access_token" }, &fields)) true else |_| false;
+    if (!json) fields = .{ null, null, null, null };
+    const code: []const u8 = if (fields[0]) |raw| (try wire.decodeString(a, raw)) orelse "" else "";
+    const shown = code.len != 0 and for (code) |byte| {
+        if (byte < 0x20 or byte == 0x7f) break false;
+    } else true;
+    if (shown) {
+        const description = if (fields[1]) |raw| try wire.decodeString(a, raw) else null;
+        if (description) |text| {
+            const trimmed = std.mem.trim(u8, text, &std.ascii.whitespace);
+            const has_words = for (trimmed) |byte| {
+                if (byte != '.' and !std.ascii.isWhitespace(byte)) break true;
+            } else false;
+            if (has_words) return try std.mem.concat(a, u8, &.{ code, ": ", trimmed });
+        }
+        return code;
+    }
+    if (status != 200) return a.print("its token endpoint answered HTTP {d}", .{status});
+    if (!json) return "its token endpoint's answer isn't a JSON object";
+    const kind = (try wire.decodeString(a, fields[2] orelse return "its token response has no token_type")) orelse
+        return "its token_type isn't a string";
+    for ([_][]const u8{ "dpop", "pop", "mac", "n_a" }) |bound| {
+        if (std.ascii.eqlIgnoreCase(kind, bound)) return a.print("its token is of type {s}, which can't be sent as a Bearer token", .{kind});
+    }
+    if (fields[3]) |raw| {
+        const access = (try wire.decodeString(a, raw)) orelse return "its access_token isn't a string";
+        if (access.len != 0 and !mcp.auth.oauth.validToken(access)) return "its token has characters OAuth doesn't allow";
+    }
+    return "its token response has no access_token";
 }
 
 test "a WWW-Authenticate challenge is read within its bounds on fuzzed bytes" {

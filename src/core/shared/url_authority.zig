@@ -32,7 +32,12 @@ pub fn bracketedAuthorityIsBad(url: []const u8) bool {
     return tail[0] != ':' or !isPort(tail[1..]);
 }
 
+/// A port is digits that fit a `u16`: `std.fmt.parseInt` also takes a sign and separators, which no port has. This is the
+/// engine's rule (`src/mcp/protocol/elicitation_url.zig` `portDigits`), and `src/core/mcp_host/wire_tests.zig` checks
+/// that the two answer alike.
 fn isPort(digits: []const u8) bool {
+    if (digits.len == 0) return false;
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
     _ = std.fmt.parseInt(u16, digits, 10) catch return false;
     return true;
 }
@@ -48,16 +53,17 @@ pub const bad_forms = [_][]const u8{
     "https://[::1]]/x",            "https://[::1]]:80/x",   "https://[[::1]]/x",         "https://[",
     "https://[/x",                 "https://[::1",          "https://[::1:80/x",         "https://[::1]x/x",
     "https://[::1]:80x/x",         "https://[::1]:80:80/x", "https://[]]/x",             "http://[::1]evil.test:8080/x",
-    "http://[::1]\xc2\xa0:8080/x", "https://[::1]::1]",     "https://[::1]@evil.test/x",
+    "http://[::1]\xc2\xa0:8080/x", "https://[::1]::1]",     "https://[::1]@evil.test/x", "https://[::1]:+80/x",
+    "https://[::1]:8_0/x",
 };
 
 pub const good_forms = [_][]const u8{
-    "https://[::1]/x",              "https://[::1]:443/x",    "https://[::1]:0/x",       "https://[::1]:65535/x",
-    "https://[::1]",                "https://[::1]?a=1",      "https://[::1]#a",         "http://[::1]:80/x",
-    "https://[fe80::1]:1/x",        "https://[::2]/x",        "http://[::1]:4321/mcp",   "https://[::1]:+80/x",
-    "https://[::1]:8_0/x",          "https://example.test/x", "http://localhost:8080/x", "http://127.0.0.1:1234/token",
-    "https://example.test:99999/x", "not a url",              "",                        "https://u@example.test/x",
-    "https://example.test:443]/x",  "https:///x",             "http://:80/x",            "https://exa]mple.test/x",
+    "https://[::1]/x",         "https://[::1]:443/x",         "https://[::1]:0/x",            "https://[::1]:65535/x",
+    "https://[::1]",           "https://[::1]?a=1",           "https://[::1]#a",              "http://[::1]:80/x",
+    "https://[fe80::1]:1/x",   "https://[::2]/x",             "http://[::1]:4321/mcp",        "https://example.test/x",
+    "http://localhost:8080/x", "http://127.0.0.1:1234/token", "https://example.test:99999/x", "not a url",
+    "",                        "https://u@example.test/x",    "https://example.test:443]/x",  "https:///x",
+    "http://:80/x",            "https://exa]mple.test/x",
 };
 
 test "the space and control rule holds each byte up to 0x20 and 0x7f, and no other byte" {

@@ -3,11 +3,11 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { Body, Message, ProviderGatewayOptions } from "./provider-compaction-gateway";
-import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewriteLogLines, savedText, sessionDir } from "./saved-sessions";
+import { compactionRecordPath, logLines, logLinesWithCopies, rebuildLog, rewriteLogLines, saveAsOlderFx, savedText, sessionDir } from "./saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { FAMILIES, isCompactionRequest, isFxSummaryRequest, lastUserText, leadingSystem, startProviderGateway, withoutCacheMarkers, blockKeyOf } = await import("./provider-compaction-gateway");
-const { TmuxSession, tmuxAvailable } = await import("./tmux-helpers");
+const { TmuxSession, shellQuote, tmuxAvailable } = await import("./tmux-helpers");
 type Gateway = ReturnType<typeof startProviderGateway>;
 const binary = resolve(import.meta.dir, "../../zig-out/bin/fx");
 
@@ -147,10 +147,6 @@ function keptAfterSummary<T>(items: T[], isUser: (item: T) => boolean, kindOf: (
 /** `keptAfterSummary` for the conversation of a Gateway agent request. */
 function gatewayKeptAfterSummary(body: Body): (string | undefined)[] {
   return keptAfterSummary(conversationOf(body), (message) => message.role === "user", (message) => message.role);
-}
-
-function shellQuote(value: string): string {
-  return `'${value.replaceAll("'", `'\\''`)}'`;
 }
 
 /** The `<fx-turn-context>` system message a request sends. */
@@ -335,6 +331,78 @@ describe("provider compaction", () => {
         const eighth = await ask(env, cwd, root, "t8", ["--resume", sessionId], "TURN 8 Thanks.");
         expect(eighth.code).toBe(0);
         expect(edits).toEqual([]);
+      });
+    }, 240_000);
+  }
+
+  // An fx from before the compaction count saved its requests' estimates
+  // without one, so only the count of turns the block keeps says that the
+  // kept turns' requests measured the conversation before it. A session that
+  // stays open after the compaction counts them as a resume of it does
+  // (agent.zig restoreRequestTokenCalibration).
+  for (const family of Object.values(FAMILIES)) {
+    test(`a ${family.name} block counts the turns it keeps, so an open ACP session whose request after it failed takes no calibration from a kept turn an older fx saved`, async () => {
+      let refuseTurn7 = false;
+      const refusing = (request: { body: Body }) => (refuseTurn7 && lastUserText(request.body).includes("TURN 7") ? { kind: "refused" as const } : step(request));
+      await withSession(family.model, { step: refusing }, async (session, { observed, counts, edits }) => {
+        const { root, home, cwd, env, sessionId, before } = session;
+        saveAsOlderFx(home, sessionId);
+        const acp = Bun.spawn([binary, "acp", "--full-access"], { cwd, env: { ...env, FX_AUTO_COMPACT_PERCENT: "10" }, stdin: "pipe", stdout: "pipe", stderr: "ignore" });
+        const reader = acp.stdout.getReader();
+        const decoder = new TextDecoder();
+        let buffered = "";
+        const send = (message: object) => acp.stdin.write(JSON.stringify(message) + "\n");
+        const answerTo = async (id: number) => {
+          const deadline = Date.now() + 60_000;
+          while (Date.now() < deadline) {
+            const end = buffered.indexOf("\n");
+            if (end >= 0) {
+              const line = buffered.slice(0, end).trim();
+              buffered = buffered.slice(end + 1);
+              if (!line) continue;
+              const message = JSON.parse(line);
+              if (message.id === id) return message;
+              continue;
+            }
+            const read = await reader.read();
+            if (read.done) break;
+            buffered += decoder.decode(read.value, { stream: true });
+          }
+          throw new Error(`no ACP answer to ${id}`);
+        };
+        try {
+          send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } });
+          await answerTo(1);
+          send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd, mcpServers: [] } });
+          await answerTo(2);
+          // Turn 7 compacts with the provider's block, which keeps turns 4
+          // to 6, and its request after the block is refused.
+          refuseTurn7 = true;
+          send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "TURN 7 Continue." }] } });
+          await answerTo(3);
+          refuseTurn7 = false;
+          expect({ provider: counts.provider, fx: counts.fx }).toEqual({ provider: 1, fx: 0 });
+          const refused = observed.slice(before).filter((request) => request.kind === "agent" && lastUserText(request.body).includes("TURN 7"));
+          expect(refused.length).toBeGreaterThan(0);
+          expect(blockKeyOf(conversationOf(refused[0]!.body)[0]!)).not.toBeNull();
+
+          const mark = trace(root).length;
+          send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId, prompt: [{ type: "text", text: "TURN 8 Continue." }] } });
+          const eighth = await answerTo(4);
+          expect(eighth.error).toBeUndefined();
+          const sent = agentRequestFor(observed, before, 8)!;
+          expect(blockKeyOf(conversationOf(sent)[0]!)).not.toBeNull();
+          expect(JSON.stringify(sent.prompt)).toContain("TURN 6");
+          // The kept turns measured the conversation before the block, and
+          // the request after it failed, so turn 8 starts uncalibrated.
+          const decision = trace(root).slice(mark).match(/event=decision .*?prior_input_tokens=(\S+)/)?.[1];
+          expect(decision).toBe("null");
+          expect(edits).toEqual([]);
+        } finally {
+          acp.stdin.end();
+          acp.kill();
+          await acp.exited;
+        }
       });
     }, 240_000);
   }

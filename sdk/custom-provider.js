@@ -117,7 +117,7 @@ export function customProviderDefinition(provider) {
   }
   const { name, baseUrl, models, modelDefaults, titleModel, visionModel } = provider;
   if (typeof name !== "string" || !namePattern.test(name) || reservedNames.has(name.toLowerCase())) {
-    throw new TypeError("provider.name must be a letter followed by letters, digits, _ or -, at most 64 characters, and not gateway, codex, grok or google");
+    throw new TypeError("provider.name must be a letter followed by letters, digits, _ or -, at most 64 characters, and not gateway, google, codex or grok");
   }
   const chatUrl = chatUrlOf(baseUrl);
   const definition = {

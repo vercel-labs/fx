@@ -12,6 +12,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const process = @import("process.zig");
 const live_groups = @import("live_groups.zig");
 const test_signal = @import("test_signal.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 pub const Options = struct {
     /// The `experimental.hooks` setting. When false, fx reads no hook file and only builtins run.
@@ -374,6 +376,10 @@ pub const Runtime = struct {
         appendRunLog(self.alloc, home, line) catch |err| {
             if (err == error.TrustFileBusy) {
                 debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=busy", .{line.len});
+                return;
+            }
+            if (err == error.DurablePathUnsafe) {
+                debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=not a regular file", .{line.len});
                 return;
             }
             debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
@@ -908,10 +914,8 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
         defer alloc.free(old_path);
         try std.Io.Dir.renameAbsolute(log_path, old_path, io);
     }
-    var file = try std.Io.Dir.createFileAbsolute(io, log_path, .{
-        .truncate = false,
-        .permissions = std.Io.File.Permissions.fromMode(trust.private_file_mode),
-    });
+    // The append open never waits on a FIFO. A log that is not a regular file fails with DurablePathUnsafe.
+    var file = try io_mod.openRegularFileForAppendAbsolute(log_path, .follow);
     defer file.close(io);
     _ = std.c.lseek(file.handle, 0, std.posix.SEEK.END);
     try file.writeStreamingAll(io, line);
@@ -919,9 +923,8 @@ fn appendRunLog(alloc: std.mem.Allocator, home: []const u8, line: []const u8) !v
 
 /// Whether the run log is past the cap. A log that cannot be read is treated as small, and the append decides.
 fn runLogTooLarge(io: std.Io, path: []const u8) bool {
-    var file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return false;
-    defer file.close(io);
-    const stat = file.stat(io) catch return false;
+    // A stat never opens the file, so a FIFO here cannot block fx.
+    const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch return false;
     return stat.size > run_log_max_bytes;
 }
 
@@ -1647,6 +1650,52 @@ test "a run log line is not written while another writer holds the log lock" {
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.openFileAbsolute(io, log, .{}));
 }
 
+test "FXC-2627: a FIFO run log fails the append at once, and the lock is still released" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const log = try logPath(alloc, home);
+    defer alloc.free(log);
+    try io_mod.makeDirRecursive(std.Io.Dir.path.dirname(log) orelse return error.TestUnexpectedResult);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{log});
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const appended = appendRunLog(alloc, home, "line\n");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, appended);
+    const again = try trust.lockWriters(alloc, log, 0);
+    again.release();
+}
+
+test "FXC-2627: a regular run log takes each appended line in order, and its lock is released after each" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    try appendRunLog(alloc, home, "first\n");
+    try appendRunLog(alloc, home, "second\n");
+
+    const log = try logPath(alloc, home);
+    defer alloc.free(log);
+    var file = try std.Io.Dir.openFileAbsolute(io, log, .{});
+    defer file.close(io);
+    const bytes = try io_mod.readFileToEnd(alloc, &file, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("first\nsecond\n", bytes);
+    const again = try trust.lockWriters(alloc, log, 0);
+    again.release();
+}
+
 test "a run log append holds a lock beside the log, so two processes never rotate at once" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
@@ -1663,6 +1712,36 @@ test "a run log append holds a lock beside the log, so two processes never rotat
     defer alloc.free(lock_path);
     var lock_file = try std.Io.Dir.openFileAbsolute(io, lock_path, .{});
     lock_file.close(io);
+}
+
+test "FXC-2612: a FIFO run log is not opened to measure it, and a large log still counts" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "hooks.jsonl" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const fifo_too_large = runLogTooLarge(io_mod.getIo(), fifo);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expect(!fifo_too_large);
+
+    const filler = try alloc.alloc(u8, run_log_max_bytes + 1);
+    defer alloc.free(filler);
+    @memset(filler, 'x');
+    var big = try tmp.dir.createFile(io_mod.getIo(), "big.jsonl", .{});
+    defer big.close(io_mod.getIo());
+    try big.writeStreamingAll(io_mod.getIo(), filler);
+    const big_path = try std.Io.Dir.path.join(alloc, &.{ root, "big.jsonl" });
+    defer alloc.free(big_path);
+    try std.testing.expect(runLogTooLarge(io_mod.getIo(), big_path));
 }
 
 test "the run log is cut at 1 MiB" {
@@ -2188,7 +2267,7 @@ fn waitForHookPid(signal: *test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// Writes a SessionEnd hook that records its pid in `pid_path` and then sleeps 30 s.

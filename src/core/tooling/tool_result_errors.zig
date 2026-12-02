@@ -291,9 +291,11 @@ fn heldSuggestion(
     review_cause: ?auto_classifier.InvalidReason,
 ) []const u8 {
     if (heldByMalformedResponse(reason, review_cause))
-        return "The action did not run because the reviewer did not return a valid decision. Continue with a different safe action or retry in a later turn.";
+        return "The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.";
     if (heldByUnreadStoredAnswers(reason, review_cause))
         return "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.";
+    if (reason == .review_unavailable and review_cause == .turn_review_budget_exhausted)
+        return "The action did not run because this turn used all of its safety reviews. Continue with a different safe action or explain the blocker.";
     return permissionDeniedSuggestion(reason);
 }
 
@@ -327,7 +329,7 @@ fn permissionDeniedSuggestion(
         .auto_denied => "The tool did not run. This is a legacy automatic denial; choose a materially different safe action or explain the blocker.",
         .review_caution => "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.",
         .review_evidence_incomplete => "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.",
-        .review_unavailable => "The action did not run because safety review was unavailable. Continue with a different safe action or retry later.",
+        .review_unavailable => "The action did not run because safety review was unavailable. Wait, then try the same action again.",
         .policy_denied => "The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.",
         .permission_required => "The tool did not run. Noninteractive mode cannot show an approval prompt. Rerun interactively to approve, or configure a narrow permission rule before retrying.",
     };
@@ -630,11 +632,17 @@ test "review response errors distinguish invalid decisions from unavailable tran
         try std.testing.expectEqualStrings(@tagName(cause), detail.get("review_cause").?.string);
         try std.testing.expectEqualStrings("review_unavailable", detail.get("reason").?.string);
         try std.testing.expect(detail.get("held").?.bool);
-        try std.testing.expect(std.mem.find(u8, detail.get("suggestion").?.string, "later turn") != null);
+        try std.testing.expect(std.mem.find(u8, detail.get("suggestion").?.string, "Wait, then try the same action again.") != null);
     }
     const unavailable = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, .transport_transient);
     defer alloc.free(unavailable);
     try std.testing.expect(std.mem.find(u8, unavailable, "Safety reviewer unavailable; action held") != null);
+    // The same action gets a new review later in the turn.
+    try std.testing.expect(std.mem.find(u8, unavailable, "The action did not run because safety review was unavailable. Wait, then try the same action again.") != null);
+    // Once the turn has no reviews left, trying again cannot help.
+    const spent = try toolReviewHeldJson(alloc, "edit_file", .review_unavailable, null, .turn_review_budget_exhausted);
+    defer alloc.free(spent);
+    try std.testing.expect(std.mem.find(u8, spent, "this turn used all of its safety reviews") != null);
     const caution = try toolReviewHeldJson(alloc, "edit_file", .review_caution, "Concrete injection", null);
     defer alloc.free(caution);
     try std.testing.expect(std.mem.find(u8, caution, "Action held after safety review") != null);
@@ -740,7 +748,7 @@ test "denial text says why a tool did not run and what to change" {
         .{
             .reason = .review_unavailable,
             .cause = .completion_text,
-            .expected = "Safety reviewer returned an invalid response; action held. The action did not run because the reviewer did not return a valid decision. Continue with a different safe action or retry in a later turn.",
+            .expected = "Safety reviewer returned an invalid response; action held. The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.",
         },
         .{
             .reason = .policy_denied,
