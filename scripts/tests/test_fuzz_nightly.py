@@ -113,7 +113,7 @@ class RegistryTests(unittest.TestCase):
         # `zig build fuzz` keeps each test whose name contains a registered
         # name, and confirm_reproducer replays raw candidates that way, so any
         # other test it keeps can fail on a harmless candidate and be blamed.
-        named_test = re.compile(r'^\s*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
+        named_test = re.compile(r'^[ \t]*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
         names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
         for target in load_targets():
             with self.subTest(target=target.name):

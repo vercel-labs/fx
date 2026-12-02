@@ -48,6 +48,11 @@ class FindsDeprecatedApis(unittest.TestCase):
             with self.subTest(opener=opener):
                 self.assertFlags('const std = @import("std");\n' + opener + '\nconst i = std.mem.indexOfScalar(u8, "ab", 98);\n', "findScalar")
 
+    def test_a_file_that_ends_inside_a_literal_after_a_backslash(self):
+        for ending in ('const s = "a\\', "const c = 'a\\"):
+            with self.subTest(ending=ending):
+                self.assertFlags('const std = @import("std");\nconst i = std.mem.indexOfScalar(u8, "ab", 98);\n' + ending, "findScalar")
+
     def test_filesystem_and_target(self):
         self.assertFlags('const std = @import("std");\nconst sep = std.fs.path.sep;\n', "std.Io.Dir.path")
         self.assertFlags('const builtin = @import("builtin");\nconst mac = builtin.os.tag == .macos;\n', "builtin.target.os")
