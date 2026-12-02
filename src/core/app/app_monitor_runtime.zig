@@ -276,7 +276,7 @@ pub fn Runtime(comptime App: type) type {
         /// twenty, and the file keeps everything.
         fn flush(app: *App, agent: anytype, registry: *monitor.Registry, id: []const u8, now_ms: i64) void {
             if (!registry.hasHeld(id)) return;
-            if (agent.worker.yield_requested.load(.seq_cst)) return;
+            if (agent.worker.stopsForRestart()) return;
             if (agent.worker.agentMessageCount() >= monitor.max_queued_events) return;
             if (!agent.worker.reserveAgentMessage()) return;
             const batch = (registry.takeHeld(id) catch {

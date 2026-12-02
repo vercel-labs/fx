@@ -1,5 +1,6 @@
-%% RestartWait.tla as the person sees it (restart-wait.cfg, 125512 states).
-%% Subagents are asked too, like main and the other instances.
+%% RestartWait.tla as the person sees it (restart-wait.cfg, 184416 states).
+%% Subagents are asked too, like main and the other instances: every worker
+%% reads one stop request, also a subagent the app lists after the ask.
 %% A parent's messages to its subagents wait in the host while the subagent
 %% is busy, and the host refuses them while the restart waits. A message
 %% steered into a subagent's running turn is refused by that turn while the
@@ -22,6 +23,7 @@ stateDiagram-v2
     WhenIdle --> Exited: nothing waits and no turn runs
     WhenIdle --> Working: you press Ctrl+G again
     Waiting --> Waiting: a parent's turn messages a subagent, and the subagent's turn or its host refuses it
+    Waiting --> Waiting: a subagent's work that started before Ctrl+G reaches its turn, and its worker refuses the parent's message
     Waiting --> Waiting: a turn reaches its step and holds, or its save fails and it goes on
     Waiting --> AllHeld: the last running turn holds or ends
     Waiting --> Working: you press Ctrl+G again, and held turns go on

@@ -816,7 +816,10 @@ pub const Post = struct {
     /// Set when the main loop settles the post, to wake the slot thread.
     settled: std.Io.Event = .unset,
 
-    pub const State = enum(u8) { posted, taken, failed, closed };
+    /// `restarting`: the agent's worker refused the run's message, as it
+    /// refuses another agent's message while fx waits to restart for an
+    /// upgrade, so the run's start says that cause and not a failure.
+    pub const State = enum(u8) { posted, taken, failed, restarting, closed };
 
     /// Settles the post. Wakes the slot thread before the store: once it
     /// sees the new state it may return and free the post, so nothing
@@ -827,10 +830,11 @@ pub const Post = struct {
     }
 };
 
-pub const PostError = error{ OutOfMemory, Cancelled, Failed };
+pub const PostError = error{ OutOfMemory, Cancelled, Failed, ReceiverRestarting };
 
 /// Posts `post` and waits until the main loop takes it. Fails with
-/// `Cancelled` when `cancel` is set first or the app shuts down.
+/// `Cancelled` when `cancel` is set first or the app shuts down, and with
+/// `ReceiverRestarting` when the agent's worker refused it for fx's restart.
 pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(bool)) PostError!void {
     {
         handoffs.mutex.lockUncancelable(io_mod.getIo());
@@ -843,6 +847,7 @@ pub fn postAndWait(handoffs: *Handoffs, post: *Post, cancel: *std.atomic.Value(b
         switch (post.state.load(.acquire)) {
             .taken => return,
             .failed => return error.Failed,
+            .restarting => return error.ReceiverRestarting,
             .closed => return error.Cancelled,
             .posted => {},
         }
@@ -2275,37 +2280,50 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Whether fx waits for its turns to stop for an upgrade's restart.
-        /// Ctrl+G asks main and every open agent to stop, and a cancel
-        /// clears them all (`requestYields`, `cancelYields`), so main's
-        /// request is the restart's, for a subagent not opened yet too. A
-        /// restart that waits for idle asks no agent, so a subagent takes
+        /// Whether fx waits for its turns to stop for an upgrade's restart:
+        /// the app's one restart phase, which Ctrl+G asks and a cancel takes
+        /// back (`requestYields`, `cancelYields`), and which every agent's
+        /// worker reads, one that comes to exist during the wait too. A
+        /// restart that waits for idle does not ask, so a subagent takes
         /// messages then, and the idle exit waits for them
         /// (`queuedWorkElsewhere`). An atomic read, safe on the parent's
         /// thread.
         pub fn restartWaits(app: *App) bool {
-            return app.main_agent.worker.stopsForRestart();
+            return app.restart_phase.waits();
+        }
+
+        /// Points `agent`'s worker at the app's one restart phase, when the
+        /// agent comes to exist, so it reads Ctrl+G's ask from then on, an
+        /// ask made before it too (`tests/tla/recovery/RestartWait.tla`
+        /// EveryWorkerAsked).
+        pub fn shareRestartPhase(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "restart_phase")) return;
+            agent.worker.restart_phase = &app.restart_phase;
         }
 
         /// Asks the running turns of main, the other instances, and the
         /// subagents to stop at their next step boundary, and holds their
-        /// queued work, for an upgrade's restart (`WorkerRuntime.requestYield`).
-        /// A turn on a provider that cannot stop there runs to its end, and
-        /// the restart waits for it (`anyTurnRunning`), so an upgrade loses
-        /// none of their work.
+        /// queued work, for an upgrade's restart: the app's restart phase
+        /// asks, and then each worker the app lists wakes to read it
+        /// (`WorkerRuntime.noteRestartAsked`). An agent that comes to exist
+        /// during the wait reads the ask from the phase. A turn on a provider
+        /// that cannot stop there runs to its end, and the restart waits for
+        /// it (`anyTurnRunning`), so an upgrade loses none of their work.
         pub fn requestYields(app: *App) void {
+            app.restart_phase.ask();
             yieldStepOnRestartAgents(app, .request);
         }
 
-        /// Lets the turns held for the restart return (`WorkerRuntime.releaseYield`),
-        /// on the agents `requestYields` asked.
+        /// Lets the turns held for the restart return (`WorkerRuntime.releaseYield`).
         pub fn releaseYields(app: *App) void {
             yieldStepOnRestartAgents(app, .release);
         }
 
-        /// Takes back `requestYields` when the restart is cancelled
-        /// (`WorkerRuntime.cancelYield`).
+        /// Takes back `requestYields` when the restart is cancelled: the
+        /// phase stops asking, and each listed worker wakes to read it
+        /// (`WorkerRuntime.noteRestartCancelled`).
         pub fn cancelYields(app: *App) void {
+            if (!app.restart_phase.takeBack()) return;
             yieldStepOnRestartAgents(app, .cancel);
         }
 
@@ -2320,9 +2338,9 @@ pub fn Runtime(comptime App: type) type {
 
         fn yieldStep(worker: anytype, comptime step: YieldStep) void {
             switch (step) {
-                .request => worker.requestYield(),
+                .request => worker.noteRestartAsked(),
                 .release => worker.releaseYield(),
-                .cancel => worker.cancelYield(),
+                .cancel => worker.noteRestartCancelled(),
             }
         }
 
@@ -3802,7 +3820,7 @@ pub fn Runtime(comptime App: type) type {
             // An agent that stops its turn for fx's restart takes no message
             // before fx exits, and nothing saves one across it, so the
             // sender hears at once and puts it in its report, which is kept.
-            if (receiver.worker.yield_requested.load(.seq_cst)) return error.ReceiverRestarting;
+            if (receiver.worker.stopsForRestart()) return error.ReceiverRestarting;
             // The receiver outlives the sender's call: a tree closes its
             // subagents' threads before the agents that started them.
             if (!receiver.worker.reserveAgentMessage()) return error.QueueFull;
@@ -3923,7 +3941,12 @@ pub fn Runtime(comptime App: type) type {
                     post.settle(.taken);
                 } else |err| {
                     debug_trace.eventf("host", "child_handoff_failed", .{}, "agent={s} kind={s} reason={s}", .{ post.turn.child_id orelse "", kind, @errorName(err) });
-                    post.settle(if (err == error.Cancelled) .closed else .failed);
+                    post.settle(switch (err) {
+                        error.Cancelled => .closed,
+                        // The slot's report names this cause to the parent.
+                        error.ReceiverRestarting => .restarting,
+                        else => .failed,
+                    });
                 }
             }
             if (held.items.len == 0) return;
@@ -4128,6 +4151,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, id), .agent = .{ .app = @ptrCast(app), .role = .subagent, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
+            shareRestartPhase(app, &child.agent);
             {
                 // Resolvers on other threads read the list.
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
@@ -4150,6 +4174,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer app.alloc.destroy(child);
             child.* = .{ .id = try app.alloc.dupe(u8, "instance"), .agent = .{ .app = @ptrCast(app), .role = .instance, .screen_id = takeScreenId(app) } };
             errdefer app.alloc.free(child.id);
+            shareRestartPhase(app, &child.agent);
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
             try app.child_agents.append(app.alloc, child);
@@ -4798,6 +4823,16 @@ test "a hand-off withdrawn on cancel, or posted after shutdown, never reaches th
     cancel.store(false, .seq_cst);
     try std.testing.expectError(error.Cancelled, postAndWait(&handoffs, &post, &cancel));
     try std.testing.expectEqual(@as(usize, 0), handoffs.posts.items.len);
+}
+
+test "a run the agent's worker refused for fx's restart hears that cause, not a failure" {
+    var handoffs: Handoffs = .{};
+    defer handoffs.deinit();
+    var cancel = std.atomic.Value(bool).init(false);
+    var post = Post{ .turn = undefined };
+    // The main loop settled it as `takePosts` does for the refusal.
+    post.settle(.restarting);
+    try std.testing.expectError(error.ReceiverRestarting, postAndWait(&handoffs, &post, &cancel));
 }
 
 test "a hand-off whose cancel is already set is never queued for the main loop" {

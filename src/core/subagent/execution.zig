@@ -159,6 +159,10 @@ pub const ServiceError = error{
     AdmissionFailed,
     ProviderFailed,
     Cancelled,
+    /// The child's worker refused the run's message before its turn began,
+    /// as it refuses another agent's message while fx waits to restart for
+    /// an upgrade. The work's report names this cause.
+    ReceiverRestarting,
 };
 
 pub const Services = struct {
