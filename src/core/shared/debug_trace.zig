@@ -1318,6 +1318,54 @@ test "terminalPreview drops only the ESC before a multi-byte character, so the l
     try std.testing.expect(std.unicode.utf8ValidateSlice(result));
 }
 
+test "terminalPreview keeps each ESC row's bytes and drops only the escape" {
+    const rows = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\x1b\xf0\x9f\x98\x80", .expected = "\xf0\x9f\x98\x80" },
+        .{ .input = "\x1bA\xd0\xaf", .expected = "\xd0\xaf" },
+        .{ .input = "\x1b\x7f", .expected = "" },
+        .{ .input = "\x1b\x80", .expected = "\x80" },
+        .{ .input = "\x1b", .expected = "" },
+        .{ .input = "a\x7fb", .expected = "a?b" },
+        .{ .input = "a\x01b", .expected = "a?b" },
+        .{ .input = "a\tb", .expected = "a b" },
+    };
+    for (rows) |row| {
+        var buf: [64]u8 = undefined;
+        const result = terminalPreview(buf[0..], row.input);
+        try std.testing.expectEqualStrings(row.expected, result);
+        for (result) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+        if (std.unicode.utf8ValidateSlice(row.input)) {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+        }
+    }
+}
+
+test "terminalPreview on fuzzed bytes shows no control byte and keeps valid text valid" {
+    try std.testing.fuzz({}, fuzzTerminalPreview, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x1b",
+        }) ++ @import("fuzz_corpus").terminal_preview.*),
+    });
+}
+
+test "every saved input of the terminal_preview fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").terminal_preview);
+}
+
+fn fuzzTerminalPreview(_: void, smith: *std.testing.Smith) !void {
+    var input_buffer: [600]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&input_buffer));
+    const text = input_buffer[0..len];
+
+    var out_buffer: [512]u8 = undefined;
+    const result = terminalPreview(out_buffer[0..], text);
+    for (result) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    if (std.unicode.utf8ValidateSlice(preview(text, 512))) {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(result));
+    }
+}
+
 test "trace lines encode every non-ASCII and control byte" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
