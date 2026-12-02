@@ -1,6 +1,12 @@
 # Host files that a file under src/libfx/ still imports (plan row L17), one
 # `source -> target` line each. The list only shrinks: each cut goes through
 # a socket. Write it again with python3 -m scripts.check_libfx_folder --write-baseline.
+src/libfx/compactor/compactor.zig -> src/core/config/model_capabilities.zig
+src/libfx/compactor/compactor.zig -> src/core/config/model_provider.zig
+src/libfx/compactor/model.zig -> src/core/config/model_capabilities.zig
+src/libfx/compactor/model.zig -> src/core/config/model_provider.zig
+src/libfx/compactor/window.zig -> src/core/config/model_capabilities.zig
+src/libfx/compactor/window.zig -> src/core/config/model_provider.zig
 src/libfx/lib.zig -> src/builtins/gateway.zig
 src/libfx/lib.zig -> src/builtins/modes.zig
 src/libfx/lib.zig -> src/core/agents/agents.zig

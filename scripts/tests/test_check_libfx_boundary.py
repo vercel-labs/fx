@@ -309,8 +309,8 @@ class HostThroughLibTests(unittest.TestCase):
 
     def test_an_import_into_a_closed_area_fails_even_in_the_baseline(self) -> None:
         found = self.report(
-            {"src/core/app/c.zig": 'const compactor = @import("../compactor/compactor.zig");\n', "src/core/compactor/compactor.zig": ""},
-            baseline="src/core/app/c.zig -> src/core/compactor/compactor.zig\n",
+            {"src/core/app/c.zig": 'const compactor = @import("../../libfx/compactor/compactor.zig");\n', "src/libfx/compactor/compactor.zig": ""},
+            baseline="src/core/app/c.zig -> src/libfx/compactor/compactor.zig\n",
             closed=("compactor",),
         )
         self.assertEqual([("src/core/app/c.zig", "compactor")], [(e.source, e.area) for e in found.closed])
@@ -320,7 +320,7 @@ class HostThroughLibTests(unittest.TestCase):
         targets = {
             "src/core/agent/worker_runtime.zig": "agent and worker",
             "src/core/session/session.zig": "session",
-            "src/core/compactor/compactor.zig": "compactor",
+            "src/libfx/compactor/compactor.zig": "compactor",
             "src/core/subagent/authority.zig": "subagent",
             "src/core/skills/skill_runtime.zig": "skills",
             "src/core/mcp/mcp_contract.zig": "MCP core",
@@ -365,10 +365,10 @@ class HostThroughLibTests(unittest.TestCase):
                 {
                     **ROOTS,
                     "src/acp/server.zig": "",
-                    "src/core/app/a.zig": 'const w = @import("../agent/worker_runtime.zig");\nconst c = @import("../compactor/compactor.zig");\n',
+                    "src/core/app/a.zig": 'const w = @import("../agent/worker_runtime.zig");\nconst c = @import("../../libfx/compactor/compactor.zig");\n',
                     "src/core/agent/worker_runtime.zig": "",
-                    "src/core/compactor/compactor.zig": "",
-                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/core/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
+                    "src/libfx/compactor/compactor.zig": "",
+                    check_libfx_boundary.HOST_BASELINE: "src/core/app/a.zig -> src/libfx/compactor/compactor.zig\nsrc/main.zig -> src/core/session/session.zig\n",
                 },
             )
             stderr = io.StringIO()
@@ -378,7 +378,7 @@ class HostThroughLibTests(unittest.TestCase):
         text = stderr.getvalue()
         self.assertIn("src/core/app/a.zig:1 imports src/core/agent/worker_runtime.zig directly (agent and worker); reach it through src/libfx/lib.zig", text)
         self.assertIn("src/main.zig -> src/core/session/session.zig is in the baseline but no longer imported; remove the line", text)
-        self.assertIn("src/core/app/a.zig:2 imports src/core/compactor/compactor.zig, in a closed area (compactor)", text)
+        self.assertIn("src/core/app/a.zig:2 imports src/libfx/compactor/compactor.zig, in a closed area (compactor)", text)
 
     def test_write_baseline_lists_each_open_direct_import_once(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -386,9 +386,9 @@ class HostThroughLibTests(unittest.TestCase):
             write_tree(
                 root,
                 {
-                    "src/main.zig": 'const a = @import("core/skills/skill_runtime.zig");\nconst b = @import("core/compactor/compactor.zig");\n',
+                    "src/main.zig": 'const a = @import("core/skills/skill_runtime.zig");\nconst b = @import("libfx/compactor/compactor.zig");\n',
                     "src/core/skills/skill_runtime.zig": "",
-                    "src/core/compactor/compactor.zig": "",
+                    "src/libfx/compactor/compactor.zig": "",
                 },
             )
             check_libfx_boundary.write_host_baseline(root, ("compactor",))

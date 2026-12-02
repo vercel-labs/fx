@@ -1744,7 +1744,7 @@ permission mode does not rewrite a cached prompt prefix):
     request after it captures the current runtime context, including the
     rest of the turn that wrote it. A turn that sent an earlier turn's copy
     captures it there and saves it in the summary record, the checkpoint's
-    `runtime_context` (`src/core/compactor/checkpoint.zig`), not on the
+    `runtime_context` (`src/libfx/compactor/checkpoint.zig`), not on the
     turn, so nothing the turn already saved is written again (D87). The
     summary record is one write, with its copy in it. Later turns and
     resumes read the copy from the summary and send the same bytes after it
