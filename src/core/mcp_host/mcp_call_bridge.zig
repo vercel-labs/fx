@@ -485,7 +485,6 @@ fn closeListenerLocked(io: std.Io) void {
 /// others.
 /// `event` names the core event that led to the effects.
 fn applyLocked(out: mcp_call.Output, event: []const u8) void {
-    bridge_state = out.state;
     var changed = out.len == 0;
     for (out.effects()) |effect| switch (effect) {
         .refuse => {},
@@ -522,7 +521,7 @@ fn liveLocked(id: mcp_call.RequestId) ?*Live {
 
 fn step(event: mcp_call.Event) mcp_call.Output {
     bridge.steps += 1;
-    const out = mcp_call.step(bridge_state, event);
+    const out = mcp_call.step(&bridge_state, event);
     applyLocked(out, @tagName(event));
     return out;
 }
@@ -925,7 +924,7 @@ fn admit(io: std.Io, stream: std.Io.net.Stream, request: wire.Request) ?Admitted
 
 /// Starts a request's follow wait. Called with `bridge.mutex` held.
 fn startWaitLocked(io: std.Io, token: mcp_call.Token) Waiting {
-    const owner = mcp_call.ownerOf(bridge_state, token);
+    const owner = mcp_call.ownerOf(&bridge_state, token);
     const owner_id: u32 = if (owner) |id| @backingInt(id) else 0;
     var registration: ?*Registration = null;
     if (owner) |id| {
@@ -1074,7 +1073,7 @@ fn serve(stream: std.Io.net.Stream, wake_read: posix.fd_t) void {
             break;
         }
         // Gone: its client left while it waited, so nothing ran and nothing is owed.
-        if (mcp_call.stageOf(bridge_state, work.id) == null) break;
+        if (mcp_call.stageOf(&bridge_state, work.id) == null) break;
         const waited_ms = io_mod.awakeMilliTimestamp() - queued_ms;
         if (waited_ms >= wait_ms) {
             debug_trace.logf("mcp-call", "request={d} waited {d} ms for room; nothing ran", .{ @backingInt(work.id), waited_ms });

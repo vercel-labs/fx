@@ -4800,6 +4800,153 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a sign-in that opens while a hook holds a card's model pick lets the allowed switch reach the subagent",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-hook-gate-auth-"));
+    const workspace = join(home, "ws");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(join(workspace, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    const gate = join(workspace, "allow-model-switch");
+    writeFileSync(
+      join(workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreModelSwitch: [
+            {
+              hooks: [
+                {
+                  type: "command",
+                  id: "model-waiter",
+                  command: `while [ ! -f '${gate}' ]; do sleep 0.05; done`,
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+    const trustRes = await runFx(["hook", "trust", "model-waiter"], {
+      cwd: workspace,
+      env: { HOME: home, AI_AGENT: undefined },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trustRes.code).toBe(0);
+
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    let refreshArrived!: () => void;
+    const arrived = new Promise<void>((resolve) => {
+      refreshArrived = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let releaseRefusal!: () => void;
+    const refusalHeld = new Promise<void>((resolve) => {
+      releaseRefusal = resolve;
+    });
+
+    gateway = startDynamicFakeGateway(
+      async (body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+        if (!body.includes("CARD_MODEL_MAIN_TASK")) {
+          await refusalHeld;
+          return Response.json({ error: { message: "bad request from test", type: "invalid_request_error" } }, { status: 400 });
+        }
+        if (!body.includes('"main_call_1"')) {
+          return fakeGatewaySse([
+            {
+              type: "tool-call",
+              toolCallId: "main_call_1",
+              toolName: "subagent",
+              input: { request: { action: "message", agent: "refuser", message: "CARD_MODEL_CHILD_TASK" } },
+            },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+          ]);
+        }
+        return fakeGatewaySse([
+          { type: "text-delta", id: "main_done", delta: "CARD_MODEL_MAIN_DONE" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]);
+      },
+      {
+        models: [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+        ],
+      },
+    );
+    chatgptOauth = startFakeChatGptOAuth({
+      rejectRefresh: true,
+      beforeRefreshResponse: async () => {
+        refreshArrived();
+        await released;
+      },
+    });
+    writeSeededChatGptLogin(home, chatgptOauth.accessToken, Date.now() - 60_000);
+    session = await startFx(
+      home,
+      stderrPath,
+      gateway,
+      undefined,
+      tracePath,
+      {
+        ...chatgptOauth.env,
+        FX_TRACE_SCOPES: "input,auth,hooks,host",
+      },
+      workspace,
+    );
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("CARD_MODEL_MAIN_TASK");
+    await session.waitForText("CARD_MODEL_MAIN_DONE", TIMEOUT);
+
+    await session.sendText("/provider codex");
+    await arrived;
+    await session.sendLiteral("keep my draft");
+    await session.waitForText("keep my draft", TIMEOUT);
+    releaseRefusal();
+    const card = await session.waitForPane(
+      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      TIMEOUT,
+    );
+    const cardOption = (pane: string, label: string): string => {
+      const option = pane.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+        .find((match) => match?.[2].includes(label));
+      if (!option) throw new Error(`no ${label} option in:\n${pane}`);
+      return option[1];
+    };
+    await session.sendKeys(cardOption(card, "Change model"));
+    await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ /model"), TIMEOUT);
+    await session.sendLiteral("openai/gpt-5-mini");
+    await session.sendKeys("Enter");
+    await session.waitForText("Checking hooks for the model change", TIMEOUT);
+
+    // The submitted pick is the hook's now: a sign-in that opens on its own
+    // while the PreModelSwitch hook holds it closes the menus, not the pick.
+    releaseRefresh();
+    await session.waitForText("enter reopens browser", TIMEOUT);
+
+    // The hook allows the switch while the sign-in is open.
+    writeFileSync(gate, "");
+    await session.waitForPane(
+      (pane) => !pane.includes("Checking hooks for the model change"),
+      TIMEOUT,
+    );
+    // The subagent's waiting request continues on the picked model.
+    await session.waitForText("refuser continues with openai/gpt-5-mini", TIMEOUT);
+    const scrollback = await session.captureFullScrollback();
+    const trace = readFileSync(tracePath, "utf8");
+    expect(scrollback).not.toContain("The model change was dropped");
+    expect(trace).not.toContain("dropped the model change");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a rejected Grok refresh retires the session without using Gateway credentials",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-grok-rejected-refresh-"));

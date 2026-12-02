@@ -2585,7 +2585,6 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
     if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
         debug_trace.logf("hooks", "dropped the setting change: the screen or the session changed while its hook check ran", .{});
         Notices.writeChangeNotice(app, "The setting change was dropped: the session changed while its hooks ran.");
-        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
         return;
     }
     switch (taken.result.outcome) {
@@ -2594,15 +2593,14 @@ pub fn finishGatedSetting(app: anytype, taken: *app_hook_gate_runtime.Taken) !vo
         .cancelled => Notices.writeChangeNotice(app, "The setting change was cancelled. Its hooks were stopped."),
     }
     app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
-    if (taken.result.outcome != .allowed) {
-        if (taken.change.setting.picked != null) session_commands.Commands(@TypeOf(app.*)).finishAbortedModelPick(app);
-        return;
-    }
+    // A refused or stopped pick changes nothing: its picker ended when it was submitted.
+    if (taken.result.outcome != .allowed) return;
     const change = taken.change.setting;
     if (change.picked) |pick| {
         // An effort check continues the pick to its speed check and then the model. A speed check goes straight to the model.
         const effort = change.effort orelse return error.MissingPickedEffort;
-        const target = session_commands.Commands(@TypeOf(app.*)).modelChoiceTarget(app) orelse agents.screenAgentOf(app);
+        // The pick carries its own target, the agent its check started for.
+        const target = app_agent_runtime.gatedAgent(app, taken) orelse return;
         if (change.setting == .effort) {
             return session_commands.Commands(@TypeOf(app.*)).continuePickedModel(app, target, pick, effort, null);
         }

@@ -759,6 +759,11 @@ test "command risk note sees past substitutions in safe assignment values" {
     // Other assignments stay in the analyzed command, and a substitution can
     // expand to any command, so the note doesn't guess.
     try std.testing.expect(command_risk_note_for("X=$(date +%s) rm -rf /tmp/x") == null);
+    // A `)` in a comment inside the substitution does not end it.
+    try std.testing.expectEqualStrings(
+        "note: command may remove files forcefully",
+        command_risk_note_for("CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x").?,
+    );
 }
 
 test "command risk note detects quoted su command payload" {

@@ -2094,8 +2094,11 @@ pub const WorkerRuntime = struct {
     /// Whether `prompt` is another agent's message: a message one agent
     /// posts to another, the parent's steering, or main's message that
     /// starts a subagent's work. A report is not, and neither is the user's
-    /// own text.
+    /// own text. Neither is fx's continuation of a turn a restart stopped,
+    /// though it carries main's work id: that turn is in its log, so the
+    /// next launch continues it again (`tests/tla/recovery/ChildResume.tla`).
     fn fromAnotherAgent(prompt: QueuedPrompt) bool {
+        if (prompt.continuation != null) return false;
         return switch (prompt.mail) {
             .message => true,
             .report => false,
@@ -6314,6 +6317,20 @@ test "a turn that stops for fx's restart refuses another agent's message under i
     try runtime.postMail(alloc, report);
     try runtime.admitInteractivePrompt(alloc, try makePrompt(alloc, "typed by the user", "model"));
     try std.testing.expectEqual(@as(usize, 2), runtime.queuedPromptCount());
+}
+
+test "a subagent's continuation of a turn a restart stopped still queues while the next restart waits" {
+    const alloc = std.testing.allocator;
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    // The next Ctrl+G asks the turns to stop before the continuation queues.
+    runtime.requestYield();
+    // fx continues the subagent's stopped turn, which carries main's work id.
+    var continued = try makePrompt(alloc, "work", "model");
+    continued.work_id = try alloc.dupe(u8, "fxop:main-work");
+    continued.continuation = .yielded;
+    try runtime.admitInteractivePrompt(alloc, continued);
+    try std.testing.expectEqual(@as(usize, 1), runtime.queuedPromptCount());
 }
 
 test "direct steering applies at the boundary without cancellation and seals before teardown" {

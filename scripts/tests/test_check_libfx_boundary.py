@@ -6,6 +6,7 @@ import io
 import os
 import pathlib
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 
@@ -229,6 +230,38 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
                 status = check_libfx_boundary.main(["--repo", str(root)])
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:1 imports src/acp/shown.zig, a link to src/ui/render.zig", stderr.getvalue())
+
+    def test_an_escape_out_of_unicode_range_reads_as_written_and_raises_nothing(self) -> None:
+        text = 'const a = @import("\\u{110000}.zig");\nconst n = @import("\\u{FFFFFFFFFF}");\nconst b = @import("b.zig");\n'
+        self.assertEqual(
+            [(1, "\\u{110000}.zig"), (2, "\\u{FFFFFFFFFF}"), (3, "b.zig")],
+            check_libfx_boundary.import_paths(text),
+        )
+
+    def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
+        self.assertEqual([(1, "\u00e9.zig")], check_libfx_boundary.import_paths('const e = @import("\\xc3\\xa9.zig");\n'))
+
+    def test_an_unclosed_string_hides_no_import_on_a_later_line(self) -> None:
+        for opener in ('"abc\\', '"abc', "'\\", "@\"abc"):
+            with self.subTest(opener=opener):
+                text = "const s = " + opener + '\nconst b = @import("b.zig");\n'
+                self.assertEqual([(2, "b.zig")], check_libfx_boundary.import_paths(text))
+
+    def test_reading_is_linear_on_unclosed_quotes(self) -> None:
+        # One line of 50,000 unclosed quote pairs. A pattern that retries from
+        # every quote in the line takes many seconds, so one generous bound
+        # catches that without flaking on a busy CI runner.
+        cases = {
+            "unclosed double quotes": '"\\' * 50_000 + "\n",
+            "a single quote before each double quote": "'\"\\" * 50_000 + "\n",
+            "quoted names": '@"' * 50_000 + "\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                check_libfx_boundary.import_paths(text)
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
 
     def test_a_carriage_return_alone_does_not_start_a_line_as_zig_reads_it(self) -> None:
         found = self.crossings(

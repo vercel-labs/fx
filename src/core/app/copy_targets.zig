@@ -398,7 +398,9 @@ fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
 /// Language 2.2, 2.3, and 2.6): the quotes and substitutions still open,
 /// innermost last, and whether the next byte starts a word, since only a `#`
 /// that starts a word starts a comment. Quotes nest inside `$(...)`, `${...}`,
-/// and backquotes, so a `"` there does not close the `"` around them.
+/// and backquotes, so a `"` there does not close the `"` around them. It reads
+/// no grammar: a `case` pattern without its optional `(`, such as `foo)`,
+/// closes a `$(...)` early.
 const ShellCommand = struct {
     const Context = enum {
         single,
@@ -493,6 +495,9 @@ const ShellCommand = struct {
                 .comment => return self.depth > 0,
             }
         }
+        // Inside `$(...)` the newline ends the word, so a `#` that starts the
+        // next line starts a comment. Inside quotes it is part of the word.
+        if (self.depth > 0 and self.open[self.depth - 1] == .command) self.word_start = true;
         return self.depth > 0;
     }
 
@@ -1431,6 +1436,29 @@ test "prompted command edges: escaped quotes, joined lines, comments in substitu
     );
 }
 
+test "a # that starts a line inside $(...) starts a comment" {
+    try expectPromptedCommands(
+        "$ x=$(echo a\n" ++
+            "# 1) step\n" ++
+            "echo b)\n" ++
+            "$ echo next\n" ++
+            "next\n" ++
+            "$ y=$(echo a\n" ++
+            "# don't print\n" ++
+            "echo b)\n" ++
+            "$ echo after\n" ++
+            "after\n" ++
+            // A newline inside quotes stays in the word, so `#c` is no comment.
+            "$ z=$(echo \"a\n" ++
+            "b\"#c)\n" ++
+            "$ echo end\n" ++
+            "end\n",
+        "x=$(echo a\n# 1) step\necho b)\necho next\n" ++
+            "y=$(echo a\n# don't print\necho b)\necho after\n" ++
+            "z=$(echo \"a\nb\"#c)\necho end\n",
+    );
+}
+
 test "nesting deeper than ShellCommand.max_depth ends the command at its line" {
     const alloc = std.testing.allocator;
     var body: std.ArrayList(u8) = .empty;
@@ -1582,6 +1610,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
     try std.testing.fuzz({}, fuzzCollect, .{
         .corpus = &(@import("fuzz_seed").slices(.{
             "",
+            "```sh\n$ x=$(echo a\n# 1) don't\necho \"b\nc\"#d)\n$ y\nout\n```\n",
             "# Title\n\nIntro text.\n\n```bash\n# note\n$ npm test \\\n  --watch\nok\n```\n",
             "> quote\n> - item\n>   ```sh\n>   $ echo hi\n>   ```\n\x00| a | b |\n| - | - |\n| 1 | 2 |\n",
             "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",

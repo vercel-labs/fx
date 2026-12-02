@@ -170,12 +170,11 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     };
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
-        // `expectEqualStrings` would print both texts raw, and some cases hold control bytes (R4.6).
-        if (!std.mem.eql(u8, case.shown, shown)) {
-            const preview = @import("fuzz_seed").preview;
-            std.debug.print("name: \"{f}\"\nexpected: \"{f}\"\nshown: \"{f}\"\n", .{ preview(case.name), preview(case.shown), preview(shown) });
-            return error.TestExpectedEqual;
-        }
+        // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
+            std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
+            return failure;
+        };
         if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     }
 
@@ -228,7 +227,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != '<' and byte != '>' and byte != '"');
     }
     const decoded = try model_context_encoding.decodeScalarAlloc(arena, encoded);
-    try std.testing.expectEqualStrings(name, decoded);
+    try @import("fuzz_seed").expectEqualEscaped(name, decoded);
 
     var plain = std.mem.find(u8, name, "\xc2\x85") == null and
         std.mem.find(u8, name, "\xe2\x80\xa8") == null and
@@ -236,7 +235,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     for (name) |byte| {
         if (byte < 0x20 or byte == 0x7f or byte == '&' or byte == '<' or byte == '>' or byte == '"') plain = false;
     }
-    if (plain) try std.testing.expectEqualStrings(name, encoded);
+    if (plain) try @import("fuzz_seed").expectEqualEscaped(name, encoded);
 }
 
 test "dynamic MCP resolution preserves selected and unselected states" {

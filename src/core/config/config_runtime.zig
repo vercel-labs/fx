@@ -2560,13 +2560,13 @@ const max_shortcut_problem_bytes = 48;
 /// records the field that failed; the rest of the profile still loads.
 fn parseShortcutsSetting(alloc: Allocator, settings: *Settings, value: std.json.Value) !void {
     var problem: shortcut_rules.Problem = .{};
-    const map = shortcut_rules.parseJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
+    shortcut_rules.validateJsonObjectChecked(value, &problem, builtin_commands.shortcutMayBind) catch {
         settings.shortcut_problem = try shortcutProblemKey(alloc, problem);
         return;
     };
     const stored = try alloc.create(shortcut_rules.Map);
     errdefer alloc.destroy(stored);
-    stored.* = map;
+    try shortcut_rules.parseJsonObjectInto(value, builtin_commands.shortcutMayBind, stored);
     settings.shortcuts = stored;
 }
 
