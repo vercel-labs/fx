@@ -57,6 +57,27 @@ pub const Change = union(enum) {
     model: ModelChange,
     model_switched: ModelSwitch,
 
+    /// Whose change this is when its check ends.
+    pub const Owner = enum {
+        /// The screen and the session it was made on: a typed command, a setting, or a permission mode. It is dropped when
+        /// either changed (R2.1).
+        screen,
+        /// A pick the person submitted in a model picker. It belongs to the agent it was made for, wherever the screen is.
+        pick,
+        /// The PostModelSwitch check of a switch that already applied. Its notices and context belong to the agent that
+        /// switched, wherever the screen is.
+        switched,
+    };
+
+    pub fn owner(self: Change) Owner {
+        return switch (self) {
+            .model => |change| if (change.picker != null) .pick else .screen,
+            .setting => |change| if (change.picked != null) .pick else .screen,
+            .permission_mode => .screen,
+            .model_switched => .switched,
+        };
+    }
+
     /// A copy of this change whose strings `alloc` owns. The pending change dupes into its own arena.
     fn dupe(self: Change, alloc: std.mem.Allocator) !Change {
         return switch (self) {
@@ -191,6 +212,13 @@ pub const State = struct {
     /// Whether a change waits for its hooks, or for the tick to take their finished decision.
     pub fn isPending(self: *const State) bool {
         return self.pending != null;
+    }
+
+    /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,
+    /// that agent's request is being answered, not waiting for the person.
+    pub fn holdsPickFor(self: *const State, agent_key: usize) bool {
+        const pending = self.pending orelse return false;
+        return pending.change.owner() == .pick and pending.agent_key == agent_key;
     }
 
     /// Whether Esc and Ctrl-C can still stop the waiting change's hooks: they run. A check that has finished is
