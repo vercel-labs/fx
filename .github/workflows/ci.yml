@@ -171,6 +171,12 @@ jobs:
       - name: Test the libfx boundary check
         run: python3 -m unittest scripts.tests.test_check_libfx_boundary
 
+      - name: Check protocol boundary
+        run: ./scripts/check-protocol-boundary.sh
+
+      - name: Test the protocol boundary check
+        run: python3 -m unittest scripts.tests.test_check_protocol_boundary
+
       - name: Check mod store boundary
         run: ./scripts/check-mods-store-boundary.sh
 
@@ -275,12 +281,17 @@ jobs:
     needs: build
     # The fx it downloads is built on ubuntu-24.04 and links that image's glibc.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # 30, not 20: a change a turn runs through on libfx also builds the Node
+    # addon and fx-core.wasm here.
+    timeout-minutes: 30
     env:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
+      # Two commits, so scripts/ci-diff-base.sh can name the base below.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Download fx
         uses: actions/download-artifact@v4
@@ -304,6 +315,41 @@ jobs:
         with:
           bun-version: "1.4.2"
 
+      # The turn event driver also runs on the Node addon and fx-core.wasm
+      # when scripts/detect-ci-need.sh finds a change to the code a turn runs
+      # through on libfx (its turns output). The detector runs here, not in
+      # the ci-need job, because the dev gate runs this job without ci-need.
+      # Its summary is ci-need's, so this step writes none.
+      - name: Decide whether the turn event driver runs on libfx
+        id: need
+        env:
+          CI_NEED_REQUESTED: ${{ github.event_name == 'push' && 'push to main' || (github.event_name == 'workflow_dispatch' && 'manual dispatch' || '') }}
+        run: |
+          base="$(scripts/ci-diff-base.sh)"
+          GITHUB_STEP_SUMMARY="" scripts/detect-ci-need.sh "$base" HEAD
+
+      # build.zig locates node_api.h through the node on PATH, and the wasm
+      # surface runs under Node's JSPI flag.
+      - name: Setup Node
+        if: steps.need.outputs.turns == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Setup Zig
+        id: zig
+        if: steps.need.outputs.turns == 'true'
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: ci-drivers-libfx
+
+      - name: Build the Node addon and fx-core.wasm
+        if: steps.need.outputs.turns == 'true'
+        run: |
+          zig build libfx-napi -Dnapi-surface=core
+          zig build fx-core-wasm -Dwasm-surface=core
+
 
       - name: Walk fx ask turns along the empty-reply model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/driver.ts --self-check
@@ -312,9 +358,6 @@ jobs:
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/malformed.ts --self-check
       - name: Walk fx ask turns along the response language model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/response_language.ts --self-check
-
-      - name: Walk fx acp and fx ask turns along the turn event model
-        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/turn_events.ts --self-check
 
       - name: Walk fx ask turns along the output limit model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/output_limit.ts --self-check
@@ -342,11 +385,23 @@ jobs:
           command -v tmux >/dev/null 2>&1 || { sudo apt-get update && sudo apt-get install -y tmux; }
           tmux -V
 
+      - name: Walk a turn along the turn event model on every surface
+        env:
+          SURFACES: ${{ steps.need.outputs.turns == 'true' && 'acp,ask,tui,napi,wasm' || 'acp,ask,tui' }}
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/agent_runtime/turn_events.ts --surface "$SURFACES" --self-check
+
       - name: Walk the TUI's close paths along their model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/tui_close/
 
       - name: Walk fx along the CLI hang-up model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun test ./tests/tla/drivers/cli_hangup/
+
+      - name: Save Zig cache
+        if: steps.need.outputs.turns == 'true'
+        uses: ./.github/actions/save-zig-cache
+        with:
+          cache-key: ${{ steps.zig.outputs.cache-key }}
+          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
   # The SDK jobs are part of this required check because Publish libfx relies
   # on them instead of rerunning the package qualification before publishing.
@@ -1403,8 +1458,9 @@ jobs:
         if: needs.ci-need.outputs.acp == 'true'
         uses: ./.github/actions/setup-zig
         with:
-          version: "0.17.0"
-          cache-key: ci-tla-acp
+          version: "0.17.1"
+          # The linux-x64 SDK build saves this cache from the same addon build.
+          cache-key: ci-sdk-napi-linux-x64
       - name: Build the N-API addon
         if: needs.ci-need.outputs.acp == 'true'
         run: zig build libfx-napi -Dnapi-surface=core
@@ -1655,6 +1711,7 @@ jobs:
             scripts/check-indexer-boundary.sh
             scripts/check-libfx-boundary.sh
             scripts/check-mods-store-boundary.sh
+            scripts/check-protocol-boundary.sh
             scripts/check-provider-versions.sh
             scripts/check-public-surface.sh
             scripts/check-recovery-boundary.sh

@@ -36,7 +36,7 @@ CONSTANTS
 
 Bugs == {"none", "start_provider", "builtin_tool", "run_unanswered",
          "sdk_answers_no", "no_unknown_error", "offer_all", "own_effect",
-         "run_after_off", "unoffered_runs"}
+         "run_after_off", "unoffered_runs", "answer_reused"}
 
 ASSUME MaxCalls \in Nat /\ Mode \in {"ask", "auto"} /\ SdkAnswer \in {"yes", "cancelled"} /\ Bug \in Bugs
 
@@ -52,6 +52,7 @@ VARIABLES
     pending,        \* calls with no outcome yet
     unknownCall,    \* calls to a name the host had not made available when called
     asked,          \* calls the host was asked about and has not answered
+    everAsked,      \* history: calls the host was ever asked about
     answer,         \* [Ids -> "none", "yes", "no" or "cancelled"]
     ran,            \* calls whose tool ran
     errored,        \* calls that ended with a tool error
@@ -62,7 +63,7 @@ VARIABLES
 
 hostVars == <<registry, policy, isSdk, providerOn, turnedOn>>
 modelVars == <<seenProviders, callName, nextId, pending, unknownCall>>
-resultVars == <<asked, answer, ran, errored, effects>>
+resultVars == <<asked, everAsked, answer, ran, errored, effects>>
 vars == <<hostVars, modelVars, resultVars, power, ranAtOff, startSnap>>
 
 Ids == 1..MaxCalls
@@ -98,6 +99,7 @@ TypeOK ==
     /\ asked \subseteq Ids
     /\ ran \subseteq Ids
     /\ errored \subseteq Ids
+    /\ everAsked \subseteq Ids
     /\ answer \in [Ids -> ({"none"} \cup Answers \cup {Unoffered})]
 
 Init ==
@@ -112,6 +114,7 @@ Init ==
     /\ pending = {}
     /\ unknownCall = {}
     /\ asked = {}
+    /\ everAsked = {}
     /\ answer = [i \in Ids |-> "none"]
     /\ ran = {}
     /\ errored = {}
@@ -150,7 +153,7 @@ ModelCalls(name) ==
         /\ pending' = pending \cup {id}
         /\ unknownCall' = IF Available(name) THEN unknownCall ELSE unknownCall \cup {id}
         /\ seenProviders' = seenProviders \cup (IF Bug = "offer_all" THEN Providers ELSE providerOn)
-    /\ UNCHANGED <<hostVars, asked, answer, ran, errored, effects, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<hostVars, asked, everAsked, answer, ran, errored, effects, power, ranAtOff, startSnap>>
 
 \* Decision 4: with no policy, libfx asks the host on every tool call it runs.
 \* A turned-on provider tool is not libfx's to ask about: it runs at the provider.
@@ -165,6 +168,7 @@ AskHost(c) ==
     /\ callName[c] \notin providerOn
     /\ Available(callName[c])
     /\ asked' = asked \cup {c}
+    /\ everAsked' = everAsked \cup {c}
     /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, power, ranAtOff, startSnap>>
 
 \* Decision 24: with no policy, the SDK answers yes. The planted defect
@@ -175,13 +179,22 @@ HostAnswers(c, a) ==
     /\ (Bug # "sdk_answers_no") => ((isSdk /\ policy = "none") => (a = SdkAnswer))
     /\ asked' = asked \ {c}
     /\ answer' = [answer EXCEPT ![c] = IF (a = Unoffered) /\ (Bug # "unoffered_runs") THEN "cancelled" ELSE a]
-    /\ UNCHANGED <<hostVars, modelVars, ran, errored, effects, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<hostVars, modelVars, everAsked, ran, errored, effects, power, ranAtOff, startSnap>>
 
 \* A call runs only when the host answered yes, or a policy decides, or today's
 \* auto mode routes it to review, or it is a provider tool the host turned on
 \* (the provider runs it). The planted defect run_unanswered runs a call
 \* the host was asked about and has not answered. The planted defect
 \* run_after_off lets a call run after power is off.
+\* The planted defect answer_reused: a call libfx never asked about (no answer,
+\* not asked now) runs on a yes that another call got, and its own answer
+\* becomes that yes.
+ReusedYes(c) ==
+    /\ Bug = "answer_reused"
+    /\ answer[c] = "none"
+    /\ c \notin asked
+    /\ \E d \in Ids : answer[d] = "yes"
+
 RunTool(c) ==
     /\ c \in pending
     /\ (power = "on" \/ Bug = "run_after_off")
@@ -190,11 +203,13 @@ RunTool(c) ==
     /\ (policy = "some" \/ answer[c] = "yes" \/ (Mode = "auto" /\ policy = "none")
         \/ callName[c] \in providerOn
         \/ (Bug = "run_unanswered" /\ answer[c] = "none")
-        \/ (Bug = "unoffered_runs" /\ answer[c] = Unoffered))
+        \/ (Bug = "unoffered_runs" /\ answer[c] = Unoffered)
+        \/ ReusedYes(c))
+    /\ answer' = IF ReusedYes(c) THEN [answer EXCEPT ![c] = "yes"] ELSE answer
     /\ pending' = pending \ {c}
     /\ ran' = ran \cup {c}
     /\ effects' = effects \cup {[kind |-> KindOf(callName[c]), by |-> CallBy(callName[c])]}
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, answer, errored, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, errored, power, ranAtOff, startSnap>>
 
 \* A call to a name the host did not make available ends with a tool error.
 \* The planted defect no_unknown_error never gives that error. The planted
@@ -206,14 +221,14 @@ ToolError(c) ==
     /\ pending' = pending \ {c}
     /\ errored' = errored \cup {c}
     /\ effects' = effects \cup (IF Bug = "own_effect" THEN {[kind |-> "file", by |-> "libfx"]} ELSE {})
-    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, answer, ran, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<hostVars, seenProviders, callName, nextId, unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap>>
 
 PowerOff ==
     /\ power = "on"
     /\ power' = "off"
     /\ asked' = {}
     /\ ranAtOff' = ran
-    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, startSnap>>
+    /\ UNCHANGED <<hostVars, modelVars, answer, ran, errored, effects, everAsked, startSnap>>
 
 Next ==
     \/ \E t \in Names : HostRegister(t)
@@ -238,8 +253,11 @@ EmptyAtStart == startSnap = <<{}, {}>>
 OnlyHostTools == \A c \in ran : callName[c] \in (registry \cup turnedOn)
 
 \* 3. With no host policy, every call that runs is a turned-on provider tool, or
-\* a call the host answered yes to before it ran.
-AskWithoutPolicy == (policy = "none") => (\A c \in ran : (callName[c] \in turnedOn) \/ answer[c] = "yes")
+\* a call the host was asked about and answered yes. The ask must come first:
+\* everAsked records it, so one yes reused for a call libfx never asked about
+\* fails here (the planted defect answer_reused).
+AskWithoutPolicy ==
+    (policy = "none") => (\A c \in ran : (callName[c] \in turnedOn) \/ (c \in everAsked /\ answer[c] = "yes"))
 
 \* 4. When the host is the SDK and the app set no policy, every answer is yes.
 SdkAnswersYes == (isSdk /\ policy = "none") => (\A c \in Ids : answer[c] \in {"none", "yes"})

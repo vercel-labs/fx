@@ -5,7 +5,7 @@ const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 const runtime_profile = @import("../core/hosts/runtime_profile.zig");
-const jsonrpc = @import("jsonrpc.zig");
+const jsonrpc = @import("../protocol/jsonrpc.zig");
 const connection = @import("connection.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 
@@ -133,15 +133,18 @@ pub const Finished = struct {
 };
 
 /// What the model is doing in the running turn's current step, as steering
-/// sees it: streaming a reply it can cut short, or working on tool calls,
-/// from the first streamed argument until the next step.
+/// sees it: answering a model request that a steer can cut short, from the
+/// moment fx sends it, whether or not a byte has arrived, or working on tool
+/// calls, from the first streamed argument until the next step.
 pub const Phase = enum { reply, tools };
 
 /// Owns bounded steering text shared by the ACP reader and prompt worker.
 ///
 /// For libfx it also decides when a steer interrupts the turn, as the fx
-/// CLI does: a steer that arrives while the model streams a reply, with no
-/// tool call in flight, cuts the reply short and the turn continues with it.
+/// CLI does: a steer that arrives once fx has sent the step's model request,
+/// even before its first byte, with no tool call in flight, cuts the request
+/// short and the turn continues with it. A steer waits only while a tool call
+/// runs or between steps (`src/protocol/spec/sh-fx.md`, "Steers").
 /// The steer sets the turn's cancel flag; the cancel boundary that follows
 /// takes the steering and continues. A user cancel at any point wins. The
 /// mutex orders every change to that flag made here.

@@ -63,6 +63,13 @@
       "breaks": "A call that the host answered yes runs after power is off.",
       "change": "RunTool guard  power = \"on\"  becomes  (power = \"on\" \\/ Bug = \"run_after_off\")",
       "expect": "PowerOffStops"
+    },
+    {
+      "id": "answer_reused",
+      "config": "sockets-mutation-answer-reused.cfg",
+      "breaks": "A yes given for one call is reused for a second call that libfx never asked about, and that call runs.",
+      "change": "RunTool gains the disjunct (Bug = \"answer_reused\" /\\\\ answer[c] = \"none\" /\\\\ some call has answer yes), and its answer becomes yes (only when Bug is answer_reused)",
+      "expect": "AskWithoutPolicy"
     }
   ]
 }

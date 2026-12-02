@@ -6,7 +6,7 @@
 
 test {
     _ = @import("acp/command_output_text.zig");
-    _ = @import("acp/jsonrpc.zig");
+    _ = @import("acp/transport.zig");
     _ = @import("acp/takeover.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("builtins/context.zig");

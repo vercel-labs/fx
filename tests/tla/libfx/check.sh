@@ -45,7 +45,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 run_driver=0
@@ -72,6 +72,7 @@ MCSockets sockets-mutation-unregistered-no-error temporal
 MCSockets sockets-mutation-provider-offered ProviderToolsOffUntilOn
 MCSockets sockets-mutation-own-effect NoOwnEffects
 MCSockets sockets-mutation-power-off-runs PowerOffStops
+MCSockets sockets-mutation-answer-reused AskWithoutPolicy
 EOF
 
 if [ "$run_driver" -eq 1 ]; then

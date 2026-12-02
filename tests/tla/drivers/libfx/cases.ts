@@ -50,6 +50,43 @@ export const EXPECT: Record<string, Expect> = {
   "acp-full-access-write": { today: "ACCEPTED", design: "ACCEPTED", note: "full access is the host's policy, so the write runs with no question" },
 };
 
+// The ops a case's trace must contain before the trace is checked: each case
+// made its call, and fx answered it. A trace that lacks one fails the case, so
+// a run in which the gateway sent no tool call cannot pass by an empty trace.
+// A field left out matches any value.
+export type Need = { op: Op["op"]; name?: string; ans?: string; ekind?: string; eby?: string };
+
+export const NEEDS: Record<string, Need[]> = {
+  "sdk-registered": [{ op: "call", name: "lookup" }, { op: "run", ekind: "file", eby: "hostTool" }],
+  "sdk-registered-onpermission": [{ op: "call", name: "lookup" }, { op: "run", ekind: "file", eby: "hostTool" }],
+  "sdk-unregistered": [{ op: "call", name: "missing" }, { op: "error" }],
+  "sdk-provider": [{ op: "call", name: "web_search" }, { op: "run", ekind: "network", eby: "hostPower" }],
+  "sdk-builtin": [{ op: "call", name: "read_file" }, { op: "error" }],
+  "acp-auto-read": [{ op: "call", name: "read_file" }, { op: "run" }],
+  "acp-auto-missing": [{ op: "call", name: "missing_tool" }, { op: "error" }],
+  "acp-ask-write-allow": [
+    { op: "call", name: "write_file" },
+    { op: "ask" },
+    { op: "answer", ans: "yes" },
+    { op: "run", ekind: "file", eby: "hostTool" },
+  ],
+  "acp-ask-write-reject": [{ op: "call", name: "write_file" }, { op: "ask" }, { op: "answer", ans: "no" }, { op: "error" }],
+  "acp-full-access-write": [{ op: "call", name: "write_file" }, { op: "run", ekind: "file", eby: "hostTool" }],
+};
+
+// The needs a trace does not meet, as text. An empty list means the case made its calls.
+export function missingNeeds(trace: Trace, needs: Need[]): string[] {
+  const matches = (op: Op, need: Need) =>
+    op.op === need.op &&
+    (need.name === undefined || op.name === need.name) &&
+    (need.ans === undefined || op.ans === need.ans) &&
+    (need.ekind === undefined || op.ekind === need.ekind) &&
+    (need.eby === undefined || op.eby === need.eby);
+  return needs
+    .filter((need) => !trace.ops.some((op) => matches(op, need)))
+    .map((need) => JSON.stringify(need));
+}
+
 // A planted mutant of the driver's view of a real trace. The design config
 // must reject it, and name one of `expect`. Some mutants break more than one
 // rule: TLC reports the first failing invariant of a state, in config order, so

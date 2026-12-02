@@ -4,20 +4,33 @@
 //
 //   bun tests/tla/drivers/acp/prompt_delivery/driver.ts                 # after zig build
 //   bun tests/tla/drivers/acp/prompt_delivery/driver.ts --model today   # the baseline
+//   bun tests/tla/drivers/acp/prompt_delivery/driver.ts --self-check    # and the planted fx bug
 //
 // --model rules (the default) checks the sh.fx rules for steers and queued
 // prompts, which fx's ACP path follows; every plan must match them. --model
 // today checks the model of fx's ACP path before the rules landed, which the
 // plans that exercise a rule must now fail.
 //
-// The fake Gateway holds every model reply after its first text piece until
-// the driver ends it, with a shell tool call that waits for the driver or with
-// final text, so each prompt arrives in a known phase of the turn. No model
-// calls.
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+// The fake Gateway holds every model reply after its first text piece, or
+// before any byte in a silent plan, until the driver ends it, with a shell
+// tool call that waits for the driver or with final text, so each prompt
+// arrives in a known phase of the turn. A steer in "gen" cuts the running
+// model request short, even before its first byte; fx's trace says whether
+// it did, and a steer that waits there is observed with phase "gen", which no
+// rules step allows. A plan's race steer is followed by a close or a stop
+// without waiting for the cut, and the run is checked in whichever order fx
+// took them, both of which the model allows. No model calls.
+//
+// --self-check also builds fx with one planted bug, admission-not-reply:
+// provider admission publishes no phase, so a steer that arrives before the
+// first byte waits. The driver must reject that fx on the silent plan, and the
+// replay under the model's Today semantics must name NoSteerWaitsOnReply. The
+// bug is patched into a copy of the source in the report folder, so the
+// product build never holds it.
+import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { binary, worktree } from "../../lib/context";
-import { Fixture, waitFor } from "./harness";
+import { type Acp, Fixture, waitFor } from "./harness";
 import { outDir, sha256File, sha256Text, tlcToolchain, writeJson } from "./tlc";
 import { type Answer, type Bounds, NO_ANSWER, type Observation, validate } from "./trace";
 
@@ -27,14 +40,15 @@ import { type Answer, type Bounds, NO_ANSWER, type Observation, validate } from 
 /// Q1 and Q2 queued prompts, as in the model.
 type Label = "P" | "M" | "S1" | "S2" | "I" | "Q1" | "Q2";
 type Step =
-  | { op: "send"; msg: Label }   // a prompt while no turn runs starts one; otherwise it arrives mid-turn
+  | { op: "send"; msg: Label; race?: "now" | "queued" } // a prompt while no turn runs starts one; otherwise it arrives mid-turn
   | { op: "tool" }               // the held reply ends with a tool call, which runs
   | { op: "tool_end" }           // the tool ends, and the turn's next request arrives
   | { op: "final" }              // the held reply ends with final text, and the turn ends
   | { op: "cancel" }             // session/cancel
   | { op: "withdraw"; msg: Label } // $/cancel_request for a prompt that hasn't run
   | { op: "close" };             // session/close
-type Plan = { name: string; steps: Step[] };
+/// `silent`: every held reply sends no byte until the driver ends it.
+type Plan = { name: string; steps: Step[]; silent?: boolean };
 
 const send = (msg: Label): Step => ({ op: "send", msg });
 const TOOL: Step = { op: "tool" };
@@ -43,6 +57,11 @@ const FINAL: Step = { op: "final" };
 const CANCEL: Step = { op: "cancel" };
 const CLOSE: Step = { op: "close" };
 const withdraw = (msg: Label): Step => ({ op: "withdraw", msg });
+/// A steer in "gen" whose cut the driver does not wait for: the close or stop
+/// that follows races the turn's next request. With "now" the driver sends it
+/// at once, so it usually wins; with "queued", once fx's trace shows the steer
+/// queued, so the cut usually wins. Either order must match the model.
+const race = (msg: Label, when: "now" | "queued" = "now"): Step => ({ op: "send", msg, race: when });
 
 const PLANS: Plan[] = [
   { name: "t1-steer-joins-after-tool", steps: [send("P"), send("S1"), TOOL, TOOL_END, FINAL] },
@@ -56,7 +75,15 @@ const PLANS: Plan[] = [
   { name: "t9-withdraw", steps: [send("P"), TOOL, send("S1"), send("Q1"), withdraw("S1"), withdraw("Q1"), TOOL_END, FINAL] },
   { name: "t10-close", steps: [send("P"), TOOL, send("S1"), send("Q1"), CLOSE] },
   { name: "t11-stopped-steers-run-together", steps: [send("P"), TOOL, send("S1"), send("S2"), send("Q1"), CANCEL, FINAL, FINAL] },
+  { name: "t12-steer-before-first-byte", silent: true, steps: [send("P"), send("S1"), FINAL] },
+  { name: "t13-steer-before-first-byte-then-close", silent: true, steps: [send("P"), race("S1"), CLOSE] },
+  { name: "t14-steer-before-first-byte-then-stop", silent: true, steps: [send("P"), race("S1"), CANCEL] },
+  { name: "t15-queued-steer-before-first-byte-then-close", silent: true, steps: [send("P"), race("S1", "queued"), CLOSE] },
+  { name: "t16-queued-steer-before-first-byte-then-stop", silent: true, steps: [send("P"), race("S1", "queued"), CANCEL] },
 ];
+
+/// The plan the planted fx bug must fail.
+const MUTANT_PLAN = "t12-steer-before-first-byte";
 
 const KIND: Record<Label, "plain" | "steer" | "queue"> = { P: "plain", M: "plain", S1: "steer", S2: "steer", I: "steer", Q1: "queue", Q2: "queue" };
 // The model's NoDelivery: an answer with no sh.fx/delivery result.
@@ -81,9 +108,9 @@ function answerOf(response: any): Answer {
 
 // ------------------------------------------------------------------ runs --
 
-async function runPlan(plan: Plan, dir: string) {
+async function runPlan(plan: Plan, dir: string, fxBin: string = binary) {
   mkdirSync(dir, { recursive: true });
-  const fixture = new Fixture(binary);
+  const fixture = new Fixture(fxBin, plan.silent ?? false);
   const observations: Observation[] = [];
   const answers: Record<string, Answer> = {};
   const outstanding = new Map<string, Promise<void>>();
@@ -93,13 +120,32 @@ async function runPlan(plan: Plan, dir: string) {
   let phase: "gen" | "tool" = "gen";    // the running turn: streaming a reply, or running a tool
   let holdIndex = 0;                    // the held reply of the running request
   let error: string | null = null;
+  /// A race steer fx queued, observed with the close or stop that follows.
+  let racing: { label: Label; answersAtSend: Record<string, Answer>; requests: number } | null = null;
 
-  const observe = (act: string, msg = "none", check: { answers?: boolean; ctx?: string[] } = {}) => {
+  type Check = { answers?: boolean; answersAt?: Record<string, Answer>; ctx?: string[]; phase?: string };
+  const observe = (act: string, msg = "none", check: Check = {}) => {
     observations.push({
-      act, msg, checkAnswers: check.answers ?? false, answers: structuredClone(answers),
+      act, msg, checkAnswers: (check.answers ?? false) || check.answersAt !== undefined,
+      answers: structuredClone(check.answersAt ?? answers),
       checkCtx: check.ctx !== undefined, ctx: check.ctx ?? [],
+      checkPhase: check.phase !== undefined, phase: check.phase ?? "",
     });
   };
+  /// The reply_end check for a steer the turn took: the prompts of the first model request
+  /// after `from` that holds `label`. A close or stop can end that request before it goes
+  /// out, and the turn has still taken the steer, so without the request nothing is checked.
+  const takenCheck = (label: Label, from: number): Check => {
+    const index = fixture.holds.findIndex((hold, at) => at >= from && hold.body.includes(marker(label)));
+    if (index === -1) return {};
+    holdIndex = index + 1;
+    return { ctx: currentCtx() };
+  };
+  /// Where fx's stream holds the update that shows steer `label` joining a turn, or -1.
+  const steerShownAt = (acp: Acp, label: Label) => acp.inbound.findIndex((message) =>
+    message.method === "session/update" && message.params?.update?.sessionUpdate === "user_message_chunk" &&
+    message.params.update._meta?.["sh.fx/steerInput"]?.requestId === requestIds.get(label));
+  const answerAt = (acp: Acp, label: string) => acp.inbound.findIndex((message) => !("method" in message) && message.id === requestIds.get(label));
   /// The prompts the latest model request holds for the running turn.
   const currentCtx = () => {
     const body = fixture.holds[holdIndex - 1]?.body ?? "";
@@ -148,17 +194,26 @@ async function runPlan(plan: Plan, dir: string) {
         requestIds.set(label, acp.lastRequestId);
         outstanding.set(label, pendingAnswer);
         let cut = false;
+        let waits = false;
         if (!running) {
           // No turn runs: the prompt starts one.
           await waitForRequest(requests + 1);
           running = true;
           phase = "gen";
         } else if (KIND[label] === "steer" && label !== "I" && phase === "gen") {
-          // The steer cuts the streaming reply short; the turn's next request holds it.
-          await waitFor(`fx to take ${label}`, () => settled || fixture.holds.length > requests);
-          if (!settled) {
+          // A race steer is followed at once by the close or stop: fx reads its input in order,
+          // so it takes the steer first, and the turn's next request races that close or stop.
+          // Otherwise fx answers at once, or queues the steer, and its trace says whether the
+          // steer cut the running model request short; the turn's next request then holds it.
+          if (step.race !== "now") await waitFor(`fx to take ${label}`, () => settled || fixture.queuedSteers() > steersBefore);
+          if (step.race) racing = { label, answersAtSend: structuredClone(answers), requests };
+          if (step.race) {
+            // Observed with the close or stop that follows.
+          } else if (!settled && fixture.lastSteerInterrupts()) {
             await waitForRequest(requests + 1);
             cut = true;
+          } else if (!settled) {
+            waits = true;
           }
         } else if (KIND[label] === "queue") {
           await waitFor(`fx to queue ${label}`, () => settled || fixture.queuedPrompts() > promptsBefore);
@@ -167,7 +222,13 @@ async function runPlan(plan: Plan, dir: string) {
           await waitFor(`fx to take ${label}`, () => settled || fixture.queuedSteers() > steersBefore);
         }
         if (settled) outstanding.delete(label);
-        if (cut) {
+        if (step.race) {
+          // Observed with the close or stop that follows, once the order is known.
+        } else if (waits) {
+          // The steer waits while the model request runs, which no rules step allows
+          // (NoSteerWaitsOnReply), so TLC rejects the run here.
+          observe("send", label, { answers: true, phase: "gen" });
+        } else if (cut) {
           // In the model the steer ends the stream and waits, and the turn's
           // next request takes it (ReplyEnd with steers waiting).
           observe("send", label, { answers: true });
@@ -223,7 +284,24 @@ async function runPlan(plan: Plan, dir: string) {
         const requests = fixture.holds.length;
         acp.notify("session/cancel", { sessionId });
         await waitFor("the stopped turn's answers", () => answered(ctx));
-        const next = await startNext(ctx, requests);
+        let stopped = ctx;
+        if (racing) {
+          const { label, answersAtSend, requests: before } = racing;
+          racing = null;
+          observe("send", label, { answersAt: answersAtSend });
+          // fx shows a steer where it joins a turn: before the stopped turn's answer when that
+          // turn took it, or after it when the stop came first and the steer starts the next turn.
+          const owner = ctx[0]!;
+          const order = await waitFor(`the order of ${label} and the stop`, () => {
+            const shown = steerShownAt(acp, label);
+            return shown === -1 ? null : shown < answerAt(acp, owner) ? "taken" : "next";
+          });
+          if (order === "taken") {
+            observe("reply_end", "none", takenCheck(label, before));
+            stopped = [...ctx, label];
+          }
+        }
+        const next = await startNext(stopped, requests);
         observe("cancel", "none", next === undefined ? { answers: true } : { answers: true, ctx: next });
       } else if (step.op === "withdraw") {
         const label = step.msg;
@@ -237,6 +315,17 @@ async function runPlan(plan: Plan, dir: string) {
         if (closed.error) throw new Error(`session/close failed: ${JSON.stringify(closed.error)}`);
         await waitFor("every prompt's answer", () => answered([...outstanding.keys()]));
         outstanding.clear();
+        if (racing) {
+          const { label, answersAtSend, requests: before } = racing;
+          racing = null;
+          observe("send", label, { answersAt: answersAtSend });
+          // A steer the turn took before the close is answered with the turn; one still
+          // waiting is answered -32800.
+          if (answers[label]?.kind === "ok") {
+            observe("reply_end", "none", takenCheck(label, before));
+            finished.add(label);
+          }
+        }
         for (const label of ctx) finished.add(label);
         running = false;
         observe("close", "none", { answers: true });
@@ -303,6 +392,42 @@ function tamper(observations: Observation[]): Observation[] | null {
   return null;
 }
 
+// ------------------------------------------------------------ planted bug --
+
+/// fx with admission not counting as the reply: a steer that arrives after fx
+/// sent the model request and before its first byte waits, as the sh.fx spec's
+/// "Steers" rules forbid.
+const MUTANT = {
+  name: "admission-not-reply",
+  file: "src/core/agent/runtime/orchestrator.zig",
+  from: "runtime_assistant_stream.publishTurnPhase(self.stream, .thinking);",
+  to: "_ = self.stream;",
+};
+
+/// The source a zig build of fx reads.
+const BUILD_INPUTS = /^(build\.zig|build\.zig\.zon|src\/|benchmarks\/|tests\/fuzz\/)/;
+
+/// Builds fx with MUTANT from a copy of this checkout's source in `dir`, and
+/// returns the binary. The checkout itself stays unchanged.
+function buildMutant(dir: string): string {
+  const source = join(dir, "source");
+  const files = git("ls-files", "--cached", "--others", "--exclude-standard").split("\n").filter((file) => BUILD_INPUTS.test(file));
+  for (const file of files) {
+    const from = join(worktree, file);
+    if (!existsSync(from)) continue;
+    mkdirSync(dirname(join(source, file)), { recursive: true });
+    copyFileSync(from, join(source, file));
+  }
+  const target = join(source, MUTANT.file);
+  const text = readFileSync(target, "utf8");
+  if (text.split(MUTANT.from).length !== 2) throw new Error(`self-check: ${MUTANT.name} must patch exactly one line of ${MUTANT.file}`);
+  writeFileSync(target, text.replace(MUTANT.from, MUTANT.to));
+  const out = join(dir, "out");
+  const built = Bun.spawnSync(["zig", "build", "-p", out], { cwd: source, stdout: "pipe", stderr: "pipe" });
+  if (built.exitCode !== 0) throw new Error(`self-check: zig build of ${MUTANT.name} failed: ${new TextDecoder().decode(built.stderr).slice(-2000)}`);
+  return join(out, "bin", "fx");
+}
+
 // -------------------------------------------------------------------- main --
 
 function argValue(name: string): string | undefined {
@@ -321,6 +446,8 @@ async function main() {
   if (model !== "today" && model !== "rules") throw new Error(`--model must be today or rules, not ${model}`);
   const rules = model === "rules";
   const only = argValue("--only");
+  const selfCheck = process.argv.includes("--self-check");
+  if (selfCheck && !rules) throw new Error("--self-check checks the rules model; drop --model today");
 
   const reportDir = outDir(`acp-prompt-delivery-${model}`);
   const status = git("status", "--porcelain");
@@ -341,7 +468,7 @@ async function main() {
     const verdict = run.error ? "RUN_ERROR" : processFailed ? "PROCESS_ERROR" : checked!.verdict;
     results.push({ name: plan.name, verdict, steps: run.observations.length, error: run.error, firstDivergence: checked?.firstDivergence ?? null, processes: run.processes.map((proc) => proc.exit) });
     const divergence = checked?.firstDivergence;
-    const where = divergence ? ` first divergence at step ${divergence.step}: ${JSON.stringify({ act: divergence.observation?.act, msg: divergence.observation?.msg, answers: divergence.observation?.checkAnswers ? divergence.observation.answers : undefined, ctx: divergence.observation?.checkCtx ? divergence.observation.ctx : undefined })}` : "";
+    const where = divergence ? ` first divergence at step ${divergence.step}: ${JSON.stringify({ act: divergence.observation?.act, msg: divergence.observation?.msg, answers: divergence.observation?.checkAnswers ? divergence.observation.answers : undefined, ctx: divergence.observation?.checkCtx ? divergence.observation.ctx : undefined, violates: divergence.violates })}` : "";
     console.log(`${plan.name}: ${verdict} (${run.observations.length} steps)${run.error ? ` ${run.error}` : where}`);
   }
 
@@ -360,6 +487,16 @@ async function main() {
     const observed = (await Bun.file(join(reportDir, "traces", firstAccepted.name, "observations.json")).json()) as Observation[];
     const tampered = tamper(observed);
     if (tampered) controls.push({ name: `tampered-${firstAccepted.name}`, expect: "REJECTED", got: (await validate(tampered, join(reportDir, "controls", `tampered-${firstAccepted.name}`), boundsOf(plan, rules))).verdict });
+  }
+  if (selfCheck) {
+    const plan = PLANS.find((candidate) => candidate.name === MUTANT_PLAN)!;
+    const dir = join(reportDir, "self-check", MUTANT.name);
+    const run = await runPlan(plan, join(dir, "trace"), buildMutant(dir));
+    const checked = run.error ? null : await validate(run.observations, join(dir, "trace"), boundsOf(plan, rules));
+    const divergence = checked?.firstDivergence;
+    const got = run.error ? `RUN_ERROR ${run.error}` : `${checked!.verdict}${divergence ? ` at step ${divergence.step} (${divergence.observation?.act} ${divergence.observation?.msg}), violates ${divergence.violates}` : ""}`;
+    controls.push({ name: `mutant-${MUTANT.name}-on-${plan.name}`, expect: "REJECTED, violates NoSteerWaitsOnReply", got: divergence?.violates === "NoSteerWaitsOnReply" ? "REJECTED, violates NoSteerWaitsOnReply" : got });
+    console.log(`self-check: ${MUTANT.name} on ${plan.name}: ${got}`);
   }
   for (const control of controls) console.log(`control ${control.name}: ${control.got} (expected ${control.expect})`);
 

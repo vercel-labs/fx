@@ -7,9 +7,11 @@ const limits = @import("../core/config/context_limits.zig");
 const schemas = @import("../core/tooling/model_tool_schema.zig");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
-const jsonrpc = @import("jsonrpc.zig");
-const acp_types = @import("types.zig");
-const sh_fx = @import("sh_fx.zig");
+const jsonrpc = @import("../protocol/jsonrpc.zig");
+const transport = @import("transport.zig");
+const acp_types = @import("../protocol/acp/types.zig");
+const fx_messages = @import("fx_messages.zig");
+const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const journal = @import("../core/agent/runtime/journal.zig");
 
 pub const Config = struct { capture_content: bool = false };
@@ -41,7 +43,7 @@ pub fn parseErrorMessage(err: anyerror) []const u8 {
 pub const Bridge = struct {
     enabled: bool = false,
     alloc: std.mem.Allocator,
-    writer: *jsonrpc.Writer,
+    writer: *transport.Writer,
     session_id: []const u8,
     root_session_id: []const u8,
     parent_session_id: ?[]const u8 = null,
@@ -54,7 +56,7 @@ pub const Bridge = struct {
     config: Config,
     observer: observation.Observer,
 
-    pub fn init(self: *Bridge, alloc: std.mem.Allocator, writer: *jsonrpc.Writer, session_id: []const u8, turn_id: ?[]const u8, config: Config) void {
+    pub fn init(self: *Bridge, alloc: std.mem.Allocator, writer: *transport.Writer, session_id: []const u8, turn_id: ?[]const u8, config: Config) void {
         self.* = .{
             .alloc = alloc,
             .writer = writer,
@@ -72,7 +74,7 @@ pub const Bridge = struct {
             debug_trace.logf("hooks", "observation disabled: identity length exceeds capacity session_bytes={d} turn_bytes={d}", .{ session_id.len, turn_len });
             return;
         }
-        _ = acp_types.generateMessageId(&self.execution_id);
+        _ = fx_messages.generateMessageId(&self.execution_id);
         @memcpy(self.session_id_storage[0..session_id.len], session_id);
         self.session_id = self.session_id_storage[0..session_id.len];
         self.root_session_id = self.session_id;
@@ -529,7 +531,7 @@ test "libfx model capture reserves the newest messages before instructions" {
     const Capture = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
-    var writer = jsonrpc.Writer.initCallback(null, Capture.write);
+    var writer = transport.Writer.initCallback(null, Capture.write);
     var bridge: Bridge = undefined;
     bridge.init(alloc, &writer, "fixture-session", "fixture-turn", .{ .capture_content = true });
     const instructions = try alloc.alloc(u8, max_content_bytes);
@@ -566,7 +568,7 @@ test "libfx hook bridge owns session and turn identities" {
     const Capture = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
-    var writer = jsonrpc.Writer.initCallback(null, Capture.write);
+    var writer = transport.Writer.initCallback(null, Capture.write);
     var session = [_]u8{ 'c', 'h', 'i', 'l', 'd' };
     var turn = [_]u8{ 't', 'u', 'r', 'n' };
     var bridge: Bridge = undefined;
@@ -587,7 +589,7 @@ test "libfx hook bridge disables observation for overlong identities in every bu
         }
     };
     var capture: Capture = .{};
-    var writer = jsonrpc.Writer.initCallback(&capture, Capture.write);
+    var writer = transport.Writer.initCallback(&capture, Capture.write);
     var session: [256]u8 = @splat('s');
     var turn: [journal.max_turn_id_bytes + 1]u8 = @splat('t');
     var bridge: Bridge = undefined;
@@ -623,7 +625,7 @@ test "libfx hook encoding failure cannot fail the execution callback" {
         }
     };
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
-    var writer = jsonrpc.Writer.initCallback(null, Capture.write);
+    var writer = transport.Writer.initCallback(null, Capture.write);
     var bridge: Bridge = undefined;
     bridge.init(failing.allocator(), &writer, "fixture-session", "fixture-turn", .{});
     bridge.observer.beginTurn("input", false);

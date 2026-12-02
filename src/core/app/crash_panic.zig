@@ -30,7 +30,7 @@ const local_time = @import("../shared/local_time.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
-const writeJsonStr = @import("../../acp/jsonrpc.zig").writeJsonStr;
+const writeJsonStr = @import("../../protocol/jsonrpc.zig").writeJsonStr;
 
 /// The most bytes of a message that the record keeps. Escaping can make
 /// the kept text up to six times longer, which still fits `record_buf_bytes`.

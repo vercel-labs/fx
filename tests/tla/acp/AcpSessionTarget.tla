@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* How fx's ACP server answers a request that names a session, following  *)
 (* ACP v1's error rules (src/acp/server.zig, src/acp/sessions.zig,        *)
-(* src/acp/jsonrpc.zig).                                                  *)
+(* src/protocol/jsonrpc.zig).                                             *)
 (*                                                                         *)
 (*  - A request that names an open session works. A prompt that ends     *)
 (*    saves the session, as fx saves a chat at its first turn.            *)

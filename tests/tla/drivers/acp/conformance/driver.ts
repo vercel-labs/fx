@@ -499,7 +499,7 @@ function commandFor(plan: OutputPlan, gates: string[]): string {
 
 /// An output update has no status or `in_progress`. Only `completed` and
 /// `failed` end the call, and fx's content updates for command output have no
-/// status (`writeToolCallContentUpdate` in src/acp/types.zig).
+/// status (`writeToolCallContentUpdate` in src/protocol/acp/types.zig).
 function isOutputStatus(status: unknown): boolean {
   return status === undefined || status === "in_progress";
 }

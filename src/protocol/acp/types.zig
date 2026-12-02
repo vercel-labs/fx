@@ -1,25 +1,14 @@
+//! ACP v1 messages and the `sh.fx` keys fx adds to them, as fx writes them.
+//! It imports only std and the rest of `src/protocol/`, so clients in other
+//! repositories can build it without fx (`scripts/check-protocol-boundary.sh`).
+//! Messages built from fx's own types are in `src/acp/fx_messages.zig`.
 const std = @import("std");
-const build_options = @import("build_options");
-const jsonrpc = @import("jsonrpc.zig");
-const core_types = @import("../core/shared/types.zig");
-const io_mod = @import("../core/shared/io.zig");
-const local_time = @import("../core/shared/local_time.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const jsonrpc = @import("../jsonrpc.zig");
+const sh_fx = @import("../fx/sh_fx.zig");
 
-const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
-const sh_fx = @import("sh_fx.zig");
-const command_contract = @import("../core/execution/command_contract.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
 
 pub const MessageIdBuffer = [32]u8;
-
-pub fn generateMessageId(storage: *MessageIdBuffer) []const u8 {
-    var random_bytes: [16]u8 = undefined;
-    io_mod.getIo().random(&random_bytes);
-    storage.* = std.fmt.bytesToHex(random_bytes, .lower);
-    return storage;
-}
 
 /// Room for `turn-{turn}-{index}` with both numbers at their largest.
 pub const ReplayMessageIdBuffer = [46]u8;
@@ -51,26 +40,6 @@ pub fn metaBool(object: std.json.ObjectMap, key: []const u8) ?bool {
 pub fn metaInteger(object: std.json.ObjectMap, key: []const u8) ?i64 {
     const value = metaField(object, key) orelse return null;
     return if (value == .integer) value.integer else null;
-}
-
-const model_recovery_update_prefix = "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"sh.fx/modelResponseRecovery\":";
-
-/// What a session load reports for a request an earlier fx process was
-/// running when it stopped, for a client that lists
-/// `sh.fx/modelResponseRecovery`. The key holds the recovery module's shape,
-/// as in `fx ask --json` (decision 38). Null clears the client's status.
-pub fn writeModelRecoveryInfoUpdate(
-    writer: *std.Io.Writer,
-    status: ?core_types.RouteRecoveryStatus,
-) !void {
-    try writer.writeAll(model_recovery_update_prefix);
-    const recovery = status orelse {
-        try writer.writeAll("null}}");
-        return;
-    };
-    var label_buf: [core_types.RouteRecoveryStatus.label_max_bytes]u8 = undefined;
-    try recovery.report(&label_buf).writeJson(writer);
-    try writer.writeAll("}}");
 }
 
 pub const StopReason = enum {
@@ -106,7 +75,7 @@ pub const PromptProtocol = enum {
         return if (minimal_kernel) .libfx else .acp;
     }
 
-    fn stopReasonString(self: PromptProtocol, reason: StopReason) []const u8 {
+    pub fn stopReasonString(self: PromptProtocol, reason: StopReason) []const u8 {
         if (self == .libfx) return reason.jsonString();
         return switch (reason) {
             .max_output_tokens => "max_tokens",
@@ -270,6 +239,9 @@ fn writeToolCallMeta(w: *std.Io.Writer, meta: ToolCallMeta) !void {
     try w.writeAll("}}");
 }
 
+/// Returns whether it left out `raw_input`, which it does when the value
+/// nests deeper than `jsonrpc.max_value_depth`, since std.json.Stringify
+/// cannot write it. The call is still written, without the input.
 pub fn writeToolCall(
     w: *std.Io.Writer,
     tool_call_id: []const u8,
@@ -280,7 +252,8 @@ pub fn writeToolCall(
     raw_input: ?std.json.Value,
     /// Null for a client that doesn't list `sh.fx/toolCall`.
     meta: ?ToolCallMeta,
-) !void {
+) !bool {
+    var raw_input_left_out = false;
     try w.writeAll("{\"sessionUpdate\":\"tool_call\",\"toolCallId\":");
     try writeJsonStr(tool_call_id, w);
     try w.writeAll(",\"name\":");
@@ -293,7 +266,7 @@ pub fn writeToolCall(
     try writeJsonStr(status.jsonString(), w);
     if (raw_input) |value| {
         if (jsonrpc.exceedsValueDepth(value)) {
-            debug_trace.logf("acp", "tool call rawInput left out call_id={s} reason=nests deeper than {d} levels", .{ tool_call_id, jsonrpc.max_value_depth });
+            raw_input_left_out = true;
         } else {
             try w.writeAll(",\"rawInput\":");
             try std.json.Stringify.value(value, .{}, w);
@@ -301,20 +274,32 @@ pub fn writeToolCall(
     }
     if (meta) |value| try writeToolCallMeta(w, value);
     try w.writeAll("}");
+    return raw_input_left_out;
 }
 
 pub fn writeToolCallUpdate(w: *std.Io.Writer, tool_call_id: []const u8, status: ToolCallStatus, content_text: ?[]const u8) !void {
     try writeToolCallUpdateWithCommandResult(w, tool_call_id, status, content_text, null);
 }
 
-/// A shell call's result, as the core's command runner reports it.
-pub const CommandResult = command_contract.CommandResult;
-
-/// The core's command result from its JSON, which uses fx's own snake_case
-/// names (`CommandResult.writeJson`). Strings point into `arena`.
-pub fn parseCommandResult(arena: std.mem.Allocator, json: []const u8) !CommandResult {
-    return json_decode.parseFromSliceLeaky(CommandResult, arena, json, .{ .ignore_unknown_fields = true });
-}
+/// A shell call's result, as `sh.fx/commandResult` carries it. The fields
+/// keep fx's own snake_case names; `writeCommandResultMeta` writes them in
+/// camelCase. Borrowed.
+pub const CommandResult = struct {
+    command: []const u8,
+    cwd: []const u8,
+    exit_code: ?i64 = null,
+    signal: ?u32 = null,
+    timed_out: bool = false,
+    termination_indeterminate: bool = false,
+    output_incomplete: bool = false,
+    duration_ms: ?u64 = null,
+    stdout_bytes: usize = 0,
+    stderr_bytes: usize = 0,
+    truncated: bool = false,
+    output_file: ?[]const u8 = null,
+    stdout_file: ?[]const u8 = null,
+    stderr_file: ?[]const u8 = null,
+};
 
 /// `sh.fx/commandResult` in an update's `_meta`, in camelCase. Values the
 /// command runner doesn't know, such as the exit code of a command a signal
@@ -454,7 +439,8 @@ pub const AgentCapabilities = struct {
     client_id: ?u64 = null,
 };
 
-pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilities) !void {
+/// The answer to `initialize`. `agent_version` is fx's version, sent in `agentInfo`.
+pub fn writeInitializeResponse(w: *std.Io.Writer, agent_version: []const u8, capabilities: AgentCapabilities) !void {
     const mcp_servers = if (capabilities.mcp_servers) "true" else "false";
     try w.writeAll("{\"protocolVersion\":");
     try w.print("{d}", .{protocol_version});
@@ -472,7 +458,7 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeByte('}');
     try writeExtensionList(w, capabilities.extensions);
     try w.writeAll("},\"agentInfo\":{\"name\":\"fx\",\"title\":\"fx\",\"version\":");
-    try writeJsonStr(build_options.app_version, w);
+    try writeJsonStr(agent_version, w);
     try w.writeAll("},");
     try w.writeAll("\"authMethods\":[]");
     try writeTopMeta(w, capabilities);
@@ -568,7 +554,7 @@ pub fn writeSteeringUserMessageChunk(
     if (steer_input or client != null) try w.writeAll(",\"_meta\":{");
     if (steer_input) {
         try w.writeAll("\"sh.fx/steerInput\":{\"requestId\":");
-        try jsonrpc.Writer.writeId(w, request_id);
+        try jsonrpc.writeId(w, request_id);
         if (input_id) |id| {
             try w.writeAll(",\"inputId\":");
             try writeJsonStr(id, w);
@@ -613,133 +599,6 @@ test "steering replay and responses carry no sh.fx key for a client that doesn't
     out.clearRetainingCapacity();
     try writeSteeringPromptResponse(&out.writer, .end_turn, .absorbed, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\",\"_meta\":{\"sh.fx/steeringDelivery\":\"absorbed\"}}", out.written());
-}
-
-/// Answers the prompt that started a turn with its stop reason and its
-/// tokens in `usage`, the field ACP's unstable schema defines on the
-/// response. Counts the provider reported come first; where it reported
-/// none, the counts fx estimated for the turn's summary stand in. `usage` is
-/// left out when the input or output count is unknown. With `timing`, for a
-/// client that lists `sh.fx/usage`, the response's `_meta` adds how long the
-/// turn ran and whether each count is exact (`src/protocol/spec/sh-fx.md`
-/// "Turn events").
-pub fn writePromptResponseWithUsage(
-    w: *std.Io.Writer,
-    reason: StopReason,
-    usage: core_types.Usage,
-    summary: ?core_types.TurnSummary,
-    timing: bool,
-    protocol: PromptProtocol,
-) !void {
-    try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(protocol.stopReasonString(reason), w);
-    const progress: ?core_types.TurnTokenProgress = if (summary) |value| value.token_progress else null;
-    const input: ?u64 = usage.input_tokens orelse if (progress) |value| value.input_tokens else null;
-    const output: ?u64 = usage.output_tokens orelse if (progress) |value| value.output_tokens else null;
-    const input_exact = usage.input_tokens != null or (progress != null and progress.?.input_exact);
-    const output_exact = usage.output_tokens != null or (progress != null and progress.?.output_exact);
-    if (input != null and output != null) {
-        try w.print(",\"usage\":{{\"inputTokens\":{d},\"outputTokens\":{d},\"totalTokens\":{d}", .{ input.?, output.?, input.? +| output.? });
-        inline for (.{
-            .{ "thoughtTokens", usage.reasoning_tokens },
-            .{ "cachedReadTokens", usage.cache_read_tokens },
-            .{ "cachedWriteTokens", usage.cache_write_tokens },
-        }) |field| {
-            if (field[1]) |value| try w.print(",\"{s}\":{d}", .{ field[0], value });
-        }
-        try w.writeByte('}');
-    }
-    if (timing) if (summary) |value| {
-        try w.print(
-            ",\"_meta\":{{\"sh.fx/usage\":{{\"durationMs\":{d},\"thinkingMs\":{d},\"inputExact\":{},\"outputExact\":{}}}}}",
-            .{ value.turn_duration_ms, value.thinking_duration_ms, input != null and input_exact, output != null and output_exact },
-        );
-    };
-    try w.writeByte('}');
-}
-
-/// A time in milliseconds since the epoch as an ISO 8601 UTC time to the
-/// second, as ACP's timestamps are, or null when it is outside the years 1970
-/// to 9999. Caller owns the result.
-pub fn formatIso8601(alloc: Allocator, timestamp_ms: i64) !?[]u8 {
-    if (timestamp_ms < 0 or timestamp_ms > local_time.max_timestamp_ms) return null;
-    const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
-    const epoch = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
-    const day = epoch.getDaySeconds();
-    const year_day = epoch.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-
-    return try alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        year_day.year,
-        @backingInt(month_day.month),
-        month_day.day_index + 1,
-        day.getHoursIntoDay(),
-        day.getMinutesIntoHour(),
-        day.getSecondsIntoMinute(),
-    });
-}
-
-/// A running turn's progress, which `_sh.fx/session/turn_progress` sends
-/// whole each time it changes (`src/protocol/spec/sh-fx.md` "Turn events").
-pub const TurnProgress = struct {
-    phase: ?core_types.TurnPhase = null,
-    tokens: core_types.TurnTokenProgress = .{},
-    /// The provider that served the turn's latest request, when the gateway
-    /// names it.
-    provider: ?[]const u8 = null,
-};
-
-pub fn writeTurnProgressParams(w: *std.Io.Writer, session_id: []const u8, progress: TurnProgress) !void {
-    try w.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, w);
-    if (progress.phase) |phase| {
-        try w.writeAll(",\"phase\":");
-        try writeJsonStr(@tagName(phase), w);
-    }
-    try w.print(",\"inputTokens\":{d},\"outputTokens\":{d},\"inputExact\":{},\"outputExact\":{}", .{
-        progress.tokens.input_tokens,
-        progress.tokens.output_tokens,
-        progress.tokens.input_exact,
-        progress.tokens.output_exact,
-    });
-    if (progress.provider) |provider| {
-        try w.writeAll(",\"provider\":");
-        try writeJsonStr(provider, w);
-    }
-    try w.writeByte('}');
-}
-
-/// One model call that ended, as `_sh.fx/session/model_call` carries it.
-pub fn writeModelCallParams(alloc: Allocator, w: *std.Io.Writer, session_id: []const u8, call: core_types.ModelCallRecord) !void {
-    try w.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, w);
-    try w.writeAll(",\"purpose\":");
-    try writeJsonStr(@tagName(call.purpose), w);
-    try w.writeAll(",\"outcome\":");
-    try writeJsonStr(@tagName(call.outcome), w);
-    try w.writeAll(",\"provider\":");
-    try writeJsonStr(call.provider, w);
-    try w.writeAll(",\"model\":");
-    try writeJsonStr(call.model, w);
-    inline for (.{
-        .{ "servedBy", call.served_by },
-        .{ "generationId", call.generation_id },
-        .{ "finish", call.finish },
-        .{ "failure", call.failure },
-    }) |field| {
-        if (field[1]) |value| {
-            try w.print(",\"{s}\":", .{field[0]});
-            try writeJsonStr(value, w);
-        }
-    }
-    if (call.retry_after_s) |value| try w.print(",\"retryAfterSeconds\":{d}", .{value});
-    if (call.input_tokens) |value| try w.print(",\"inputTokens\":{d}", .{value});
-    if (call.output_tokens) |value| try w.print(",\"outputTokens\":{d}", .{value});
-    const ended_at = (try formatIso8601(alloc, std.math.clamp(call.at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
-    defer alloc.free(ended_at);
-    try w.writeAll(",\"endedAt\":");
-    try writeJsonStr(ended_at, w);
-    try w.print(",\"durationMs\":{d}}}", .{call.elapsed_ms});
 }
 
 /// The status of a context compaction in ACP v1's `compaction_update`.
@@ -801,7 +660,7 @@ test "writeAgentMessageChunk produces valid json" {
     try std.testing.expectEqualStrings(expected, out.writer.buffered());
 }
 
-test "writeToolCall leaves out a rawInput nested 257 levels deep" {
+test "writeToolCall leaves out a rawInput nested 257 levels deep, says so, and still writes the call" {
     const alloc = std.testing.allocator;
     const text = try alloc.alloc(u8, 2 * 257);
     defer alloc.free(text);
@@ -812,10 +671,11 @@ test "writeToolCall leaves out a rawInput nested 257 levels deep" {
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{});
+    try std.testing.expect(try writeToolCall(&out.writer, "call_001", "read_file", "Reading file", .read, .pending, raw_input.value, .{}));
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "rawInput") == null);
     const frame = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer frame.deinit();
+    try std.testing.expectEqualStrings("call_001", frame.value.object.get("toolCallId").?.string);
 }
 
 test "writeToolCall produces valid json" {
@@ -830,7 +690,7 @@ test "writeToolCall produces valid json" {
     );
     defer raw_input.deinit();
 
-    try writeToolCall(
+    try std.testing.expect(!try writeToolCall(
         &out.writer,
         "call_001",
         "read_file",
@@ -839,7 +699,7 @@ test "writeToolCall produces valid json" {
         .pending,
         raw_input.value,
         .{},
-    );
+    ));
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     const tool_call_meta = parsed.value.object.get("_meta").?.object.get("sh.fx/toolCall").?.object;
@@ -885,13 +745,6 @@ test "prompt responses send ACP stop reasons and keep libfx's names" {
             const plain = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
             defer plain.deinit();
             try std.testing.expectEqualStrings(expected, plain.value.object.get("stopReason").?.string);
-
-            out.clearRetainingCapacity();
-            try writePromptResponseWithUsage(&out.writer, case.reason, .{ .input_tokens = 3, .output_tokens = 2 }, null, false, protocol);
-            const used = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
-            defer used.deinit();
-            try std.testing.expectEqualStrings(expected, used.value.object.get("stopReason").?.string);
-            try std.testing.expectEqual(@as(i64, 3), used.value.object.get("usage").?.object.get("inputTokens").?.integer);
 
             for ([_]SteeringDelivery{ .absorbed, .next_turn }) |delivery| {
                 out.clearRetainingCapacity();
@@ -943,43 +796,8 @@ test "writeToolCallUpdate with content" {
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "File written successfully") != null);
 }
 
-test "a shell call's command result goes in _meta as sh.fx/commandResult, in camelCase, and never at the root" {
+test "sh.fx/commandResult carries every field in camelCase, in _meta and never at the root" {
     const alloc = std.testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    const result = try parseCommandResult(
-        arena_state.allocator(),
-        "{\"kind\":\"command\",\"command\":\"printf ok\",\"cwd\":\"/tmp\",\"exit_code\":0,\"signal\":null,\"timed_out\":false,\"duration_ms\":null,\"stdout_bytes\":2,\"stderr_bytes\":0,\"truncated\":false,\"output_file\":null,\"stdout_file\":null,\"stderr_file\":null}",
-    );
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeToolCallUpdateWithCommandResult(&out.writer, "call_002", .completed, "exit_code=0\n<stdout>\nok\n</stdout>\n", result);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-
-    try std.testing.expectEqualStrings("tool_call_update", parsed.value.object.get("sessionUpdate").?.string);
-    try std.testing.expect(parsed.value.object.get("command_result") == null);
-    try std.testing.expect(parsed.value.object.get("content") != null);
-    const meta = parsed.value.object.get("_meta").?.object.get("sh.fx/commandResult").?.object;
-    try std.testing.expectEqualStrings("printf ok", meta.get("command").?.string);
-    try std.testing.expectEqualStrings("/tmp", meta.get("cwd").?.string);
-    try std.testing.expectEqual(@as(i64, 0), meta.get("exitCode").?.integer);
-    try std.testing.expect(!meta.get("timedOut").?.bool);
-    try std.testing.expectEqual(@as(i64, 2), meta.get("stdoutBytes").?.integer);
-    try std.testing.expectEqual(@as(i64, 0), meta.get("stderrBytes").?.integer);
-    try std.testing.expect(!meta.get("truncated").?.bool);
-    // Unknown values and false flags are left out, and so is the core's kind.
-    for ([_][]const u8{ "kind", "signal", "durationMs", "terminationIndeterminate", "outputIncomplete", "outputFile", "stdoutFile", "stderrFile" }) |name| {
-        try std.testing.expect(meta.get(name) == null);
-    }
-    try std.testing.expectEqual(@as(usize, 7), meta.count());
-}
-
-test "a command result keeps every field through the core's JSON and into sh.fx/commandResult" {
-    const alloc = std.testing.allocator;
-    var arena_state: std.heap.ArenaAllocator = .init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const full: CommandResult = .{
         .command = "sleep 9",
         .cwd = "/work",
@@ -996,25 +814,29 @@ test "a command result keeps every field through the core's JSON and into sh.fx/
         .stdout_file = "/out/stdout",
         .stderr_file = "/out/stderr",
     };
-    const back = try parseCommandResult(arena, try full.toJson(arena));
-    try std.testing.expectEqualDeep(full, back);
-
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeToolCallUpdateWithCommandResult(&out.writer, "call_9", .failed, "command timed out", back);
+    try writeToolCallUpdateWithCommandResult(&out.writer, "call_9", .failed, "command timed out", full);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("command_result") == null);
     const meta = parsed.value.object.get("_meta").?.object.get("sh.fx/commandResult").?.object;
+    try std.testing.expectEqualStrings("sleep 9", meta.get("command").?.string);
+    try std.testing.expectEqualStrings("/work", meta.get("cwd").?.string);
     try std.testing.expect(meta.get("exitCode") == null);
     try std.testing.expectEqual(@as(i64, 9), meta.get("signal").?.integer);
     try std.testing.expect(meta.get("timedOut").?.bool);
     try std.testing.expect(meta.get("terminationIndeterminate").?.bool);
     try std.testing.expect(meta.get("outputIncomplete").?.bool);
     try std.testing.expectEqual(@as(i64, 30_000), meta.get("durationMs").?.integer);
+    try std.testing.expectEqual(@as(i64, 12), meta.get("stdoutBytes").?.integer);
+    try std.testing.expectEqual(@as(i64, 3), meta.get("stderrBytes").?.integer);
     try std.testing.expect(meta.get("truncated").?.bool);
     try std.testing.expectEqualStrings("/out/all", meta.get("outputFile").?.string);
     try std.testing.expectEqualStrings("/out/stdout", meta.get("stdoutFile").?.string);
     try std.testing.expectEqualStrings("/out/stderr", meta.get("stderrFile").?.string);
+    // Every field but the exit code, which a command a signal stopped has not.
+    try std.testing.expectEqual(@as(usize, 13), meta.count());
     var keys = meta.iterator();
     while (keys.next()) |entry| try std.testing.expect(std.mem.findScalar(u8, entry.key_ptr.*, '_') == null);
 }
@@ -1061,7 +883,7 @@ test "writeInitializeResponse contains required fields" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{
+    try writeInitializeResponse(&out.writer, "9.8.7", .{
         .image_prompts = true,
         .extensions = .initMany(&.{ .prompt_delivery, .tool_call }),
         .system_prompt = true,
@@ -1075,10 +897,7 @@ test "writeInitializeResponse contains required fields" {
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"protocolVersion\":1") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"loadSession\":true") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"name\":\"fx\"") != null);
-    try std.testing.expectEqualStrings(
-        build_options.app_version,
-        parsed.value.object.get("agentInfo").?.object.get("version").?.string,
-    );
+    try std.testing.expectEqualStrings("9.8.7", parsed.value.object.get("agentInfo").?.object.get("version").?.string);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"image\":true") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"list\":{}") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"resume\":{}") != null);
@@ -1100,7 +919,7 @@ test "writeInitializeResponse lists no _meta when fx lists no extension" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = false, .session_delete = true });
+    try writeInitializeResponse(&out.writer, "0.0.0", .{ .image_prompts = false, .session_delete = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     const agent_capabilities = parsed.value.object.get("agentCapabilities").?.object;
@@ -1112,7 +931,7 @@ test "writeInitializeResponse withholds MCP transports a host rejects" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = false, .mcp_servers = false });
+    try writeInitializeResponse(&out.writer, "0.0.0", .{ .image_prompts = false, .mcp_servers = false });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
     const mcp_capabilities = parsed.value.object.get("agentCapabilities").?.object.get("mcpCapabilities").?.object;
@@ -1124,7 +943,7 @@ test "writeToolCall separates MCP server and tool identity" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeToolCall(&out.writer, "call_mcp", "mcp_mini_browser_eval", "Evaluate JavaScript", .other, .pending, null, .{
+    _ = try writeToolCall(&out.writer, "call_mcp", "mcp_mini_browser_eval", "Evaluate JavaScript", .other, .pending, null, .{
         .mcp = .{ .server = "mini", .tool = "browser_eval" },
     });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
@@ -1165,107 +984,11 @@ test "writeSessionUpdate wraps update with sessionId" {
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"sessionUpdate\":\"test\"") != null);
 }
 
-test "model recovery info update wraps the shared report and is clearable" {
-    // The report's shape is `types.zig` "recovery reports write the shape fx
-    // ask and ACP share"; this pins the ACP envelope around it.
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelRecoveryInfoUpdate(&out.writer, .{
-        .kind = .waiting,
-        .text = core_types.testRecoveryText("Gateway error · next try in 8s · attempt 4 · 1m 12s"),
-        .attempt = 4,
-    });
-    try std.testing.expectEqualStrings(
-        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"sh.fx/modelResponseRecovery\":{\"state\":\"waiting\",\"attempt\":4,\"message\":\"Gateway error · next try in 8s · attempt 4 · 1m 12s\"}}}",
-        out.writer.buffered(),
-    );
-
-    out.writer.end = 0;
-    try writeModelRecoveryInfoUpdate(&out.writer, null);
-    try std.testing.expectEqualStrings(
-        "{\"sessionUpdate\":\"session_info_update\",\"_meta\":{\"sh.fx/modelResponseRecovery\":null}}",
-        out.writer.buffered(),
-    );
-}
-
 test "writeToolCall leaves out sh.fx/toolCall for a client that doesn't list it" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try writeToolCall(&out.writer, "call_1", "read_file", "Reading file", .read, .pending, null, null);
+    _ = try writeToolCall(&out.writer, "call_1", "read_file", "Reading file", .read, .pending, null, null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "_meta") == null);
-}
-
-test "writePromptResponseWithUsage uses ACP's usage names and adds sh.fx/usage only when listed" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const summary: core_types.TurnSummary = .{
-        .turn_duration_ms = 4210,
-        .thinking_duration_ms = 640,
-        .token_progress = .{ .input_tokens = 1700, .output_tokens = 400, .input_exact = false, .output_exact = false },
-    };
-    try writePromptResponseWithUsage(&out.writer, .end_turn, .{ .input_tokens = 1820, .output_tokens = 412, .cache_read_tokens = 1536, .reasoning_tokens = 30 }, summary, true, .acp);
-    try std.testing.expectEqualStrings(
-        "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1820,\"outputTokens\":412,\"totalTokens\":2232,\"thoughtTokens\":30,\"cachedReadTokens\":1536}," ++
-            "\"_meta\":{\"sh.fx/usage\":{\"durationMs\":4210,\"thinkingMs\":640,\"inputExact\":true,\"outputExact\":true}}}",
-        out.written(),
-    );
-    out.clearRetainingCapacity();
-    // A provider that reports no counts: fx's estimate stands in, flagged.
-    try writePromptResponseWithUsage(&out.writer, .end_turn, .{}, summary, true, .acp);
-    try std.testing.expectEqualStrings(
-        "{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":1700,\"outputTokens\":400,\"totalTokens\":2100}," ++
-            "\"_meta\":{\"sh.fx/usage\":{\"durationMs\":4210,\"thinkingMs\":640,\"inputExact\":false,\"outputExact\":false}}}",
-        out.written(),
-    );
-    out.clearRetainingCapacity();
-    // No counts and no summary: no usage, and no sh.fx/usage for a client
-    // that doesn't list it.
-    try writePromptResponseWithUsage(&out.writer, .cancelled, .{}, null, false, .acp);
-    try std.testing.expectEqualStrings("{\"stopReason\":\"cancelled\"}", out.written());
-    out.clearRetainingCapacity();
-    try writePromptResponseWithUsage(&out.writer, .end_turn, .{ .input_tokens = 5, .output_tokens = 2 }, summary, false, .acp);
-    try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\",\"usage\":{\"inputTokens\":5,\"outputTokens\":2,\"totalTokens\":7}}", out.written());
-}
-
-test "writeTurnProgressParams sends the whole progress, and the phase and provider once known" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeTurnProgressParams(&out.writer, "sess-1", .{});
-    try std.testing.expectEqualStrings("{\"sessionId\":\"sess-1\",\"inputTokens\":0,\"outputTokens\":0,\"inputExact\":true,\"outputExact\":true}", out.written());
-    out.clearRetainingCapacity();
-    try writeTurnProgressParams(&out.writer, "sess-1", .{
-        .phase = .waiting_for_subagent,
-        .tokens = .{ .input_tokens = 1820, .output_tokens = 96, .output_exact = false },
-        .provider = "xai",
-    });
-    try std.testing.expectEqualStrings(
-        "{\"sessionId\":\"sess-1\",\"phase\":\"waiting_for_subagent\",\"inputTokens\":1820,\"outputTokens\":96,\"inputExact\":true,\"outputExact\":false,\"provider\":\"xai\"}",
-        out.written(),
-    );
-}
-
-test "writeModelCallParams gives the call's fields, its end as ISO 8601, and leaves out unknown ones" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelCallParams(alloc, &out.writer, "sess-1", .{
-        .at_ms = 1_700_000_000_512,
-        .elapsed_ms = 3120,
-        .purpose = .compaction,
-        .outcome = .failed,
-        .provider = "gateway",
-        .model = "xai/grok-4",
-        .failure = "rate \"limited\"",
-        .retry_after_s = 30,
-    });
-    try std.testing.expectEqualStrings(
-        "{\"sessionId\":\"sess-1\",\"purpose\":\"compaction\",\"outcome\":\"failed\",\"provider\":\"gateway\",\"model\":\"xai/grok-4\"," ++
-            "\"failure\":\"rate \\\"limited\\\"\",\"retryAfterSeconds\":30,\"endedAt\":\"2023-11-14T22:13:20Z\",\"durationMs\":3120}",
-        out.written(),
-    );
 }
 
 test "writeCompactionUpdate writes ACP v1's compaction_update with no summary" {
@@ -1313,14 +1036,14 @@ test "toolDiffFits takes each side up to the limit, in UTF-8 only" {
 test "the initialize answer names the caller's client id as c and its connection number" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = false, .client_id = 7 });
+    try writeInitializeResponse(&out.writer, "0.0.0", .{ .image_prompts = false, .client_id = 7 });
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"_meta\":{\"sh.fx/clientId\":\"c7\"}") != null);
 }
 
 test "the initialize answer's leader entry and client id share the top-level _meta" {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{
+    try writeInitializeResponse(&out.writer, "0.0.0", .{
         .image_prompts = false,
         .client_id = 2,
         .leader = .{ .pid = 42, .sessions = &.{"s1"} },

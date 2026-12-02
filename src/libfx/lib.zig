@@ -12,7 +12,7 @@ const agents = @import("../core/agents/agents.zig");
 const orchestrator = @import("../core/agent/runtime/orchestrator.zig");
 const turn_event = @import("../core/agent/runtime/turn_event.zig");
 const deps = @import("../core/agent/runtime/deps.zig");
-const session_manager = @import("session_manager");
+const session_adapter = @import("../core/session/session_adapter.zig");
 
 /// Runs a session's turns on its own worker thread.
 pub const Engine = worker_runtime.WorkerRuntime;
@@ -32,8 +32,9 @@ pub const Event = turn_event.TurnEvent;
 /// answers and tool calls.
 pub const Socket = deps.AgentRuntimeDeps;
 
-/// The session log's owner: one append-only log per session.
-pub const Store = session_manager.Manager;
+/// The session log's owner, one per process: its manager keeps one
+/// append-only log per session.
+pub const Store = session_adapter.Store;
 
 // Engine modules the libfx roots use today; later slices replace them with the API names above.
 pub const gateway_provider = @import("../core/gateway/gateway_provider.zig");
