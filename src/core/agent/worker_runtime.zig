@@ -2084,10 +2084,11 @@ pub const WorkerRuntime = struct {
         }
     }
 
-    /// Whether the user typed `prompt` on this agent's screen. Main's
-    /// messages to a subagent are queued as the user's too, but carry the
-    /// work id of main's request; another agent's report or steering has its
-    /// own author.
+    /// Whether the user typed `prompt` on this agent's screen. Another
+    /// agent's message, report, or steering has its own author. A turn an
+    /// older fx saved for main's message has the user as its author, but it
+    /// carries the work id of main's request, so its continuation does not
+    /// count.
     fn typedByUser(prompt: QueuedPrompt) bool {
         return prompt.author == .user and prompt.work_id == null;
     }
