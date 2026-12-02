@@ -3494,12 +3494,13 @@ fn toolboxSubject(
     call: ToolCall,
     locations: ?*const skill_contract.Locations,
     servers: []const []const u8,
+    behind: []const []const u8,
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
     if (!toolbox.isCall(call.name) or call.argument_integrity != .valid) return null;
     if (try toolboxRunSubject(deps, arena, call, advertised_tools, advertised_names)) |subject| return subject;
-    const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
+    const lookup = (try toolbox.lookupOf(arena, call, locations, servers, behind, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
     debug_trace.logf("toolbox", "lookup admitted as call={s} permission={s}", .{ call.id, lookup.permission });
@@ -7931,8 +7932,9 @@ fn appendSkillEntries(
             try entries.append(arena, .{ .kind = .skill, .name = skill.name });
             continue;
         }
-        // A name two skills share opens by location, as the catalog has it.
+        // A name two model-visible skills share opens by location, as the catalog has it.
         const shared = for (skills) |other| {
+            if (other.disable_model_invocation) continue;
             if (other.path.ptr != skill.path.ptr and std.mem.eql(u8, other.name, skill.name)) break true;
         } else false;
         const open_as = if (shared) try skill_section.?.locations.locationOf(arena, skill.path) else null;
@@ -8108,7 +8110,7 @@ test "the toolbox menu omits disable-model-invocation skills and keeps its hash 
     try std.testing.expect(std.mem.find(u8, hidden_menu, "manual-deploy") == null);
 
     // When a visible skill and a hidden skill share a name across roots, only
-    // the visible skill is listed and it opens by its catalog location.
+    // the visible skill is listed and it keeps its bare name (no open_as churn).
     const colliding = [_]skill_runtime.Skill{
         .{ .name = "deploy", .description = "Visible deploy.", .path = "/workspace/.fx/skills/deploy", .source = .workspace_fx },
         .{ .name = "deploy", .description = "Manual deploy.", .path = "/home/.fx/skills/deploy", .source = .global_fx, .disable_model_invocation = true },
@@ -8119,9 +8121,7 @@ test "the toolbox menu omits disable-model-invocation skills and keeps its hash 
     _ = try appendSkillEntries(arena, &colliding_entries, &colliding_section, .{}, false);
     try std.testing.expectEqual(@as(usize, 1), colliding_entries.items.len);
     try std.testing.expectEqualStrings("Visible deploy.", colliding_entries.items[0].description);
-    try std.testing.expect(colliding_entries.items[0].open_as != null);
-    const resolved = try colliding_section.locations.resolve(arena, colliding_entries.items[0].open_as.?);
-    try std.testing.expectEqualStrings("/workspace/.fx/skills/deploy", resolved);
+    try std.testing.expect(colliding_entries.items[0].open_as == null);
 }
 
 test "an unconfigured skill description is cut to the catalog's 200 characters in the menu" {
@@ -13223,7 +13223,7 @@ fn processQueuedPromptLoop(
         // carries; the assistant's call and its result stay toolbox.
         const toolbox_subjects = try arena.alloc(?ToolCall, prepared_tool_calls.len);
         for (prepared_tool_calls, toolbox_subjects) |prepared_call, *subject| subject.* = switch (prepared_call) {
-            .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
+            .ready => try toolboxSubject(deps, arena, prepared_call.call(), if (skills.catalog) |catalog| &catalog.locations else null, config.toolbox_mcp_servers, config.toolbox_behind, &advertised_dynamic_tools, &advertised_dynamic_tool_names),
             .blocked, .provider_executed => null,
         };
         var hook_stop_reason: ?[]const u8 = null;

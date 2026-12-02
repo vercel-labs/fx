@@ -212,16 +212,20 @@ const small_server_tools: usize = 10;
 const small_server_bytes: usize = 8 * 1024;
 
 /// A skill's instructions, a tool's arguments, or an MCP server's tools.
-/// `kind` picks one. Without it, a name is opened as what the menu lists it
-/// under, looked up as a skill, a tool, then a server; a skill's name the
-/// menu also lists as a server or tool opens nothing and names both, since
-/// either could be meant (`toolbox.lookupOf` decides it in the same order).
+/// `kind` picks one, and skill-only arguments (`resource` or `offset`) pick a
+/// skill. Otherwise a name is opened as what the menu lists it under, looked up
+/// as a visible skill, a tool, then a server; a visible skill's name the menu
+/// also lists as a server or tool opens nothing and names both, since either
+/// could be meant (`toolbox.lookupOf` decides it in the same order). A name
+/// admitted as a behind-toolbox built-in, an MCP tool, or a listed MCP server
+/// never falls through to reading a skill.
 fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     if (input.kind) |kind| return switch (kind) {
         .skill => openSkillOrNothing(ctx, input),
         .tool => (try openTool(ctx, input)) orelse nothingNamed(ctx, "tool", input.target),
         .mcp_server => (try openServer(ctx, input)) orelse (try changedServer(ctx, input.target)) orelse nothingNamed(ctx, "MCP server", input.target),
     };
+    if (input.resource != null or input.offset != null) return openSkillOrNothing(ctx, input);
     if (hasSkill(ctx, input.target)) {
         if (alsoListedAs(ctx, input.target)) |other| return tool_dispatch.failureWithScalar(
             ctx,
@@ -233,8 +237,15 @@ fn open(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.D
     if (try openTool(ctx, input)) |result| return result;
     if (try openServer(ctx, input)) |result| return result;
     if (try changedServer(ctx, input.target)) |result| return result;
-    // A skill installed since the turn started isn't in the catalog yet;
-    // reading it by name finds it.
+    if (alsoListedAs(ctx, input.target)) |listed| return nothingNamed(
+        ctx,
+        if (listed == .mcp_server) "MCP server" else "tool",
+        input.target,
+    );
+    if (core_types.isMcpToolName(input.target)) return nothingNamed(ctx, "tool", input.target);
+    // A skill installed since the turn started, or a manual-only skill, isn't
+    // in the visible menu; reading it by name finds it (and lookupOf admitted
+    // it under `skill`).
     return openSkillOrNothing(ctx, input);
 }
 
@@ -399,10 +410,11 @@ fn openSkillOrNothing(ctx: tool_dispatch.DispatchContext, input: *const Input) t
 fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
-    const location = try skillLocation(ctx, arena_state.allocator(), input);
+    const chunked = input.offset != null or ctx.context_limits.skill_chunk_bytes.source != .compiled_default;
+    const location = try skillLocation(ctx, arena_state.allocator(), input, chunked);
     var args: std.Io.Writer.Allocating = .init(ctx.allocator);
     defer args.deinit();
-    writeSkillArgs(&args.writer, input, location) catch return error.OutOfMemory;
+    writeSkillArgs(&args.writer, input, location, chunked) catch return error.OutOfMemory;
     const decoded = try skill_impl.decode(ctx, args.written());
     switch (decoded) {
         .failure => |reason| return .{ .failure = reason },
@@ -413,32 +425,56 @@ fn openSkill(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_dispa
     }
 }
 
-/// The location to read a skill at, as the skill tool reads a catalog
-/// skill: its whole files. Null leaves the skill tool's named form, which
-/// reads in chunks when `skill_chunk_bytes` is set, continues an `offset`,
-/// finds a skill installed since the turn began, and says which skills a
-/// shared name could mean.
-fn skillLocation(ctx: tool_dispatch.DispatchContext, arena: Allocator, input: *const Input) Allocator.Error!?[]const u8 {
-    if (input.offset != null) return null;
-    // A set chunk limit asks for chunks; a whole read past it would load
-    // nothing.
-    if (ctx.context_limits.skill_chunk_bytes.source != .compiled_default) return null;
-    if (isSkillLocation(input.target)) return input.target;
+/// The retained location to read a skill at. Model-visible skills take
+/// precedence over `disable-model-invocation` copies sharing the same name so
+/// adding a hidden copy never breaks an advertised bare name or leaks the
+/// hidden path. A hidden skill in a root omitted from `locations.roots` keeps
+/// its retained canonical path so whole-file reads match visible skills without
+/// adding the hidden root to the prompt namespace.
+fn skillLocation(
+    ctx: tool_dispatch.DispatchContext,
+    arena: Allocator,
+    input: *const Input,
+    chunked: bool,
+) Allocator.Error!?[]const u8 {
+    if (isSkillLocation(input.target)) return if (chunked) null else input.target;
     const locations = ctx.skill_locations orelse return null;
-    var found: ?[]const u8 = null;
-    for (locations.skills) |skill| {
-        if (!std.mem.eql(u8, skill.name, input.target)) continue;
-        if (found != null) return null;
-        found = skill.path;
-    }
-    return locations.locationOf(arena, found orelse return null) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-    };
+    const path = retainedSkillPath(locations.skills, input.target) orelse return null;
+    return (try locations.locationOf(arena, path)) orelse path;
 }
 
-fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8) std.Io.Writer.Error!void {
-    try w.writeAll(if (location != null) "{\"location\":" else "{\"name\":");
-    try text_utils.writeJsonCompact(location orelse input.target, w);
+fn retainedSkillPath(skills: []const @import("../../core/skills/skill_contract.zig").Skill, name: []const u8) ?[]const u8 {
+    var visible: ?[]const u8 = null;
+    var visible_count: usize = 0;
+    var hidden: ?[]const u8 = null;
+    var hidden_count: usize = 0;
+    for (skills) |skill| {
+        if (!std.mem.eql(u8, skill.name, name)) continue;
+        if (skill.disable_model_invocation) {
+            hidden_count += 1;
+            hidden = skill.path;
+        } else {
+            visible_count += 1;
+            visible = skill.path;
+        }
+    }
+    if (visible_count == 1) return visible;
+    if (visible_count > 1) return null;
+    return if (hidden_count == 1) hidden else null;
+}
+
+fn writeSkillArgs(w: *std.Io.Writer, input: *const Input, location: ?[]const u8, chunked: bool) std.Io.Writer.Error!void {
+    if (chunked) {
+        try w.writeAll("{\"name\":");
+        try text_utils.writeJsonCompact(input.target, w);
+        if (location) |value| {
+            try w.writeAll(",\"location\":");
+            try text_utils.writeJsonCompact(value, w);
+        }
+    } else {
+        try w.writeAll(if (location != null) "{\"location\":" else "{\"name\":");
+        try text_utils.writeJsonCompact(location orelse input.target, w);
+    }
     if (input.resource) |resource| {
         try w.writeAll(",\"resource\":");
         try text_utils.writeJsonCompact(resource, w);
@@ -1158,4 +1194,85 @@ test "toolbox open still reads bundled resources and offsets of a disable-model-
     defer srv_result.deinit(alloc);
     try std.testing.expect(srv_result == .success);
     try std.testing.expect(std.mem.find(u8, srv_result.success, "Tools of MCP server manual-only") != null);
+
+    // Even when the MCP server is unavailable, a bare open admitted as an MCP
+    // server never falls through to reading the hidden skill.
+    const unavailable_server_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+        .skill_locations = &locations,
+        .toolbox_mcp_servers = &.{"manual-only"},
+    };
+    const unavail_decoded = try decode(unavailable_server_ctx, "{\"open\":\"manual-only\"}");
+    defer unavail_decoded.input.deinit(alloc);
+    const unavail_result = try call(unavailable_server_ctx, unavail_decoded.input);
+    defer unavail_result.deinit(alloc);
+    try std.testing.expect(unavail_result == .failure);
+    try std.testing.expect(std.mem.find(u8, unavail_result.failure, "No MCP server named manual-only") != null);
+
+    // Passing `resource` or `offset` routes to the hidden skill even when the
+    // name matches a listed MCP server or behind-toolbox built-in tool.
+    const server_res_decoded = try decode(server_ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
+    defer server_res_decoded.input.deinit(alloc);
+    const server_res_result = try call(server_ctx, server_res_decoded.input);
+    defer server_res_result.deinit(alloc);
+    try std.testing.expect(server_res_result == .success);
+    try std.testing.expect(std.mem.find(u8, server_res_result.success, "FIRST_LINE\nSECOND_LINE\n") != null);
+
+    // A >20 KB guide in a hidden-only root still performs a whole-file read
+    // (`complete="true"`) rather than switching to chunked reads.
+    const big_guide = try alloc.alloc(u8, 22 * 1024);
+    defer alloc.free(big_guide);
+    @memset(big_guide, 'a');
+    const tail_marker = "\nBIG_GUIDE_TAIL_LINE\n";
+    @memcpy(big_guide[big_guide.len - tail_marker.len ..], tail_marker);
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/manual-only/references/big.md", .data = big_guide });
+    const big_decoded = try decode(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/big.md\"}");
+    defer big_decoded.input.deinit(alloc);
+    const big_result = try call(ctx, big_decoded.input);
+    defer big_result.deinit(alloc);
+    try std.testing.expect(big_result == .success);
+    try std.testing.expect(std.mem.find(u8, big_result.success, "complete=\"true\"") != null);
+    try std.testing.expect(std.mem.find(u8, big_result.success, "BIG_GUIDE_TAIL_LINE") != null);
+
+    // When a visible skill and a hidden copy share a name across roots, opening
+    // by bare name (whole or chunked) resolves the visible skill without
+    // ambiguity or leaking the hidden path.
+    try tmp.dir.createDirPath(io, "root-a/review");
+    try tmp.dir.createDirPath(io, "root-b/review");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root-a/review/SKILL.md",
+        .data = "---\nname: review\ndescription: Visible review.\n---\nVISIBLE_REVIEW_BODY\n",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "root-b/review/SKILL.md",
+        .data = "---\nname: review\ndescription: Hidden review.\ndisable-model-invocation: true\n---\nHIDDEN_REVIEW_BODY\n",
+    });
+    const root_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-a");
+    defer alloc.free(root_a);
+    const visible_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-a/review");
+    defer alloc.free(visible_path);
+    const hidden_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-b/review");
+    defer alloc.free(hidden_path);
+    const colliding_skills = [_]skill_contract.Skill{
+        .{ .name = "review", .description = "Visible review.", .path = visible_path, .source = .workspace_fx },
+        .{ .name = "review", .description = "Hidden review.", .path = hidden_path, .source = .global_fx, .disable_model_invocation = true },
+    };
+    const colliding_locations: skill_contract.Locations = .{ .namespace = 5, .roots = &.{root_a}, .skills = &colliding_skills };
+    const colliding_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .workspace_root = root,
+        .skills_dir = skills_dir,
+        .skill_locations = &colliding_locations,
+    };
+    for ([_][]const u8{ "{\"open\":\"review\"}", "{\"open\":\"review\",\"offset\":0}" }) |args| {
+        const d = try decode(colliding_ctx, args);
+        defer d.input.deinit(alloc);
+        const r = try call(colliding_ctx, d.input);
+        defer r.deinit(alloc);
+        try std.testing.expect(r == .success);
+        try std.testing.expect(std.mem.find(u8, r.success, "VISIBLE_REVIEW_BODY") != null);
+        try std.testing.expect(std.mem.find(u8, r.success, "HIDDEN_REVIEW_BODY") == null);
+    }
 }

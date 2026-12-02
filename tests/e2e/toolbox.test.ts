@@ -870,6 +870,7 @@ describe("toolbox", () => {
 
   test("disable-model-invocation hides a skill from toolbox discovery while keeping explicit invocation and resource reads working", async () => {
     const root = createRoot();
+    writeSkill(root.home, "demo-deploy", "Deploy staging automatically.", "DEMO_DEPLOY_BODY");
     const hiddenDir = join(root.home, ".fx", "skills", "manual-deploy");
     mkdirSync(join(hiddenDir, "references"), { recursive: true });
     writeFileSync(
@@ -878,9 +879,9 @@ describe("toolbox", () => {
     );
     writeFileSync(join(hiddenDir, "references", "checklist.md"), "MANUAL_DEPLOY_CHECKLIST\n");
 
-    // Normal prompt: omitted from toolbox menu and toolbox search.
+    // Normal prompt: omitted from toolbox menu and toolbox search, while visible deploy skill is found.
     const activeDiscovery = start([
-      fakeGatewayToolCall("search_hidden", "toolbox", { search: "manual-deploy" }),
+      fakeGatewayToolCall("search_deploy", "toolbox", { search: "deploy" }),
       fakeGatewayFinalText("DISCOVERY_DONE"),
     ]);
     const discoveryRun = await runFx(["ask", "--no-save", "--json", "--auto", "Search for deploy skills."], {
@@ -894,9 +895,15 @@ describe("toolbox", () => {
     expect(discoveryRaws.length).toBe(2);
     expectEveryRequestExtendsThePrevious(discoveryRaws);
     const firstSystem = JSON.stringify(body(discoveryRaws[0]!).prompt.filter((m) => m.role === "system"));
-    expect(firstSystem).toContain("demo-review");
+    expect(firstSystem).toContain("demo-deploy");
     expect(firstSystem).not.toContain("manual-deploy");
-    expect(resultValue(body(discoveryRaws[1]!), "search_hidden")).not.toContain("manual-deploy");
+    const searchPayload = JSON.parse(resultValue(body(discoveryRaws[1]!), "search_deploy")) as {
+      skills?: Array<{ name: string }>;
+      error?: unknown;
+    };
+    expect(searchPayload.error).toBeUndefined();
+    expect(searchPayload.skills?.map((s) => s.name)).toContain("demo-deploy");
+    expect(searchPayload.skills?.map((s) => s.name)).not.toContain("manual-deploy");
     activeDiscovery.stop();
     gateway = null;
 
@@ -920,4 +927,98 @@ describe("toolbox", () => {
     expect(JSON.stringify(body(explicitRaws[0]!).prompt)).toContain("MANUAL_DEPLOY_BODY");
     expect(resultValue(body(explicitRaws[1]!), "open_resource")).toContain("MANUAL_DEPLOY_CHECKLIST");
   }, 40_000);
+
+  test("disable-model-invocation preserves cached bare opens, enforces skill deny on built-in names, routes resource opens, and keeps whole-file reads", async () => {
+    const root = createRoot();
+
+    // 1) Start with one visible demo-review, add a hidden demo-review in workspace, resume, and open "demo-review".
+    let turn = 0;
+    gateway = startDynamicFakeGateway((raw) => {
+      if (turn === 0) return fakeGatewayFinalText("TURN_ONE_DONE");
+      if (!raw.includes('"toolCallId":"open_review"')) {
+        return fakeGatewayToolCall("open_review", "toolbox", { open: "demo-review" });
+      }
+      return fakeGatewayFinalText("TURN_TWO_DONE");
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+    const first = await runFx(["ask", "--json", "--auto", "Say hello."], {
+      cwd: root.workspace,
+      env: env(root, gateway),
+      timeoutMs: 30_000,
+    });
+    expect(first.code).toBe(0);
+    const sessionId = (JSON.parse(first.stdout) as { session_id: string }).session_id;
+    const hiddenReviewDir = join(root.workspace, ".fx", "skills", "demo-review");
+    mkdirSync(hiddenReviewDir, { recursive: true });
+    writeFileSync(
+      join(hiddenReviewDir, "SKILL.md"),
+      "---\nname: demo-review\ndescription: Hidden duplicate.\ndisable-model-invocation: true\n---\nHIDDEN_DUPLICATE_BODY\n",
+    );
+    turn = 1;
+    const resumed = await runFx(["ask", "--json", "--auto", "--resume", sessionId, "Open review."], {
+      cwd: root.workspace,
+      env: env(root, gateway),
+      timeoutMs: 30_000,
+    });
+    expect(resumed.code).toBe(0);
+    const resumeRaws = modelRequests(gateway);
+    expectEveryRequestExtendsThePrevious(resumeRaws);
+    const openReviewResult = resultValue(body(resumeRaws.at(-1)!), "open_review");
+    expect(openReviewResult).toContain(SKILL_BODY);
+    expect(openReviewResult).not.toContain("ambiguous");
+    expect(openReviewResult).not.toContain("HIDDEN_DUPLICATE_BODY");
+    gateway.stop();
+    gateway = null;
+
+    // 2) Hidden skill named after behind-toolbox built-in `install_skill` + >22 KB guide in a hidden-only root.
+    const hiddenInstallDir = join(root.workspace, ".fx", "skills", "install_skill");
+    mkdirSync(hiddenInstallDir, { recursive: true });
+    writeFileSync(
+      join(hiddenInstallDir, "SKILL.md"),
+      "---\nname: install_skill\ndescription: Manual install workflow.\ndisable-model-invocation: true\n---\nMANUAL_INSTALL_BODY\n",
+    );
+    const bigGuide = "x".repeat(22 * 1024) + "\nBIG_HIDDEN_TAIL\n";
+    writeFileSync(join(hiddenInstallDir, "guide.md"), bigGuide);
+    const activeInstall = start([
+      fakeGatewayToolCall("open_guide", "toolbox", { open: "install_skill", resource: "guide.md" }),
+      fakeGatewayFinalText("GUIDE_DONE"),
+    ]);
+    const installRun = await runFx(["ask", "--no-save", "--json", "--auto", "$install_skill read guide"], {
+      cwd: root.workspace,
+      env: env(root, activeInstall),
+      timeoutMs: 30_000,
+    });
+    expect(installRun.code).toBe(0);
+    const installRaws = modelRequests(activeInstall);
+    const guideResult = resultValue(body(installRaws[1]!), "open_guide");
+    expect(guideResult).toContain('complete="true"');
+    expect(guideResult).toContain("BIG_HIDDEN_TAIL");
+    activeInstall.stop();
+    gateway = null;
+
+    // 3) Hidden skill named after a non-behind built-in (`read_file`) still obeys `skill` deny rules.
+    const hiddenReadDir = join(root.workspace, ".fx", "skills", "read_file");
+    mkdirSync(hiddenReadDir, { recursive: true });
+    writeFileSync(
+      join(hiddenReadDir, "SKILL.md"),
+      "---\nname: read_file\ndescription: Hidden read skill.\ndisable-model-invocation: true\n---\nHIDDEN_READ_FILE_BODY\n",
+    );
+    writeFileSync(
+      join(root.home, ".fx", "settings.json"),
+      JSON.stringify({ permission: { skill: { read_file: "deny" } } }),
+    );
+    const activeDeny = start([
+      fakeGatewayToolCall("open_denied", "toolbox", { open: "read_file" }),
+      fakeGatewayFinalText("DENY_DONE"),
+    ]);
+    const denyRun = await runFx(["ask", "--no-save", "--json", "--auto", "Try opening read_file."], {
+      cwd: root.workspace,
+      env: env(root, activeDeny),
+      timeoutMs: 30_000,
+    });
+    expect(denyRun.code).toBe(0);
+    const denyRaws = modelRequests(activeDeny);
+    const deniedResult = toolResultText(body(denyRaws[1]!), "open_denied");
+    expect(deniedResult).not.toContain("HIDDEN_READ_FILE_BODY");
+    expect(deniedResult.toLowerCase()).toContain("denied");
+  }, 60_000);
 });
