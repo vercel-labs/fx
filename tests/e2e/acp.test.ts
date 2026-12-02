@@ -4789,6 +4789,59 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP applies a permission mode changed during a turn to the turn's next action",
+    async () => {
+      // Each direction starts in one mode, changes it while the turn's second request is held,
+      // then lets the second write_file run. The first write runs or asks in the starting mode.
+      const directions = [
+        { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt" },
+        { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt" },
+      ] as const;
+      for (const direction of directions) {
+        const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
+        const heldSecond = deferred<Response>();
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("mid_one", "write_file", { path: "mid-one.txt", content: "one\n" }),
+          () => heldSecond.promise,
+          finalText("MID_TURN_MODE_DONE"),
+        ]);
+        let client: AcpClient | undefined;
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          client.setPermissionOption("reject_once");
+          await startAutoSession(client);
+          await client.request("session/set_mode", { modeId: direction.start }, 4);
+          sendPrompt(client, 5, "Write mid-one.txt, then mid-two.txt.");
+          await waitForCondition(
+            "the turn's second Gateway request",
+            () => gateway.requests.length === 2,
+            TIMEOUT,
+          );
+          const changed = await client.request("session/set_mode", { modeId: direction.change }, 6) as any;
+          expect(changed.error).toBeUndefined();
+          heldSecond.resolve(fakeGatewayToolCall("mid_two", "write_file", { path: "mid-two.txt", content: "two\n" }));
+          await waitForCondition("the prompt's answer", () => rawResponse(client!, 5) !== undefined, TIMEOUT);
+          expect(rawResponse(client, 5).result.stopReason).toBe("end_turn");
+          const asked = client.rawLines
+            .map((line) => JSON.parse(line))
+            .filter((message) => message.method === "session/request_permission")
+            .map((message) => message.params.toolCall.toolCallId);
+          expect(asked).toEqual([...direction.asked]);
+          expect(existsSync(join(root.workspace, "mid-one.txt"))).toBe(direction.written === "mid-one.txt");
+          expect(existsSync(join(root.workspace, "mid-two.txt"))).toBe(direction.written === "mid-two.txt");
+          expect(client.stderr).toBe("");
+        } finally {
+          heldSecond.resolve(finalText("MID_TURN_MODE_CLEANUP"));
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP shows an edit's whole file before and after as a diff, in its approval and its completed update",
     async () => {
       const lines = () => client.rawLines.map((line) => JSON.parse(line));

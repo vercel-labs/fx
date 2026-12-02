@@ -8755,6 +8755,36 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     try std.testing.expect(!agentRuntimeDeps(&ctx).context_enabled);
 }
 
+test "ACP's turn reads the session's live permission mode at each action" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    const session = server.firstSession(&state).?;
+    try refreshProjectContext(state.host, session, alloc);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{
+        .alloc = alloc,
+        .host = state.host,
+        .session = session,
+        .turn = &turn_settings,
+        .session_id = session.session_id,
+        .captured_permission_mode = .ask,
+    };
+    const deps = agentRuntimeDeps(&ctx);
+    const live_mode = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
+
+    session.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.yolo, live_mode(deps.ctx));
+    session.permission_mode = .auto;
+    try std.testing.expectEqual(PermissionMode.auto, live_mode(deps.ctx));
+}
+
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
     var rules = types.PermissionRuleSet{
         .rules = try alloc.alloc(types.PermissionRule, 1),
