@@ -48,6 +48,7 @@ const scripts = [
   "test-agent-steering.mjs",
   "test-agent-text-rules.mjs",
   "test-cancelled-prompt-answer.mjs",
+  "test-steer-limits.mjs",
   "test-plain-steer-next-turn.mjs",
   "test-instruction-limits.mjs",
 ];
