@@ -35,6 +35,8 @@ const Entry = struct {
     request_id: ?RequestId = null,
     /// The connection that sent the steer. A withdrawal matches it with the request id.
     from: connection.ConnectionId = connection.no_connection,
+    /// Whether that connection listed `sh.fx/keepTurnOnDisconnect`, recorded as the steer arrives.
+    keep_turn: bool = false,
     /// The libfx input id a journaled session records the text under.
     input_id: ?[]u8 = null,
     /// The v2 session log id recorded when an ACP steer enters the queue.
@@ -70,6 +72,10 @@ pub const Steer = struct {
     request_id: RequestId,
     /// The connection that sent the steer. A withdrawal matches it with the request id.
     from: connection.ConnectionId = connection.no_connection,
+    /// Whether that connection listed `sh.fx/keepTurnOnDisconnect`, recorded as the steer arrived.
+    /// A turn the steer starts keeps by it, as a turn its sender's prompt starts does, even after
+    /// the sender has left.
+    keep_turn: bool = false,
     /// The v2 session log id that accepted the steer. It moves with the steer
     /// until a turn's save delivers it or the steer leaves without running and
     /// is withdrawn, so a crash in between never loses the steer (RULES.md R3.4).
@@ -389,7 +395,7 @@ pub const Runtime = struct {
     /// Queues a libfx input under `input_id`, which no queued entry may share.
     pub fn enqueueInput(self: *Runtime, alloc: Allocator, text: []const u8, input_id: []const u8) InputError!void {
         if (!validInputId(input_id)) return error.InvalidInputId;
-        return self.enqueueEntry(alloc, text, null, connection.no_connection, input_id, null);
+        return self.enqueueEntry(alloc, text, null, connection.no_connection, false, input_id, null);
     }
 
     pub fn hasInput(self: *Runtime, input_id: []const u8) bool {
@@ -445,7 +451,8 @@ pub const Runtime = struct {
     }
 
     /// Queues text for the running turn. A supplied request ID is copied and
-    /// reported by `finishTurn`, with `from`, the connection that sent it.
+    /// reported by `finishTurn`, with `from`, the connection that sent it. The
+    /// steer does not keep its turn (`Steer.keep_turn`).
     pub fn enqueueRequest(
         self: *Runtime,
         alloc: Allocator,
@@ -453,20 +460,21 @@ pub const Runtime = struct {
         request_id: ?RequestId,
         from: connection.ConnectionId,
     ) EnqueueError!void {
-        return self.enqueueRequestWithV2Id(alloc, text, request_id, from, null);
+        return self.enqueueRequestWithV2Id(alloc, text, request_id, from, false, null);
     }
 
-    /// Queues text as `enqueueRequest` does, with the v2 session log id the
-    /// steer was accepted under.
+    /// Queues text as `enqueueRequest` does, with whether its sender keeps its
+    /// turns (`Steer.keep_turn`) and the v2 session log id the steer was accepted under.
     pub fn enqueueRequestWithV2Id(
         self: *Runtime,
         alloc: Allocator,
         text: []const u8,
         request_id: ?RequestId,
         from: connection.ConnectionId,
+        keep_turn: bool,
         v2_input_id: ?u64,
     ) EnqueueError!void {
-        return self.enqueueEntry(alloc, text, request_id, from, null, v2_input_id) catch |err| switch (err) {
+        return self.enqueueEntry(alloc, text, request_id, from, keep_turn, null, v2_input_id) catch |err| switch (err) {
             // Only an input id can be invalid, and none is given here.
             error.InvalidInputId => unreachable,
             else => |other| other,
@@ -479,6 +487,7 @@ pub const Runtime = struct {
         text: []const u8,
         request_id: ?RequestId,
         from: connection.ConnectionId,
+        keep_turn: bool,
         input_id: ?[]const u8,
         v2_input_id: ?u64,
     ) InputError!void {
@@ -510,6 +519,7 @@ pub const Runtime = struct {
             .request_id = owned_id,
             .input_id = owned_input,
             .from = from,
+            .keep_turn = keep_turn,
             .v2_input_id = v2_input_id,
         });
         self.queued_bytes += owned.len;
@@ -618,7 +628,7 @@ pub const Runtime = struct {
             const id = entry.request_id orelse continue;
             const text = try result_alloc.dupe(u8, entry.text);
             errdefer result_alloc.free(text);
-            untaken[copied_untaken] = .{ .text = text, .request_id = try dupeRequestId(result_alloc, id), .from = entry.from, .v2_input_id = entry.v2_input_id };
+            untaken[copied_untaken] = .{ .text = text, .request_id = try dupeRequestId(result_alloc, id), .from = entry.from, .keep_turn = entry.keep_turn, .v2_input_id = entry.v2_input_id };
             copied_untaken += 1;
         }
         // The untaken steers live on in the caller's copies, so only the
@@ -684,6 +694,7 @@ pub const Runtime = struct {
                 .text = removed.text,
                 .request_id = removed.request_id.?,
                 .from = removed.from,
+                .keep_turn = removed.keep_turn,
                 .v2_input_id = removed.v2_input_id,
             });
         }
@@ -1152,8 +1163,8 @@ test "a steer the turn never took keeps its v2 log id when the turn hands it bac
     defer runtime.deinit(alloc);
     runtime.open(alloc);
 
-    try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, 101);
-    try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .integer = 12 }, 2, 102);
+    try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, true, 101);
+    try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .integer = 12 }, 2, false, 102);
 
     var taken: std.ArrayList(Steer) = .empty;
     defer {
@@ -1163,12 +1174,14 @@ test "a steer the turn never took keeps its v2 log id when the turn hands it bac
     try runtime.takeRequestsFrom(alloc, 2, &taken);
     try std.testing.expectEqual(@as(usize, 1), taken.items.len);
     try std.testing.expectEqual(@as(?u64, 102), taken.items[0].v2_input_id);
+    try std.testing.expect(!taken.items[0].keep_turn);
 
     const finished = try runtime.finishTurn(alloc, alloc, "turn_finished");
     defer finished.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), finished.untaken.len);
     try std.testing.expectEqualStrings("first", finished.untaken[0].text);
     try std.testing.expectEqual(@as(?u64, 101), finished.untaken[0].v2_input_id);
+    try std.testing.expect(finished.untaken[0].keep_turn);
 }
 
 test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws request ids" {
@@ -1177,8 +1190,8 @@ test "eb03: steering runtime carries v2_input_id, peeks ids, and withdraws reque
     defer runtime.deinit(alloc);
     runtime.open(alloc);
 
-    try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, 101);
-    try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .string = "req-2" }, 1, 102);
+    try runtime.enqueueRequestWithV2Id(alloc, "first", .{ .integer = 11 }, 1, false, 101);
+    try runtime.enqueueRequestWithV2Id(alloc, "second", .{ .string = "req-2" }, 1, false, 102);
 
     try std.testing.expectEqual(@as(?u64, 101), runtime.findQueuedRequest(1, .{ .integer = 11 }).?.v2_input_id);
     try std.testing.expect(runtime.withdrawRequest(alloc, 1, .{ .integer = 11 }));

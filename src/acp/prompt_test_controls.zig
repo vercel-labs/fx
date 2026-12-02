@@ -147,6 +147,85 @@ pub fn noteMemberRemoved() void {
     }
 }
 
+/// Set by a unit test. The first holder that lets go of a session because it is not the last
+/// holder parks after that decision and before it takes its membership off its connection's list
+/// (`keepIfLastHolder`), and every later one passes (`parkFirst`). Null outside a test.
+pub var holder_gate: ?*Gate = null;
+
+pub fn noteHolderLetsGo() void {
+    if (comptime builtin.is_test) {
+        if (holder_gate) |gate| gate.parkFirst();
+    }
+}
+
+/// Set by a unit test. A reap that waits for a running turn to end marks `turn_waiting` each time it
+/// starts to wait (`reapSessionPrompt`). Null outside a test.
+pub var turn_waiting: ?*Gate = null;
+
+pub fn noteTurnWaiting() void {
+    if (comptime builtin.is_test) {
+        if (turn_waiting) |gate| gate.mark();
+    }
+}
+
+/// Set by a unit test. A caller of `disableSubagentHost` that has the session's subagent host in hand,
+/// and is about to stop it, adds one to `subagent_host_takes`, and the first such caller parks on
+/// `subagent_host_gate` (`parkFirst`). Null outside a test.
+pub var subagent_host_takes: ?*std.atomic.Value(usize) = null;
+pub var subagent_host_gate: ?*Gate = null;
+
+pub fn noteSubagentHostTaken(host: *const anyopaque, close_begun: bool) void {
+    if (comptime builtin.is_test) {
+        if (subagent_host_takes) |count| _ = count.fetchAdd(1, .seq_cst);
+        if (subagent_host_in_hand.load(.seq_cst) == @intFromPtr(host)) {
+            if (subagent_host_taken_in_hand) |count| _ = count.fetchAdd(1, .seq_cst);
+        }
+        if (!close_begun) {
+            if (subagent_host_open_stops) |count| _ = count.fetchAdd(1, .seq_cst);
+        }
+        if (subagent_host_gate) |gate| gate.parkFirst();
+    }
+}
+
+/// Set by a unit test. A reader that has the session's subagent host in hand outside the audience lock,
+/// such as a reload's `reuseOpenSession`, records it in `subagent_host_in_hand` and parks on
+/// `subagent_host_in_hand_gate` (`parkFirst`) before it uses the host. A stop takes the host in one hold
+/// (`stopSubagentHost`), so it never parks here. A stopper that then takes the same host adds one to `subagent_host_taken_in_hand`:
+/// the reader would use the host the stopper frees. A stop of a host before the session's close began
+/// adds one to `subagent_host_open_stops`. Null, or 0, outside a test.
+pub var subagent_host_in_hand = std.atomic.Value(usize).init(0);
+pub var subagent_host_in_hand_gate: ?*Gate = null;
+pub var subagent_host_taken_in_hand: ?*std.atomic.Value(usize) = null;
+pub var subagent_host_open_stops: ?*std.atomic.Value(usize) = null;
+
+/// Set by a unit test. The last holder that decided to close a session parks on `close_decided_gate`
+/// (`parkFirst`) before its close starts (`releaseMembershipAt`). Null outside a test.
+pub var close_decided_gate: ?*Gate = null;
+
+pub fn noteCloseDecided() void {
+    if (comptime builtin.is_test) {
+        if (close_decided_gate) |gate| gate.parkFirst();
+    }
+}
+
+pub fn noteSubagentHostInHand(host: *const anyopaque) void {
+    if (comptime builtin.is_test) {
+        if (subagent_host_in_hand_gate) |gate| {
+            subagent_host_in_hand.store(@intFromPtr(host), .seq_cst);
+            gate.parkFirst();
+        }
+    }
+}
+
+/// Set by a unit test. Each `closeSession` adds one. Null outside a test.
+pub var session_closes: ?*std.atomic.Value(usize) = null;
+
+pub fn noteSessionClose() void {
+    if (comptime builtin.is_test) {
+        if (session_closes) |count| _ = count.fetchAdd(1, .seq_cst);
+    }
+}
+
 /// Set by a unit test. A session request parks after its first target decision, before it checks
 /// what its connection follows (`requireParsedSessionTarget`). A leave in that window can make the
 /// connection the main, and then the decision is read again. Null outside a test.
@@ -201,6 +280,11 @@ pub fn noteReapBeforeJoin() void {
     if (comptime builtin.is_test) {
         if (reap_gate) |gate| gate.park();
     }
+}
+
+/// Called once by each reap that finds a turn, outside the line lock: before it first
+/// waits for a turn that still runs, or else before its join.
+pub fn noteReapReached() void {
     if (comptime build_options.libfx) return;
     const control = terminalControls() orelse permissionControls() orelse return;
     // The marker only tells a test that the reap came first, and nothing
