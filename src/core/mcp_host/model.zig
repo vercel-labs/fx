@@ -2159,7 +2159,7 @@ test "a tool whose description is only whitespace gets the placeholder, as a too
     const built = try c.build(a, "srv", &listed);
     try testing.expectEqual(@as(usize, 5), built.len);
     for (built[0..4]) |tool| try testing.expectEqualStrings("MCP tool", tool.description);
-    // A description with words keeps its own text; help and the model's schema trim it where they show it.
+    // A description with words keeps its own text. Help trims it; the model's schema trims only its end, and only before the server's instructions.
     try testing.expectEqualStrings(" Reads a file.\n", built[4].description);
 }
 
