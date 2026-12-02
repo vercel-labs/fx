@@ -538,6 +538,30 @@ test "a run cancelled between two hooks is marked cancelled, and one cancelled a
     try std.testing.expect(!finished.cancelled);
 }
 
+test "a run whose cancel lands before a hook that does not match keeps its decision" {
+    const alloc = std.testing.allocator;
+    const text = "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"command\":[\"a\"]}]},{\"matcher\":\"read_file\",\"hooks\":[{\"type\":\"command\",\"command\":[\"b\"]}]}]}}";
+    const scripts = [_]Script{
+        .{ .last_arg = "a", .result = .{ .exit = .{ .code = 0 } } },
+        .{ .last_arg = "b", .result = .{ .exit = .{ .code = 0 } } },
+    };
+    var file = try config.parse(alloc, text, .{ .layer = .profile });
+    defer file.deinit(alloc);
+    const hooks = try loadHooks(alloc, &file);
+    defer alloc.free(hooks);
+
+    // The cancel lands while hook a runs. Hook b does not match, so no matching hook was left out.
+    var flag = std.atomic.Value(bool).init(false);
+    var fake = Fake{ .scripts = &scripts, .cancel_after_call = &flag };
+    defer fake.deinit();
+    const runner = Engine{ .host = fake.asHost() };
+    var outcome = try runner.run(alloc, hooks, .{ .name = .pre_tool_use, .scope = testScope(), .match_value = "shell" }, &flag);
+    defer outcome.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.items.len);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+    try std.testing.expect(!outcome.cancelled);
+}
+
 test "a matcher on another event kind tests the value" {
     const alloc = std.testing.allocator;
     const text = "{\"hooks\":{\"SessionStart\":[{\"matcher\":\"resume\",\"hooks\":[{\"type\":\"command\",\"command\":[\"resume-script\"],\"id\":\"resume-hook\"}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":[\"stop-script\"],\"id\":\"stop-hook\"}]}]}}";

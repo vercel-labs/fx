@@ -1408,6 +1408,13 @@ pub const HookGate = struct {
         return true;
     }
 
+    /// Whether Esc can still stop the open gate: it is open and its decision has not finished. It agrees with
+    /// `requestCancel`, so a finished gate is not active work while it waits for `take`.
+    pub fn cancelable(self: *const HookGate) bool {
+        const job = self.current orelse return false;
+        return !job.done.load(.acquire);
+    }
+
     /// Whether a gate is open: started, and not yet taken.
     fn isOpen(self: *const HookGate) bool {
         return self.current != null;
