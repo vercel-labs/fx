@@ -213,6 +213,23 @@ class CheckUnusedImportsTests(unittest.TestCase):
         # An unclosed quoted name names nothing, so it hides no unused import.
         self.assertEqual(unused('const ab = @import("x.zig");\nconst s = @"abc\n'), ["ab"])
 
+    def test_an_unclosed_quoted_name_or_import_path_names_nothing(self) -> None:
+        # An escaped quote at the line's end does not close the name or path.
+        for text in ('@"abc\\"', '@"\\"', '@"\\\\\\"'):
+            with self.subTest(text):
+                self.assertEqual([], [(t.kind, t.text) for t in check_unused_imports.tokens(text + "\n")])
+        self.assertEqual(unused('const @"foo\\"\n= @import("x.zig");\n'), [])
+        self.assertEqual(unused('const a = @import("x.zig\n);\n'), [])
+        self.assertEqual(unused('const a = @import("x.zig\\"\n);\n'), [])
+
+    def test_a_closed_quoted_name_is_a_name(self) -> None:
+        self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
+        self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])
+
+    def test_an_unclosed_literal_ends_at_a_crlf_line_end(self) -> None:
+        self.assertEqual(unused('const a = @import("a.zig");\r\nconst s = "x\\\r\nconst b = a.f;\r\n'), [])
+        self.assertEqual(unused("const a = @import(\"a.zig\");\r\nconst c = 'x\\\r\nconst b = a.f;\r\n"), [])
+
     def test_an_empty_file_has_no_imports(self) -> None:
         self.assertEqual(unused(""), [])
         self.assertEqual(unused("const"), [])
