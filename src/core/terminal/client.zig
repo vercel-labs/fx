@@ -2479,7 +2479,7 @@ fn expectEndsWhileReleaseIsHeld(ended: EndedProcesses) !void {
     // The shell leads its own process group, so its pid names the group.
     const target = switch (ended) {
         .shell_only => shell.pid,
-        .whole_group => -shell.pid,
+        .whole_group => try testing_pid.group(shell.pid),
     };
     try std.posix.kill(target, std.posix.SIG.KILL);
     try std.testing.expectEqual(
