@@ -1,5 +1,8 @@
 ------------------------------ MODULE AcpTuiLeader ------------------------------
 (***************************************************************************)
+(* Not landed: this is the design of S14a. No TUI serves a socket yet, so    *)
+(* the drivers that run the real TUI wait for the code and run behind a      *)
+(* flag until it lands.                                                    *)
 (* The TUI as a session leader (S14a). A process that holds a session's    *)
 (* lock is either an fx acp process (Procs \ Tui) or the interactive TUI   *)
 (* (Tui). Both write the same leader record, folder and socket, so another  *)
