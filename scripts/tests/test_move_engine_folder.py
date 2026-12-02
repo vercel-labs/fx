@@ -42,6 +42,26 @@ NAMED_MODULE = {
     "src/core/store/format/schema.zig": 'const std = @import("std");\n',
 }
 
+# A folder with no front door of its own (skills) and one with its own door
+# (compactor), beside libfx, whose module has a door. scripts/import_graph.py
+# gives each file to the innermost folder in DOORS that holds it.
+DOORS_TABLE = (
+    "DOORS = {\n"
+    '    "src/core/compactor": "src/core/compactor/compactor.zig",\n'
+    '    "src/libfx": "src/libfx/lib.zig",\n'
+    "}\n"
+)
+MODULES = {
+    "scripts/import_graph.py": DOORS_TABLE,
+    "src/main.zig": 'const libfx = @import("libfx/lib.zig");\nconst menu = @import("ui/menu.zig");\n',
+    "src/libfx/lib.zig": 'const std = @import("std");\n',
+    "src/ui/menu.zig": 'const skills = @import("../core/skills/skill_runtime.zig");\n',
+    "src/core/skills/skill_runtime.zig": 'const contract = @import("skill_contract.zig");\n',
+    "src/core/skills/skill_contract.zig": 'const std = @import("std");\n',
+    "src/core/compactor/compactor.zig": 'const std = @import("std");\n',
+    "src/core/agent/loop.zig": 'const compactor = @import("../compactor/compactor.zig");\n',
+}
+
 
 def git(repo: pathlib.Path, *args: str) -> str:
     return subprocess.run(["git", *GIT_IDENTITY, *args], cwd=repo, check=True, capture_output=True, text=True).stdout
@@ -150,7 +170,7 @@ class MoveEngineFolderTests(unittest.TestCase):
             "AGENTS.md": "* `src/core/recovery/` decides. Not `src/core/recoveryx/` or `src/core/recovery_tests/`.\n",
             "RULES.md": "- like `src/core/recovery/`.\n",
             "scripts/check-recovery-boundary.sh": 'folder="src/core/recovery"\n',
-            "scripts/import_graph.py": '    "src/core/recovery": "src/core/recovery/recovery.zig",\n',
+            "scripts/import_graph.py": 'DOORS = {\n    "src/core/recovery": "src/core/recovery/recovery.zig",\n}\n',
             "tests/tla/drivers/recovery/driver.ts": 'const module = join(REPO_ROOT, "src", "core", "recovery", "recovery.zig");\n',
             "tests/e2e/helpers.ts": "// From src/core/recovery/recovery.zig.\n",
             "src/core/agent/notes.zig": "// See `src/core/recovery/recovery.zig` step.\n",
@@ -164,7 +184,7 @@ class MoveEngineFolderTests(unittest.TestCase):
         )
         self.assertEqual('folder="src/libfx/recovery"\n', (repo / "scripts/check-recovery-boundary.sh").read_text(encoding="utf-8"))
         self.assertEqual(
-            '    "src/libfx/recovery": "src/libfx/recovery/recovery.zig",\n',
+            'DOORS = {\n    "src/libfx/recovery": "src/libfx/recovery/recovery.zig",\n}\n',
             (repo / "scripts/import_graph.py").read_text(encoding="utf-8"),
         )
         self.assertEqual(
@@ -288,6 +308,47 @@ class MoveEngineFolderTests(unittest.TestCase):
         self.assertIn('b.path("src/libfx/store/api.zig")', build)
         self.assertIn('b.path("src/main.zig")', build)
         self.assertTrue((repo / "src/libfx/store/format/schema.zig").is_file())
+
+    def test_a_move_of_a_folder_with_no_door_under_a_module_with_a_door_is_refused(self) -> None:
+        # The edges stay the same, but libfx's module would own the skills'
+        # files, so each import of them from outside would pass libfx's door.
+        repo = make_repo(self.root, MODULES)
+        before = tree(repo)
+        code, _, err = run_tool(repo, "src/core/skills=src/libfx/skills")
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/skills/skill_runtime.zig: no module with a front door before the move, src/libfx after it", err)
+        self.assertIn("src/libfx/skills/skill_contract.zig:", err)
+        self.assertEqual(before, tree(repo))
+
+    def test_a_folder_with_its_own_door_moves_under_a_module_with_a_door(self) -> None:
+        repo = make_repo(self.root, MODULES)
+        base = git(repo, "rev-parse", "HEAD").strip()
+        code, _, err = run_tool(repo, "src/core/compactor=src/libfx/compactor")
+        self.assertEqual(0, code, err)
+        self.assertIn('"src/libfx/compactor": "src/libfx/compactor/compactor.zig"', (repo / "scripts/import_graph.py").read_text(encoding="utf-8"))
+        code, out, err = run_tool(repo, "--verify-graph", base, "src/core/compactor=src/libfx/compactor")
+        self.assertEqual(0, code, err)
+        self.assertIn("same graph", out)
+
+    def test_the_graph_check_against_a_base_commit_fails_when_a_file_changes_module(self) -> None:
+        # A move by hand keeps every edge but gives the skills' files to libfx.
+        repo = make_repo(self.root, MODULES)
+        base = git(repo, "rev-parse", "HEAD").strip()
+        (repo / "src/libfx/skills").mkdir(parents=True)
+        git(repo, "mv", "src/core/skills/skill_runtime.zig", "src/libfx/skills/skill_runtime.zig")
+        git(repo, "mv", "src/core/skills/skill_contract.zig", "src/libfx/skills/skill_contract.zig")
+        write_tree(repo, {"src/ui/menu.zig": 'const skills = @import("../libfx/skills/skill_runtime.zig");\n'})
+        code, _, err = run_tool(repo, "--verify-graph", base, "src/core/skills=src/libfx/skills")
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/skills/skill_runtime.zig: no module with a front door before the move, src/libfx after it", err)
+
+    def test_a_doors_table_the_tool_cannot_read_stops_the_move(self) -> None:
+        repo = make_repo(self.root, {**MODULES, "scripts/import_graph.py": "DOORS = {\n"})
+        before = tree(repo)
+        code, _, err = run_tool(repo, "src/core/compactor=src/libfx/compactor")
+        self.assertEqual(1, code)
+        self.assertIn("scripts/import_graph.py", err)
+        self.assertEqual(before, tree(repo))
 
 
 if __name__ == "__main__":
