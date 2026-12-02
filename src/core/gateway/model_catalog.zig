@@ -509,6 +509,11 @@ pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalog
     const b_provider = modelProviderRank(b.id);
     if (a_provider != b_provider) return a_provider < b_provider;
 
+    const unranked = gemini_lineup.len;
+    const a_lineup = geminiLineupRank(a.id) orelse unranked;
+    const b_lineup = geminiLineupRank(b.id) orelse unranked;
+    if (a_lineup != b_lineup) return a_lineup < b_lineup;
+
     if (a.released != b.released) return a.released > b.released;
     return std.mem.order(u8, a.id, b.id) == .lt;
 }
@@ -1227,6 +1232,33 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("xai/grok-flash", entries[3].id);
     try std.testing.expectEqualStrings("anthropic/claude-haiku-4.5", entries[4].id);
     try std.testing.expectEqualStrings("mistral/large-x", entries[5].id);
+}
+
+test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever their release dates" {
+    var entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-2.5-pro"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 500, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+    };
+
+    sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
+
+    const expected = [_][]const u8{
+        "openai/gpt-5",
+        "xai/grok-5",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-4-argon",
+        "google/gemini-3.8-flash",
+        "google/gemini-2.5-pro",
+    };
+    for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
 }
 
 test "catalog order lists newer gpt and grok majors before older ones" {
