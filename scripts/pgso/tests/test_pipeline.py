@@ -1737,6 +1737,14 @@ else:
         logged = json.loads((paths.logs / "compact-error-names.json").read_text())
         self.assertIn("error name table used other than by indexing it", logged["stdout"])
 
+    def test_check_size_pass_not_skipped_rejects_non_object_json(self) -> None:
+        from scripts.pgso.pipeline import _check_size_pass_not_skipped
+
+        for payload in ("null", "[]", "42", '"ok"'):
+            with self.subTest(payload=payload):
+                with self.assertRaisesRegex(PgsoError, "non-object JSON summary"):
+                    _check_size_pass_not_skipped("compact-error-names", payload, selector="fx")
+
     def test_profile_use_allows_compact_error_names_skip_when_no_table(self) -> None:
         actions = self.root / "notable-actions"
         ir_size = self.write_executable(

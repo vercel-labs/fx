@@ -648,7 +648,7 @@ def _check_size_pass_not_skipped(
     except json.JSONDecodeError as error:
         raise PgsoError(f"{pass_name} printed no JSON: {stdout!r}") from error
     if not isinstance(summary, dict):
-        return
+        raise PgsoError(f"{pass_name} printed a non-object JSON summary: {stdout!r}")
     skipped = summary.get("skipped")
     if skipped is None or skipped in allowed_reasons:
         return
