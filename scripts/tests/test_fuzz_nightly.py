@@ -113,7 +113,8 @@ class RegistryTests(unittest.TestCase):
         # The membership check above passes when a file is imported twice, so
         # a copied import line would go unseen.
         fuzz_root = (fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig").read_text()
-        imports = re.findall(r'@import\("([^"]+)"\)', fuzz_root)
+        code = "\n".join(line for line in fuzz_root.splitlines() if not line.lstrip().startswith("//"))
+        imports = re.findall(r'@import\("([^"]+)"\)', code)
         self.assertEqual([], sorted({path for path in imports if imports.count(path) > 1}))
 
     def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
