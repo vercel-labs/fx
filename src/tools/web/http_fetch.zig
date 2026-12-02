@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const open_job = @import("../../core/shared/open_job.zig");
+const tls_roots = @import("../../core/shared/tls_roots.zig");
 const test_markers = @import("../../core/shared/test_markers.zig");
 const url_policy = @import("url_policy.zig");
 
@@ -206,7 +207,6 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
             const final_url = try alloc.dupe(u8, current.retrieval_url);
             errdefer alloc.free(final_url);
             const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
-            errdefer if (content_type) |mime| alloc.free(mime);
             return .{ .success = .{
                 .final_url = final_url,
                 .status = response.status,
@@ -223,11 +223,16 @@ pub fn fetch(alloc: Allocator, initial: url_policy.ValidatedUrl, options: FetchO
             } };
         }
 
+        const final_url = try alloc.dupe(u8, current.retrieval_url);
+        errdefer alloc.free(final_url);
+        const body = try alloc.dupe(u8, response.body);
+        errdefer alloc.free(body);
+        const content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null;
         return .{ .success = .{
-            .final_url = try alloc.dupe(u8, current.retrieval_url),
+            .final_url = final_url,
             .status = response.status,
-            .body = try alloc.dupe(u8, response.body),
-            .content_type = if (response.content_type) |mime| try alloc.dupe(u8, mime) else null,
+            .body = body,
+            .content_type = content_type,
         } };
     }
 
@@ -306,12 +311,16 @@ fn resolveAddresses(alloc: Allocator, target: url_policy.ValidatedUrl, options: 
 }
 
 fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.ValidatedUrl {
+    const canonical_host = try alloc.dupe(u8, source.canonical_host);
+    errdefer alloc.free(canonical_host);
+    const path_query = try alloc.dupe(u8, source.path_query);
+    errdefer alloc.free(path_query);
     return .{
         .scheme = source.scheme,
-        .canonical_host = try alloc.dupe(u8, source.canonical_host),
+        .canonical_host = canonical_host,
         .port = source.port,
         .explicit_port = source.explicit_port,
-        .path_query = try alloc.dupe(u8, source.path_query),
+        .path_query = path_query,
         .retrieval_url = try alloc.dupe(u8, source.retrieval_url),
         .literal_address = source.literal_address,
     };
@@ -359,6 +368,18 @@ var test_resolve_job_allocator: ?Allocator = null;
 /// to free itself, before it fails.
 const test_resolve_wait_limit_ms: i64 = 3_000;
 const test_resolve_wait_limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_resolve_wait_limit_ms), .clock = .awake } };
+
+/// Yields until `job` published its result, for at most
+/// `test_resolve_wait_limit_ms`. Returns whether it did.
+fn resolveJobPublishedForTest(job: *ResolveJob) bool {
+    const give_up_ms = monotonicMillis() + test_resolve_wait_limit_ms;
+    while (job.handoff.poll() != .take) {
+        if (monotonicMillis() >= give_up_ms) return false;
+        // A failed yield only polls once more.
+        std.Thread.yield() catch {};
+    }
+    return true;
+}
 
 /// Yields until `resolveWithDeadlineUsing` began a wait, for at most
 /// `test_resolve_wait_limit_ms`. Returns whether it began one.
@@ -639,7 +660,7 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
     defer ca_bundle.deinit(alloc);
     var ca_lock: std.Io.RwLock = .init;
     const now = std.Io.Clock.real.now(zio);
-    ca_bundle.rescan(alloc, zio, now) catch |err| {
+    tls_roots.load(alloc, zio, now, &ca_bundle) catch |err| {
         traceFailure(.tls_handshake, err);
         return err;
     };
@@ -1388,6 +1409,14 @@ fn connectPinned(address: IpAddress, options: FetchOptions) !posix.fd_t {
     };
 }
 
+/// The errno for a socket error code, or null when the code does not fit the
+/// errno type. A socket error is an errno, so only a bad value gets here.
+fn errnoFromCode(code: c_int) ?posix.E {
+    const Backing = @typeInfo(posix.E).@"enum".tag_type;
+    const backing = std.math.cast(Backing, code) orelse return null;
+    return @fromBackingInt(backing);
+}
+
 fn classifyConnectErrno(err: posix.E) anyerror {
     return switch (err) {
         .CONNREFUSED => error.ConnectionRefused,
@@ -1488,7 +1517,11 @@ fn checkSocketError(fd: posix.fd_t) !void {
     var len: std.c.socklen_t = @sizeOf(c_int);
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0) return error.ConnectionFailed;
     if (value == 0) return;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return connectErrorFromCode(value);
+}
+
+fn connectErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.ConnectionFailed;
     return classifyConnectErrno(socket_error);
 }
 
@@ -1818,7 +1851,11 @@ fn pollSocketError(fd: posix.fd_t) !void {
     if (std.c.getsockopt(fd, posix.SOL.SOCKET, posix.SO.ERROR, &value, &len) != 0)
         return error.UnexpectedClose;
     if (value == 0) return error.UnexpectedClose;
-    const socket_error: posix.E = @fromBackingInt(@intCast(value));
+    return pollErrorFromCode(value);
+}
+
+fn pollErrorFromCode(code: c_int) anyerror {
+    const socket_error = errnoFromCode(code) orelse return error.UnexpectedClose;
     return switch (socket_error) {
         .CONNREFUSED => error.ConnectionRefused,
         .CONNRESET => error.ConnectionResetByPeer,
@@ -4028,6 +4065,15 @@ test "web_fetch socket errno classifiers preserve named causes" {
     try std.testing.expectEqual(SyscallErrorAction.retry, classifyWriteErrno(.INTR));
 }
 
+test "web_fetch socket error outside the errno range keeps each caller's unknown-cause error" {
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionFailed), connectErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(70000));
+    try std.testing.expectEqual(@as(anyerror, error.UnexpectedClose), pollErrorFromCode(-1));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), connectErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+    try std.testing.expectEqual(@as(anyerror, error.ConnectionRefused), pollErrorFromCode(@as(c_int, @backingInt(posix.E.CONNREFUSED))));
+}
+
 const InterruptingRead = struct {
     cancel_flag: *std.atomic.Value(bool),
     calls: usize = 0,
@@ -4328,7 +4374,9 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
 
     const CancelStarter = struct {
         fn run(f: *FakeLookup, flag: *std.atomic.Value(bool)) void {
-            f.started.waitUncancelable(io_mod.getIo());
+            // Cancels even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            f.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             flag.store(true, .seq_cst);
         }
     };
@@ -4346,6 +4394,7 @@ test "web_fetch ResolveJob walks away on cancel and late lookup frees its own re
         &fake,
         &destroyed,
     ));
+    try std.testing.expect(fake.started.isSet());
     // Caller frees its arena before the lookup thread finishes.
     caller_arena.deinit();
 
@@ -4371,7 +4420,9 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     };
     const Releaser = struct {
         fn run(held: *HeldLookup) void {
-            held.started.waitUncancelable(io_mod.getIo());
+            // Releases even when the lookup never started, so the join ends; a
+            // plain thread is never cancelled, and the started check then fails.
+            held.started.waitTimeout(io_mod.getIo(), test_resolve_wait_limit) catch {};
             // Holds the lookup 50 ms. A loop that sleeps the old fixed 2 ms wakes
             // about 25 times in it; a wait the finished lookup wakes begins once.
             io_mod.sleep(50 * std.time.ns_per_ms);
@@ -4392,6 +4443,7 @@ test "web_fetch resolve returns when the lookup ends, not at the next poll" {
     const addresses = try resolveWithDeadlineUsing(alloc, host_name, 443, .{ .deadline_ms = monotonicMillis() + 30_000 }, .{}, HeldLookup.run, &held, null);
     defer alloc.free(addresses);
     const elapsed_ms = started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds();
+    try std.testing.expect(held.started.isSet());
     // Fails a wait that sleeps out the whole 60 s poll.
     try std.testing.expect(elapsed_ms < 5_000);
     // Fails the old loop, which slept a fixed 2 ms and never read the poll hook.
@@ -4517,11 +4569,13 @@ test "web_fetch ResolveJob frees result when lookup finishes just as cancel arri
         }
     };
     const host_name = try std.Io.net.HostName.init("example.com");
+    test_resolve_job_allocator = std.testing.allocator;
+    defer test_resolve_job_allocator = null;
     const job = try ResolveJob.start(host_name, 443, InstantLookup.run, null, null);
-    while (job.handoff.poll() != .take) {
-        try std.Thread.yield();
-    }
+    const published = resolveJobPublishedForTest(job);
+    // Walks away either way, so a failed check leaves no job to the test.
     try std.testing.expectEqual(error.Canceled, walkAwayResolve(job, error.Canceled));
+    try std.testing.expect(published);
 }
 
 test "web_fetch ResolveJob enforces deadline without cancel and resolveDefault routes cancel_flag with null deadline" {

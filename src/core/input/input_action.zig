@@ -69,8 +69,6 @@ pub const ShortcutAction = union(enum) {
 
 /// Typed result of UI-owned terminal escape decoding.
 pub const Action = union(enum) {
-    history_up,
-    history_down,
     cursor_up,
     cursor_down,
     cursor_left,

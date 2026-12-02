@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN } from "../evals/eval-helpers";
+import { parseCompleteJsonlLines } from "./saved-sessions";
 import { startFakeIssuer, writeFxLogin } from "./fx-login-fakes";
 import {
   composerContains,
@@ -14,6 +15,7 @@ import {
   tmuxAvailable,
   turnSettled,
   hasEmptyComposer,
+  shellQuote,
 } from "./tmux-helpers";
 
 // One fx process hosting several identical fx instances: each has its own
@@ -87,21 +89,36 @@ async function showNamedAgent(session: TmuxSession, name: string) {
 // Opens the agent list and selects the row `name` that follows `anchor`, for a
 // host whose instances each have a subagent of the same name.
 async function showAgentAfter(session: TmuxSession, anchor: string, name: string) {
+  const rowAfter = (rows: Array<{ name: string }>) => {
+    const under = rows.findIndex((row) => row.name === anchor);
+    return under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  };
   await session.sendKeys("C-x");
   await session.waitForText(LIST_HINT, 10_000);
+  // As in showNamedAgent, the row of a subagent the parent started a moment
+  // ago is drawn when the list redraws.
+  await waitShows(session, `${name}'s row after ${anchor}`, (pane) => rowAfter(agentRows(pane)) >= 0);
   const rows = agentRows(await session.capturePaneEscapes());
   const from = rows.findIndex((row) => row.selected);
-  const under = rows.findIndex((row) => row.name === anchor);
-  const to = under < 0 ? -1 : rows.findIndex((row, index) => index > under && row.name === name);
+  const to = rowAfter(rows);
   if (to < 0) throw new Error(`no ${name} row after ${anchor}`);
   for (let step = 0; step < Math.abs(to - from); step += 1) await session.sendKeys(to > from ? "Down" : "Up");
   await session.sendKeys("Enter");
   await session.waitForPane((value) => !value.includes(LIST_HINT), 10_000);
 }
 
+// The parent's row for its message to subagent `name` once the message is
+// sent: "Started alpha" when it made the subagent, "Messaged alpha" after.
+function sentRow(name: string): RegExp {
+  return new RegExp(`^\\s*\\S+ (?:Started|Messaged) ${name}\\s*$`, "m");
+}
+
 // The person types the task on the subagent's own screen, so its turn is theirs
-// and its approval is answered there.
+// and its approval is answered there. The parent on screen starts `agent` a
+// moment after the prompt that asks it to, and until then Ctrl+X opens no
+// list: fx drops the key while only one agent is open.
 async function typeChildTask(session: TmuxSession, agent: string, ready: string, task: string) {
+  await waitShows(session, `the parent's message to ${agent}`, (pane) => sentRow(agent).test(pane));
   await showNamedAgent(session, agent);
   await session.waitForPane((pane) => pane.includes(ready), 30_000);
   await session.sendText(task);
@@ -202,7 +219,7 @@ async function withHost(
   let session: TmuxSession | null = null;
   try {
     session = await TmuxSession.create({
-      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : FX_BIN,
+      cmd: options.args ? `${JSON.stringify(FX_BIN)} ${options.args}` : shellQuote(FX_BIN),
       cwd: workspace,
       env: {
         HOME: home,
@@ -798,6 +815,60 @@ describe.skipIf(!tmuxAvailable())("shell approval grants across instances", () =
   );
 });
 
+describe.skipIf(!tmuxAvailable())("monitors and host instances", () => {
+  test(
+    "only the first instance offers the monitor tool, since the loop runs only its monitors",
+    async () => {
+      const bodies = await withHost(echoMarker, { instances: 2, settings: { experimental: { monitor: true } } }, async ({ session }) => {
+        await promptMarker(session, "MONITOR_FIRST");
+        await switchAgent(session, 2);
+        await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
+        await session.waitForComposer(15_000);
+        await promptMarker(session, "MONITOR_SECOND");
+      });
+      // Title requests carry the marker too, but no tools.
+      const requestFor = (marker: string) => bodies.find((body) => toolNames(body).length > 0 && userTexts(body).at(-1)?.includes(marker))!;
+      expect(toolNames(requestFor("MONITOR_FIRST"))).toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).not.toContain("monitor");
+      expect(toolNames(requestFor("MONITOR_SECOND"))).toContain("shell");
+    },
+    120_000,
+  );
+
+  test(
+    "/close on the first instance removes its monitor record, so a later resume reports no restart",
+    async () => {
+      // The model starts one long monitor, then answers once the start is back.
+      const startThenAnswer = (body: string): Response =>
+        answered(body)
+          ? text("monitor_started", "MONITOR_CLOSE_STARTED")
+          : call("start_monitor", "monitor", { action: "start", command: "sleep 600", label: "sleeper" });
+      await withHost(startThenAnswer, {
+        instances: 2,
+        settings: { experimental: { monitor: true } },
+        env: { FX_PERMISSION_MODE: "full-access" },
+      }, async ({ home, session }) => {
+        await session.sendText("MONITOR_CLOSE start it");
+        await session.waitForReplyAndTurnEnd("MONITOR_CLOSE_STARTED", 30_000);
+        const id = sessionHolding(home, "MONITOR_CLOSE_STARTED");
+        expect(id).not.toBeNull();
+        const record = join(home, ".fx", "monitors", `${id}.json`);
+        const deadline = Date.now() + 15_000;
+        while (!existsSync(record)) {
+          if (Date.now() > deadline) throw new Error(`no monitor record at ${record}`);
+          await Bun.sleep(50);
+        }
+        await session.sendText("/close");
+        await session.waitForPane((pane) => !/fx 1\/2/.test(pane) && !pane.includes("1 monitor"), 15_000);
+        await session.waitForComposer(15_000);
+        expect(existsSync(record)).toBe(false);
+        expect(existsSync(join(home, ".fx", "monitors", id!))).toBe(false);
+      });
+    },
+    120_000,
+  );
+});
+
 describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
   test(
     "three instances started together each keep their own conversation",
@@ -912,10 +983,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           for (let attempt = 0; attempt < 100; attempt += 1) {
             const ids = existsSync(sessions) ? readdirSync(sessions).filter((name) => existsSync(join(sessions, name, "log.jsonl"))) : [];
             if (ids.length === 1) {
-              const records = readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8")
-                .split("\n")
-                .filter(Boolean)
-                .map((line) => JSON.parse(line))
+              const records = parseCompleteJsonlLines<{ kind?: string; type?: string; data: unknown }>(
+                readFileSync(join(sessions, ids[0]!, "log.jsonl"), "utf8"),
+              )
                 .filter((line) => line.kind === "item" && line.type === "workspace_capture")
                 .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
               if (records.length === 2) return records;
@@ -2732,7 +2802,7 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         let resumedSent = false;
         const respond = (body: string): Response => {
           const latest = userTexts(body).at(-1) ?? "";
-          if (latest.includes("<session_resumed>")) {
+          if (latest.includes("Resuming from unexpected session interruption.")) {
             resumedSent = true;
             return text("inst_new", newReply);
           }

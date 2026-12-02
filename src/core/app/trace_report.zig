@@ -51,7 +51,8 @@
 //!   `memory_lines` with the `ps` output when it has another shape. A crash
 //!   report writes `memory` as {`status`: `unavailable`} and runs no `ps`}; `worker`
 //!   {`processing`, `queued`, `cancel_requested`, `pending_permission`
-//!   (masked)}; `pending_questions` {`count`, `questions`: the first 3 as
+//!   (masked)}, or {`status`: `unavailable`} in a crash report whose worker lock
+//!   was busy; `pending_questions` {`count`, `questions`: the first 3 as
 //!   {`question` (masked), `options`, a count}}; `pending_images` {`count`,
 //!   `images`: the first 3 as {`media_type`, `path` (masked)}};
 //!   `project_context` {`enabled`, `loaded`, `bytes`}; `fx_trace`, whether
@@ -76,7 +77,9 @@
 //!   the newest reason in the `mcp_sign_in_event` records, left out when none
 //!   is kept}; `model_catalog` {`event`,
 //!   `detail`}, for the newest 3 failures; `sign_in` {`at`, `event`,
-//!   `detail`}, for the newest 3 failed `sign_in_event` records.
+//!   `detail`}, for the newest 3 failed `sign_in_event` records;
+//!   `worker_unavailable` {`reason`: `lock_busy`}, in place of `active_turn`
+//!   in a crash report whose worker lock was busy.
 //! - `last_shutdown`: `status` (`recorded`, `none`, or `unreadable`),
 //!   `total_ms`, `recorded_at`, and `stages`, a list of {`name`, `step_ms`}.
 //! - `last_crash`: `status` (`recorded`, `none`, `too_large`, `unreadable`, `stale`, `future`, or `undated`), the crash
@@ -109,14 +112,18 @@
 //! - `subagents`: `open`, the open subagents; `turns_retained` and
 //!   `turns_total`, the subagent turns the bounded ring holds and the ones
 //!   started this session; `registry_error`, when a host's registry could
-//!   not be read; `unmatched_subagent_ids`, the `subagent_id`s in the
-//!   tool-call window whose turn the ring no longer holds. Then a `subagent`
+//!   not be read; `registry` {`status`: `skipped`, `reason`: `crash_report`}
+//!   in a crash report, which reads no registry, so each `activity` and
+//!   `last_outcome` is `unknown`; `unmatched_subagent_ids`, the
+//!   `subagent_id`s in the tool-call window whose turn the ring no longer
+//!   holds. Then a `subagent`
 //!   per open subagent, in the order they started, and per other subagent
 //!   session with retained turns, such as a closed one: `open`, `name` (left
 //!   out for a one-off), `session_id`, the name of its folder in the session
 //!   store, `profile`, `state` (what the agent list says: `needs_approval`,
 //!   `has_question`, `needs_you`, `working`, `finished`, `failed`,
-//!   `stopped`, or `idle`),
+//!   `stopped`, or `idle`; `unavailable` in a crash report while its worker
+//!   lock was busy),
 //!   `activity` (its host's work phase: `idle`, `running`,
 //!   `awaiting_approval`, `interrupted`, `finished`, `closing`, or `unknown`
 //!   when its host's registry has no entry for it), `last_outcome`
@@ -148,15 +155,23 @@
 //!   `turns_evicted`. Then a `network_turn` per retained turn: `turn_id`,
 //!   `calls`, `errors`, `subagent_calls`, `total_ms`, `first_started_at`.
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
-//!   `kind`, `source`, `error`, `status`, `duration_ms`, `response_bytes`,
-//!   `input_tokens`, `output_tokens`, `web_search_requests` (web search calls
+//!   `kind` (`gateway` for every model call, whatever its provider, or
+//!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
+//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
+//!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
+//!   (web search calls
 //!   only), `stop_reason`, `provider_stop_reason`, `turn_id`, `step_id`, and
 //!   the masked `gateway_error`, `gateway_schema`, and `request_shape`. A
 //!   gateway call that got a provider result also has `generation_id` (the
 //!   gateway's ID for the generation), `served_by` (the provider that served
 //!   it), and `effort` (the reasoning effort the request sent). The first two
 //!   are cut to 256 bytes and `effort` to 64; each is left out when unknown or
-//!   unsent.
+//!   unsent. A call whose reply reported prompt cache use has
+//!   `cache_read_tokens` and `cache_write_tokens`, and a gateway call that
+//!   streamed reasoning, text, or a tool call's start has `first_output_ms`,
+//!   the time from its start to that output, even when it then failed or was
+//!   cancelled. Web search calls have none of the three.
 //!   The `network` record also has `kept_failures`, the failed calls kept
 //!   apart from the ring, at most 32, which later successful calls never
 //!   push out (0 when none failed); `session.errors` counts every failed
@@ -199,17 +214,20 @@
 //!   `rotated` or `saved_login_used` with `saved_expired` and `ms`,
 //!   `failed` with the `step` and `err` where it stopped and `ms`, or
 //!   `no_saved_login` with only the `step`, `lock` or `load`, that found no
-//!   login); `issuer`, its request to the issuer (`outcome`, `step`, `err`,
-//!   `ms`, `login_deleted`, whether fx deleted the saved login after the
-//!   request failed); or `prompt`, a prompt that stopped for its credential
-//!   or went on after a sign-in (`outcome`, `screen` `main` or `subagent`,
-//!   `turn_id`; for a failure `source`, `reason`, `retryable`, `err`, and
-//!   `notice` `shown` or `not_shown`; for `resumed`, `trigger`:
-//!   `auth_completion` after a sign-in, `submit` when Enter found the
-//!   credential current, or `retry` when Enter started a new refresh). A
-//!   `detail` holds only these names, counts, and durations, never a token
-//!   or an account. Sign-in events are recorded
-//!   even when `FX_TRACE` is off.
+//!   login); `issuer`, its request to the issuer (`outcome` `rotated` with
+//!   `ms`, or `failed` with the `step` and `err` where it stopped, `ms`, and
+//!   `login_deleted`, whether fx deleted the saved login after the request
+//!   failed); or `prompt`, a prompt that stopped for its credential or went
+//!   on after a sign-in (`outcome`, then `screen` `main` or `subagent`:
+//!   `credential_failed` with `source`, `reason`, `retryable`, `err`, and
+//!   `notice` `shown` or `not_shown`, but no `turn_id`; `waits_for_sign_in`
+//!   with `turn_id`, when fx holds the prompt for a sign-in after a failed
+//!   credential or a failed or cancelled provider or team preparation; or
+//!   `resumed` with `turn_id` and `trigger`: `auth_completion` after a
+//!   sign-in, `submit` when Enter found the credential current, or `retry`
+//!   when Enter started a new refresh). A `detail` holds only these names,
+//!   counts, and durations, never a token or an account. Sign-in events are
+//!   recorded even when `FX_TRACE` is off.
 //! - `tool_calls`: `retained`, `outcomes` {`succeeded`, `rejected`,
 //!   `command_failed`, `tool_failed`, `runtime_failed`}, `total_ms`, `session`
 //!   {`calls`, `outcomes`, `total_ms`}, `complete`, `web_search_retained`,
@@ -246,7 +264,9 @@
 //!   `args_omitted_bytes` or `result_omitted_bytes`. A `web_fetch` call has no
 //!   arguments or result.
 //! - `permissions`: `grants`; then a `permission_grant` per grant: `tool`,
-//!   `target`.
+//!   `target` (masked). A crash report whose authority lock was busy writes
+//!   `status` (`unavailable`) and `reason` (`lock_busy`) in place of `grants`,
+//!   and no `permission_grant`.
 //! - `auto_reviews`: the auto-mode safety reviews this session. `reviews`
 //!   counts the reviews fx made or tried, `outcomes` {`clear`, `caution`,
 //!   `unavailable`, `held`, `error`} splits them, and `reused` counts the
@@ -267,7 +287,8 @@
 //!   1024 bytes), `rationale_bytes`, `rationale_omitted_bytes`. Reviews are
 //!   recorded even when `FX_TRACE` is off.
 //! - `git`: the workspace's git state, read through safe git within 3
-//!   seconds in all. `refused`, why fx won't run git here; or `error`:
+//!   seconds in all. A crash report writes only {`status`: `skipped`, `reason`:
+//!   `crash_report`} and runs no git. `refused`, why fx won't run git here; or `error`:
 //!   `timeout` when the 3 seconds passed (with `timeout_ms`), `signal` when
 //!   a signal ended a git command (with `signal`, its number), or why git
 //!   could not run. With `timeout` or `signal`, `unfinished` maps each field
@@ -300,7 +321,9 @@
 //! - `runtime_context`: `term`, `term_program`, `lang` (each left out when
 //!   unset), `tmux`, `cmux`, `mcp_servers`; then an `mcp_server` per server:
 //!   `name`, `state`, `transport`, `tools`, `signed_in`, `needs_login`,
-//!   `error` (masked).
+//!   `error` (masked). A crash report does not wait for fx to read the saved
+//!   MCP logins, so before it has, `signed_in` is false for every server; the
+//!   `mcp_server` problems read the statuses the same way.
 //! - `mcp_sign_ins`: `retained`, `dropped`, and `capacity`: how MCP sign-ins
 //!   ended in this process, kept in a bounded ring that drops the oldest event
 //!   and counts it. Then an `mcp_sign_in_event` per retained event, oldest
@@ -376,6 +399,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const local_time = @import("../shared/local_time.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
@@ -396,7 +420,6 @@ const tool_presentation = @import("../tooling/tool_presentation.zig");
 const types = @import("../shared/types.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
 const transcript_blocks = @import("../../ui/render_engine/transcript_blocks.zig");
-const question_resolution = @import("../../ui/render_engine/question_resolution.zig");
 const crash_panic = @import("crash_panic.zig");
 
 pub const format_version: u32 = 1;
@@ -497,6 +520,16 @@ const Records = struct {
         if (value.len > 0) try self.masked(name, value);
     }
 
+    /// A tool payload masked as `maskToolText` masks it.
+    fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        try self.text(name, try maskToolText(self.arena, value));
+    }
+
+    /// A masked tool payload that is left out when it is empty.
+    fn optionalMaskedTool(self: *Records, name: []const u8, value: []const u8) !void {
+        if (value.len > 0) try self.maskedTool(name, value);
+    }
+
     fn number(self: *Records, name: []const u8, value: anytype) !void {
         // Text goes through `text`, which makes it valid UTF-8.
         comptime std.debug.assert(@typeInfo(@TypeOf(value)) == .int or @typeInfo(@TypeOf(value)) == .comptime_int);
@@ -561,6 +594,7 @@ fn validUtf8(arena: std.mem.Allocator, value: []const u8) ![]const u8 {
 }
 
 pub fn formatUtc(buf: []u8, ms: i64) ![]const u8 {
+    if (ms < 0 or ms > local_time.max_timestamp_ms) return error.TimestampOutOfRange;
     const secs: u64 = @intCast(@divFloor(ms, 1000));
     const ms_part: u64 = @intCast(@mod(ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = secs };
@@ -624,10 +658,10 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     const r = &records;
 
     const agent = agents.screenAgentOf(app);
+    // Only the UI loop thread writes the history; workers read copies, so this read needs no lock.
     const history = agent.session.agent.history.items;
     const permission_view = app_permission_runtime.Runtime(App).viewOf(app, agent);
-    // A copy: a subagent's worker can add approvals while the report is built.
-    const permission_grants = try app_permission_runtime.Runtime(App).copyGrants(app, agent, arena);
+    const permission_grants = try grantsForReport(app, agent, arena, fatal != null);
     // Taken once, so the failed calls and the shell record agree.
     const shell_view = try arena.create(shell_snapshot.TraceView);
     shell_view.* = shell_snapshot.processOwner().traceView();
@@ -636,24 +670,24 @@ fn buildReport(app: anytype, fatal: ?anyerror) !BuiltTrace {
     if (fatal) |err| try writeFatalError(r, err);
     try writeSummary(r, app, permissions.permissionModeLabel(permission_view.mode));
     try writeCurrentState(r, app, fatal != null);
-    try writeProblems(r, app);
+    try writeProblems(r, app, fatal != null);
     try writeLastShutdownRead(r, app_lifecycle.readLastShutdownReport(arena));
     // A crash report never embeds an older crash report, so the file cannot grow on each crash.
     if (fatal == null) try writeLastCrashRead(r, readLastCrashReport(arena), now_ms);
     try writeCompaction(r);
     try writeInterruptedTurn(r, history);
     try writeSessionTitle(r, app);
-    try writeSubagents(r, app);
+    try writeSubagents(r, app, fatal != null);
     try writeNetwork(r);
     try writeModelCatalog(r, app);
     try writeSignIn(r);
     try writeToolCalls(r, history, shell_view);
     try writePermissions(r, permission_grants);
     try writeAutoReviews(r);
-    try writeGit(r, app.workspace_root);
+    try writeGit(r, app.workspace_root, fatal != null);
     try writeSettings(r, app.workspace_root);
     try writeSkills(r, app);
-    try writeRuntimeContext(r, app);
+    try writeRuntimeContext(r, app, fatal != null);
     try writeMcpSignIns(r, app);
     try writeShell(r, shell_view, shell_resolver.configuredLoginShellInto(try arena.alloc(u8, std.Io.Dir.max_path_bytes)));
     // Prepared first: masking the transcript collects the secrets the visible rows need.
@@ -730,6 +764,53 @@ fn writeSummary(r: *Records, app: anytype, permission_mode: []const u8) !void {
     try r.end();
 }
 
+/// The worker's state for the report. A crash report reads it only while the
+/// worker lock is free, so the save never waits on a worker (`RULES.md` R2.3).
+/// Null means the state is unavailable.
+fn workerStateForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.StateSnapshot {
+    if (crash_report) return worker.trySnapshotState(alloc) catch null;
+    return worker.snapshotState(alloc) catch null;
+}
+
+/// The worker's pending questions for the report, read the same way.
+fn pendingQuestionsForReport(worker: *worker_runtime.WorkerRuntime, alloc: std.mem.Allocator, crash_report: bool) ?worker_runtime.PendingQuestionBatchSnapshot {
+    if (crash_report) return worker.trySnapshotPendingQuestionBatch(alloc) catch null;
+    return worker.snapshotPendingQuestionBatch(alloc) catch null;
+}
+
+/// Writes the `worker` and `pending_questions` objects of `current_state`. A
+/// crash report whose worker lock is busy writes `worker` as unavailable and
+/// leaves the questions out.
+fn writeWorkerState(r: *Records, worker: *worker_runtime.WorkerRuntime, crash_report: bool) !void {
+    if (workerStateForReport(worker, r.arena, crash_report)) |state| {
+        defer state.deinit(r.arena);
+        try r.beginObject("worker");
+        try r.boolean("processing", state.processing);
+        try r.number("queued", state.queued_count);
+        try r.boolean("cancel_requested", state.cancel_requested);
+        if (state.pending_permission_request) |request| try r.masked("pending_permission", request.label);
+        try r.endObject();
+    } else if (crash_report) {
+        try r.beginObject("worker");
+        try r.text("status", "unavailable");
+        try r.endObject();
+    }
+    if (pendingQuestionsForReport(worker, r.arena, crash_report)) |questions| {
+        defer questions.deinit(r.arena);
+        try r.beginObject("pending_questions");
+        try r.number("count", questions.entries.len);
+        try r.beginArray("questions");
+        for (questions.entries[0..@min(questions.entries.len, pending_items_shown)]) |entry| {
+            try r.beginItem();
+            try r.masked("question", entry.question);
+            try r.number("options", entry.options.len);
+            try r.endItem();
+        }
+        try r.endArray();
+        try r.endObject();
+    }
+}
+
 noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !void {
     const App = @TypeOf(app.*);
     const agent = agents.screenAgentOf(app);
@@ -750,31 +831,7 @@ noinline fn writeCurrentState(r: *Records, app: anytype, crash_report: bool) !vo
     }
     try writeAuthState(r, app);
     try writeProcess(r, crash_report);
-    if (comptime agents.hasAgentField(App, "worker")) {
-        if (agent.worker.snapshotState(r.arena) catch null) |state| {
-            defer state.deinit(r.arena);
-            try r.beginObject("worker");
-            try r.boolean("processing", state.processing);
-            try r.number("queued", state.queued_count);
-            try r.boolean("cancel_requested", state.cancel_requested);
-            if (state.pending_permission_request) |request| try r.masked("pending_permission", request.label);
-            try r.endObject();
-        }
-        if (agent.worker.snapshotPendingQuestionBatch(r.arena) catch null) |questions| {
-            defer questions.deinit(r.arena);
-            try r.beginObject("pending_questions");
-            try r.number("count", questions.entries.len);
-            try r.beginArray("questions");
-            for (questions.entries[0..@min(questions.entries.len, pending_items_shown)]) |entry| {
-                try r.beginItem();
-                try r.masked("question", entry.question);
-                try r.number("options", entry.options.len);
-                try r.endItem();
-            }
-            try r.endArray();
-            try r.endObject();
-        }
-    }
+    if (comptime agents.hasAgentField(App, "worker")) try writeWorkerState(r, &agent.worker, crash_report);
     if (comptime agents.hasAgentField(App, "pending_images")) {
         const images = agent.pending_images.items;
         if (images.len > 0) {
@@ -956,17 +1013,17 @@ fn processMemorySnapshot(alloc: std.mem.Allocator, pid: std.c.pid_t) ![]u8 {
 }
 
 /// Writes the `problems` record and a `problem` record for each problem.
-noinline fn writeProblems(r: *Records, app: anytype) !void {
+noinline fn writeProblems(r: *Records, app: anytype, crash_report: bool) !void {
     const later = try Buffer.create(r.arena);
     const p = &later.records;
-    try writeActiveTurnProblem(p, app);
+    try writeActiveTurnProblem(p, app, crash_report);
     try writeInterruptedTurnProblem(p, agents.screenAgentOf(app).session.agent.history.items);
     try writeSessionTitleProblem(p, app);
     try writeNetworkProblems(p);
     try writeOsErrorProblems(p);
     try writeToolProblems(p);
     try writeCompactionProblems(p);
-    try writeMcpHostProblems(p, app);
+    try writeMcpHostProblems(p, app, crash_report);
     try writeModelCatalogProblems(p);
     try writeSignInProblems(p);
     try writeOutputLimitProblems(p);
@@ -982,9 +1039,19 @@ fn beginProblem(p: *Records, comptime kind: []const u8) !void {
     try p.text("kind", kind);
 }
 
-fn writeActiveTurnProblem(p: *Records, app: anytype) !void {
+/// A crash report whose worker lock is busy says so, in place of the active turn.
+fn writeWorkerUnavailableProblem(p: *Records) !void {
+    try beginProblem(p, "worker_unavailable");
+    try p.text("reason", "lock_busy");
+    try p.end();
+}
+
+fn writeActiveTurnProblem(p: *Records, app: anytype, crash_report: bool) !void {
     const agent = agents.screenAgentOf(app);
-    const snapshot = agent.worker.snapshotState(p.arena) catch return;
+    const snapshot = workerStateForReport(&agent.worker, p.arena, crash_report) orelse {
+        if (crash_report) try writeWorkerUnavailableProblem(p);
+        return;
+    };
     defer snapshot.deinit(p.arena);
     if (!snapshot.processing and !agent.stream.active) return;
     try beginProblem(p, "active_turn");
@@ -1093,11 +1160,21 @@ fn writeCompactionProblems(p: *Records) !void {
     }
 }
 
+/// The MCP servers' statuses for the report, or null with no MCP host. A
+/// crash report does not wait for the saved logins to be read, which can wait
+/// on the Keychain, so until they are read every server reads as not signed
+/// in (`RULES.md` R2.3). It reads none from an app without that read.
+fn mcpStatusesForReport(app: anytype, alloc: std.mem.Allocator, crash_report: bool) @TypeOf(app.mcpHostStatuses(alloc)) {
+    if (!crash_report) return app.mcpHostStatuses(alloc);
+    if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatusesNow")) return null;
+    return app.mcpHostStatusesNow(alloc);
+}
+
 /// The MCP servers that need someone to act: down, retrying, missing a
 /// variable, or waiting for a login.
-fn writeMcpHostProblems(p: *Records, app: anytype) !void {
+fn writeMcpHostProblems(p: *Records, app: anytype, crash_report: bool) !void {
     if (comptime !@hasDecl(@TypeOf(app.*), "mcpHostStatuses")) return;
-    const statuses = (try app.mcpHostStatuses(p.arena)) orelse return;
+    const statuses = (try mcpStatusesForReport(app, p.arena, crash_report)) orelse return;
     for (statuses) |s| {
         const issue: McpIssue = switch (s.state) {
             .failed => .failed,
@@ -1478,7 +1555,7 @@ fn writeInterruptedTurn(r: *Records, history: []const types.HistoryTurn) !void {
     if (entry.tool_call) |call| {
         try r.text("in_flight_tool", traceToolDisplayName(call.name));
         if (call.arguments_json.len > 0) {
-            try r.masked("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
+            try r.maskedTool("in_flight_args", call.arguments_json[0..text_utils.secretSafePrefixLen(call.arguments_json, tool_args_max_bytes)]);
             try r.number("in_flight_args_bytes", call.arguments_json.len);
         }
     }
@@ -1541,6 +1618,8 @@ const SubagentsInput = struct {
     registry: []const subagent_tool_host.Runtime.TraceChild = &.{},
     /// Set when a host's registry could not be read.
     registry_error: ?anyerror = null,
+    /// Set in a crash report, which reads no registry.
+    registry_skipped: bool = false,
     /// The retained subagent turns, oldest first.
     turns: []const diagnostics.SubagentTurn = &.{},
     turns_total: u64 = 0,
@@ -1550,27 +1629,33 @@ const SubagentsInput = struct {
 
 /// Each subagent with what the agent list and its host's registry say of
 /// it, and its newest turns, so the `subagent_id` of a tool or network call
-/// names one subagent.
-fn writeSubagents(r: *Records, app: anytype) !void {
+/// names one subagent. A crash report reads no host's registry: its locks
+/// guard a disk read that another thread can hold while the save waits
+/// (`RULES.md` R2.3).
+fn writeSubagents(r: *Records, app: anytype, crash_report: bool) !void {
     const App = @TypeOf(app.*);
     var input: SubagentsInput = .{};
     if (comptime @hasField(App, "child_agents")) {
         var rows: std.ArrayList(app_agents_runtime.TraceRow) = .empty;
-        try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows);
+        try app_agents_runtime.Runtime(App).traceRows(app, r.arena, &rows, crash_report);
         input.rows = rows.items;
-        var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
-        var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
-        for (rows.items) |row| {
-            const host = row.host orelse continue;
-            if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
-            try hosts.append(r.arena, host);
-            const listing = host.traceChildren(r.arena) catch |err| {
-                input.registry_error = err;
-                continue;
-            };
-            try registry.appendSlice(r.arena, listing);
+        if (crash_report) {
+            input.registry_skipped = true;
+        } else {
+            var hosts: std.ArrayList(*subagent_tool_host.Runtime) = .empty;
+            var registry: std.ArrayList(subagent_tool_host.Runtime.TraceChild) = .empty;
+            for (rows.items) |row| {
+                const host = row.host orelse continue;
+                if (std.mem.findScalar(*subagent_tool_host.Runtime, hosts.items, host) != null) continue;
+                try hosts.append(r.arena, host);
+                const listing = host.traceChildren(r.arena) catch |err| {
+                    input.registry_error = err;
+                    continue;
+                };
+                try registry.appendSlice(r.arena, listing);
+            }
+            input.registry = registry.items;
         }
-        input.registry = registry.items;
     }
     const turns = try r.arena.alloc(diagnostics.SubagentTurn, diagnostics.subagent_turn_capacity);
     input.turns = turns[0..diagnostics.snapshotSubagentTurns(turns)];
@@ -1586,6 +1671,12 @@ fn writeSubagentRecords(r: *Records, input: SubagentsInput) !void {
     try r.number("turns_retained", input.turns.len);
     try r.number("turns_total", input.turns_total);
     if (input.registry_error) |err| try r.text("registry_error", @errorName(err));
+    if (input.registry_skipped) {
+        try r.beginObject("registry");
+        try r.text("status", "skipped");
+        try r.text("reason", "crash_report");
+        try r.endObject();
+    }
     var unmatched = false;
     for (input.calls, 0..) |call, index| {
         if (call.subagent_id == 0 or findSubagentTurn(input.turns, call.subagent_id) != null) continue;
@@ -1736,6 +1827,7 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.time("at", call.started_at_ms);
     try r.text("model", call.model());
     try r.text("kind", @tagName(call.kind));
+    try r.optionalText("provider", call.providerName());
     try r.source(call.subagent_id);
     try r.optionalText("error", call.errorName());
     if (call.status != 0) try r.number("status", call.status);
@@ -1743,6 +1835,9 @@ fn writeNetworkCallFields(r: *Records, call: *const diagnostics.NetworkCall) !vo
     try r.number("response_bytes", call.response_bytes);
     try r.number("input_tokens", call.input_tokens);
     try r.number("output_tokens", call.output_tokens);
+    if (call.cache_read_tokens) |tokens| try r.number("cache_read_tokens", tokens);
+    if (call.cache_write_tokens) |tokens| try r.number("cache_write_tokens", tokens);
+    if (call.first_output_ms) |ms| try r.number("first_output_ms", ms);
     if (call.is_web_search) try r.number("web_search_requests", call.web_search_requests);
     try r.optionalText("stop_reason", call.terminalStopReason());
     try r.optionalText("provider_stop_reason", call.providerStopReason());
@@ -2217,11 +2312,11 @@ fn isTraceWordSeparator(byte: u8) bool {
 /// the kept bytes, `<name>_omitted_bytes` and `<name>_tail` (masked).
 fn writeKeptText(r: *Records, comptime name: []const u8, kept: *const diagnostics.KeptText) !void {
     if (kept.total_bytes == 0) return;
-    try r.masked(name, kept.head());
+    try r.maskedTool(name, kept.head());
     try r.number(name ++ "_bytes", kept.total_bytes);
     if (kept.omittedBytes() == 0) return;
     try r.number(name ++ "_omitted_bytes", kept.omittedBytes());
-    try r.optionalMasked(name ++ "_tail", kept.tail());
+    try r.optionalMaskedTool(name ++ "_tail", kept.tail());
 }
 
 /// Writes `<name>` (masked), `<name>_bytes`, and `<name>_omitted_bytes` when
@@ -2230,7 +2325,7 @@ fn writeToolPayload(r: *Records, comptime name: []const u8, body: []const u8, bo
     if (total_bytes == 0) return;
     // The ring cuts at a byte count; a character it cut in two is left out.
     const kept = if (total_bytes > body_len) withoutCutCharacter(body) else body;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, kept, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text(name, trimmed);
@@ -2252,9 +2347,16 @@ fn withoutCutCharacter(text: []const u8) []const u8 {
     return text;
 }
 
+/// A tool payload with its secrets masked, also the part of one after a line
+/// break, real or JSON-escaped (`trace tool payloads mask a secret that a line
+/// break splits`).
+fn maskToolText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return text_utils.maskSecretsCutShort(arena, try text_utils.maskSecretTailsAfterBreaks(arena, text));
+}
+
 fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void {
     if (total_bytes == 0) return;
-    const masked = try text_utils.maskSecretsCutShort(r.arena, std.mem.trim(u8, body, " \t\r\n"));
+    const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     try r.text("result_preview", text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes));
@@ -2272,14 +2374,32 @@ fn firstUsefulPreviewLine(text: []const u8) []const u8 {
     return text;
 }
 
-fn writePermissions(r: *Records, grants: []const types.PermissionGrant) !void {
+/// A copy of `agent`'s session approvals for the report, since a subagent's
+/// worker can add one while the report is built. A crash report copies them
+/// only while the authority lock is free, so the save never waits on it
+/// (`RULES.md` R2.3). Null means they are unavailable.
+fn grantsForReport(app: anytype, agent: anytype, arena: std.mem.Allocator, crash_report: bool) !?[]types.PermissionGrant {
+    const Permission = app_permission_runtime.Runtime(@TypeOf(app.*));
+    if (crash_report) return Permission.tryCopyGrants(app, agent, arena);
+    return try Permission.copyGrants(app, agent, arena);
+}
+
+/// Writes the `permissions` record and a `permission_grant` per grant. Null
+/// grants, from a crash report whose authority lock was busy, are written as
+/// unavailable.
+fn writePermissions(r: *Records, grants: ?[]const types.PermissionGrant) !void {
     try r.begin("permissions");
-    try r.number("grants", grants.len);
+    const listed = grants orelse {
+        try r.text("status", "unavailable");
+        try r.text("reason", "lock_busy");
+        return r.end();
+    };
+    try r.number("grants", listed.len);
     try r.end();
-    for (grants) |grant| {
+    for (listed) |grant| {
         try r.begin("permission_grant");
         try r.text("tool", traceToolDisplayName(grant.tool_name));
-        try r.text("target", grant.target_path);
+        try r.masked("target", grant.target_path);
         try r.end();
     }
 }
@@ -2340,19 +2460,22 @@ fn writeAutoReviewFields(r: *Records, review: *const diagnostics.AutoReview) !vo
     try r.text("origin", @tagName(review.origin));
     try r.boolean("reused", review.reused);
     if (!review.reused) try r.number("elapsed_ms", review.elapsed_ms);
-    // Each send to the reviewer, so a held review shows whether a timeout
-    // was retried and how long each try took.
+    // Each send to the reviewer, so a held review shows each try, how long
+    // it took, and what failed it.
     const attempts = review.attempts();
     if (attempts.len > 0) {
         try r.beginArray("attempts");
-        for (attempts) |attempt| {
+        for (attempts) |*attempt| {
             try r.beginItem();
             try r.text("result", @tagName(attempt.result));
             try r.number("elapsed_ms", attempt.elapsed_ms);
+            try r.optionalText("error", attempt.errorName());
+            if (attempt.http_status != 0) try r.number("http_status", attempt.http_status);
             try r.endItem();
         }
         try r.endArray();
     }
+    if (review.attempts_omitted > 0) try r.number("attempts_omitted", review.attempts_omitted);
     try r.text("call_id", review.callId());
     try r.optionalText("action_kind", review.actionKind());
     try writeToolPayload(r, "action", review.action(), review.action_len, review.action_total_bytes);
@@ -2379,7 +2502,15 @@ fn setupLine(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
     return arena.print("{s} ... ({d} bytes)", .{ kept, masked.len });
 }
 
-fn writeGit(r: *Records, workspace_root: []const u8) !void {
+fn writeGit(r: *Records, workspace_root: []const u8, crash_report: bool) !void {
+    // A crash report runs no git: git may use its whole budget while the terminal
+    // is still raw, and the report is written before the terminal is released.
+    if (crash_report) {
+        try r.begin("git");
+        try r.text("status", "skipped");
+        try r.text("reason", "crash_report");
+        return r.end();
+    }
     // The arena owns the parts.
     const parts = git_context.queryParts(r.arena, workspace_root, git_budget_ms) catch |err| {
         try r.begin("git");
@@ -2553,7 +2684,7 @@ fn writeSkillRecords(
     }
 }
 
-fn writeRuntimeContext(r: *Records, app: anytype) !void {
+fn writeRuntimeContext(r: *Records, app: anytype, crash_report: bool) !void {
     try r.begin("runtime_context");
     if (io_mod.getenv("TERM")) |value| try r.text("term", value);
     if (io_mod.getenv("TERM_PROGRAM")) |value| try r.text("term_program", value);
@@ -2564,7 +2695,7 @@ fn writeRuntimeContext(r: *Records, app: anytype) !void {
         try r.number("mcp_servers", 0);
         return r.end();
     }
-    const statuses = (try app.mcpHostStatuses(r.arena)) orelse &.{};
+    const statuses = (try mcpStatusesForReport(app, r.arena, crash_report)) orelse &.{};
     try r.number("mcp_servers", statuses.len);
     try r.end();
     for (statuses) |s| {
@@ -2910,8 +3041,8 @@ fn writeTranscriptEntry(
         .raw_bytes => |e| if (e.class == .command_output)
             try commandOutputBody(arena, e.id, text, command_lines, secrets, masking)
         else
-            try timelineText(arena, text, secrets, null),
-        else => try timelineText(arena, text, secrets, null),
+            try entryBody(arena, e.id, text, secrets, masking),
+        else => try entryBody(arena, entry.id(), text, secrets, masking),
     };
     if (body.len == 0) return;
 
@@ -2922,10 +3053,17 @@ fn writeTranscriptEntry(
     try r.end();
 }
 
-/// The width an answered question block is laid out at in a report. A
-/// Markdown rule or code block in a question fills the width, so it is not
-/// unbounded.
-const question_answers_cols: u16 = 80;
+/// Each answered question and its answer as whole lines, not rows wrapped
+/// to a width: masking reads one line at a time, so a secret split across rows
+/// would leave its tail unmasked (`trace transcript masks whole secrets in
+/// answered questions of any length`).
+fn questionAnswersText(arena: std.mem.Allocator, answers: []const types.QuestionAnswer) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (answers, 1..) |answer, number| {
+        try out.writer.print("{d}) {s}\n{s}\n", .{ number, answer.question, answer.answer });
+    }
+    return out.written();
+}
 
 /// The text one transcript entry holds, before it is masked.
 fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
@@ -2948,7 +3086,7 @@ fn entryText(arena: std.mem.Allocator, entry: anytype) ![]const u8 {
             try assistant_presentation.writeHorizontalRule(arena, &rule_text);
             break :blk rule_text.items;
         },
-        .question_answers => |e| try question_resolution.compose(arena, e.answers, question_answers_cols),
+        .question_answers => |e| try questionAnswersText(arena, e.answers),
         .semantic_notice => |e| try transcript_blocks.renderSemanticNotice(
             arena,
             .{
@@ -3002,6 +3140,38 @@ fn commandOutputBody(
         return "[redacted]";
     };
     return body;
+}
+
+/// The body of an entry that is not command output. A line break in its text
+/// can split a key or token, and masking reads one line at a time, so the
+/// values also come from the text with those breaks taken out, and their
+/// pieces are masked in each line, as `commandOutputBody` masks wrapped rows
+/// (`trace transcript masks a secret that a line break splits`). The entry
+/// reads `[redacted]` when it holds more than `max_values` distinct secrets or
+/// the compare budget runs out while its lines are masked.
+fn entryBody(
+    arena: std.mem.Allocator,
+    id: u32,
+    text: []const u8,
+    secrets: *text_utils.SecretValues,
+    masking: *PieceMasking,
+) ![]const u8 {
+    const stripped = if (std.mem.findScalar(u8, text, 0x1b) == null) text else try stripAnsiEscapes(arena, text);
+    const joined = try text_utils.joinLinesInsideSecrets(arena, stripped);
+    if (joined.ptr == stripped.ptr) return timelineText(arena, text, secrets, null);
+    var own: text_utils.SecretValues = .{};
+    try own.collect(arena, joined);
+    if (own.values.items.len == 0) return timelineText(arena, text, secrets, null);
+    try secrets.collect(arena, joined);
+    if (own.overflow) {
+        masking.log(.own_values_overflow, "transcript entry {d} written as [redacted]: it holds more than {d} distinct secret values", .{ id, text_utils.SecretValues.max_values });
+        return "[redacted]";
+    }
+    return timelineText(arena, text, secrets, .{ .values = own.values.items, .masking = masking }) catch |err| {
+        if (err != error.SecretPieceBudgetSpent) return err;
+        masking.log(.budget_spent, "secret piece compare budget spent at transcript entry {d}: it reads [redacted]", .{id});
+        return "[redacted]";
+    };
 }
 
 /// The values that mask the pieces of a command output entry's rows, and the
@@ -3136,7 +3306,7 @@ pub fn writeFile(alloc: std.mem.Allocator, contents: []const u8) ![]u8 {
     const tmp_dir = io_mod.getenv("TMPDIR") orelse "/tmp";
     const trimmed = std.mem.trimEnd(u8, tmp_dir, "/");
     const now_ms = io_mod.milliTimestamp();
-    const now_secs: i64 = @max(@divFloor(now_ms, 1000), 0);
+    const now_secs: i64 = std.math.clamp(@divFloor(now_ms, 1000), 0, @divFloor(local_time.max_timestamp_ms, 1000));
     const epoch_secs: std.time.epoch.EpochSeconds = .{ .secs = @intCast(now_secs) };
     const day_seconds = epoch_secs.getDaySeconds();
     const year_day = epoch_secs.getEpochDay().calculateYearDay();
@@ -3941,6 +4111,13 @@ test "trace time to the minute reads as a UTC clock time" {
     try std.testing.expectEqualStrings("2023-11-14 22:13 UTC", try formatUtcMinute(&buf, 1_700_000_000_123));
 }
 
+test "formatUtc refuses a time outside 1970 to 9999 instead of panicking" {
+    var buf: [40]u8 = undefined;
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, -1));
+    try std.testing.expectError(error.TimestampOutOfRange, formatUtc(&buf, std.math.maxInt(i64)));
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59.999Z", try formatUtc(&buf, local_time.max_timestamp_ms));
+}
+
 test "trace last crash record shows a crash one hour old" {
     var buf: [8192]u8 = undefined;
     const crash_at = crash_test_now_ms - 60 * 60 * 1000;
@@ -4429,6 +4606,99 @@ test "trace transcript keeps semantic table, code block, and thematic rule conte
     const rule_entry = try trace.nth("transcript_entry", 2);
     try std.testing.expectEqualStrings("assistant_thematic_rule", try testString(rule_entry, "kind"));
     try std.testing.expectEqual(@as(usize, 60), std.mem.count(u8, try testString(rule_entry, "text"), "\xe2\x94\x80"));
+}
+
+test "trace transcript masks whole secrets in answered questions of any length" {
+    // Both secrets are longer than a report row, so a wrap would split them.
+    const api_key = "sk-ant-api03-" ++ text_utils.repeat("A", 70) ++ "LEAKED_API_TAIL_987654321";
+    const answers = [_]types.QuestionAnswer{
+        .{ .question = "Paste the staging API key?", .answer = api_key },
+        .{
+            .question = "How should the webhook authenticate?",
+            .answer = "Please configure the staging webhook using Authorization: Bearer LEAKED_BEARER_SECRET_VALUE_987654",
+        },
+    };
+    var entries = [_]TestTranscriptEntry{.{ .question_answers = .{ .id = 1, .answers = &answers } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const entry = try trace.one("transcript_entry");
+    try std.testing.expectEqualStrings("question_answers", try testString(entry, "kind"));
+    const text = try testString(entry, "text");
+    try std.testing.expect(std.mem.find(u8, text, "LEAKED") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Paste the staging API key?") != null);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "[redacted]"));
+}
+
+test "trace transcript masks a secret that a line break splits" {
+    // The person typed a line break inside each secret, so no line holds one whole.
+    const api_head = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    const api_tail = text_utils.repeat("B", 30) ++ "LEAKTAIL123";
+    var typed = ("Here is the key " ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    // The same secrets on a line of their own, after a line that ends in a word.
+    var own_line = ("Here is my key\n" ++ api_head ++ "\n" ++ api_tail ++ " thanks").*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &typed } } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "Authorization: Bearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        .{ .user_turn = .{ .id = 3, .turn = .{ .text = &own_line } } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "Use this header\nBearer HEADPART1234567890\nLEAKBEARERTAIL987 done" } },
+        // A notice draws its body's later lines indented.
+        .{ .semantic_notice = .{
+            .id = 5,
+            .topic = "Key",
+            .tone = .information,
+            .body = "Saved key " ++ api_head ++ "\n" ++ api_tail ++ " ok",
+            .visibility = .compact_and_full,
+        } },
+        // A secret that starts the line after a whole one keeps its prefix.
+        .{ .raw_bytes = .{ .id = 6, .bytes = "Two keys " ++ api_head ++ "\n  Bearer LEAKADJBEARER444TOKEN ok" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "Two keys " ++ api_head ++ "\n  API_KEY='LEAKQUOTED888PASS' ok" } },
+        .{ .raw_bytes = .{ .id = 8, .bytes = api_head ++ "\nBearer HEADPART1234567890\nLEAKCHAIN555 end" } },
+        // A code block draws a rule before each line.
+        .{ .assistant_code_block = .{ .id = 9, .block = .{
+            .language = @constCast("sh"),
+            .code = @constCast("token = " ++ api_head ++ "\n" ++ api_tail ++ "LEAKCODE\n"),
+        } } },
+        // A token longer than a kilobyte, as an OIDC token can be.
+        .{ .raw_bytes = .{ .id = 10, .bytes = "Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\nLEAKLONGJWT333 ok" } },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+    var trace = try w.trace();
+    defer trace.deinit();
+    const user = try testString(try trace.nth("transcript_entry", 0), "text");
+    try std.testing.expect(std.mem.find(u8, user, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, user, "BBBB") == null);
+    try std.testing.expect(std.mem.find(u8, user, "Here is the key") != null);
+    try std.testing.expect(std.mem.find(u8, user, " thanks") != null);
+    const raw = try testString(try trace.nth("transcript_entry", 1), "text");
+    try std.testing.expect(std.mem.find(u8, raw, "LEAK") == null);
+    try std.testing.expect(std.mem.find(u8, raw, "HEADPART") == null);
+    try std.testing.expect(std.mem.find(u8, raw, " done") != null);
+    for ([_]usize{ 2, 3, 4 }) |index| {
+        const own = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, own, "LEAK") == null);
+        try std.testing.expect(std.mem.find(u8, own, "BBBB") == null);
+        try std.testing.expect(std.mem.find(u8, own, "HEADPART") == null);
+    }
+    try std.testing.expect(std.mem.find(u8, try testString(try trace.nth("transcript_entry", 2), "text"), "Here is my key") != null);
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "BBBB");
+    try expectNotIn(w.out.written(), "JJJJ");
+    for ([_]usize{ 5, 6 }) |index| {
+        const text = try testString(try trace.nth("transcript_entry", index), "text");
+        try std.testing.expect(std.mem.find(u8, text, "Two keys") != null);
+        try std.testing.expect(std.mem.find(u8, text, " ok") != null);
+    }
 }
 
 test "trace transcript strips escapes, drops banner lines, masks secrets, and counts empty entries" {
@@ -5468,7 +5738,7 @@ test "trace subagent records read the turn ring and the tool-call window" {
 
     const w = try TestWriter.create();
     defer w.destroy();
-    try writeSubagents(&w.records, &struct {}{});
+    try writeSubagents(&w.records, &struct {}{}, false);
 
     var trace = try w.trace();
     defer trace.deinit();
@@ -5865,6 +6135,48 @@ test "trace successful tool calls keep only a short result preview" {
     try expectAbsent(long_record, "args");
 }
 
+test "trace tool payloads mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    // JSON text writes each line break as the two characters `\n`.
+    var asked: diagnostics.ToolCallMetric = .{ .started_at_ms = 3000, .duration_ms = 1, .outcome = .succeeded };
+    asked.setName("ask_user_question");
+    asked.setResult("[{\"question\":\"Paste it?\",\"answer\":\"sk-ant-api03-" ++ text_utils.repeat("A", 40) ++
+        "\\nLIVEQKEY6677 ok\"},{\"question\":\"Header?\",\"answer\":\"Authorization: Bearer HEADPART1234567890\\nLIVEQBEAR0011 end\"}]");
+    diagnostics.recordToolCall(asked);
+    var shell: diagnostics.ToolCallMetric = .{ .started_at_ms = 3001, .duration_ms = 1, .outcome = .succeeded };
+    shell.setName("shell");
+    shell.setArgs("{\"command\":\"curl -H 'Authorization: Bearer HEADPART1234567890\\nLIVEQARGS2233' x\"}");
+    shell.setResult("ok");
+    diagnostics.recordToolCall(shell);
+    // A secret that starts the line after a whole one keeps its prefix, and a
+    // token longer than a kilobyte is still read whole.
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    for ([_][]const u8{
+        "{\"command\":\"true '" ++ key ++ "\\n  Bearer LIVEQREGSECOND9999'\"}",
+        "{\"command\":\"true \\\"" ++ key ++ "\\n  API_KEY='LIVEQREGQUOTED8888'\\\"\"}",
+        "{\"command\":\"curl -H 'Authorization: Bearer " ++ text_utils.repeat("J", 1100) ++ "\\nLIVEQLONGARG' x\"}",
+        "{\"command\":\"echo ok # " ++ key ++ "\\nBearer LIVEQNOINDENT9999\\nAPI_KEY='LIVEQNOINDENT8888'\"}",
+    }, 3002..) |args, started| {
+        var call: diagnostics.ToolCallMetric = .{ .started_at_ms = @intCast(started), .duration_ms = 1, .outcome = .succeeded };
+        call.setName("shell");
+        call.setArgs(args);
+        call.setResult("ok");
+        diagnostics.recordToolCall(call);
+    }
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try expectNotIn(w.out.written(), "LIVEQ");
+    try expectNotIn(w.out.written(), "HEADPART");
+    const preview = try testString(try trace.nth("tool_call", 0), "result_preview");
+    try std.testing.expect(std.mem.find(u8, preview, " ok") != null);
+    try std.testing.expect(std.mem.find(u8, preview, " end") != null);
+}
+
 test "trace tool payloads cut at the ring's bound keep whole characters" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -6034,7 +6346,7 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     search.setModel("gateway/native-search-worker");
     search.setTerminalStopReason("max_tokens");
     diagnostics.recordNetworkCall(search);
-    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200 };
+    var stopped: diagnostics.NetworkCall = .{ .started_at_ms = 3500, .duration_ms = 9, .status = 200, .cache_read_tokens = 7_000, .cache_write_tokens = 0, .first_output_ms = 6 };
     stopped.setModel("google/gemini-4-argon");
     stopped.setTerminalStopReason("other");
     stopped.setProviderStopReason("UNEXPECTED_TOOL_CALL");
@@ -6083,6 +6395,14 @@ test "trace network calls keep web search counts, stop reasons, and schema diagn
     try std.testing.expectEqualStrings("other", try testString(second, "stop_reason"));
     try std.testing.expectEqualStrings("UNEXPECTED_TOOL_CALL", try testString(second, "provider_stop_reason"));
     try expectAbsent(second, "web_search_requests");
+    try std.testing.expectEqual(@as(i64, 7_000), try testInt(second, "cache_read_tokens"));
+    try std.testing.expectEqual(@as(i64, 0), try testInt(second, "cache_write_tokens"));
+    try std.testing.expectEqual(@as(i64, 6), try testInt(second, "first_output_ms"));
+    // A call whose reply reported no cache use and streamed nothing leaves
+    // the three fields out.
+    try expectAbsent(first, "cache_read_tokens");
+    try expectAbsent(first, "cache_write_tokens");
+    try expectAbsent(first, "first_output_ms");
     const third = try trace.nth("network_call", 2);
     try std.testing.expectEqual(@as(i64, 400), try testInt(third, "status"));
     try std.testing.expectEqualStrings("GatewayBadRequest", try testString(third, "error"));
@@ -6137,6 +6457,44 @@ test "trace network names the OS error behind a call that failed as Unexpected" 
     try std.testing.expectEqualStrings("os_error", try testString(newest, "kind"));
     try std.testing.expectEqualStrings("lookup", try testString(newest, "call"));
     try std.testing.expectEqualStrings("EINVAL", try testString(try trace.nth("problem", 1), "errno_name"));
+}
+
+test "trace network calls name their provider and keep the gateway kind" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+
+    var google: diagnostics.NetworkCall = .{ .started_at_ms = 1_000, .status = 403 };
+    google.setModel("gemini-4-hydrogen");
+    google.setProvider("google");
+    diagnostics.recordNetworkCall(google);
+    var gateway: diagnostics.NetworkCall = .{ .started_at_ms = 2_000, .status = 200 };
+    gateway.setModel("zai/glm-5.2-fast");
+    gateway.setProvider("gateway");
+    diagnostics.recordNetworkCall(gateway);
+    var search: diagnostics.NetworkCall = .{ .kind = .web_search, .started_at_ms = 3_000, .status = 200 };
+    search.setModel("gateway/native-search-worker");
+    diagnostics.recordNetworkCall(search);
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeNetwork(&w.records);
+    try writeNetworkProblems(&w.records);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    const first = try trace.nth("network_call", 0);
+    try std.testing.expectEqualStrings("gateway", try testString(first, "kind"));
+    try std.testing.expectEqualStrings("google", try testString(first, "provider"));
+    const second = try trace.nth("network_call", 1);
+    try std.testing.expectEqualStrings("gateway", try testString(second, "kind"));
+    try std.testing.expectEqualStrings("gateway", try testString(second, "provider"));
+    const third = try trace.nth("network_call", 2);
+    try std.testing.expectEqualStrings("web_search", try testString(third, "kind"));
+    try expectAbsent(third, "provider");
+    // The kept failure and its problem carry the same field.
+    try std.testing.expectEqualStrings("google", try testString(try trace.one("failed_network_call"), "provider"));
+    const problem_call = try testObject(try trace.one("problem"), "call");
+    try std.testing.expectEqualStrings("google", try testString(problem_call, "provider"));
 }
 
 test "trace network keeps a failed call after later calls fill the window" {
@@ -6821,6 +7179,31 @@ test "trace last shutdown reads a report or says why it cannot" {
     try std.testing.expectEqualStrings("exit", try testString(stages[2].object, "name"));
 }
 
+test "trace failed calls and in-flight arguments mask a secret that a line break splits" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "sk-ant-api03-" ++ text_utils.repeat("A", 40);
+    recordTraceTestRun(
+        "call_split",
+        "{\"action\":\"run\",\"command\":\"echo " ++ key ++ "\\nLEAKFAILARG777\"}",
+        "FAIL_OUT " ++ key ++ "\nLEAKFAILRES666\n",
+    );
+    const history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("go") },
+        .tool_call = .{ .id = "call_2", .name = "shell", .arguments_json = "{\"command\":\"echo " ++ key ++ "\\nLEAKINFLIGHT222\"}" },
+        .completed_tool_names = &.{},
+    } }};
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null);
+    try writeInterruptedTurn(&w.records, &history);
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(usize, 1), trace.count("failed_tool_call"));
+    try expectNotIn(w.out.written(), "LEAK");
+    try expectNotIn(w.out.written(), "AAAA");
+}
+
 test "trace interrupted turn keeps the in-flight tool and masks its arguments" {
     var args_buf: [tool_args_max_bytes + 40]u8 = @splat('x');
     const secret = "{\"command\":\"PASSWORD=abcdefghijklmnop make\",\"pad\":\"";
@@ -6871,6 +7254,9 @@ test "trace permissions and MCP servers become records with errors masked" {
         pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
             return self.statuses;
         }
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            return self.statuses;
+        }
     };
     var stub: StubApp = .{ .statuses = &.{
         .{ .name = "ok", .state = .ready, .transport = .http, .tools = 3, .signed_in = true, .needs_login = false },
@@ -6885,8 +7271,8 @@ test "trace permissions and MCP servers become records with errors masked" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writePermissions(&w.records, &grants);
-    try writeRuntimeContext(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeRuntimeContext(&w.records, &stub, false);
+    try writeMcpHostProblems(&w.records, &stub, false);
     var trace = try w.trace();
     defer trace.deinit();
     try expectNotIn(w.out.written(), "abcdefghijklmnop");
@@ -6926,10 +7312,33 @@ test "trace permissions and MCP servers become records with errors masked" {
     var no_host: NoHost = .{};
     const bare = try TestWriter.create();
     defer bare.destroy();
-    try writeRuntimeContext(&bare.records, &no_host);
+    try writeRuntimeContext(&bare.records, &no_host, false);
     var bare_trace = try bare.trace();
     defer bare_trace.deinit();
     try std.testing.expectEqual(@as(i64, 0), try testInt(try bare_trace.one("runtime_context"), "mcp_servers"));
+}
+
+test "trace permission grants mask the secrets in an always-approved command" {
+    const bearer = "TraceGrantBearer1234567890abcdef";
+    const api_key = "sk-ant-api03-TraceGrantKey1234567890abcdef";
+    const command = "curl -H 'Authorization: Bearer " ++ bearer ++ "' -H 'x-api-key: " ++ api_key ++ "' https://example.com";
+    const grants = [_]types.PermissionGrant{
+        .{ .tool_name = @constCast("shell"), .target_path = @constCast(command), .shell_epoch = 0 },
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writePermissions(&w.records, &grants);
+    var trace = try w.trace();
+    defer trace.deinit();
+
+    try expectNotIn(w.out.written(), bearer);
+    try expectNotIn(w.out.written(), api_key);
+    const grant = try trace.one("permission_grant");
+    try std.testing.expectEqualStrings("shell", try testString(grant, "tool"));
+    try std.testing.expectEqualStrings(
+        "curl -H 'Authorization: [redacted]' -H 'x-api-key: [redacted]' https://example.com",
+        try testString(grant, "target"),
+    );
 }
 
 test "trace lists how MCP sign-ins ended and names the newest reason for a server that needs a login" {
@@ -6945,6 +7354,9 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
         statuses: []const Status,
         events: sign_in_events.Snapshot,
         pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            return self.statuses;
+        }
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) !?[]const Status {
             return self.statuses;
         }
         pub fn mcpHostSignInEvents(self: *@This(), _: std.mem.Allocator) !sign_in_events.Snapshot {
@@ -6970,7 +7382,7 @@ test "trace lists how MCP sign-ins ended and names the newest reason for a serve
     const w = try TestWriter.create();
     defer w.destroy();
     try writeMcpSignIns(&w.records, &stub);
-    try writeMcpHostProblems(&w.records, &stub);
+    try writeMcpHostProblems(&w.records, &stub, false);
     try std.testing.expect(std.mem.find(u8, w.out.written(), "\x1b") == null);
     var trace = try w.trace();
     defer trace.deinit();
@@ -7122,8 +7534,10 @@ test "a review record lists each send to the reviewer" {
     diagnostics.resetSession();
     defer diagnostics.resetSession();
     const sends = [_]diagnostics.AutoReviewAttempt{
-        .{ .result = .timed_out, .elapsed_ms = 30_001 },
-        .{ .result = .answered, .elapsed_ms = 900 },
+        .init(.timed_out, 30_001, "Timeout", 0),
+        .init(.transient_failure, 12, "ConnectionSetupTimedOut", 0),
+        .init(.transient_failure, 40, "", 503),
+        .init(.answered, 900, "", 0),
     };
     diagnostics.recordAutoReview(.{
         .outcome = .clear,
@@ -7131,6 +7545,7 @@ test "a review record lists each send to the reviewer" {
         .call_id = "call_retried",
         .tool_name = "shell",
         .attempts = &sends,
+        .attempts_omitted = 2,
         .at_ms = 1_700_000_000_000,
     });
     diagnostics.recordAutoReview(.{
@@ -7148,13 +7563,22 @@ test "a review record lists each send to the reviewer" {
     const retried = try trace.nth("auto_review", 0);
     try std.testing.expectEqualStrings("call_retried", try testString(retried, "call_id"));
     const items = retried.get("attempts").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqual(@as(usize, 4), items.len);
     try std.testing.expectEqualStrings("timed_out", try testString(items[0].object, "result"));
     try std.testing.expectEqual(@as(i64, 30_001), try testInt(items[0].object, "elapsed_ms"));
-    try std.testing.expectEqualStrings("answered", try testString(items[1].object, "result"));
+    try std.testing.expectEqualStrings("Timeout", try testString(items[0].object, "error"));
+    // The reviewer error name of each failed send.
+    try std.testing.expectEqualStrings("ConnectionSetupTimedOut", try testString(items[1].object, "error"));
+    try std.testing.expectEqual(@as(i64, 503), try testInt(items[2].object, "http_status"));
+    try expectAbsent(items[2].object, "error");
+    try std.testing.expectEqualStrings("answered", try testString(items[3].object, "result"));
+    try expectAbsent(items[3].object, "error");
+    try expectAbsent(items[3].object, "http_status");
+    try std.testing.expectEqual(@as(i64, 2), try testInt(retried, "attempts_omitted"));
     // A review with no recorded sends writes no list.
     const plain = try trace.nth("auto_review", 1);
     try std.testing.expect(plain.get("attempts") == null);
+    try expectAbsent(plain, "attempts_omitted");
 }
 
 test "trace git record says when fx won't run git or the folder is not a repository" {
@@ -7734,7 +8158,7 @@ test "trace stays well formed with every ring full and a long transcript" {
     const w = try TestWriter.create();
     defer w.destroy();
     try writeHeader(&w.records, "stress", started);
-    try writeProblems(&w.records, &app);
+    try writeProblems(&w.records, &app, false);
     try writeCompaction(&w.records);
     try writeNetwork(&w.records);
     try writeModelCatalog(&w.records, &struct {}{});
@@ -7770,6 +8194,240 @@ test "trace stays well formed with every ring full and a long transcript" {
     try expectStartsWith(last_text, "AI_GATEWAY_API_KEY=[redacted]");
     try std.testing.expect(std.mem.find(u8, last_text, "\\xff\\xc3") != null);
     try expectEndsWith(last_text, "\nred line");
+}
+
+/// The first `problem` record of `kind`, or null.
+fn problemOfKind(trace: *const TestTrace, kind: []const u8) ?std.json.ObjectMap {
+    for (trace.records) |record| {
+        if (!std.mem.eql(u8, record.get("type").?.string, "problem")) continue;
+        const found = record.get("kind") orelse continue;
+        if (std.mem.eql(u8, found.string, kind)) return record;
+    }
+    return null;
+}
+
+test "crash-mode problems do not wait while a worker holds its lock" {
+    const busy_wait_ms: u32 = 500;
+    const FakeApp = struct {
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false } = .{},
+            session: struct { agent: struct { history: std.ArrayList(types.HistoryTurn) = .empty } = .{} } = .{},
+        } = .{},
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    const Probe = struct {
+        app: *FakeApp,
+        records: *TestWriter,
+        held: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        finished: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn hold(self: *@This()) void {
+            self.app.main_agent.worker.worker_mutex.lockUncancelable(io_mod.getIo());
+            self.held.set(io_mod.getIo());
+            self.release.waitUncancelable(io_mod.getIo());
+            self.app.main_agent.worker.worker_mutex.unlock(io_mod.getIo());
+        }
+
+        fn report(self: *@This()) void {
+            defer self.finished.set(io_mod.getIo());
+            const r = &self.records.records;
+            self.run(r) catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn run(self: *@This(), r: *Records) !void {
+            try r.begin("current_state");
+            try writeWorkerState(r, &self.app.main_agent.worker, true);
+            try r.end();
+            try writeProblems(r, self.app, true);
+        }
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var probe: Probe = .{ .app = &app, .records = w };
+    const holder = try std.Thread.spawn(.{}, Probe.hold, .{&probe});
+    const held = testing_event.setInTime(&probe.held);
+    const reporter = try std.Thread.spawn(.{}, Probe.report, .{&probe});
+    const finished = testing_event.setWithin(&probe.finished, busy_wait_ms);
+    probe.release.set(io_mod.getIo());
+    holder.join();
+    reporter.join();
+    try std.testing.expect(held);
+    try std.testing.expect(finished);
+    try std.testing.expect(probe.failure == null);
+
+    var trace = try w.trace();
+    defer trace.deinit();
+    const current = try trace.one("current_state");
+    const worker = (current.get("worker") orelse return error.TestExpectedWorkerStatus).object;
+    try std.testing.expectEqualStrings("unavailable", try testString(worker, "status"));
+    try expectAbsent(current, "pending_questions");
+    try std.testing.expect(problemOfKind(&trace, "active_turn") == null);
+    const busy = problemOfKind(&trace, "worker_unavailable") orelse return error.TestExpectedWorkerUnavailable;
+    try std.testing.expectEqualStrings("lock_busy", try testString(busy, "reason"));
+}
+
+test "crash-mode MCP records do not wait for saved logins to be read, and /trace still does" {
+    const Status = struct {
+        name: []const u8,
+        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
+        transport: enum { http, stdio },
+        tools: usize,
+        signed_in: bool,
+        needs_login: bool,
+        last_error: ?[]const u8 = null,
+        missing: ?[]const u8 = null,
+    };
+    const FakeApp = struct {
+        main_agent: struct {
+            worker: worker_runtime.WorkerRuntime = .{},
+            stream: struct { active: bool = false } = .{},
+            session: struct { agent: struct { history: std.ArrayList(types.HistoryTurn) = .empty } = .{} } = .{},
+        } = .{},
+        statuses: []const Status = &.{
+            .{ .name = "remote", .state = .idle, .transport = .http, .tools = 0, .signed_in = false, .needs_login = false },
+            .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
+        },
+        /// Set once the saved logins are read, as the MCP host's owner sets
+        /// `credentials_restored`.
+        credentials_restored: std.Io.Event = .unset,
+        waiting_reads: std.atomic.Value(u32) = .init(0),
+        immediate_reads: std.atomic.Value(u32) = .init(0),
+
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+
+        /// Waits for the saved logins, as `mcp_host.Runtime.statuses` does.
+        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
+            _ = self.waiting_reads.fetchAdd(1, .monotonic);
+            self.credentials_restored.waitUncancelable(io_mod.getIo());
+            return self.statuses;
+        }
+
+        pub fn mcpHostStatusesNow(self: *@This(), _: std.mem.Allocator) std.mem.Allocator.Error!?[]const Status {
+            _ = self.immediate_reads.fetchAdd(1, .monotonic);
+            return self.statuses;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.agent().worker.deinit(std.testing.allocator);
+    const Probe = struct {
+        app: *FakeApp,
+        records: *TestWriter,
+        finished: std.Io.Event = .unset,
+        failure: ?anyerror = null,
+
+        fn report(self: *@This()) void {
+            defer self.finished.set(io_mod.getIo());
+            const r = &self.records.records;
+            writeProblems(r, self.app, true) catch |err| {
+                self.failure = err;
+                return;
+            };
+            writeRuntimeContext(r, self.app, true) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    const w = try TestWriter.create();
+    defer w.destroy();
+    var probe: Probe = .{ .app = &app, .records = w };
+    const reporter = try std.Thread.spawn(.{}, Probe.report, .{&probe});
+    const finished = testing_event.setInTime(&probe.finished);
+    app.credentials_restored.set(io_mod.getIo());
+    reporter.join();
+    if (!finished) return error.CrashReportWaitedForMcpLogins;
+    try std.testing.expect(probe.failure == null);
+    try std.testing.expectEqual(@as(u32, 0), app.waiting_reads.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+
+    var trace = try w.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(i64, 2), try testInt(try trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expect(!try testBool(try trace.nth("mcp_server", 0), "signed_in"));
+    const down = problemOfKind(&trace, "mcp_server") orelse return error.TestExpectedMcpProblem;
+    try std.testing.expectEqualStrings("failed", try testString(down, "issue"));
+    try std.testing.expectEqualStrings("down", try testString(down, "name"));
+
+    // `/trace` waits for the saved logins, so `signed_in` is settled.
+    const traced = try TestWriter.create();
+    defer traced.destroy();
+    try writeProblems(&traced.records, &app, false);
+    try writeRuntimeContext(&traced.records, &app, false);
+    try std.testing.expectEqual(@as(u32, 2), app.waiting_reads.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 2), app.immediate_reads.load(.monotonic));
+}
+
+test "MCP records build for an app with only the status read that waits, and a crash report reads none" {
+    const Status = struct {
+        name: []const u8,
+        state: enum { ready, failed, retrying, missing_env, invalid_env, idle },
+        transport: enum { http, stdio },
+        tools: usize,
+        signed_in: bool,
+        needs_login: bool,
+        last_error: ?[]const u8 = null,
+        missing: ?[]const u8 = null,
+    };
+    // A `/trace`-only stub: it has no `mcpHostStatusesNow`.
+    const StubApp = struct {
+        statuses: []const Status,
+        reads: usize = 0,
+
+        pub fn mcpHostStatuses(self: *@This(), _: std.mem.Allocator) !?[]const Status {
+            self.reads += 1;
+            return self.statuses;
+        }
+    };
+    var stub: StubApp = .{ .statuses = &.{
+        .{ .name = "down", .state = .failed, .transport = .stdio, .tools = 0, .signed_in = false, .needs_login = false, .last_error = "it fell over" },
+    } };
+    const traced = try TestWriter.create();
+    defer traced.destroy();
+    try writeRuntimeContext(&traced.records, &stub, false);
+    try writeMcpHostProblems(&traced.records, &stub, false);
+    var trace = try traced.trace();
+    defer trace.deinit();
+    try std.testing.expectEqual(@as(i64, 1), try testInt(try trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqualStrings("down", try testString(try trace.one("mcp_server"), "name"));
+    try std.testing.expectEqualStrings("failed", try testString(try trace.one("problem"), "issue"));
+    try std.testing.expectEqual(@as(usize, 2), stub.reads);
+
+    // A crash report never calls the read that waits, so it lists no server.
+    const crashed = try TestWriter.create();
+    defer crashed.destroy();
+    try writeRuntimeContext(&crashed.records, &stub, true);
+    try writeMcpHostProblems(&crashed.records, &stub, true);
+    var crash_trace = try crashed.trace();
+    defer crash_trace.deinit();
+    try std.testing.expectEqual(@as(i64, 0), try testInt(try crash_trace.one("runtime_context"), "mcp_servers"));
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("mcp_server"));
+    try std.testing.expectEqual(@as(usize, 0), crash_trace.count("problem"));
+    try std.testing.expectEqual(@as(usize, 2), stub.reads);
+}
+
+test "crash-mode git record is skipped and runs no git" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeGit(&w.records, "/nonexistent-fx-2172", true);
+    var trace = try w.trace();
+    defer trace.deinit();
+    const git = try trace.one("git");
+    try std.testing.expectEqualStrings("skipped", try testString(git, "status"));
+    try std.testing.expectEqualStrings("crash_report", try testString(git, "reason"));
+    try expectAbsent(git, "repository");
+    try expectAbsent(git, "branch");
+    try expectAbsent(git, "error");
 }
 
 test "trace log path for a report never falls back to a refused FX_TRACE_LOG" {

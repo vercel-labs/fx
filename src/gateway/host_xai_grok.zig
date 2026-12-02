@@ -13,6 +13,7 @@ const host_stream = @import("host_stream_provider.zig");
 const host_model_catalog = @import("host_model_catalog.zig");
 const xai_grok = @import("xai_grok.zig");
 const xai_grok_models = @import("xai_grok_models.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -27,6 +28,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = responses_protocol.selectReplayParts,
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     };
 }
 
@@ -144,6 +146,18 @@ const reply_sse =
     "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\"}}\n\n" ++
     "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"libfx on grok\"}\n\n" ++
     "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":23,\"output_tokens\":7}}}\n\n";
+
+test "host Grok replies bind their reasoning as native Grok replies do" {
+    var fake = FakeTransport{ .responses = &.{} };
+    defer fake.deinit();
+    var context = Context{ .transport = fake.transport() };
+    const adapter = provider(&context);
+    for ([_][]const u8{ "grok-4.20", "gemini-4-hydrogen", "claude-opus-4-6", "anthropic/claude-opus-4.6", "gpt-6.1-sol", "gpt-5.4-mini" }) |model| {
+        try std.testing.expectEqual(xai_grok.agent_stream_provider.bindsReasoning(model), adapter.bindsReasoning(model));
+    }
+    try std.testing.expect(adapter.bindsReasoning("claude-opus-4-6"));
+    try std.testing.expect(!adapter.bindsReasoning("grok-4.20"));
+}
 
 test "host Grok stream sends the CLI's request with subscription headers but no credentials" {
     var fake = FakeTransport{

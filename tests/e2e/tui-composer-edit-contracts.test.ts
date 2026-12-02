@@ -13,16 +13,19 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   hasEmptyComposer,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 
 const HAS_TMUX = tmuxAvailable();
@@ -35,7 +38,7 @@ const PASTE_END = ["1b", "5b", "32", "30", "31", "7e"] as const;
 const SUFFIX_IGNORED_NOTICE = "Input that arrived right after the paste was ignored.";
 const UNSUPPORTED_BYTES_NOTICE = "Pasted text contains unsupported bytes and was not added to the draft.";
 const CLIPBOARD_CHECK_TRACE = "composer paste empty action=clipboard_image";
-const MODEL_PICKER_BORROW_TRACE = "composer paste empty action=none reason=model_picker_borrows_composer";
+const MENU_BORROW_TRACE = "composer paste empty action=none reason=menu_borrows_composer";
 const CONTROL_ONLY_PASTE_TRACE = "composer paste dropped bytes=2 reason=unsupported_bytes";
 const MANAGED_REVIEW_BODY = "GROUP_C_MANAGED_REVIEW_BODY";
 const WORKSPACE_REVIEW_BODY = "GROUP_C_WORKSPACE_REVIEW_BODY";
@@ -45,10 +48,14 @@ let root: string | null = null;
 let stderrPath: string | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 let fixtureImagePath: string | null = null;
+let ptyFx: ReturnType<typeof Bun.spawn> | null = null;
 
 afterEach(async () => {
   await session?.kill();
   session = null;
+  ptyFx?.kill();
+  await ptyFx?.exited;
+  ptyFx = null;
   gateway?.stop();
   gateway = null;
   if (root) rmSync(root, { recursive: true, force: true });
@@ -137,7 +144,7 @@ async function startFx(
   }
 
   session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: workspace,
     env: {
       HOME: home,
@@ -207,7 +214,7 @@ async function waitForCompletedTurn(active: TmuxSession, count: number): Promise
       pane.includes(`edit contract complete ${count}`) &&
       hasEmptyComposer(pane) &&
       !pane.includes("esc interrupt") &&
-      !pane.includes("Thinking"),
+      turnSettled(pane),
     TIMEOUT,
   );
 }
@@ -417,7 +424,7 @@ tmuxTest(
     );
 
     await active.sendHexBytes([...PASTE_START, ...PASTE_END]);
-    await waitForTraceOrExit(active, MODEL_PICKER_BORROW_TRACE);
+    await waitForTraceOrExit(active, MENU_BORROW_TRACE);
     const pane = await active.waitForPane((pane) => pane.includes("esc close"), TIMEOUT);
     expect(pane).toContain("Models");
     expect(readFileSync(join(root!, "trace.log"), "utf8")).not.toContain(CLIPBOARD_CHECK_TRACE);
@@ -875,7 +882,7 @@ tmuxTest(
     pasteLines.push("", "- PENDING_PROBE_LAST_LINE");
 
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: workspace,
       width: 168,
       height: 75,
@@ -1131,7 +1138,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1162,7 +1169,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1227,7 +1234,7 @@ for (
         (pane) =>
           pane.includes("edit contract complete") &&
           pane.includes("┃") &&
-          !pane.includes("Thinking"),
+          turnSettled(pane),
         TIMEOUT,
       );
 
@@ -1267,7 +1274,7 @@ tmuxTest(
       (pane) =>
         pane.includes("edit contract complete") &&
         pane.includes("┃") &&
-        !pane.includes("Thinking"),
+        turnSettled(pane),
       TIMEOUT,
     );
 
@@ -1422,6 +1429,432 @@ tmuxTest(
     await waitForGatewayRequest(4);
     expect(finalUserText(3)).toBe("DELETE_OK");
     expectCleanRuntime(active);
+  },
+  TIMEOUT,
+);
+
+const ONE_PIXEL_PNG_BASE64 =
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const CLIPBOARD_IMAGE_REQUEST = "\x1b[?5522$p\x1b]5522;type=read;aW1hZ2UvcG5n\x1b\\";
+
+let ptyOutput = "";
+// Called by the pty's data handler when fx writes more output.
+let onPtyOutput: (() => void) | null = null;
+
+function visibleText(output: string): string {
+  return output
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, "")
+    .replace(/\x1b\[[0-9;?<>=]*[ -\/]*[@-~]/g, "");
+}
+
+// Waits on fx's output, not on a clock: each check runs when fx writes more.
+// The test's own timeout bounds the wait.
+async function waitForOutput(check: () => boolean, label: string): Promise<void> {
+  const exited = ptyFx!.exited.then(() => `fx exited while waiting for ${label}`);
+  while (!check()) {
+    const reason = await Promise.race([
+      new Promise<null>((resolve) => {
+        onPtyOutput = () => resolve(null);
+      }),
+      exited,
+    ]);
+    if (reason) throw new Error(reason);
+  }
+}
+
+function writeToFx(bytes: string): void {
+  ptyFx!.terminal!.write(bytes);
+}
+
+// tmux keeps the kitty clipboard protocol (OSC 5522) from the pane, so these
+// tests are the terminal themselves: they run fx on its own pty and answer the
+// way Ghostty 1.4 and kitty answer over SSH.
+// A test that sets `answer` gets every gateway request; the others get one
+// final reply.
+async function startFxOnPty(answer?: (body: string) => Response | Promise<Response>): Promise<void> {
+  root = realpathSync(mkdtempSync(join(tmpdir(), "fx-terminal-clipboard-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({}));
+  const options = {
+    models: [{
+      id: FAKE_GATEWAY_MODEL,
+      type: "language",
+      tags: ["vision", "file-input", "tool-use"],
+      context_window: 200_000,
+      max_tokens: 8_000,
+    }],
+  };
+  gateway = answer
+    ? startDynamicFakeGateway(answer, options)
+    : startFakeGateway([fakeGatewayFinalText("clipboard image received")], options);
+
+  ptyOutput = "";
+  ptyFx = Bun.spawn([FX_BIN], {
+    cwd: workspace,
+    env: fxChildEnv({
+      HOME: home,
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      // fx is on the far side of SSH, so the terminal must send the image.
+      SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22",
+      TMUX: undefined,
+      AI_GATEWAY_API_KEY: "fake-terminal-clipboard-key",
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+    }),
+    terminal: {
+      cols: 112,
+      rows: 32,
+      data(terminal, chunk) {
+        const text = Buffer.from(chunk).toString("latin1");
+        ptyOutput += text;
+        // Answer the queries every terminal answers.
+        if (text.includes("\x1b[6n")) terminal.write("\x1b[32;1R");
+        if (text.includes("\x1b[c")) terminal.write("\x1b[?62;22;52c");
+        const wake = onPtyOutput;
+        onPtyOutput = null;
+        wake?.();
+      },
+    },
+  });
+  await waitForOutput(() => visibleText(ptyOutput).includes("Run /help for commands"), "the composer");
+}
+
+// Presses Ctrl+V and waits for fx to ask the terminal for the image.
+async function requestClipboardImage(): Promise<void> {
+  const beforeRequest = ptyOutput.length;
+  writeToFx("\x16");
+  await waitForOutput(
+    () => ptyOutput.slice(beforeRequest).includes(CLIPBOARD_IMAGE_REQUEST),
+    "the clipboard request",
+  );
+}
+
+test(
+  "Ctrl+V over SSH attaches the image the terminal sends with OSC 5522",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`);
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(() => visibleText(ptyOutput).includes("[Image 1]"), "the image badge");
+
+    writeToFx(" describe");
+    writeToFx("\r");
+    await waitForGatewayRequest();
+
+    expect(finalUserText()).toBe("[Image #1] describe");
+    expect(userParts().filter((part) => part.type === "file")).toHaveLength(1);
+    // No byte of the reply reached the composer or the screen.
+    expect(visibleText(ptyOutput)).not.toContain("status=");
+    expect(visibleText(ptyOutput)).not.toContain(ONE_PIXEL_PNG_BASE64.slice(0, 16));
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "a clipboard reply that stalls inside its prefix never reaches the composer",
+  async () => {
+    await startFxOnPty();
+    await requestClipboardImage();
+    writeToFx("\x1b[?5522;2$y");
+
+    // The network stalls after the first bytes of the next packet. With a
+    // request open, fx holds them, gives up after a second, and says so.
+    const beforeStall = ptyOutput.length;
+    writeToFx("\x1b]5");
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeStall)).includes("didn't send the clipboard image"),
+      "the timeout notice",
+    );
+
+    // The rest of the packet arrives late, then the person types.
+    writeToFx("522;type=read:status=OK\x1b\\");
+    writeToFx("zq9");
+    await waitForOutput(() => visibleText(ptyOutput.slice(beforeStall)).includes("zq9"), "the typed text");
+
+    const screen = visibleText(ptyOutput.slice(beforeStall));
+    expect(screen).not.toContain("type=read");
+    expect(screen).not.toContain("5522");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+function sendPasteEventListing(passwordBase64: string, mimes: string): void {
+  writeToFx(`\x1b]5522;type=read:status=OK:pw=${passwordBase64}\x1b\\`);
+  writeToFx(`\x1b]5522;type=read:status=DATA:mime=Lg==;${Buffer.from(mimes).toString("base64")}\x1b\\`);
+  writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+}
+
+test(
+  "kitty paste event enables mode 5522 on startup and disables it on exit",
+  async () => {
+    await startFxOnPty();
+    expect(ptyOutput).toContain("\x1b[?5522h");
+
+    const beforeExit = ptyOutput.length;
+    writeToFx("\x03");
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeExit)).includes("press ctrl+c again to exit"),
+      "the ctrl+c exit prompt",
+    );
+    writeToFx("\x03");
+    await ptyFx!.exited;
+
+    expect(ptyFx!.exitCode).toBe(0);
+    expect(ptyOutput.slice(beforeExit)).toContain("\x1b[?5522l");
+  },
+  TIMEOUT,
+);
+
+test(
+  "kitty paste event reads text/plain with password and pastes into composer",
+  async () => {
+    await startFxOnPty();
+    const beforeListing = ptyOutput.length;
+    sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+
+    const expectedRead = "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\";
+    await waitForOutput(
+      () => ptyOutput.slice(beforeListing).includes(expectedRead),
+      "the paste event text read request",
+    );
+
+    const beforeReply = ptyOutput.length;
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(
+      `\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from("hello from a paste event").toString("base64")}\x1b\\`,
+    );
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeReply)).includes("hello from a paste event"),
+      "the pasted text in the composer",
+    );
+
+    const screen = visibleText(ptyOutput.slice(beforeListing));
+    expect(screen).not.toContain("status=");
+    expect(screen).not.toContain("secret123");
+    expect(screen).not.toContain("c2VjcmV0MTIz");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "kitty paste event reads image/png when only image/png is listed",
+  async () => {
+    await startFxOnPty();
+    const beforeListing = ptyOutput.length;
+    sendPasteEventListing("c2VjcmV0MTIz", "image/png");
+
+    const expectedRead = "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;aW1hZ2UvcG5n\x1b\\";
+    await waitForOutput(
+      () => ptyOutput.slice(beforeListing).includes(expectedRead),
+      "the paste event image read request",
+    );
+
+    const beforeReply = ptyOutput.length;
+    writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+    writeToFx(`\x1b]5522;type=read:status=DATA:mime=aW1hZ2UvcG5n;${ONE_PIXEL_PNG_BASE64}\x1b\\`);
+    writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeReply)).includes("[Image 1]"),
+      "the pasted image badge",
+    );
+
+    const screen = visibleText(ptyOutput.slice(beforeListing));
+    expect(screen).not.toContain("status=");
+    expect(screen).not.toContain(ONE_PIXEL_PNG_BASE64.slice(0, 16));
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "kitty paste event EPERM disables mode 5522, shows notice, and leaves bracketed paste working",
+  async () => {
+    await startFxOnPty();
+    const beforeListing = ptyOutput.length;
+    sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+
+    const expectedRead = "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\";
+    await waitForOutput(
+      () => ptyOutput.slice(beforeListing).includes(expectedRead),
+      "the paste event text read request",
+    );
+
+    const beforeDenial = ptyOutput.length;
+    writeToFx("\x1b]5522;type=read:status=EPERM\x1b\\");
+    await waitForOutput(
+      () =>
+        ptyOutput.slice(beforeDenial).includes("\x1b[?5522l") &&
+        visibleText(ptyOutput.slice(beforeDenial)).includes(
+          "The terminal blocked fx from reading the clipboard, so fx turned off paste events. Paste again.",
+        ),
+      "paste events disable and denial notice",
+    );
+
+    const beforeBracketed = ptyOutput.length;
+    writeToFx("\x1b[200~after\x1b[201~");
+    await waitForOutput(
+      () => visibleText(ptyOutput.slice(beforeBracketed)).includes("after"),
+      "bracketed paste after denial",
+    );
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+const PASTE_DROPPED_NOTICE = "this prompt doesn't take pasted text";
+
+function sendPasteEventText(text: string): void {
+  writeToFx("\x1b]5522;type=read:status=OK\x1b\\");
+  writeToFx(`\x1b]5522;type=read:status=DATA:mime=dGV4dC9wbGFpbg==;${Buffer.from(text).toString("base64")}\x1b\\`);
+  writeToFx("\x1b]5522;type=read:status=DONE\x1b\\");
+}
+
+// The main agent starts a subagent, and the subagent asks one question. fx
+// sends a subagent's question to its parent, so main asks the person in its
+// own box. The subagent asks only once the test calls `showQuestion`, so the
+// test can open a menu first. `answers` gets each request that carries the
+// person's answer.
+function heldSubagentQuestion(question: string) {
+  let showQuestion!: () => void;
+  const shown = new Promise<void>((resolve) => {
+    showQuestion = resolve;
+  });
+  const answers: string[] = [];
+  const subagentQuestion = "PASTE_EVENT_SUBAGENT_QUESTION which way should I go?";
+  const options = [{ label: "OptAlpha" }, { label: "OptBeta" }];
+  const answer = async (body: string): Promise<Response> => {
+    if (body.includes("PASTE_EVENT_SUBAGENT_TASK") && !body.includes("PASTE_EVENT_MAIN_TURN")) {
+      if (body.includes('"ask_1"')) return fakeGatewayFinalText("SUBAGENT_DONE");
+      await shown;
+      return fakeGatewayToolCall("ask_1", "ask_user_question", {
+        questions: [{ question: subagentQuestion, options }],
+      });
+    }
+    if (!body.includes('"spawn_1"')) {
+      return fakeGatewayToolCall("spawn_1", "subagent", {
+        request: { action: "message", agent: "helper", message: "PASTE_EVENT_SUBAGENT_TASK" },
+      });
+    }
+    if (body.includes('"main_ask_1"')) {
+      answers.push(body);
+      return fakeGatewayFinalText("MAIN_ANSWERED");
+    }
+    if (body.includes(subagentQuestion)) {
+      return fakeGatewayToolCall("main_ask_1", "ask_user_question", { questions: [{ question, options }] });
+    }
+    return fakeGatewayFinalText("MAIN_DONE");
+  };
+  return { answer, answers, showQuestion };
+}
+
+async function runMainTurnWithHeldQuestion(): Promise<void> {
+  writeToFx("PASTE_EVENT_MAIN_TURN\r");
+  await waitForOutput(() => visibleText(ptyOutput).includes("MAIN_DONE"), "the main turn's reply");
+}
+
+async function waitForScreenText(text: string, since: number, label: string): Promise<void> {
+  await waitForOutput(() => visibleText(ptyOutput.slice(since)).includes(text), label);
+}
+
+// Shows the held question, moves to its freeform row, and pastes `text` with
+// a paste event, then sends the answer. Fails at once if fx drops the paste.
+// Returns where fx's output stood when the answer was sent.
+async function pasteEventIntoFreeformAnswer(
+  held: ReturnType<typeof heldSubagentQuestion>,
+  question: string,
+  text: string,
+): Promise<number> {
+  const beforeQuestion = ptyOutput.length;
+  held.showQuestion();
+  await waitForScreenText(question, beforeQuestion, "main's question");
+
+  const beforeUp = ptyOutput.length;
+  writeToFx("\x1b[A");
+  await waitForOutput(() => ptyOutput.length > beforeUp, "the freeform row");
+
+  const beforePaste = ptyOutput.length;
+  sendPasteEventListing("c2VjcmV0MTIz", "text/plain");
+  const expectedRead = "\x1b]5522;type=read:pw=c2VjcmV0MTIz:name=UGFzdGUgZXZlbnQ=;dGV4dC9wbGFpbg==\x1b\\";
+  await waitForOutput(
+    () =>
+      ptyOutput.slice(beforePaste).includes(expectedRead) ||
+      visibleText(ptyOutput.slice(beforePaste)).includes(PASTE_DROPPED_NOTICE),
+    "the paste event read request or the drop notice",
+  );
+  expect(visibleText(ptyOutput.slice(beforePaste))).not.toContain(PASTE_DROPPED_NOTICE);
+
+  const beforeReply = ptyOutput.length;
+  sendPasteEventText(text);
+  await waitForScreenText(text, beforeReply, "the pasted answer");
+
+  const beforeSubmit = ptyOutput.length;
+  writeToFx("\r");
+  await waitForOutput(() => held.answers.length > 0, "main's next request");
+  expect(held.answers[0]).toContain(text);
+  return beforeSubmit;
+}
+
+test(
+  "kitty paste event answers a freeform question over the /login key field and leaves the field open",
+  async () => {
+    const question = "QUESTION_OVER_KEY pick one";
+    const held = heldSubagentQuestion(question);
+    await startFxOnPty(held.answer);
+    await runMainTurnWithHeldQuestion();
+
+    let since = ptyOutput.length;
+    writeToFx("/login\r");
+    await waitForOutput(() => {
+      const screen = visibleText(ptyOutput.slice(since));
+      return screen.includes("vercel") && screen.includes("codex");
+    }, "the /login providers");
+    since = ptyOutput.length;
+    writeToFx("\r");
+    await waitForScreenText("api-key", since, "the vercel sign-in methods");
+    since = ptyOutput.length;
+    writeToFx("\x1b[B\r");
+    await waitForScreenText("paste a key", since, "the api key list");
+    since = ptyOutput.length;
+    writeToFx("\x1b[B\r");
+    await waitForScreenText("Paste or type a key", since, "the api key field");
+
+    const beforeSubmit = await pasteEventIntoFreeformAnswer(held, question, "pasted-answer-over-key");
+    await waitForScreenText("Paste or type a key", beforeSubmit, "the api key field after the answer");
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "kitty paste event answers a freeform question over an open /fork list and leaves the list open",
+  async () => {
+    const question = "QUESTION_OVER_FORK pick one";
+    const held = heldSubagentQuestion(question);
+    await startFxOnPty(held.answer);
+    await runMainTurnWithHeldQuestion();
+
+    const beforeFork = ptyOutput.length;
+    writeToFx("/fork\r");
+    await waitForScreenText("Select a prompt to fork before", beforeFork, "the /fork list");
+
+    const beforeSubmit = await pasteEventIntoFreeformAnswer(held, question, "pasted-answer-over-fork");
+    await waitForScreenText("Select a prompt to fork before", beforeSubmit, "the /fork list after the answer");
+    expect(ptyFx!.exitCode).toBeNull();
   },
   TIMEOUT,
 );

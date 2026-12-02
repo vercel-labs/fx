@@ -540,7 +540,7 @@ fn splitTable(
             return error.MalformedTableRow;
         }
         in_table = true;
-        if (std.mem.startsWith(u8, line, "| Today |") or std.mem.startsWith(u8, line, "| --- |")) continue;
+        if (std.mem.startsWith(u8, line, "| Before |") or std.mem.startsWith(u8, line, "| --- |")) continue;
         if (count == rows.len) return error.TableTooLong;
         const cells = tableRowCells(cells_per_row, line) orelse {
             failure.line = line;
@@ -628,9 +628,9 @@ fn namesTableWithRows(comptime count: usize) []const u8 {
     return table;
 }
 
-test "the table of names in use today gives each name one valid new name" {
-    const table = section(fx_spec.bytes, "Names in use today") orelse {
-        std.debug.print("sh-fx.md has no \"Names in use today\" section\n", .{});
+test "the table of names fx used before gives each name one valid new name" {
+    const table = section(fx_spec.bytes, "Names fx used before sh.fx") orelse {
+        std.debug.print("sh-fx.md has no \"Names fx used before sh.fx\" section\n", .{});
         return error.TestUnexpectedResult;
     };
     var failure: TableFailure = .{};
@@ -854,9 +854,9 @@ fn keysTableWithRows(comptime count: usize) []const u8 {
     return table;
 }
 
-test "the table of keys in use today gives each key one valid new name" {
-    const table = section(fx_spec.bytes, "Keys in use today") orelse {
-        std.debug.print("sh-fx.md has no \"Keys in use today\" section\n", .{});
+test "the table of keys fx used before gives each key one valid new name" {
+    const table = section(fx_spec.bytes, "Keys fx used before sh.fx") orelse {
+        std.debug.print("sh-fx.md has no \"Keys fx used before sh.fx\" section\n", .{});
         return error.TestUnexpectedResult;
     };
     var failure: TableFailure = .{};
@@ -971,7 +971,7 @@ test "a keys table ends at its first empty line" {
 
 test "a keys table with no rows fails" {
     try expectKeysTableError(error.TableHasNoRows, "");
-    try expectKeysTableError(error.TableHasNoRows, "| Today | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
+    try expectKeysTableError(error.TableHasNoRows, "| Before | Where | New | Kind | What it carries |\n| --- | --- | --- | --- | --- |\n");
 }
 
 /// What a backticked span of sh-fx.md is, before its name is checked.

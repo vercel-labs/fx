@@ -1,13 +1,17 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 const io_mod = @import("../core/shared/io.zig");
+const local_time = @import("../core/shared/local_time.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const agent_frame = @import("../core/shared/agent_frame.zig");
 const recovery_prompt = @import("../core/shared/recovery_prompt.zig");
+const turn_continuation = @import("../core/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("jsonrpc.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
+const sh_fx = @import("sh_fx.zig");
 const acp_types = @import("types.zig");
 const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
@@ -43,6 +47,10 @@ const credentials = @import("../core/auth/credentials.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const mode_registry = @import("../core/modes/mode_registry.zig");
 const types = @import("../core/shared/types.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const fake_server = @import("../core/mcp_host/fake_server.zig");
+const mcp_runtime = @import("../core/mcp_host/runtime.zig");
+const builtin_tools = @import("../builtins/tools.zig");
 const context_contract = @import("../core/workspace/context_contract.zig");
 const test_builtin_gateway = if (builtin.is_test)
     @import("../builtins/gateway.zig")
@@ -53,7 +61,7 @@ const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
 const writeJsonStr = jsonrpc.writeJsonStr;
 
-/// The session id a `libfx/new` request names, or null when it names none.
+/// The session id a `_sh.fx/session/new` request names, or null when it names none.
 /// The id reaches gateway headers, so it must pass the session layout rules.
 /// Caller owns the returned slice.
 fn requestedLibfxSessionId(alloc: Allocator, params_raw: ?[]const u8) error{ InvalidSessionId, OutOfMemory }!?[]u8 {
@@ -116,6 +124,9 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
     }
 }
 
+/// `_sh.fx/session/new`: creates a session for a host that keeps its own
+/// journal, with an id the host may choose, optional hooks, and the host's
+/// instructions as ACP's `systemPrompt`.
 pub fn handleNewLibfxSession(
     state: *server.ServerState,
     alloc: Allocator,
@@ -132,12 +143,20 @@ pub fn handleNewLibfxSession(
     };
     var requested_owned = requested != null;
     defer if (requested_owned) alloc.free(requested.?);
-    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
+    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw, state.extensions.contains(.hooks)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = libfx_hooks.parseErrorMessage(err) }),
     };
-    server.stopSubagentsForSwitch(state);
-    try server.releaseActiveSession(state);
+    // A host's instructions arrive as ACP's `systemPrompt` in append mode.
+    var client_system_prompt = client_instructions.parse(state.alloc, msg.params_raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = client_instructions.parseErrorMessage(err),
+        }),
+    };
+    defer if (client_system_prompt) |text| state.alloc.free(text);
+    server.closeSessionsBeforeOpen(state);
     requested_owned = false;
     const session_id = requested orelse try session_store.generateSessionId(alloc);
     var session_id_owned = true;
@@ -145,21 +164,19 @@ pub fn handleNewLibfxSession(
     const model = try alloc.dupe(u8, state.selected_model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model);
-    var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
+    var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
 
-    const start = server.loadStartingMode(state, alloc);
-    state.active_session = .{
+    const start = server.loadStartingMode(state, alloc, state.launch.root);
+    const session = try openOneSession(state, .{
         .observer_hooks = observer_hooks,
         .session_id = session_id,
         .model = model,
         .provider = state.provider,
         .mode = start.id,
-        .workspace_root = state.workspace_root,
-        .api_key = state.api_key,
-        .credential_source = state.credential_source,
-        .account_id = state.account_id,
+        .workspace_root = &.{},
+        .api_key = &.{},
         .agent_step_limit = state.agent_step_limit,
         .max_tool_result_bytes = state.max_tool_result_bytes,
         .fast_mode = state.fast_mode,
@@ -171,21 +188,23 @@ pub fn handleNewLibfxSession(
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
-    };
+        .client_system_prompt = client_system_prompt orelse &.{},
+    });
+    client_system_prompt = null;
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
-    try writeNewSessionResponse(state, alloc, msg, session_id, observer_hooks);
+    try writeNewSessionResponse(state, alloc, msg, session, observer_hooks);
 }
 
 pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
-    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
+    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw, state.extensions.contains(.hooks)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = libfx_hooks.parseErrorMessage(err) }),
     };
-    try server.releaseActiveSession(state);
+    server.closeSessionsBeforeOpen(state);
 
-    var durable = try freshAcpState(state, alloc, state.workspace_root);
+    var durable = try freshAcpState(state, alloc, state.launch.root);
     var durable_owned = true;
     defer if (durable_owned) durable.deinit(alloc);
     const session_id = try alloc.dupe(u8, durable.id);
@@ -194,7 +213,7 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     const model = try alloc.dupe(u8, durable.preferences.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model);
-    var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
+    var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
     const revision = js_host_session_store.commit(alloc, durable, null) catch
@@ -205,19 +224,16 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
     var revision_owned = true;
     defer if (revision_owned) alloc.free(revision);
 
-    const start = server.loadStartingMode(state, alloc);
-    state.active_session = .{
+    const start = server.loadStartingMode(state, alloc, state.launch.root);
+    const session = try openOneSession(state, .{
         .session_id = session_id,
         .wasm_state = durable,
         .wasm_revision = revision,
         .model = model,
         .provider = durable.preferences.provider,
         .mode = start.id,
-        .workspace_root = state.workspace_root,
-        .api_key = state.api_key,
-        .credential_source = state.credential_source,
-        .credential_refresh_after_ms = state.credential_refresh_after_ms,
-        .account_id = state.account_id,
+        .workspace_root = &.{},
+        .api_key = &.{},
         .agent_step_limit = state.agent_step_limit,
         .max_tool_result_bytes = state.max_tool_result_bytes,
         .fast_mode = state.fast_mode,
@@ -229,14 +245,21 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
-    };
+    });
     durable_owned = false;
     revision_owned = false;
     session_id_owned = false;
     model_owned = false;
     session_rt_owned = false;
 
-    try writeNewSessionResponse(state, alloc, msg, session_id, observer_hooks);
+    try writeNewSessionResponse(state, alloc, msg, session, observer_hooks);
+}
+
+/// Opens a session of the libfx kernel or the web core, which hold one: the
+/// open session closes first, and the new one uses the launch workspace.
+fn openOneSession(state: *server.ServerState, value: server.ActiveSessionState) !*server.ActiveSessionState {
+    server.closeSessionsBeforeOpen(state);
+    return server.openSession(state, value, null);
 }
 
 pub fn commitWasmSessionLocked(alloc: Allocator, session: *server.ActiveSessionState) !void {
@@ -323,9 +346,12 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     Host.stored_ultrafast = false;
     Host.expected_revision_matched = false;
     const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg = acpSessionTestConfig();
     var state = server.ServerState{
         .alloc = alloc,
-        .cfg = acpSessionTestConfig(),
+        .host = &test_host,
         .writer = jsonrpc.Writer.init(),
         .configured_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
@@ -349,6 +375,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cancel_flag = .init(false),
         .pending_prompt_id = null,
     };
+    active.client_writer = jsonrpc.Writer.initCallback(&active, server.forwardToMain);
     defer active.session_rt.deinit(alloc);
     defer active.wasm_state.?.deinit(alloc);
     defer if (active.wasm_revision) |revision| alloc.free(revision);
@@ -387,9 +414,9 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
 }
 
 pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
-    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
+    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw, state.extensions.contains(.hooks)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = libfx_hooks.parseErrorMessage(err) }),
     };
     // Validate the client system prompt before any session side effect.
     var client_system_prompt = client_instructions.parse(alloc, msg.params_raw) catch |err| switch (err) {
@@ -408,7 +435,7 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         }),
     };
     defer if (workspace) |*binding| binding.deinit(alloc);
-    const workspace_root = if (workspace) |binding| binding.root else state.workspace_root;
+    const workspace_root = if (workspace) |binding| binding.root else state.launch.root;
     var mcp_configs = mcp_servers.parse(alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{
@@ -421,34 +448,37 @@ pub fn handleNewSession(state: *server.ServerState, alloc: Allocator, msg: *json
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allow_acp_mcp and mcp_configs.items.items.len > 0) {
+    if (!state.host.cfg.allowsAcpMcp() and mcp_configs.items.items.len > 0) {
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = "MCP servers are unavailable in this runtime",
         });
     }
-    if (state.cfg.allow_acp_mcp) {
+    if (state.host.cfg.allowsAcpMcp()) {
         try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
     }
-    var mcp_preparation = try mcp_servers.prepare(
-        alloc,
-        &mcp_configs,
-        workspace_root,
-        state.client_elicitation,
-        server.legacyUrlCompletionSink(state),
-    );
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    var mcp_preparation: mcp_servers.Preparation = .none;
+    if (state.host.cfg.allowsAcpMcp()) {
+        mcp_preparation = try mcp_servers.prepare(
+            alloc,
+            &mcp_configs,
+            workspace_root,
+            state.client_elicitation,
+            server.legacyUrlCompletionSink(try server.pendingMember(state)),
+        );
+    }
+    defer if (state.host.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.host.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.host.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
-    const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
+    defer if (state.host.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
+    const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
     });
@@ -485,12 +515,11 @@ fn startV2Session(
 ) !void {
     const session_host = start.mcp_host;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
-    const workspace_root = if (start.workspace) |binding| binding.root else state.workspace_root;
-    // The new session replaces the active one, so its prompt ends first and
-    // the wait below holds no prompt's `session/cancel` or EOF.
-    server.cancelAndReapActivePrompt(state);
-    server.awaitTokenPassForNewSession(state);
+    defer if (state.host.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
+    const workspace_root = if (start.workspace) |binding| binding.root else state.launch.root;
+    // The new session copies the selected model below, so it starts on the
+    // Token Pass default when the team has one.
+    try server.awaitTokenPassForNewSession(state);
     const v2 = session_adapter.Session.create(alloc, v2_store, workspace_root, .acp, .{
         .preferences = .{
             .provider = state.provider,
@@ -520,11 +549,13 @@ fn startV2Session(
     const model_copy = try alloc.dupe(u8, state.selected_model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
-    var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
+    var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
     session_rt.configureWebFetchArtifactBlobs(alloc, try v2.childCapability(), v2.id());
-    activateSession(state, .{
+    // Every other open session runs on (`tests/tla/acp/AcpSessions.tla`
+    // OthersUntouched).
+    const session = activateSession(state, .{
         .session_id = session_id,
         .v2 = v2,
         .model = model_copy,
@@ -547,68 +578,74 @@ fn startV2Session(
     model_owned = false;
     session_rt_owned = false;
     session_host_owned = false;
-    try writeNewSessionResponse(state, alloc, msg, session_id, start.observer_hooks);
+    try writeNewSessionResponse(state, alloc, msg, session, start.observer_hooks);
 }
 
 fn writeNewSessionResponse(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
-    session_id: []const u8,
+    session: *server.ActiveSessionState,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
-    setObserverHooks(state, observer_hooks);
-    try server.refreshModelCatalogForOptions(state);
+    setObserverHooks(session, observer_hooks);
+    const session_id = session.session_id;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(session_id, &out.writer);
-    try out.writer.writeAll(",\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try writeProviderConfigOption(&out.writer, state.active_session.?.provider, state.configured_providers.definitions);
+    {
+        server.lockCatalog(state.host);
+        defer server.unlockCatalog(state.host);
+        try server.refreshModelCatalogForOptionsLocked(state, session);
+        try out.writer.writeAll("{\"sessionId\":");
+        try writeJsonStr(session_id, &out.writer);
+        try out.writer.writeAll(",\"configOptions\":[");
+        if (comptime !host_target.is_wasm) {
+            try writeProviderConfigOption(&out.writer, session.provider, state.configured_providers.definitions);
+            try out.writer.writeAll(",");
+        }
+        try writeModelConfigOption(
+            &out.writer,
+            session.model,
+            state.host.capability_resolver.catalogEntries(),
+        );
         try out.writer.writeAll(",");
-    }
-    try writeModelConfigOption(
-        &out.writer,
-        state.active_session.?.model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try writeModeConfigOption(
-        &out.writer,
-        state.cfg.mode_registry,
-        state.active_session.?.mode,
-    );
-    if (effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeFastConfigOption(&out.writer, current);
-    }
-    if (ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeUltrafastConfigOption(&out.writer, current);
+        try writeModeConfigOption(
+            &out.writer,
+            state.host.cfg.mode_registry,
+            session.mode,
+            state.extensions.contains(.permission_mode),
+        );
+        if (effortConfigState(state, session)) |config| {
+            try out.writer.writeAll(",");
+            try writeEffortConfigOption(&out.writer, config.efforts, config.current);
+        }
+        if (fastConfigState(state, session)) |current| {
+            try out.writer.writeAll(",");
+            try writeFastConfigOption(&out.writer, current);
+        }
+        if (ultrafastConfigState(state, session)) |current| {
+            try out.writer.writeAll(",");
+            try writeUltrafastConfigOption(&out.writer, current);
+        }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(state.active_session.?.mode, &out.writer);
+    try writeJsonStr(session.mode, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
-    try writeModesArray(&out.writer, state.cfg.mode_registry);
+    try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
-    if (state.active_session.?.observer_hooks != null) try out.writer.writeAll(",\"_meta\":{\"fx\":{\"hooksVersion\":1}}");
     try out.writer.writeByte('}');
 
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+    // The opener's list of clients follows its answer.
+    server.releaseOpenerListHold(state, session);
 
     try sendAvailableCommands(state, alloc, session_id, "[]");
 }
 
 pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
-    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
+    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw, state.extensions.contains(.hooks)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = libfx_hooks.parseErrorMessage(err) }),
     };
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
@@ -625,20 +662,20 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     else
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
 
-    if (state.active_session) |*active| {
-        if (sameSessionId(active.session_id, session_id)) {
-            var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-            defer sources.deinit(alloc);
-            for (active.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
-            try sendActiveSessionInfoUpdate(state, alloc);
-            setObserverHooks(state, observer_hooks);
-            return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
-        }
+    if (server.findSession(state, session_id)) |active| {
+        var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+        defer sources.deinit(alloc);
+        // Only this connection's session can be open here, so it is the main record.
+        const member = server.holdMain(active);
+        defer member.drop();
+        for (active.session_rt.agent.history.items, 0..) |turn, index| try sendHistoryTurnAsUpdates(member, active, alloc, &sources, turn, index + 1);
+        try sendSessionInfoUpdate(member, active, alloc, !server.sessionPromptRunning(active));
+        return writeLoadSessionResponse(state, alloc, msg, active, observer_hooks);
     }
 
     var loaded = (js_host_session_store.load(alloc, session_id) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Session could not be loaded" })) orelse
-        return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Session not found" });
+        return state.writer.writeError(alloc, msg.id, jsonrpc.sessionNotFound("Session not found", session_id));
     var loaded_owned = true;
     defer if (loaded_owned) loaded.deinit(alloc);
     const sid_copy = try alloc.dupe(u8, loaded.state.id);
@@ -653,7 +690,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
     const model_copy = try alloc.dupe(u8, loaded.state.preferences.model);
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
-    var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
+    var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
     try session_rt.restoreWithPermissionState(
@@ -663,20 +700,16 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         loaded.state.permission_state,
     );
 
-    try server.releaseActiveSession(state);
-    const start = server.loadStartingMode(state, alloc);
-    state.active_session = .{
+    const start = server.loadStartingMode(state, alloc, state.launch.root);
+    const session = try openOneSession(state, .{
         .session_id = sid_copy,
         .wasm_state = loaded.state,
         .wasm_revision = loaded.revision,
         .model = model_copy,
         .provider = loaded.state.preferences.provider,
         .mode = start.id,
-        .workspace_root = state.workspace_root,
-        .api_key = state.api_key,
-        .credential_source = state.credential_source,
-        .credential_refresh_after_ms = state.credential_refresh_after_ms,
-        .account_id = state.account_id,
+        .workspace_root = &.{},
+        .api_key = &.{},
         .agent_step_limit = state.agent_step_limit,
         .max_tool_result_bytes = state.max_tool_result_bytes,
         .fast_mode = loaded.state.preferences.fast_mode,
@@ -688,17 +721,19 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .session_rt = session_rt,
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
-    };
+    });
     loaded_owned = false;
     sid_owned = false;
     model_owned = false;
     session_rt_owned = false;
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    for (state.active_session.?.session_rt.agent.history.items) |turn| try sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
-    try sendActiveSessionInfoUpdate(state, alloc);
-    setObserverHooks(state, observer_hooks);
-    try writeLoadSessionResponse(state, alloc, msg, state.active_session.?.model, observer_hooks);
+    // The session was just opened by this connection, so it is the main record.
+    const member = server.holdMain(session);
+    defer member.drop();
+    for (session.session_rt.agent.history.items, 0..) |turn, index| try sendHistoryTurnAsUpdates(member, session, alloc, &sources, turn, index + 1);
+    try sendSessionInfoUpdate(member, session, alloc, true);
+    try writeLoadSessionResponse(state, alloc, msg, session, observer_hooks);
 }
 
 pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -716,18 +751,22 @@ pub fn handleListWasmSessions(state: *server.ServerState, alloc: Allocator, msg:
         try out.writer.writeAll("{\"sessionId\":");
         try writeJsonStr(entry.id, &out.writer);
         try out.writer.writeAll(",\"cwd\":");
-        try writeJsonStr(state.workspace_root, &out.writer);
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, entry.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        try writeJsonStr(state.launch.root, &out.writer);
+        if (try formatIso8601(alloc, entry.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeByte('}');
     }
     try out.writer.writeAll("]}");
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
 }
 
-pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
+/// Deletes a saved session for ACP's `session/delete`. Deleting a session
+/// that doesn't exist succeeds, as ACP v1 says; the host's store removes an
+/// absent id without error.
+pub fn handleDeleteWasmSession(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing params" });
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid params" });
@@ -735,10 +774,8 @@ pub fn handleRemoveWasmSession(state: *server.ServerState, alloc: Allocator, msg
     const value = if (parsed.value == .object) parsed.value.object.get("sessionId") else null;
     const session_id = if (value) |id| if (id == .string) id.string else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" }) else return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     js_host_session_store.remove(session_id) catch return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = "Failed to remove session" });
-    if (state.active_session) |*active| {
-        if (sameSessionId(active.session_id, session_id)) try server.releaseActiveSession(state);
-    }
-    try state.writer.writeResponse(alloc, msg.id, "null");
+    if (server.findSession(state, session_id)) |active| server.closeSession(state, active);
+    try state.writer.writeResponse(alloc, msg.id, "{}");
 }
 
 const RestoreKind = enum {
@@ -758,16 +795,139 @@ pub fn handleResumeSession(state: *server.ServerState, alloc: Allocator, msg: *j
     return handleRestoreSession(state, alloc, msg, .reconnect);
 }
 
+/// Follows `session_id` when another connection of this process has it open,
+/// instead of opening the store again. Returns false when no other connection
+/// has it, so the request takes the normal path.
+///
+/// The answer is built under `shared.mutex`, which keeps the session alive. The
+/// join writes it after the replay and before it lists the connection, so a
+/// follower's answer always comes before its first live update (`joinSession`).
+/// The request's `systemPrompt` applies as it does on a load of an open session, from the
+/// next turn. Its hooks are traced and not applied: a follower only watches the session.
+fn followSharedSession(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session_id: []const u8,
+    kind: RestoreKind,
+    observer_hooks: ?libfx_hooks.Config,
+    requested_system_prompt: ?[]const u8,
+) !bool {
+    // A follow exists only where `server.follow_supported` holds.
+    if (comptime !server.follow_supported) return false;
+    const shared = &state.host.shared;
+    shared.mutex.lockUncancelable(io_mod.getIo());
+    defer shared.mutex.unlock(io_mod.getIo());
+    const session = shared.findLocked(session_id) orelse {
+        // The owner closed it, so this connection's older follow of it has ended.
+        server.forgetFollowing(state, session_id);
+        return false;
+    };
+    const main_record = server.holdMain(session);
+    defer main_record.drop();
+    if (main_record.connection_id == state.connection_id) return false;
+    if (requested_system_prompt) |text| switch (commitClientSystemPrompt(session, text)) {
+        .unchanged, .applied => {},
+        .save_failed => |err| {
+            debug_trace.logf("acp", "failed to persist client system prompt err={s}", .{@errorName(err)});
+            try state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.internal_error,
+                .message = "Failed to save the client system prompt",
+            });
+            return true;
+        },
+    };
+    traceIgnoredFollowerHooks(session, observer_hooks);
+    // Built before the join takes `session_write_mutex`: building takes `settings_mutex`, which comes first in the lock order.
+    const answer = try buildSessionAnswer(state, alloc, session, session.workspace_root);
+    defer alloc.free(answer);
+    try joinSession(state, alloc, msg, session, kind, answer);
+    return true;
+}
+
+/// Traces the hooks of a join request that a follower does not apply: a follower only
+/// watches the session, so it never changes the session's hooks.
+fn traceIgnoredFollowerHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_hooks.Config) void {
+    if (observer_hooks != null) debug_trace.logf("acp", "event=follower_change_ignored session={s} field=hooks", .{session.session_id});
+}
+
+/// Joins `session` for `state`. The caller holds `shared.mutex`. A load replays
+/// what it needs first: the saved turns, the saved title, then the running copy.
+/// A resume replays nothing. Then the answer is written, and only then is `state`
+/// listed as a follower, so no live update reaches it before its answer. The
+/// session's `audience_mutex` is held from the replay to the listing, so no
+/// update is sent in between. A load also holds `session_write_mutex`, so the
+/// saved turns and the copy do not change during the replay.
+fn joinSession(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *server.ActiveSessionState,
+    kind: RestoreKind,
+    answer: []const u8,
+) !void {
+    // A join exists only where `server.follow_supported` holds.
+    if (comptime !server.follow_supported) return;
+    if (kind.replaysHistory()) session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer if (kind.replaysHistory()) session.session_write_mutex.unlock(io_mod.getIo());
+    session.audience_mutex.lockUncancelable(io_mod.getIo());
+    defer session.audience_mutex.unlock(io_mod.getIo());
+    // The joiner's record is made first: the replay writes through it while the audience lock is held.
+    try server.reserveMemberLocked(session, state.host.alloc);
+    try state.memberships.ensureUnusedCapacity(state.alloc, 1);
+    const joiner = try server.newMember(state.host.alloc, state);
+    var listed = false;
+    errdefer if (!listed) joiner.destroy();
+    if (kind.replaysHistory()) {
+        var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+        defer sources.deinit(alloc);
+        try sendActiveHistoryUpdates(joiner, session, alloc, &sources);
+        // The running turn owns the history a title may be derived from, so only a saved title goes out here.
+        try sendSessionInfoUpdate(joiner, session, alloc, false);
+        try server.replayRunningCopy(joiner, alloc, session);
+    }
+    try server.offerOpenPermissionQuestion(session, joiner, alloc);
+    errdefer server.dropOpenPermissionCopies(session, joiner.connection_id);
+    if (!server.listMemberLocked(session, joiner)) {
+        // A connection that is already listed gets its answer and no second membership.
+        server.dropOpenPermissionCopies(session, joiner.connection_id);
+        try state.writer.writeResponse(alloc, msg.id, answer);
+        joiner.destroy();
+        return;
+    }
+    listed = true;
+    errdefer {
+        _ = server.removeMemberLocked(session, joiner.connection_id);
+        server.flushClientsListLocked(session);
+    }
+    // The joiner is listed before its answer, so the list that names it goes out first.
+    server.flushClientsListLocked(session);
+    try state.writer.writeResponse(alloc, msg.id, answer);
+    server.addMembershipLocked(state, session, joiner);
+}
+
 fn handleRestoreSession(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
     kind: RestoreKind,
 ) !void {
-    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw) catch |err| switch (err) {
+    const observer_hooks = libfx_hooks.parseConfig(alloc, msg.params_raw, state.extensions.contains(.hooks)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Invalid hooks" }),
+        else => return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = libfx_hooks.parseErrorMessage(err) }),
     };
+    // ACP v1: a prompt the session cannot apply fails the request before any
+    // restore side effect. One that differs from the stored prompt replaces it
+    // (`tests/tla/acp/AcpSystemPrompt.tla` RefusalChangesNothing and
+    // LoadAppliesPrompt).
+    var requested_system_prompt = client_instructions.parse(state.alloc, msg.params_raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = client_instructions.parseErrorMessage(err),
+        }),
+    };
+    defer if (requested_system_prompt) |text| state.alloc.free(text);
     const params = msg.params_raw orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.invalid_params,
         .message = "Missing params",
@@ -786,7 +946,16 @@ fn handleRestoreSession(
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = "Missing sessionId" });
     };
 
-    var workspace = workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
+    // A session open on this connection is reused once the request checks
+    // out, before any server starts (`tests/tla/acp/AcpSessions.tla`
+    // ReuseKeepsTurn). It keeps its workspace, so none is staged.
+    const open_session = server.findSession(state, session_id);
+    // Another connection of this process may own the session: follow it, and read
+    // neither this request's workspace nor its MCP servers, which the session keeps.
+    if (open_session == null) {
+        if (try followSharedSession(state, alloc, msg, session_id, kind, observer_hooks, requested_system_prompt)) return;
+    }
+    var workspace = if (open_session != null) null else workspace_binding.prepare(state, alloc, msg.params_raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
@@ -794,7 +963,7 @@ fn handleRestoreSession(
         }),
     };
     defer if (workspace) |*binding| binding.deinit(alloc);
-    const workspace_root = if (workspace) |binding| binding.root else state.workspace_root;
+    const workspace_root = if (workspace) |binding| binding.root else state.launch.root;
 
     var mcp_configs = switch (kind) {
         .load => mcp_servers.parse(alloc, msg.params_raw),
@@ -811,68 +980,58 @@ fn handleRestoreSession(
         defer alloc.free(message);
         return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.invalid_params, .message = message });
     }
-    if (!state.cfg.allow_acp_mcp) {
-        if (mcp_configs.items.items.len > 0) {
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.invalid_params,
-                .message = "MCP servers are unavailable in this runtime",
-            });
-        }
-    } else {
+    if (!state.host.cfg.allowsAcpMcp() and mcp_configs.items.items.len > 0) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "MCP servers are unavailable in this runtime",
+        });
+    }
+    if (open_session) |open| {
+        return reuseOpenSession(state, alloc, msg, open, kind, &mcp_configs, observer_hooks, &requested_system_prompt);
+    }
+    if (state.host.cfg.allowsAcpMcp()) {
         try appendMcpConfigs(state, alloc, msg.params_raw, workspace_root, &mcp_configs);
     }
-    var mcp_preparation = try mcp_servers.prepare(
-        alloc,
-        &mcp_configs,
-        workspace_root,
-        state.client_elicitation,
-        server.legacyUrlCompletionSink(state),
-    );
-    defer mcp_preparation.deinit(alloc);
-    switch (mcp_preparation) {
+    var mcp_preparation: mcp_servers.Preparation = .none;
+    if (state.host.cfg.allowsAcpMcp()) {
+        mcp_preparation = try mcp_servers.prepare(
+            alloc,
+            &mcp_configs,
+            workspace_root,
+            state.client_elicitation,
+            server.legacyUrlCompletionSink(try server.pendingMember(state)),
+        );
+    }
+    defer if (state.host.cfg.allowsAcpMcp()) mcp_preparation.deinit(alloc);
+    if (state.host.cfg.allowsAcpMcp()) switch (mcp_preparation) {
         .none, .host => {},
         .failed => |message| return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_params,
             .message = message,
         }),
-    }
-    const session_host = mcp_preparation.takeHost();
+    };
+    const session_host = if (state.host.cfg.allowsAcpMcp()) mcp_preparation.takeHost() else null;
     var session_host_owned = true;
-    defer if (session_host_owned) if (session_host) |h| h.destroy();
-
-    if (state.active_session) |*active| {
-        // Loading the active session into another workspace releases it and
-        // reopens it through the ordinary rebinding path below.
-        if (sameSessionId(active.session_id, session_id) and workspace != null) {
-            server.cancelAndReapActivePrompt(state);
-            server.stopSubagentsForReopen(state);
-            try server.releaseActiveSession(state);
-        }
-    }
-    if (state.active_session) |*active| {
-        if (sameSessionId(active.session_id, session_id)) {
-            return reloadActiveSession(state, alloc, msg, kind, &mcp_configs, session_host, &session_host_owned, observer_hooks);
-        }
-    }
+    defer if (state.host.cfg.allowsAcpMcp() and session_host_owned) if (session_host) |h| h.destroy();
 
     var v2: ?*session_adapter.Session = null;
     var v2_owned = true;
     defer if (v2_owned) if (v2) |value| value.close();
     var v2_resumed: ?session_adapter.Resumed = null;
     defer if (v2_resumed) |*value| value.deinit(alloc);
-    const v2_store = server.sessionsStore(state) orelse return state.writer.writeError(alloc, msg.id, .{
+    const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeError(alloc, msg.id, .{
         .code = ErrorCode.internal_error,
         .message = "Session store not available",
     });
     {
         // Converting a v1 session can be slow; the client is told why (D61).
-        var notice: ConversionNotice = .{ .state = state, .alloc = alloc, .session_id = session_id };
+        var notice: ConversionNotice = .{ .state = try server.pendingMember(state), .alloc = alloc, .session_id = session_id };
         v2_store.notice = .{ .context = &notice, .emit = ConversionNotice.emit };
         defer v2_store.notice = null;
         v2 = session_adapter.Session.resumeSession(alloc, v2_store, .{ .id = session_id }, workspace_root, .acp) catch |err|
-            return handleLoadFailure(state, alloc, msg, err);
+            return handleLoadFailure(state, alloc, msg, session_id, err);
         v2_resumed = v2.?.durableState(alloc, workspace_root) catch |err|
-            return handleLoadFailure(state, alloc, msg, err);
+            return handleLoadFailure(state, alloc, msg, session_id, err);
     }
     const durable: *const session_codec.DurableSessionState = &v2_resumed.?.state;
 
@@ -887,7 +1046,7 @@ fn handleRestoreSession(
         state.selected_model
     else
         durable.preferences.model;
-    var staged_credential = server.prepareCredentialForProvider(state, effective_provider) catch |err| {
+    var staged_credential = server.prepareStagingCredential(state, effective_provider) catch |err| {
         if (err == error.GoogleSignInRequired) {
             return state.writer.writeError(alloc, msg.id, .{
                 .code = ErrorCode.invalid_request,
@@ -903,14 +1062,7 @@ fn handleRestoreSession(
         if (err != error.ProviderCredentialUnavailable) return err;
         return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.invalid_request,
-            .message = if (effective_provider == .codex)
-                credentials.missing_chatgpt_credential_message
-            else if (effective_provider == .grok)
-                credentials.missing_grok_credential_message
-            else if (effective_provider == .configured)
-                "Configured provider authentication is unavailable"
-            else
-                credentials.missing_credential_message,
+            .message = server.missingCredentialMessage(effective_provider),
         });
     };
     defer if (staged_credential) |*credential| credential.deinit(alloc);
@@ -918,7 +1070,7 @@ fn handleRestoreSession(
     var model_owned = true;
     defer if (model_owned) alloc.free(model_copy);
 
-    var session_rt = session_runtime.SessionRuntime.init(state.cfg.max_history_turns);
+    var session_rt = session_runtime.SessionRuntime.init(state.host.cfg.max_history_turns);
     var session_rt_owned = true;
     defer if (session_rt_owned) session_rt.deinit(alloc);
     try session_rt.restoreWithPermissionState(
@@ -927,21 +1079,33 @@ fn handleRestoreSession(
         durable.history,
         durable.permission_state,
     );
-    // Read before the active session is released, so an unreadable prompt
-    // fails this restore without replacing a different active session. A
-    // same-session `cwd` rebind has already released it above.
+    // Read before the session opens, so an unreadable prompt fails this
+    // restore with nothing opened.
     var client_system_prompt: ?[]u8 = restoredClientSystemPrompt(state.alloc, v2.?) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.ClientSystemPromptUnreadable => return state.writer.writeError(alloc, msg.id, .{
+        // A supplied prompt replaces one that can't be read.
+        error.ClientSystemPromptUnreadable => if (requested_system_prompt == null) return state.writer.writeError(alloc, msg.id, .{
             .code = ErrorCode.internal_error,
             .message = "Session client system prompt could not be restored",
-        }),
+        }) else null,
     };
     defer if (client_system_prompt) |text| state.alloc.free(text);
+    if (requested_system_prompt) |text| {
+        // The session writes nothing for the prompt it already holds.
+        v2.?.setClientPrompt(text) catch |err| {
+            debug_trace.logf("acp", "failed to persist client system prompt err={s}", .{@errorName(err)});
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.internal_error,
+                .message = "Failed to save the client system prompt",
+            });
+        };
+        if (client_system_prompt) |old| state.alloc.free(old);
+        client_system_prompt = text;
+        requested_system_prompt = null;
+    }
     // The session's downloads are its blobs (D44).
     session_rt.configureWebFetchArtifactBlobs(alloc, try v2.?.childCapability(), v2.?.id());
-    server.cancelAndReapActivePrompt(state);
-    activateSession(state, .{
+    const session = activateSession(state, .{
         .session_id = sid_copy,
         .v2 = v2.?,
         .model = model_copy,
@@ -969,26 +1133,199 @@ fn handleRestoreSession(
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
     if (kind.replaysHistory()) {
-        try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
+        const main = server.holdMain(session);
+        defer main.drop();
+        try sendActiveHistoryUpdates(main, session, alloc, &sources);
     }
-    try notifyPendingAcceptedInputs(state, alloc, session_id);
-    try sendActiveSessionInfoUpdate(state, alloc);
+    const info_main = server.holdMain(session);
+    defer info_main.drop();
+    try notifyPendingAcceptedInputs(info_main, session, alloc);
+    try sendSessionInfoUpdate(info_main, session, alloc, true);
 
-    setObserverHooks(state, observer_hooks);
-    try writeLoadSessionResponse(
-        state,
-        alloc,
-        msg,
-        state.active_session.?.model,
-        observer_hooks,
-    );
+    try writeLoadSessionResponse(state, alloc, msg, session, observer_hooks);
+}
+
+/// What `commitClientSystemPrompt` did with a client system prompt.
+const ClientPromptCommit = union(enum) {
+    /// The session already had this prompt, so nothing was written.
+    unchanged,
+    applied,
+    save_failed: anyerror,
+};
+
+/// Stores `text` as the session's client system prompt, from the next turn, whether or
+/// not a turn runs. The caller keeps `text`. Both locks are held until the field is set,
+/// so two loads cannot leave the saved prompt and the live one different. A turn copies
+/// the field under `settings_mutex`, so a running turn keeps the prompt it started with.
+/// The line lock is not taken. The field is owned by the owner's allocator, which frees it.
+fn commitClientSystemPrompt(session: *server.ActiveSessionState, text: []const u8) ClientPromptCommit {
+    const io = io_mod.getIo();
+    // Settings come first, then the write lock. Every other path takes them in this
+    // order (the comment on `settings_mutex` in server.zig says so). Taking the write
+    // lock first would let two threads each hold one lock and wait for the other.
+    session.settings_mutex.lockUncancelable(io);
+    defer session.settings_mutex.unlock(io);
+    session.session_write_mutex.lockUncancelable(io);
+    defer session.session_write_mutex.unlock(io);
+    if (std.mem.eql(u8, session.client_system_prompt, text)) return .unchanged;
+    const main_record = server.holdMain(session);
+    defer main_record.drop();
+    const owner_alloc = main_record.alloc;
+    const owned = owner_alloc.dupe(u8, text) catch |err| return .{ .save_failed = err };
+    if (session.v2) |v2| v2.setClientPrompt(text) catch |err| {
+        owner_alloc.free(owned);
+        return .{ .save_failed = err };
+    };
+    if (session.client_system_prompt.len > 0) owner_alloc.free(session.client_system_prompt);
+    session.client_system_prompt = owned;
+    return .applied;
+}
+
+/// `session/load` or `session/resume` of a session open on this connection
+/// reuses it: its turn, mode, and subagents keep running, and load replays
+/// its saved history again. The open session keeps its workspace, so a
+/// request that names another one fails. A new system prompt applies at the
+/// next turn, so it fails while a turn runs.
+///
+/// The request's MCP servers apply in place (`Host.reload`): a server whose
+/// config is the same keeps running with its calls, a removed or changed one
+/// stops and ends its calls cancelled, and a session with no servers gets its
+/// first ones. The running turn and the working subagents hold the host in
+/// their tool context, so it is never replaced.
+///
+/// A subagent that waits on an approval is stopped, as a reload always did,
+/// since in ACP an approval reaches no client and the wait would last until
+/// the child's turn ends. Its work ends interrupted and owes its report. The
+/// other subagents go on.
+fn reuseOpenSession(
+    state: *server.ServerState,
+    alloc: Allocator,
+    msg: *jsonrpc.Message,
+    session: *server.ActiveSessionState,
+    kind: RestoreKind,
+    mcp_configs: *mcp_servers.OwnedServerConfigs,
+    observer_hooks: ?libfx_hooks.Config,
+    requested_system_prompt: *?[]u8,
+) !void {
+    const main_record = server.holdMain(session);
+    defer main_record.drop();
+    const root = workspace_binding.resolveRoot(state, alloc, msg.params_raw) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = workspace_binding.prepareErrorMessage(err),
+        }),
+    };
+    defer if (root) |path| alloc.free(path);
+    if (root) |path| if (!std.mem.eql(u8, path, session.workspace_root)) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_params,
+            .message = "Session is open in another workspace",
+        });
+    };
+    if (requested_system_prompt.*) |text| switch (commitClientSystemPrompt(session, text)) {
+        .unchanged, .applied => {},
+        .save_failed => |err| {
+            debug_trace.logf("acp", "failed to persist client system prompt err={s}", .{@errorName(err)});
+            return state.writer.writeError(alloc, msg.id, .{
+                .code = ErrorCode.internal_error,
+                .message = "Failed to save the client system prompt",
+            });
+        },
+    };
+    // History in memory changes as a turn runs; the saved history doesn't.
+    // A stale answer here is harmless: the replay below checks again under the line lock.
+    if (kind.replaysHistory() and session.v2 == null and server.sessionPromptRunning(session)) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Prompt already in progress",
+        });
+    }
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(alloc);
+    if (state.host.cfg.allowsNativeTools()) if (session.subagent_host) |subagents| {
+        const interrupted = subagents.interruptApprovalWaits();
+        if (interrupted > 0) {
+            debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session.session_id, interrupted });
+        }
+    };
+    if (state.host.cfg.allowsAcpMcp()) {
+        try appendMcpConfigs(state, alloc, msg.params_raw, session.workspace_root, mcp_configs);
+        if (session.mcp_host) |h| {
+            debug_trace.logf("acp", "event=reload_mcp_in_place session={s}", .{session.session_id});
+            mcp_servers.reloadHost(alloc, h, mcp_configs) catch |err| {
+                debug_trace.logf("acp", "event=reload_mcp_in_place_failed session={s} err={s}", .{ session.session_id, @errorName(err) });
+                const message = try alloc.print("MCP servers could not be reloaded: {s}", .{@errorName(err)});
+                defer alloc.free(message);
+                return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.internal_error,
+                    .message = message,
+                });
+            };
+        } else {
+            var preparation = try mcp_servers.prepare(
+                alloc,
+                mcp_configs,
+                session.workspace_root,
+                state.client_elicitation,
+                server.legacyUrlCompletionSink(main_record),
+            );
+            defer preparation.deinit(alloc);
+            switch (preparation) {
+                .none, .host => {},
+                .failed => |message| return state.writer.writeError(alloc, msg.id, .{
+                    .code = ErrorCode.invalid_params,
+                    .message = message,
+                }),
+            }
+            if (preparation.takeHost()) |first| {
+                // A subagent's turn reads the session's host under this lock when it starts.
+                state.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+                defer state.host.subagent_authority_mutex.unlock(io_mod.getIo());
+                session.mcp_host = first;
+            }
+        }
+    }
+    // A session whose host did not build when it opened gets one now, as
+    // every reload gave it before.
+    if (state.host.cfg.allowsNativeTools() and session.subagent_host == null) server.enableSubagentHost(session);
+    if (kind.replaysHistory()) {
+        // A turn may have started since the check above, so the replay checks again.
+        const replayed = try replayHistoryIfIdle(session, alloc, &sources);
+        if (!replayed) return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Prompt already in progress",
+        });
+    }
+    const info_main = server.holdMain(session);
+    defer info_main.drop();
+    const idle = !server.sessionPromptRunning(session);
+    // A running turn still delivers the prompts accepted during it, so only an
+    // idle session has inputs to report and withdraw.
+    if (idle) try notifyPendingAcceptedInputs(info_main, session, alloc);
+    try sendSessionInfoUpdate(info_main, session, alloc, idle);
+    return writeLoadSessionResponse(state, alloc, msg, session, observer_hooks);
+}
+
+/// Sets the hooks the session's next turn reports to. Turns read them as
+/// they start, under the same lock, and subagents under the authority lock.
+fn setObserverHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_hooks.Config) void {
+    session.waiting_prompts.lock();
+    defer session.waiting_prompts.unlock();
+    // The session's subagents read them under the authority lock.
+    const main_record = server.holdMain(session);
+    defer main_record.drop();
+    const state = main_record;
+    state.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer state.host.subagent_authority_mutex.unlock(io_mod.getIo());
+    session.observer_hooks = observer_hooks;
 }
 
 /// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
-/// `_meta.fx.profileMcpServers`. ACP sessions otherwise use only client-supplied and approved project servers. With the
-/// profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}` is expanded, a
-/// name a terminal can't print is skipped, and the host keeps a note for each skip (`builtin_mcp.composeHostConfigs`).
-/// Request entries win name collisions, and profile entries win over project entries.
+/// `sh.fx/profileMcpServers` in the params' `_meta`. ACP sessions otherwise use only client-supplied and approved project
+/// servers. With the profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}`
+/// is expanded, a name a terminal can't print is skipped, and the host keeps a note for each skip
+/// (`builtin_mcp.composeHostConfigs`). Request entries win name collisions, and profile entries win over project entries.
 fn appendMcpConfigs(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1002,7 +1339,7 @@ fn appendMcpConfigs(
         try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
     }
-    const home = state.cfg.home_override orelse io_mod.homeDir() orelse {
+    const home = state.host.cfg.home_override orelse io_mod.homeDir() orelse {
         debug_trace.logf("mcp", "ACP profile MCP servers skipped reason=no_home", .{});
         try project_config.appendWorkspaceAfterAcpPrimary(alloc, &configs.items, &project.configs);
         return;
@@ -1021,7 +1358,15 @@ fn appendMcpConfigs(
         for (profile.items) |*config| config.deinit(alloc);
         profile.deinit(alloc);
     }
-    try builtin_mcp.mergeNativeConfigs(alloc, &loaded, &profile, &project);
+    var mod_configs: std.ArrayList(mcp_contract.McpServerConfig) = .empty;
+    defer {
+        for (mod_configs.items) |*config| config.deinit(alloc);
+        mod_configs.deinit(alloc);
+    }
+    if (comptime !build_options.libfx) {
+        mod_configs = try builtin_mcp.loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
+    }
+    try builtin_mcp.mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &project);
     // Read only while the servers are composed.
     var inherited = try io_mod.cloneEnvironMap(alloc);
     defer inherited.deinit();
@@ -1031,6 +1376,14 @@ fn appendMcpConfigs(
     configs.setNotes(alloc, notes);
     try configs.items.appendSlice(alloc, loaded.configs.items);
     loaded.configs.clearRetainingCapacity();
+    if (comptime !build_options.libfx) {
+        if (configs.mod_pins) |*p| p.deinit(alloc);
+        configs.mod_pins = loaded.mod_pins;
+        loaded.mod_pins = null;
+        if (configs.mods_root) |r| alloc.free(r);
+        configs.mods_root = loaded.mods_root;
+        loaded.mods_root = null;
+    }
 }
 
 fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
@@ -1038,7 +1391,7 @@ fn profileMcpRequested(alloc: Allocator, params_raw: ?[]const u8) bool {
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
-    return acp_types.fxMetaBool(parsed.value.object, "profileMcpServers") orelse false;
+    return acp_types.metaBool(parsed.value.object, "sh.fx/profileMcpServers") orelse false;
 }
 
 /// The session's project servers, which run in its workspace, and the notes for the entries fx skipped. Empty when the
@@ -1048,7 +1401,7 @@ fn loadProjectMcpConfigs(
     alloc: Allocator,
     workspace_root: []const u8,
 ) !project_config.WorkspaceParseResult {
-    var choices = if (state.cfg.home_override) |home|
+    var choices = if (state.host.cfg.home_override) |home|
         config_runtime.loadProjectMcpChoicesFromHome(alloc, home, workspace_root) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             debug_trace.logf("mcp", "ACP workspace MCP choices unavailable err={s}", .{@errorName(err)});
@@ -1102,152 +1455,82 @@ fn sameSessionId(active_session_id: []const u8, requested_session_id: []const u8
     return std.mem.eql(u8, active_session_id, requested_session_id);
 }
 
-/// A load or resume of the session that is already active, under its own
-/// `cwd`. The session stays open, so its subagent host and the children it
-/// runs stay too: a child that works goes on, and its report reaches the
-/// session as the next turn, as after `session/cancel`
-/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren only needs
-/// the parent open while a child runs). The prompt that runs is cancelled and
-/// joined first.
-///
-/// A kept child runs beside this thread, so what the reload sets and a child
-/// reads is set under `subagent_authority_mutex`, which `runSubagentChild`
-/// reads it under: the mode, the permission mode, the hook config and the MCP
-/// host. A child reads its model route, credential and model catalog from its
-/// own copy (`ModelRoute` in prompt.zig), so a catalog refresh, which the
-/// reload skips while a subagent works, and the switches of
-/// `session/set_config_option`, which replace the catalog, free nothing a
-/// child reads. The rest the reload writes is atomic or under its own lock:
-/// the cancel flag, and the pending outbound requests of a kept child, such as
-/// an MCP elicitation, which end cancelled as they do after `session/cancel`.
-///
-/// A child that waits on an approval is stopped, as the reload always did,
-/// since in ACP an approval reaches no client and the wait would last until
-/// the child's turn ends (#1722 changes that). Its work ends interrupted and
-/// owes its report. The other children go on.
-///
-/// What the reload may not do to a working child is destroy the MCP host its
-/// tool context holds. So a session with no working subagent swaps its host
-/// for the new one, as it always has, and a session with one keeps its host
-/// and takes the new servers in place (`Host.reload`): a server whose config
-/// is the same keeps running with its calls, and a removed or changed one
-/// stops and ends its calls cancelled.
-fn reloadActiveSession(
-    state: *server.ServerState,
-    alloc: Allocator,
-    msg: *jsonrpc.Message,
-    kind: RestoreKind,
-    mcp_configs: *const mcp_servers.OwnedServerConfigs,
-    session_host: ?*mcp_host.Host,
-    session_host_owned: *bool,
-    observer_hooks: ?libfx_hooks.Config,
-) !void {
-    const active = &state.active_session.?;
-    const session_id = active.session_id;
-    server.cancelAndReapActivePrompt(state);
-    if (state.subagent_host) |subagents| {
-        const interrupted = subagents.interruptApprovalWaits();
-        if (interrupted > 0) {
-            debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session_id, interrupted });
-        }
-    }
-    const previous_host = active.mcp_host;
-    const subagents_working = if (state.subagent_host) |subagents| !subagents.quiet() else false;
-    const in_place = subagents_working and previous_host != null;
-    if (in_place) {
-        debug_trace.logf("acp", "event=reload_mcp_in_place session={s} reason=subagents_working", .{session_id});
-        mcp_servers.reloadHost(alloc, previous_host.?, mcp_configs) catch |err| {
-            debug_trace.logf("acp", "event=reload_mcp_in_place_failed session={s} err={s}", .{ session_id, @errorName(err) });
-            const message = try alloc.print("MCP servers could not be reloaded: {s}", .{@errorName(err)});
-            defer alloc.free(message);
-            return state.writer.writeError(alloc, msg.id, .{
-                .code = ErrorCode.internal_error,
-                .message = message,
-            });
-        };
-    }
-    {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        if (!in_place) {
-            active.mcp_host = session_host;
-            session_host_owned.* = false;
-        }
-        const start = server.loadStartingMode(state, alloc);
-        active.mode = start.id;
-        active.permission_mode = start.permission_mode;
-        active.observer_hooks = observer_hooks;
-    }
-    if (!in_place) if (previous_host) |h| h.stop();
-    // A session whose host did not build when it opened gets one now, as
-    // every reload gave it before.
-    if (state.subagent_host == null) server.enableSubagentHost(state);
-    // One map, so a recovered read can name a call from an earlier turn.
-    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
-    defer sources.deinit(alloc);
-    if (kind.replaysHistory()) {
-        try sendActiveHistoryUpdates(state, alloc, session_id, &sources);
-    }
-    try notifyPendingAcceptedInputs(state, alloc, session_id);
-    try sendActiveSessionInfoUpdate(state, alloc);
-    return writeLoadSessionResponse(state, alloc, msg, active.model, observer_hooks);
-}
-
-/// Sets the hook config of the active session under the lock its subagents
-/// read it with.
-fn setObserverHooks(state: *server.ServerState, observer_hooks: ?libfx_hooks.Config) void {
-    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-    state.active_session.?.observer_hooks = observer_hooks;
-}
-
 fn writeLoadSessionResponse(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
-    model: []const u8,
+    session: *server.ActiveSessionState,
     observer_hooks: ?libfx_hooks.Config,
 ) !void {
-    try server.refreshModelCatalogForOptions(state);
+    setObserverHooks(session, observer_hooks);
+    const answer = try buildSessionAnswer(state, alloc, session, null);
+    defer alloc.free(answer);
+    // A session this request opens lists its opener before the answer.
+    server.releaseOpenerListHold(state, session);
+    try state.writer.writeResponse(alloc, msg.id, answer);
+}
+
+/// The answer to a load or resume of `session`: its options and modes. A session
+/// this connection follows also gets `_meta["sh.fx/cwd"]`, its folder. The caller
+/// frees the bytes.
+fn buildSessionAnswer(
+    state: *server.ServerState,
+    alloc: Allocator,
+    session: *server.ActiveSessionState,
+    folder: ?[]const u8,
+) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"configOptions\":[");
-    if (comptime !host_target.is_wasm) {
-        try writeProviderConfigOption(&out.writer, state.active_session.?.provider, state.configured_providers.definitions);
+    {
+        // A running turn may pick or renew its credential; settings_mutex
+        // orders this read against those writes.
+        session.settings_mutex.lockUncancelable(io_mod.getIo());
+        defer session.settings_mutex.unlock(io_mod.getIo());
+        server.lockCatalog(state.host);
+        defer server.unlockCatalog(state.host);
+        try server.refreshModelCatalogForOptionsLocked(state, session);
+        try out.writer.writeAll("{\"configOptions\":[");
+        if (comptime !host_target.is_wasm) {
+            try writeProviderConfigOption(&out.writer, session.provider, state.configured_providers.definitions);
+            try out.writer.writeAll(",");
+        }
+        try writeModelConfigOption(
+            &out.writer,
+            session.model,
+            state.host.capability_resolver.catalogEntries(),
+        );
         try out.writer.writeAll(",");
-    }
-    try writeModelConfigOption(
-        &out.writer,
-        model,
-        state.capability_resolver.catalogEntries(),
-    );
-    try out.writer.writeAll(",");
-    try writeModeConfigOption(
-        &out.writer,
-        state.cfg.mode_registry,
-        state.active_session.?.mode,
-    );
-    if (effortConfigState(state)) |config| {
-        try out.writer.writeAll(",");
-        try writeEffortConfigOption(&out.writer, config.efforts, config.current);
-    }
-    if (fastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeFastConfigOption(&out.writer, current);
-    }
-    if (ultrafastConfigState(state)) |current| {
-        try out.writer.writeAll(",");
-        try writeUltrafastConfigOption(&out.writer, current);
+        try writeModeConfigOption(
+            &out.writer,
+            state.host.cfg.mode_registry,
+            session.mode,
+            state.extensions.contains(.permission_mode),
+        );
+        if (effortConfigState(state, session)) |config| {
+            try out.writer.writeAll(",");
+            try writeEffortConfigOption(&out.writer, config.efforts, config.current);
+        }
+        if (fastConfigState(state, session)) |current| {
+            try out.writer.writeAll(",");
+            try writeFastConfigOption(&out.writer, current);
+        }
+        if (ultrafastConfigState(state, session)) |current| {
+            try out.writer.writeAll(",");
+            try writeUltrafastConfigOption(&out.writer, current);
+        }
     }
     try out.writer.writeAll("],\"modes\":{\"currentModeId\":");
-    try writeJsonStr(state.active_session.?.mode, &out.writer);
+    try writeJsonStr(session.mode, &out.writer);
     try out.writer.writeAll(",\"availableModes\":");
-    try writeModesArray(&out.writer, state.cfg.mode_registry);
+    try writeModesArray(&out.writer, state.host.cfg.mode_registry);
     try out.writer.writeByte('}');
-    if (observer_hooks != null) try out.writer.writeAll(",\"_meta\":{\"fx\":{\"hooksVersion\":1}}");
+    if (folder) |path| {
+        try out.writer.writeAll(",\"_meta\":{\"sh.fx/cwd\":");
+        try writeJsonStr(path, &out.writer);
+        try out.writer.writeByte('}');
+    }
     try out.writer.writeByte('}');
-
-    try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
+    return out.toOwnedSlice();
 }
 
 fn freshAcpState(
@@ -1340,16 +1623,17 @@ fn restoredToolIdentities(
     return tool_call_identities.restore(alloc, session);
 }
 
-fn activateSession(state: *server.ServerState, activation: SessionActivation) !void {
-    server.stopSubagentsForSwitch(state);
-    try server.releaseActiveSession(state);
+/// Opens the session `activation` describes, in its own workspace and with
+/// its own credential, and returns it. Every other open session stays open,
+/// except where the connection holds one session.
+fn activateSession(state: *server.ServerState, activation: SessionActivation) !*server.ActiveSessionState {
+    server.closeSessionsBeforeOpen(state);
     const client_system_prompt: []u8 = activation.client_system_prompt orelse &.{};
-    if (activation.workspace) |binding| try workspace_binding.commit(state, binding);
-    if (activation.credential) |credential| server.adoptServerCredential(state, credential);
-    const start = server.loadStartingMode(state, state.alloc);
-    // Nothing after this load can fail before the session takes ownership.
-    const tool_identities = try restoredToolIdentities(state.alloc, activation.v2);
-    state.active_session = .{
+    const workspace_root = if (activation.workspace) |binding| binding.root else state.launch.root;
+    const start = server.loadStartingMode(state, state.alloc, workspace_root);
+    var tool_identities = try restoredToolIdentities(state.alloc, activation.v2);
+    errdefer tool_identities.deinit(state.alloc);
+    const session = try server.openSession(state, .{
         .session_id = activation.session_id,
         .v2 = activation.v2,
         .client_system_prompt = client_system_prompt,
@@ -1357,11 +1641,8 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .model = activation.model,
         .provider = activation.provider,
         .mode = start.id,
-        .workspace_root = state.workspace_root,
-        .api_key = state.api_key,
-        .credential_source = state.credential_source,
-        .credential_refresh_after_ms = state.credential_refresh_after_ms,
-        .account_id = state.account_id,
+        .workspace_root = &.{},
+        .api_key = &.{},
         .agent_step_limit = state.agent_step_limit,
         .max_tool_result_bytes = state.max_tool_result_bytes,
         .fast_mode = activation.fast_mode,
@@ -1374,8 +1655,10 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .mcp_host = activation.mcp_host,
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
-    };
-    server.enableSubagentHost(state);
+    }, activation.workspace);
+    if (activation.credential) |credential| server.adoptSessionCredential(state.alloc, session, credential);
+    server.enableSubagentHost(session);
+    return session;
 }
 
 /// A v2 storage fault as one sentence after `what`, such as "Session could
@@ -1401,13 +1684,16 @@ test "a v2 storage fault reads as its cause, and other errors have no such messa
 /// A v2 store's notice that converting a v1 session is slow, sent to the
 /// client as the session's agent text, as fx's other notices are.
 const ConversionNotice = struct {
-    state: *server.ServerState,
+    state: *server.Member,
     alloc: Allocator,
     session_id: []const u8,
 
     fn emit(context: ?*anyopaque, text: []const u8) void {
         const notice: *ConversionNotice = @ptrCast(@alignCast(context.?));
-        sendAgentHistoryChunk(notice.state, notice.alloc, notice.session_id, text) catch |err|
+        // Not a saved message of any turn, so it keeps fx's random id, as a
+        // live message does.
+        var ids: ReplayIds = .{ .turn = null };
+        sendAgentHistoryChunk(notice.state, notice.alloc, notice.session_id, &ids, text) catch |err|
             debug_trace.logf("acp", "event=conversion_notice_dropped err={s}", .{@errorName(err)});
     }
 };
@@ -1416,6 +1702,7 @@ fn handleLoadFailure(
     state: *server.ServerState,
     alloc: Allocator,
     msg: *jsonrpc.Message,
+    session_id: []const u8,
     err: anyerror,
 ) !void {
     debug_trace.logf(
@@ -1424,7 +1711,7 @@ fn handleLoadFailure(
         .{@errorName(err)},
     );
     // v2 names a storage fault (D29); v1 keeps its messages below.
-    if (state.sessions_v2 != null) {
+    if (server.sessionsStore(state.host) != null) {
         if (v2StorageFaultMessage("Session could not be loaded", err)) |message| {
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = message });
         }
@@ -1464,7 +1751,7 @@ fn handleLoadFailure(
         err == error.DurablePathUnsafe)
     {
         // A v1 session that can't be converted says why (D61).
-        if (state.sessions_v2) |*store| if (err == error.InvalidSessionFormat) if (store.conversionProblem()) |problem| {
+        if (server.sessionsStore(state.host)) |store| if (err == error.InvalidSessionFormat) if (store.conversionProblem()) |problem| {
             const message = try alloc.print("Session could not be loaded (InvalidSessionFormat): {s}", .{problem});
             defer alloc.free(message);
             return state.writer.writeError(alloc, msg.id, .{ .code = ErrorCode.internal_error, .message = message });
@@ -1474,10 +1761,7 @@ fn handleLoadFailure(
             .message = "Session could not be loaded",
         });
     }
-    return state.writer.writeError(alloc, msg.id, .{
-        .code = ErrorCode.invalid_params,
-        .message = "Session not found",
-    });
+    return state.writer.writeError(alloc, msg.id, jsonrpc.sessionNotFound("Session not found", session_id));
 }
 
 pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
@@ -1489,7 +1773,7 @@ pub fn handleListSessions(state: *server.ServerState, alloc: Allocator, msg: *js
             .message = "Invalid params",
         });
     // No store lists as no sessions.
-    const v2_store = server.sessionsStore(state) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
+    const v2_store = server.sessionsStore(state.host) orelse return state.writer.writeResponse(alloc, msg.id, "{\"sessions\":[]}");
     return listV2Sessions(state, alloc, msg, v2_store, params);
 }
 
@@ -1621,10 +1905,11 @@ fn writeSessionPage(
             try out.writer.writeAll(",\"title\":");
             try writeJsonStr(title, &out.writer);
         }
-        try out.writer.writeAll(",\"updatedAt\":");
-        const iso = try formatIso8601(alloc, summary.updated_at_ms);
-        defer alloc.free(iso);
-        try writeJsonStr(iso, &out.writer);
+        if (try formatIso8601(alloc, summary.updated_at_ms)) |iso| {
+            defer alloc.free(iso);
+            try out.writer.writeAll(",\"updatedAt\":");
+            try writeJsonStr(iso, &out.writer);
+        }
         try out.writer.writeAll("}");
     }
     try out.writer.writeAll("]");
@@ -1686,60 +1971,127 @@ fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation 
     return .{ .updated_at_ms = updated_at_ms, .id = id };
 }
 
+/// Replays the session's history to the client. A saved history (v2) is never written
+/// by a turn, so it replays without the line lock. An in-memory history changes while a
+/// turn runs, so it is read only when no turn holds the slot. The check and the read
+/// share one hold of the line lock, which keeps a turn from starting in between. The
+/// replay writes to the client under that hold, so a reader that waits for the lock
+/// also waits for the replay. Returns false, without replaying, when a turn holds the
+/// slot.
+fn replayHistoryIfIdle(session: *server.ActiveSessionState, alloc: Allocator, sources: *runtime_tool_presentation.ReplayedSavedOutputSources) !bool {
+    // The hold is taken before the line lock: the audience lock must not be taken under it.
+    const main = server.holdMain(session);
+    defer main.drop();
+    if (session.v2 != null) {
+        try sendActiveHistoryUpdates(main, session, alloc, sources);
+        return true;
+    }
+    session.waiting_prompts.lock();
+    defer session.waiting_prompts.unlock();
+    if (session.prompt != null) return false;
+    try sendActiveHistoryUpdates(main, session, alloc, sources);
+    return true;
+}
+
 fn sendActiveHistoryUpdates(
-    state: *server.ServerState,
+    state: *server.Member,
+    active: *server.ActiveSessionState,
     alloc: Allocator,
-    session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 ) !void {
-    const active = &state.active_session.?;
     // Every saved turn, not only those in memory.
     if (active.v2) |v2| {
         const Visitor = struct {
-            state: *server.ServerState,
+            state: *server.Member,
+            session: *server.ActiveSessionState,
             alloc: Allocator,
-            session_id: []const u8,
             sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
 
-            pub fn append(self: *@This(), turn: types.HistoryTurn) !void {
-                try sendHistoryTurnAsUpdates(self.state, self.alloc, self.session_id, self.sources, turn);
+            pub fn appendNumbered(self: *@This(), turn: types.HistoryTurn, number: ?u64) !void {
+                if (number == null) debug_trace.logf("acp", "history replay turn has no log number; its messages get random ids", .{});
+                try sendHistoryTurnAsUpdates(self.state, self.session, self.alloc, self.sources, turn, number);
+            }
+
+            /// A saved session's log keeps each compaction in its place
+            /// among the turns, as a summary `appendNumbered` never sees.
+            pub fn compaction(self: *@This(), number: usize) !void {
+                try sendCompactionHistory(self.state, self.alloc, self.session.session_id, number);
             }
         };
-        var visitor = Visitor{ .state = state, .alloc = alloc, .session_id = session_id, .sources = sources };
+        var visitor = Visitor{ .state = state, .session = active, .alloc = alloc, .sources = sources };
         return v2.visitHistory(alloc, &visitor);
     }
-    for (active.session_rt.agent.history.items) |turn| {
-        try sendHistoryTurnAsUpdates(state, alloc, session_id, sources, turn);
+    for (active.session_rt.agent.history.items, 0..) |turn, index| {
+        try sendHistoryTurnAsUpdates(state, active, alloc, sources, turn, index + 1);
+    }
+}
+
+/// Gives each replayed message of one turn its id, `turn-{n}-{k}`: the
+/// turn's number in the session log and the message's place in the turn's
+/// replay, so every load gives a saved message the same id. A turn the
+/// log gave no number gets fx's random ids, as a live message does. An id is
+/// valid until the next `take`.
+const ReplayIds = struct {
+    turn: ?u64,
+    next: usize = 0,
+    buffer: acp_types.ReplayMessageIdBuffer = undefined,
+    random: acp_types.MessageIdBuffer = undefined,
+
+    fn take(self: *ReplayIds) []const u8 {
+        defer self.next += 1;
+        if (self.turn) |turn| return acp_types.writeReplayMessageId(&self.buffer, turn, self.next);
+        return acp_types.generateMessageId(&self.random);
+    }
+};
+
+test "a replayed message takes its turn and place as its id" {
+    var ids: ReplayIds = .{ .turn = 7 };
+    try std.testing.expectEqualStrings("turn-7-0", ids.take());
+    try std.testing.expectEqualStrings("turn-7-1", ids.take());
+
+    // A turn the log gave no number keeps fx's random ids, one per message.
+    var unnumbered: ReplayIds = .{ .turn = null };
+    var first: acp_types.MessageIdBuffer = undefined;
+    @memcpy(&first, unnumbered.take());
+    var second: acp_types.MessageIdBuffer = undefined;
+    @memcpy(&second, unnumbered.take());
+    try std.testing.expect(!std.mem.eql(u8, &first, &second));
+    for ([_]*const acp_types.MessageIdBuffer{ &first, &second }) |id| {
+        for (id) |c| try std.testing.expect((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'));
     }
 }
 
 fn sendHistoryTurnAsUpdates(
-    state: *server.ServerState,
+    state: *server.Member,
+    session: *server.ActiveSessionState,
     alloc: Allocator,
-    session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
     turn: types.HistoryTurn,
+    number: ?u64,
 ) !void {
+    var ids: ReplayIds = .{ .turn = number };
+    const session_id = session.session_id;
     switch (turn) {
-        .assistant => |assistant| try sendUserHistoryTurn(state, alloc, session_id, assistant.user),
-        .interrupted => |interrupted| try sendUserHistoryTurn(state, alloc, session_id, interrupted.user),
-        .compacted_summary => return,
+        .assistant => |assistant| try sendUserHistoryTurn(state, alloc, session_id, &ids, assistant.user),
+        .interrupted => |interrupted| try sendUserHistoryTurn(state, alloc, session_id, &ids, interrupted.user),
+        .compacted_summary => |summary| return sendCompactionHistory(state, alloc, session_id, summary.compaction_count),
     }
 
     switch (turn) {
         .assistant => |assistant| {
-            try sendExecutionHistory(state, alloc, session_id, sources, assistant.execution);
-            try sendAgentHistoryChunk(state, alloc, session_id, assistant.assistant);
+            try sendExecutionHistory(state, session, alloc, sources, &ids, assistant.execution);
+            try sendAgentHistoryChunk(state, alloc, session_id, &ids, assistant.assistant);
         },
         .interrupted => |i| {
-            try sendExecutionHistory(state, alloc, session_id, sources, i.execution);
+            try sendExecutionHistory(state, session, alloc, sources, &ids, i.execution);
             if (i.assistant) |assistant| {
-                if (assistant.len > 0) try sendAgentHistoryChunk(state, alloc, session_id, assistant);
+                if (assistant.len > 0) try sendAgentHistoryChunk(state, alloc, session_id, &ids, assistant);
             }
             try sendAgentHistoryChunk(
                 state,
                 alloc,
                 session_id,
+                &ids,
                 session_runtime.interruptedTurnNotice(i).body,
             );
         },
@@ -1748,15 +2100,16 @@ fn sendHistoryTurnAsUpdates(
 }
 
 fn sendUserHistoryTurn(
-    state: *server.ServerState,
+    state: *server.Member,
     alloc: Allocator,
     session_id: []const u8,
+    ids: *ReplayIds,
     user: types.UserTurn,
 ) !void {
     // A turn the terminal app sent to resume an interrupted request replays
     // as the line it showed, not as fx's note to the model.
     if (std.mem.eql(u8, user.text, session_runtime.resumed_request_prompt)) {
-        return sendAgentHistoryChunk(state, alloc, session_id, session_runtime.resumed_request_notice.body);
+        return sendAgentHistoryChunk(state, alloc, session_id, ids, session_runtime.resumed_request_notice.body);
     }
     // A turn a subagent's report or message started is not the user's
     // words, so it never replays as theirs; the agent's reply still does.
@@ -1764,8 +2117,7 @@ fn sendUserHistoryTurn(
         debug_trace.logf("acp", "history replay skipped non-user prompt author={s} bytes={d}", .{ @tagName(user.author), user.text.len });
         return;
     }
-    var message_id: acp_types.MessageIdBuffer = undefined;
-    const stable_message_id = acp_types.generateMessageId(&message_id);
+    const stable_message_id = ids.take();
     if (user.text.len > 0) {
         try sendUserHistoryChunk(state, alloc, session_id, stable_message_id, user.text);
     }
@@ -1804,7 +2156,7 @@ fn sendUserHistoryTurn(
 }
 
 fn sendUserHistoryChunk(
-    state: *server.ServerState,
+    state: *server.Member,
     alloc: Allocator,
     session_id: []const u8,
     message_id: []const u8,
@@ -1825,30 +2177,37 @@ fn sendUserHistoryChunk(
 }
 
 fn sendExecutionHistory(
-    state: *server.ServerState,
+    state: *server.Member,
+    session: *server.ActiveSessionState,
     alloc: Allocator,
-    session_id: []const u8,
     sources: *runtime_tool_presentation.ReplayedSavedOutputSources,
+    ids: *ReplayIds,
     execution: types.ExecutionMemory,
 ) !void {
     if (execution.isEmpty()) return;
+    const session_id = session.session_id;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena(arena_state);
-    const frames = try planExecutionReplay(
-        arena_state.allocator(),
-        tool_call_presentation.activeToolRegistry(state),
-        activeSessionHost(state),
-        if (state.active_session) |*active| &active.tool_identities else null,
-        .{
-            .alloc = alloc,
-            .workspace_root = if (state.active_session) |*active| active.workspace_root else state.workspace_root,
-            .sources = sources,
-        },
-        execution,
-    );
+    const frames = frames: {
+        // The session's turn may record an identity while this reads them.
+        session.tool_identities_mutex.lockUncancelable(io_mod.getIo());
+        defer session.tool_identities_mutex.unlock(io_mod.getIo());
+        break :frames try planExecutionReplay(
+            arena_state.allocator(),
+            tool_call_presentation.activeToolRegistry(state),
+            sessionHost(state, session),
+            &session.tool_identities,
+            .{
+                .alloc = alloc,
+                .workspace_root = session.workspace_root,
+                .sources = sources,
+            },
+            execution,
+        );
+    };
     for (frames) |frame| {
         switch (frame) {
-            .assistant_text => |text| try sendAgentHistoryChunk(state, alloc, session_id, text),
+            .assistant_text => |text| try sendAgentHistoryChunk(state, alloc, session_id, ids, text),
             .steering_text => |text| {
                 // A subagent's report a boundary took is not the user's
                 // message, so it isn't replayed as one.
@@ -1856,12 +2215,18 @@ fn sendExecutionHistory(
                     debug_trace.logf("acp", "event=history_steering_skipped reason=subagent_frame bytes={d}", .{text.len});
                     continue;
                 }
+                // fx's resume notice is not the user's words: it replays as
+                // the notice the terminal app shows.
+                if (std.mem.eql(u8, text, turn_continuation.resume_notice)) {
+                    try sendAgentHistoryChunk(state, alloc, session_id, ids, session_runtime.resumed_request_notice.body);
+                    continue;
+                }
                 // Nor is fx's own prompt to a stalled turn.
                 if (recovery_prompt.fromSaved(text) != null) {
                     debug_trace.logf("acp", "event=history_steering_skipped reason=recovery_prompt bytes={d}", .{text.len});
                     continue;
                 }
-                try sendSteeringHistoryChunk(state, alloc, session_id, text);
+                try sendSteeringHistoryChunk(state, alloc, session_id, ids, text);
             },
             .tool_call => |call| try sendHistoryToolCall(state, alloc, session_id, call),
         }
@@ -1939,11 +2304,11 @@ fn planToolCallFrame(
     // when the session made the call; it is never guessed from the exposed
     // name.
     const mcp_identity = if (registry.lookup(shown.name) == null)
-        (if (session_host) |h| h.catalog.toolIdentity(arena, shown.name) catch null else null) orelse
+        (if (session_host) |h| try h.catalog.toolIdentity(arena, shown.name) else null) orelse
             if (identities) |record| try record.lookup(arena, shown.name) else null
     else
         null;
-    const presentation = tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
+    const presentation = try tool_call_presentation.describeToolCall(registry, arena, shown, mcp_identity);
     const masked_arguments = try agent_execution_memory.redactToolArgumentsJson(arena, shown.name, shown.arguments_json);
     // Parsed with the arena and returned in the frame; no deinit, the caller's
     // arena frees it in bulk.
@@ -1967,17 +2332,20 @@ fn planToolCallFrame(
         // Result content follows the same unmasked tool-update content
         // contract as the live path; only arguments are masked for display
         // (redactToolArgumentsJson).
-        .content_text = if (result) |r| if (r.output.len > 0)
-            try tool_call_presentation.shellUpdateContentText(arena, call.name, r.output) orelse
-                tool_call_presentation.toolUpdateContentText(r.status == .failure, r.output)
-        else
-            null else null,
+        .content_text = if (result) |r| blk: {
+            const content = if (r.status == .failure) (r.display_output orelse r.output) else r.output;
+            break :blk if (content.len > 0)
+                try tool_call_presentation.shellUpdateContentText(arena, call.name, content) orelse
+                    tool_call_presentation.toolUpdateContentText(r.status == .failure, content)
+            else
+                null;
+        } else null,
     };
 }
 
-fn activeSessionHost(state: *server.ServerState) ?*mcp_host.Host {
+fn sessionHost(member: *const server.Member, session: *const server.ActiveSessionState) ?*mcp_host.Host {
     if (comptime host_target.is_wasm) return null;
-    const session = if (state.active_session) |*active| active else return null;
+    if (!member.host.cfg.allowsAcpMcp()) return null;
     return session.mcp_host;
 }
 
@@ -2025,9 +2393,9 @@ fn planExecutionReplay(
     }
     // Entries past the last step still replay, in order, rather than vanish.
     _ = try appendSteeringReplay(arena, &frames, execution.steering, steering_index, null);
-    // `execution.context_notes`, `execution.runtime_context` and the toolbox
-    // records never replay: they are fx's context for the model, not
-    // messages of the conversation (D93, D94, D103).
+    // `execution.context_notes`, `execution.runtime_context`, the toolbox
+    // records and `execution.turn_effort` never replay: they are fx's context
+    // for the model, not messages of the conversation (D93, D94, D103, D106).
     return frames.toOwnedSlice(arena);
 }
 
@@ -2054,7 +2422,7 @@ fn appendSteeringReplay(
 }
 
 fn sendHistoryToolCall(
-    state: *server.ServerState,
+    state: *server.Member,
     alloc: Allocator,
     session_id: []const u8,
     call: ReplayToolCall,
@@ -2064,7 +2432,8 @@ fn sendHistoryToolCall(
     try out.writer.writeAll("{\"sessionId\":");
     try writeJsonStr(session_id, &out.writer);
     try out.writer.writeAll(",\"update\":");
-    try acp_types.writeToolCall(&out.writer, call.id, call.name, call.title, call.kind, .pending, call.raw_input, call.meta);
+    const meta: ?acp_types.ToolCallMeta = if (state.extensions.contains(.tool_call)) call.meta else null;
+    try acp_types.writeToolCall(&out.writer, call.id, call.name, call.title, call.kind, .pending, call.raw_input, meta);
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
     if (call.status == .pending) return;
@@ -2079,8 +2448,7 @@ fn sendHistoryToolCall(
 
 /// Replays absorbed steering. The original request ID is not persisted, so the
 /// frame carries a null `requestId`.
-fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
-    var message_id: acp_types.MessageIdBuffer = undefined;
+fn sendSteeringHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"sessionId\":");
@@ -2088,17 +2456,34 @@ fn sendSteeringHistoryChunk(state: *server.ServerState, alloc: Allocator, sessio
     try out.writer.writeAll(",\"update\":");
     try acp_types.writeSteeringUserMessageChunk(
         &out.writer,
-        acp_types.generateMessageId(&message_id),
+        ids.take(),
         text,
         null,
+        null,
+        state.sendsSteerInput(),
         null,
     );
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_id: []const u8, text: []const u8) !void {
-    var message_id: acp_types.MessageIdBuffer = undefined;
+/// A saved compaction, replayed in its place as one `completed` update with
+/// the id it had live, for a client that lists ACP's `session.compaction`
+/// (`src/protocol/spec/sh-fx.md` "Turn events").
+fn sendCompactionHistory(state: *server.Member, alloc: Allocator, session_id: []const u8, number: usize) !void {
+    if (!state.client_compaction) return;
+    var id: [32]u8 = undefined;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session_id, &out.writer);
+    try out.writer.writeAll(",\"update\":");
+    try acp_types.writeCompactionUpdate(&out.writer, try acp_types.writeCompactionId(&id, number), .completed, null);
+    try out.writer.writeAll("}");
+    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+}
+
+fn sendAgentHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"sessionId\":");
@@ -2106,7 +2491,7 @@ fn sendAgentHistoryChunk(state: *server.ServerState, alloc: Allocator, session_i
     try out.writer.writeAll(",\"update\":");
     try acp_types.writeAgentMessageChunk(
         &out.writer,
-        acp_types.generateMessageId(&message_id),
+        ids.take(),
         text,
     );
     try out.writer.writeAll("}");
@@ -2129,13 +2514,14 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
 /// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
 /// them withdrawn so they are never sent to the model or re-reported.
 fn notifyPendingAcceptedInputs(
-    state: *server.ServerState,
+    member: *server.Member,
+    active: *server.ActiveSessionState,
     alloc: Allocator,
-    session_id: []const u8,
 ) !void {
     if (comptime !server.has_v2_session_store) return;
-    const active = if (state.active_session) |*value| value else return;
     const v2 = active.v2 orelse return;
+    const session_id = active.session_id;
+    var ids: ReplayIds = .{ .turn = null };
     var reader = v2.pendingInputsReader();
     defer reader.deinit();
     // In-place ACP reloads reuse the open handle after prior withdrawals at higher seqs.
@@ -2146,7 +2532,7 @@ fn notifyPendingAcceptedInputs(
             debug_trace.logf("session", "event=pending_accepted_inputs_read_failed surface=acp err={s}", .{@errorName(err)});
             const notice = try session_adapter.formatPendingRestoreFailedNotice(alloc, err);
             defer alloc.free(notice);
-            sendAgentHistoryChunk(state, alloc, session_id, notice) catch |send_err| {
+            sendAgentHistoryChunk(member, alloc, session_id, &ids, notice) catch |send_err| {
                 debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(send_err)});
             };
             return;
@@ -2158,7 +2544,7 @@ fn notifyPendingAcceptedInputs(
     if (pending.ids.len > 0) {
         if (formatPendingInputsNotice(alloc, pending.texts)) |notice| {
             defer alloc.free(notice);
-            sendAgentHistoryChunk(state, alloc, session_id, notice) catch |err| {
+            sendAgentHistoryChunk(member, alloc, session_id, &ids, notice) catch |err| {
                 debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
             };
         } else |err| {
@@ -2191,18 +2577,22 @@ fn sendAvailableCommands(state: *server.ServerState, alloc: Allocator, session_i
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
 }
 
-pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator) !void {
-    const active = if (state.active_session) |*session| session else return;
-    var metadata = try session_display_metadata.deriveFromHistory(
-        alloc,
-        active.session_rt.agent.history.items,
-    );
-    defer metadata.deinit(alloc);
+/// Builds the `session/update` that sends `active`'s title and time, or null
+/// when it sends none. The title comes from the saved session, or from the
+/// history in memory when `owns_history`: the caller is the session's own
+/// turn, or no turn runs. The caller frees the bytes.
+fn sessionInfoUpdate(alloc: Allocator, active: *server.ActiveSessionState, owns_history: bool) !?[]u8 {
     const v2_info: ?session_adapter.Session.Info = if (active.v2) |v2| try v2.info(alloc) else null;
-    if (v2_info) |info| if (info.title) |title| {
-        metadata.deinit(alloc);
-        metadata = .{ .present = true, .title = title };
+    var metadata: session_display_metadata.DisplayMetadata = metadata: {
+        if (v2_info) |info| if (info.title) |title| break :metadata .{ .present = true, .title = title };
+        // The running turn sends the update when it ends.
+        if (!owns_history) return null;
+        break :metadata try session_display_metadata.deriveFromHistory(
+            alloc,
+            active.session_rt.agent.history.items,
+        );
     };
+    defer metadata.deinit(alloc);
     const updated_at_ms = if (active.wasm_state) |durable|
         durable.updated_at_ms
     else if (v2_info) |info|
@@ -2210,7 +2600,7 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
         if (info.updated_ms > 0) info.updated_ms else io_mod.milliTimestamp()
     else
         io_mod.milliTimestamp();
-    const updated_at = try formatIso8601(alloc, @max(updated_at_ms, 0));
+    const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2220,19 +2610,47 @@ pub fn sendActiveSessionInfoUpdate(state: *server.ServerState, alloc: Allocator)
     try out.writer.writeAll(",\"update\":");
     try acp_types.writeSessionInfoUpdate(&out.writer, metadata.title, updated_at);
     try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    return try out.toOwnedSlice();
 }
 
-pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator) !void {
-    const active = if (state.active_session) |*session| session else return;
+/// Sends `active`'s title and time to the connection that loads it, `state`,
+/// and only to it. `session/load` and `session/resume` use this.
+pub fn sendSessionInfoUpdate(state: *server.Member, active: *server.ActiveSessionState, alloc: Allocator, owns_history: bool) !void {
+    const json = (try sessionInfoUpdate(alloc, active, owns_history)) orelse return;
+    defer alloc.free(json);
+    try state.writer.writeNotification(alloc, "session/update", json);
+}
+
+/// Sends a running turn's title and time to every audience member, the owner
+/// first. Only the turn's own end uses this (prompt.zig). Neither the title nor
+/// the time depends on a member's capabilities, so the bytes are built once.
+pub fn sendTurnSessionInfoUpdate(active: *server.ActiveSessionState, alloc: Allocator, owns_history: bool) !void {
+    const json = (try sessionInfoUpdate(alloc, active, owns_history)) orelse return;
+    defer alloc.free(json);
+    try sendToAudience(active, alloc, json);
+}
+
+/// Builds the usage `session/update` for `active`'s latest completion, against
+/// `owner`'s catalog, or null when it reports none. The caller frees the bytes.
+fn sessionUsageUpdate(
+    alloc: Allocator,
+    owner: *server.Member,
+    active: *server.ActiveSessionState,
+    model: []const u8,
+    provider: model_provider.ProviderId,
+) !?[]u8 {
     const used = active.context_used.load(.acquire);
-    if (used == 0) return;
-    const provider_bundle = state.cfg.provider_set.select(active.provider);
-    const capabilities = state.capability_resolver.available(
-        active.model,
-        provider_bundle.fallbackModelCapabilities(active.model),
-    );
-    const context_window = capabilities.context_window orelse return;
+    if (used == 0) return null;
+    const provider_bundle = owner.host.cfg.provider_set.select(provider);
+    const capabilities = capabilities: {
+        server.lockCatalog(owner.host);
+        defer server.unlockCatalog(owner.host);
+        break :capabilities owner.host.capability_resolver.available(
+            model,
+            provider_bundle.fallbackModelCapabilities(model),
+        );
+    };
+    const context_window = capabilities.context_window orelse return null;
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
@@ -2241,25 +2659,34 @@ pub fn sendActiveSessionUsageUpdate(state: *server.ServerState, alloc: Allocator
     try out.writer.writeAll(",\"update\":");
     try acp_types.writeUsageUpdate(&out.writer, used, context_window);
     try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    return try out.toOwnedSlice();
 }
 
-fn formatIso8601(alloc: Allocator, timestamp_ms: i64) ![]u8 {
-    const epoch_secs: u64 = @intCast(@divTrunc(timestamp_ms, 1000));
-    const epoch = std.time.epoch.EpochSeconds{ .secs = epoch_secs };
-    const day = epoch.getDaySeconds();
-    const year_day = epoch.getEpochDay().calculateYearDay();
-    const month_day = year_day.calculateMonthDay();
-
-    return alloc.print("{d:0>4}-{d:0>2}-{d:0>2}T{d:0>2}:{d:0>2}:{d:0>2}Z", .{
-        year_day.year,
-        @backingInt(month_day.month),
-        month_day.day_index + 1,
-        day.getHoursIntoDay(),
-        day.getMinutesIntoHour(),
-        day.getSecondsIntoMinute(),
-    });
+/// The turn's usage update, to every audience member. The turn passes its own
+/// model and provider (TurnSettings), so a session/set_config_option during the
+/// turn doesn't change which context window the update reports. The owner's
+/// catalog builds the bytes, and every member gets the same ones.
+pub fn sendTurnSessionUsageUpdate(
+    active: *server.ActiveSessionState,
+    model: []const u8,
+    provider: model_provider.ProviderId,
+    alloc: Allocator,
+) !void {
+    const main_record = server.holdMain(active);
+    defer main_record.drop();
+    const json = (try sessionUsageUpdate(alloc, main_record, active, model, provider)) orelse return;
+    defer alloc.free(json);
+    try sendToAudience(active, alloc, json);
 }
+
+/// Writes one `session/update` with `json` to every audience member, the owner first.
+fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []const u8) !void {
+    var audience = server.lockAudience(active);
+    defer audience.unlock();
+    try audience.deliver(alloc, "session/update", .none, json, null);
+}
+
+const formatIso8601 = acp_types.formatIso8601;
 
 pub fn writeModelConfigOption(
     w: *std.Io.Writer,
@@ -2297,7 +2724,7 @@ pub fn writeProviderConfigOption(
     current: model_provider.ProviderId,
     definitions: []const @import("../core/config/configured_provider.zig").Definition,
 ) !void {
-    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current.label(), w);
     try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
     if (comptime !host_target.is_wasm) {
@@ -2313,10 +2740,13 @@ pub fn writeProviderConfigOption(
     try w.writeAll("]}");
 }
 
+/// `permission_mode_key` adds `sh.fx/permissionMode` to each value, for a
+/// client that lists it.
 pub fn writeModeConfigOption(
     w: *std.Io.Writer,
     registry: mode_registry.Registry,
     current: []const u8,
+    permission_mode_key: bool,
 ) !void {
     try w.writeAll("{\"id\":\"mode\",\"name\":\"Session Mode\",\"description\":\"Controls how the agent requests permission\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(current, w);
@@ -2329,12 +2759,15 @@ pub fn writeModeConfigOption(
         try writeJsonStr(mode.name, w);
         try w.writeAll(",\"description\":");
         try writeJsonStr(mode.description, w);
-        // ACP leaves extra value fields to `_meta`.
-        try w.writeAll(",\"_meta\":{\"fx\":{\"permissionMode\":");
-        // ACP clients may read this field, so it keeps the original names,
-        // including `yolo` for full access, which settings no longer save.
-        try writeJsonStr(@tagName(mode.permission_mode), w);
-        try w.writeAll("}}}");
+        if (permission_mode_key) {
+            // ACP leaves extra value fields to `_meta`. The key keeps the
+            // original names, including `yolo` for full access, which
+            // settings no longer save.
+            try w.writeAll(",\"_meta\":{\"sh.fx/permissionMode\":");
+            try writeJsonStr(@tagName(mode.permission_mode), w);
+            try w.writeAll("}");
+        }
+        try w.writeAll("}");
     }
     try w.writeAll("]}");
 }
@@ -2359,13 +2792,13 @@ pub const EffortConfigState = struct {
     current: types.ReasoningEffort,
 };
 
-/// Reasoning-effort selector state for the active session, or null when the
-/// active model advertises no effort options (matching the TUI, which hides
+/// Reasoning-effort selector state for a session, or null when its model
+/// advertises no effort options (matching the TUI, which hides
 /// the effort picker for those models).
-pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
-    const active = if (state.active_session) |*session| session else return null;
-    const bundle = state.cfg.provider_set.select(active.provider);
-    const capabilities = state.capability_resolver.available(
+/// Call with `catalog_mutex` held.
+pub fn effortConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?EffortConfigState {
+    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
@@ -2375,10 +2808,10 @@ pub fn effortConfigState(state: *server.ServerState) ?EffortConfigState {
 
 /// Active-session Fast selector state. Like the CLI's speed picker, the option
 /// is exposed only when the active model offers a Fast lane.
-pub fn fastConfigState(state: *server.ServerState) ?bool {
-    const active = if (state.active_session) |*session| session else return null;
-    const bundle = state.cfg.provider_set.select(active.provider);
-    const capabilities = state.capability_resolver.available(
+/// Call with `catalog_mutex` held.
+pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?bool {
+    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
@@ -2387,7 +2820,7 @@ pub fn fastConfigState(state: *server.ServerState) ?bool {
 }
 
 pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
 }
@@ -2408,22 +2841,21 @@ test "writeFastConfigOption produces an off/on select with the current value" {
     try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
 }
 
-/// Active-session ultrafast selector state. The option is exposed only for a
-/// verified Gateway catalog model with the explicit capability.
-pub fn ultrafastConfigState(state: *server.ServerState) ?bool {
-    const active = if (state.active_session) |*session| session else return null;
-    if (active.provider != .gateway) return null;
-    const bundle = state.cfg.provider_set.select(active.provider);
-    const capabilities = state.capability_resolver.available(
+/// Active-session ultrafast selector state. The option is exposed only where
+/// `model_capabilities.ultrafastSupported` allows Ultrafast.
+/// Call with `catalog_mutex` held.
+pub fn ultrafastConfigState(state: *server.ServerState, active: *const server.ActiveSessionState) ?bool {
+    const bundle = state.host.cfg.provider_set.select(active.provider);
+    const capabilities = state.host.capability_resolver.available(
         active.model,
         bundle.fallbackModelCapabilities(active.model),
     );
-    if (!capabilities.supports_ultrafast_mode) return null;
+    if (!model_capabilities.ultrafastSupported(capabilities, active.provider, active.model)) return null;
     return active.ultrafast_mode;
 }
 
 pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
+    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
     try writeJsonStr(if (current) "true" else "false", w);
     try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
 }
@@ -2513,7 +2945,7 @@ test "writeEffortConfigOption appends an unadvertised current effort" {
 
 test "formatIso8601 produces valid format" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 1700000000000);
+    const result = (try formatIso8601(alloc, 1700000000000)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expect(result.len > 0);
     try std.testing.expect(std.mem.endsWith(u8, result, "Z"));
@@ -2522,9 +2954,49 @@ test "formatIso8601 produces valid format" {
 
 test "formatIso8601 produces known timestamp" {
     const alloc = std.testing.allocator;
-    const result = try formatIso8601(alloc, 0);
+    const result = (try formatIso8601(alloc, 0)) orelse return error.TestUnexpectedResult;
     defer alloc.free(result);
     try std.testing.expectEqualStrings("1970-01-01T00:00:00Z", result);
+}
+
+test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
+    const alloc = std.testing.allocator;
+    try std.testing.expect((try formatIso8601(alloc, -1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, local_time.max_timestamp_ms + 1)) == null);
+    try std.testing.expect((try formatIso8601(alloc, std.math.maxInt(i64))) == null);
+    const last = (try formatIso8601(alloc, local_time.max_timestamp_ms)) orelse return error.TestUnexpectedResult;
+    defer alloc.free(last);
+    try std.testing.expectEqualStrings("9999-12-31T23:59:59Z", last);
+}
+
+// ACP clients take the first option with category `model` as the model
+// picker (`tests/tla/acp/AcpConfigCategories.tla` ModelPickerFirst).
+test "only the model option uses the model config category" {
+    const alloc = std.testing.allocator;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("[");
+    try writeProviderConfigOption(&out.writer, .gateway, &.{});
+    try out.writer.writeAll(",");
+    try writeModelConfigOption(&out.writer, "example/model", null);
+    try out.writer.writeAll(",");
+    try writeFastConfigOption(&out.writer, true);
+    try out.writer.writeAll(",");
+    try writeUltrafastConfigOption(&out.writer, false);
+    try out.writer.writeAll("]");
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
+    defer parsed.deinit();
+    const expected = [_]struct { id: []const u8, category: []const u8 }{
+        .{ .id = "provider", .category = "model_config" },
+        .{ .id = "model", .category = "model" },
+        .{ .id = "fast", .category = "model_config" },
+        .{ .id = "ultrafast", .category = "model_config" },
+    };
+    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
+    for (expected, parsed.value.array.items) |want, item| {
+        try std.testing.expectEqualStrings(want.id, item.object.get("id").?.string);
+        try std.testing.expectEqualStrings(want.category, item.object.get("category").?.string);
+    }
 }
 
 test "writeModelConfigOption produces valid json with single model fallback" {
@@ -2575,13 +3047,20 @@ test "writeModeConfigOption produces valid json with all modes" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeModeConfigOption(&out.writer, test_session_mode_registry, "inspect");
+    try writeModeConfigOption(&out.writer, test_session_mode_registry, "inspect", true);
     const items = out.writer.buffered();
     try std.testing.expect(std.mem.find(u8, items, "\"id\":\"mode\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"inspect\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "\"review\"") != null);
     try std.testing.expect(std.mem.find(u8, items, "\"inspect\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"permissionMode\":\"ask\"") != null);
+    try std.testing.expect(std.mem.find(u8, items, "\"sh.fx/permissionMode\":\"ask\"") != null);
+}
+
+test "writeModeConfigOption leaves out sh.fx/permissionMode for a client that doesn't list it" {
+    var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer out.deinit();
+    try writeModeConfigOption(&out.writer, test_session_mode_registry, "inspect", false);
+    try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "_meta") == null);
 }
 
 test "writeModesArray preserves supplied registry order" {
@@ -2615,6 +3094,8 @@ test "ACP load of the active session keeps its subagent host and the session it 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
@@ -2627,9 +3108,9 @@ test "ACP load of the active session keeps its subagent host and the session it 
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -2637,10 +3118,10 @@ test "ACP load of the active session keeps its subagent host and the session it 
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const active = &state.active_session.?;
-    _ = server.applySessionMode(state.cfg.mode_registry, active, "review");
-    const subagents = state.subagent_host.?;
-    const children = state.subagent_v2_children.?;
+    const active = server.firstSession(&state).?;
+    _ = server.applySessionMode(state.host.cfg.mode_registry, active, "review");
+    const subagents = active.subagent_host.?;
+    const children = active.subagent_v2_children.?;
     const parent = active.v2.?;
 
     for ([_]struct { method: []const u8, handler: *const fn (*server.ServerState, Allocator, *jsonrpc.Message) anyerror!void }{
@@ -2659,26 +3140,24 @@ test "ACP load of the active session keeps its subagent host and the session it 
         };
         try request.handler(&state, arena, &msg);
 
-        // The host, its children, and the session they append to are the ones that were there.
-        try std.testing.expect(state.subagent_host.? == subagents);
-        try std.testing.expect(state.subagent_v2_children.? == children);
-        try std.testing.expect(state.active_session.?.v2.? == parent);
-        // What a reload always did still happens: the mode starts over.
-        try std.testing.expectEqualStrings(
-            test_session_mode_registry.default_mode_id,
-            state.active_session.?.mode,
-        );
-        _ = server.applySessionMode(state.cfg.mode_registry, &state.active_session.?, "review");
+        // The session, its host, its children, and the log they append to are the ones that were there.
+        try std.testing.expectEqual(@as(usize, 1), server.sessionCount(&state));
+        try std.testing.expect(server.firstSession(&state).? == active);
+        try std.testing.expect(active.subagent_host.? == subagents);
+        try std.testing.expect(active.subagent_v2_children.? == children);
+        try std.testing.expect(active.v2.? == parent);
+        // The reused session keeps its mode.
+        try std.testing.expectEqualStrings("review", active.mode);
     }
 
     // A session whose host did not build when it opened gets one on a reload, as it always did.
-    server.disableSubagentHost(&state);
-    try std.testing.expect(state.subagent_host == null);
-    try std.testing.expect(state.subagent_v2_children == null);
+    server.disableSubagentHost(active);
+    try std.testing.expect(active.subagent_host == null);
+    try std.testing.expect(active.subagent_v2_children == null);
     var params: std.Io.Writer.Allocating = .init(arena);
     defer params.deinit();
     try params.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(state.active_session.?.session_id, &params.writer);
+    try writeJsonStr(active.session_id, &params.writer);
     try params.writer.writeAll(",\"mcpServers\":[]}");
     var again = jsonrpc.Message{
         .id = .{ .integer = 4 },
@@ -2686,11 +3165,11 @@ test "ACP load of the active session keeps its subagent host and the session it 
         .params_raw = params.writer.buffered(),
     };
     try handleLoadSession(&state, arena, &again);
-    const rebuilt = state.subagent_host orelse return error.TestUnexpectedResult;
-    try std.testing.expect(state.subagent_v2_children != null);
-    try std.testing.expect(state.active_session.?.v2.? == parent);
-    // It is wired to the live server: a report a child posts reaches this session's queue.
-    try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(&state)));
+    const rebuilt = active.subagent_host orelse return error.TestUnexpectedResult;
+    try std.testing.expect(active.subagent_v2_children != null);
+    try std.testing.expect(active.v2.? == parent);
+    // It is wired to the live session: a report a child posts reaches this session's queue.
+    try std.testing.expect(rebuilt.report_sink.?.context == @as(?*anyopaque, @ptrCast(active)));
 }
 
 test "ACP history excludes typed summaries without filtering original user text" {
@@ -2700,11 +3179,13 @@ test "ACP history excludes typed summaries without filtering original user text"
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
     var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
     defer state.deinit();
 
     try sendTestHistoryTurn(&state, arena, "session-1", .{ .compacted_summary = .{
@@ -2728,6 +3209,36 @@ test "ACP history excludes typed summaries without filtering original user text"
     try std.testing.expect(std.mem.find(u8, captured, "internal summary") == null);
 }
 
+test "ACP history replays a saved compaction as one completed update, without its summary, for a client that takes them" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
+    defer state.deinit();
+    state.client_compaction = true;
+
+    try sendTestHistoryTurn(&state, arena, "session-1", .{ .compacted_summary = .{
+        .summary = @constCast("internal summary"),
+        .removed_turn_count = 4,
+        .compaction_count = 3,
+    } });
+    var file = try tmp.dir.openFile(io_mod.getIo(), "history.jsonl", .{});
+    defer file.close(io_mod.getIo());
+    const captured = try io_mod.readFileToEnd(alloc, &file, 16 * 1024);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, "{\"sessionUpdate\":\"compaction_update\",\"compactionId\":\"compaction-3\",\"status\":\"completed\"}") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "internal summary") == null);
+}
+
 test "ACP interrupted history replay hides model-only abort context" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2735,6 +3246,8 @@ test "ACP interrupted history replay hides model-only abort context" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
@@ -2746,7 +3259,7 @@ test "ACP interrupted history replay hides model-only abort context" {
     defer capture.close(io_mod.getIo());
 
     {
-        var state = try initAcpSessionTestState(arena, workspace, capture);
+        var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
         defer state.deinit();
         var completed_tool_names = [_][]u8{@constCast("read_file")};
         try sendTestHistoryTurn(&state, arena, "session-1", .{ .interrupted = .{
@@ -2776,6 +3289,8 @@ test "ACP history replays a resumed request as its line, not fx's note" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
@@ -2783,7 +3298,7 @@ test "ACP history replays a resumed request as its line, not fx's note" {
     defer capture.close(io_mod.getIo());
 
     {
-        var state = try initAcpSessionTestState(arena, workspace, capture);
+        var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
         defer state.deinit();
         try sendTestHistoryTurn(&state, arena, "session-1", .{ .assistant = .{
             .user = .{ .text = try arena.dupe(u8, session_runtime.resumed_request_prompt) },
@@ -2799,6 +3314,42 @@ test "ACP history replays a resumed request as its line, not fx's note" {
     try std.testing.expect(std.mem.find(u8, captured[line..], "RESUMED_ANSWER") != null);
 }
 
+test "ACP history replays a resume notice in steering as fx's notice, not the user's words" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-resume-notice.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+
+    var steering = [_]types.PersistedSteering{.{
+        .text = @constCast(turn_continuation.resume_notice),
+        .after_tool_step_count = 0,
+    }};
+    {
+        var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
+        defer state.deinit();
+        try sendTestHistoryTurn(&state, arena, "session-1", .{ .assistant = .{
+            .user = .{ .text = try arena.dupe(u8, "work") },
+            .assistant = try arena.dupe(u8, "DONE_ANSWER"),
+            .execution = .{ .steering = &steering },
+        } });
+    }
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+    try std.testing.expect(std.mem.find(u8, captured, turn_continuation.resume_notice) == null);
+    try std.testing.expect(std.mem.find(u8, captured, session_runtime.resumed_request_notice.body) != null);
+    try std.testing.expect(std.mem.find(u8, captured, "DONE_ANSWER") != null);
+}
+
 fn readCaptured(capture_file: *std.Io.File, alloc: Allocator) ![]u8 {
     try capture_file.sync(io_mod.getIo());
     return io_mod.readFileToEnd(alloc, capture_file, 1024 * 1024);
@@ -2811,11 +3362,13 @@ test "ACP history replay emits structured tool call frames" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
     var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
     defer state.deinit();
 
     var calls = [_]types.ToolCall{
@@ -2882,11 +3435,13 @@ test "ACP history replay leaves resultless tool calls pending" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
     var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
     defer state.deinit();
 
     var calls = [_]types.ToolCall{
@@ -2912,11 +3467,13 @@ test "ACP history replay redacts sensitive tool arguments" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
     var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
     defer state.deinit();
 
     var calls = [_]types.ToolCall{
@@ -2997,10 +3554,32 @@ test "execution replay plan interleaves assistant text and orphan results" {
     try std.testing.expect(frames[2].tool_call.raw_input != null);
 }
 
+/// A session to replay history for in tests that open none.
+fn testReplaySession(state: *server.ServerState, session: *server.ActiveSessionState, session_id: []const u8) void {
+    session.* = undefined;
+    session.client_writer = jsonrpc.Writer.initCallback(session, server.forwardToMain);
+    session.waiting_prompts = .{};
+    server.attachOpenerForTest(session, state) catch unreachable;
+    session.session_id = @constCast(session_id);
+    session.workspace = &state.launch;
+    session.workspace_root = state.launch.root;
+    session.tool_identities = .{};
+    session.tool_identities_mutex = .init;
+    session.mcp_host = null;
+}
+
+fn releaseTestReplaySession(state: *server.ServerState, session: *server.ActiveSessionState) void {
+    server.dropMembershipForTest(state, session);
+    server.freeMembers(session, state.host.alloc);
+}
+
 fn sendTestHistoryTurn(state: *server.ServerState, alloc: Allocator, session_id: []const u8, turn: types.HistoryTurn) !void {
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
-    return sendHistoryTurnAsUpdates(state, alloc, session_id, &sources, turn);
+    var session: server.ActiveSessionState = undefined;
+    testReplaySession(state, &session, session_id);
+    defer releaseTestReplaySession(state, &session);
+    return sendHistoryTurnAsUpdates(try server.pendingMember(state), &session, alloc, &sources, turn, null);
 }
 
 test "execution replay titles reads with the call whose saved output they read" {
@@ -3062,11 +3641,13 @@ test "ACP load titles a read with the call from an earlier turn" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(workspace);
     var capture = try tmp.dir.createFile(io_mod.getIo(), "history.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
     defer state.deinit();
 
     const replay = "fx-command-replay-0123.bin";
@@ -3088,18 +3669,21 @@ test "ACP load titles a read with the call from an earlier turn" {
     };
     var read_steps = [_]types.ToolExecutionStep{.{ .tool_calls = read_calls[0..] }};
 
+    var replay_session: server.ActiveSessionState = undefined;
+    testReplaySession(&state, &replay_session, "session-1");
+    defer releaseTestReplaySession(&state, &replay_session);
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(arena);
-    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+    try sendHistoryTurnAsUpdates(try server.pendingMember(&state), &replay_session, arena, &sources, .{ .assistant = .{
         .user = .{ .text = @constCast("run the tests") },
         .assistant = @constCast("done"),
         .execution = .{ .tool_steps = run_steps[0..] },
-    } });
-    try sendHistoryTurnAsUpdates(&state, arena, "session-1", &sources, .{ .assistant = .{
+    } }, null);
+    try sendHistoryTurnAsUpdates(try server.pendingMember(&state), &replay_session, arena, &sources, .{ .assistant = .{
         .user = .{ .text = @constCast("find the failure") },
         .assistant = @constCast("found it"),
         .execution = .{ .tool_steps = read_steps[0..] },
-    } });
+    } }, null);
 
     const captured = try readCaptured(&capture, alloc);
     defer alloc.free(captured);
@@ -3113,6 +3697,8 @@ test "ACP load maps one-off child denial to invalid params" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
@@ -3123,7 +3709,7 @@ test "ACP load maps one-off child denial to invalid params" {
     );
     defer capture.close(io_mod.getIo());
     {
-        var state = try initAcpSessionTestState(arena, workspace, capture);
+        var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
         defer state.deinit();
         var msg = jsonrpc.Message{
             .id = .{ .integer = 1 },
@@ -3133,9 +3719,10 @@ test "ACP load maps one-off child denial to invalid params" {
             &state,
             arena,
             &msg,
+            "child-session",
             error.OneOffSessionNotResumable,
         );
-        try std.testing.expect(state.active_session == null);
+        try std.testing.expect(server.firstSession(&state) == null);
         try capture.sync(io_mod.getIo());
     }
     var captured_file = try tmp.dir.openFile(
@@ -3254,10 +3841,12 @@ fn acpSessionTestConfig() server.Config {
 }
 
 fn initAcpSessionTestState(
+    proc: *server.Host,
     alloc: Allocator,
     workspace_root: []const u8,
     capture: std.Io.File,
 ) !server.ServerState {
+    proc.cfg = acpSessionTestConfig();
     const workspace = try alloc.dupe(u8, workspace_root);
     errdefer alloc.free(workspace);
     const api_key = try alloc.dupe(u8, "test-key");
@@ -3269,9 +3858,9 @@ fn initAcpSessionTestState(
 
     return .{
         .alloc = alloc,
-        .cfg = acpSessionTestConfig(),
+        .host = proc,
         .writer = .{ .stdout = capture },
-        .workspace_root = workspace,
+        .launch = .{ .root = workspace },
         .api_key = api_key,
         .credential_source = .ai_gateway_api_key,
         .selected_model = selected_model,
@@ -3299,9 +3888,11 @@ test "ACP session tests refresh the model catalog without AI Gateway" {
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
 
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
         .method = "session/new",
@@ -3313,7 +3904,7 @@ test "ACP session tests refresh the model catalog without AI Gateway" {
     try std.testing.expectEqual(fetches_before + 1, OfflineTestCatalog.fetch_count.load(.monotonic));
     try std.testing.expectEqual(
         @as(?model_catalog.FailureCategory, .transport),
-        state.capability_resolver.downFailure(),
+        state.host.capability_resolver.downFailure(),
     );
 }
 
@@ -3376,24 +3967,26 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
             const arena = arena_state.allocator();
-            var state = try initAcpSessionTestState(arena, workspace_path, capture);
+            var test_host = server.testHost(arena);
+            defer test_host.deinit();
+            var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
             defer state.deinit();
-            state.cfg.auth_mode = .host_managed;
+            state.host.cfg.auth_mode = .host_managed;
             state.credential_source = .host_managed;
-            state.cfg.minimal_kernel = true;
-            state.cfg.allow_acp_mcp = false;
-            state.cfg.home_override = home_path;
+            state.host.cfg.minimal_kernel = true;
+            state.host.cfg.allow_acp_mcp = false;
+            state.host.cfg.home_override = home_path;
             state.configured_ultrafast_mode = baseline;
             state.process_ultrafast_override = process;
             state.ultrafast_mode = process orelse baseline;
-            state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+            state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
             var msg = jsonrpc.Message{
                 .id = .{ .integer = 1 },
                 .method = "session/new",
                 .params_raw = "{\"mcpServers\":[]}",
             };
             try handleNewSession(&state, arena, &msg);
-            const active = &state.active_session.?;
+            const active = server.firstSession(&state).?;
             try std.testing.expectEqual(process orelse baseline, active.ultrafast_mode);
             const v2 = active.v2.?;
             const preferences = try v2.currentPreferences(arena);
@@ -3404,10 +3997,10 @@ test "ACP ultrafast new load and resume preserve configured baselines" {
             } }, types.ConversationLanguage.default());
             const id = try arena.dupe(u8, active.session_id);
             inline for (.{ handleLoadSession, handleResumeSession }) |restore| {
-                try server.releaseActiveSession(&state);
+                server.closeSession(&state, server.firstSession(&state).?);
                 msg.params_raw = try arena.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[]}}", .{id});
                 try restore(&state, arena, &msg);
-                const resumed = &state.active_session.?;
+                const resumed = server.firstSession(&state).?;
                 try std.testing.expectEqual(process orelse baseline, resumed.ultrafast_mode);
                 const saved = (try resumed.v2.?.currentPreferences(arena)).ultrafast_mode;
                 try std.testing.expectEqual(baseline, saved);
@@ -3423,6 +4016,8 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
@@ -3461,10 +4056,10 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
         .{ .read = true },
     );
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
-    state.cfg.allow_acp_mcp = false;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    state.host.cfg.allow_acp_mcp = false;
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -3472,8 +4067,8 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    try std.testing.expect(state.active_session.?.mcp_host == null);
-    const session_id = try alloc.dupe(u8, state.active_session.?.session_id);
+    try std.testing.expect(server.firstSession(&state).?.mcp_host == null);
+    const session_id = try alloc.dupe(u8, server.firstSession(&state).?.session_id);
     defer alloc.free(session_id);
 
     inline for (.{
@@ -3490,7 +4085,7 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
             .params_raw = params,
         };
         try restore.handler(&state, arena, &msg);
-        try std.testing.expect(state.active_session.?.mcp_host == null);
+        try std.testing.expect(server.firstSession(&state).?.mcp_host == null);
     }
 
     const local_request = try arena.print(
@@ -3520,10 +4115,10 @@ test "ACP host-disabled new load and resume skip project MCP effects" {
             .params_raw = params,
         };
         try request.handler(&state, arena, &msg);
-        try std.testing.expect(state.active_session.?.mcp_host == null);
+        try std.testing.expect(server.firstSession(&state).?.mcp_host == null);
         try std.testing.expectEqualStrings(
             session_id,
-            state.active_session.?.session_id,
+            server.firstSession(&state).?.session_id,
         );
     }
 
@@ -3555,6 +4150,8 @@ test "ACP new and loaded sessions provide a writable subagent host" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
@@ -3576,9 +4173,9 @@ test "ACP new and loaded sessions provide a writable subagent host" {
     );
     defer capture.close(io_mod.getIo());
     {
-        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
         defer state.deinit();
-        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
         var new_msg = jsonrpc.Message{
             .id = .{ .integer = 1 },
@@ -3587,19 +4184,19 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         };
         try handleNewSession(&state, arena, &new_msg);
 
-        const new_active = &state.active_session.?;
+        const new_active = server.firstSession(&state).?;
         const new_v2 = new_active.v2.?;
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
             new_active.mode,
         );
         _ = server.applySessionMode(
-            state.cfg.mode_registry,
+            state.host.cfg.mode_registry,
             new_active,
             "review",
         );
         try std.testing.expectEqualStrings("review", new_active.mode);
-        try std.testing.expect(state.subagent_host != null);
+        try std.testing.expect(server.firstSession(&state).?.subagent_host != null);
 
         try new_v2.commitTurn(.{ .assistant = .{
             .user = .{ .text = @constCast("remember this") },
@@ -3607,9 +4204,8 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         } }, .literal("en"));
         const session_id = try alloc.dupe(u8, new_active.session_id);
         defer alloc.free(session_id);
-        try server.releaseActiveSession(&state);
-        try std.testing.expect(state.active_session == null);
-        try std.testing.expect(state.subagent_host == null);
+        server.closeSession(&state, server.firstSession(&state).?);
+        try std.testing.expect(server.firstSession(&state) == null);
 
         var load_params: std.Io.Writer.Allocating = .init(arena);
         defer load_params.deinit();
@@ -3623,14 +4219,14 @@ test "ACP new and loaded sessions provide a writable subagent host" {
         };
         try handleLoadSession(&state, arena, &load_msg);
 
-        const loaded_active = &state.active_session.?;
+        const loaded_active = server.firstSession(&state).?;
         try std.testing.expect(loaded_active.v2 != null);
         try std.testing.expectEqual(@as(usize, 1), loaded_active.session_rt.historyLen());
         try std.testing.expectEqualStrings(
             test_session_mode_registry.default_mode_id,
             loaded_active.mode,
         );
-        try std.testing.expect(state.subagent_host != null);
+        try std.testing.expect(server.firstSession(&state).?.subagent_host != null);
 
         try capture.sync(io_mod.getIo());
     }
@@ -3657,6 +4253,8 @@ test "a switch away from a session drops the reports its host queued and closes 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
@@ -3669,9 +4267,9 @@ test "a switch away from a session drops the reports its host queued and closes 
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -3679,23 +4277,25 @@ test "a switch away from a session drops the reports its host queued and closes 
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const subagents = state.subagent_host.?;
+    const session = server.firstSession(&state).?;
+    const subagents = session.subagent_host.?;
     // A report and a message the host posted that no prompt took.
     try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .call_id = "call-1", .outcome = .completed, .output = "done" } });
     try subagents.report_sink.?.post(subagents, .{ .message = .{ .to = .owner, .agent = "reviewer", .child_id = "child-1", .text = "found it" } });
-    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
-    try std.testing.expectEqual(@as(usize, 2), state.report_calls.items.len);
+    try std.testing.expectEqual(@as(usize, 2), session.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 2), session.report_calls.items.len);
 
-    server.stopSubagentsForSwitch(&state);
-    try std.testing.expect(state.subagent_host == null);
-    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
-    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
-    // The session stays until the switch releases it.
-    try std.testing.expect(state.active_session != null);
-    // With no session to leave, a second call has nothing to do.
-    try server.releaseActiveSession(&state);
-    server.stopSubagentsForSwitch(&state);
-    try std.testing.expect(state.active_session == null);
+    server.stopSubagentsForSwitch(session);
+    try std.testing.expect(session.subagent_host == null);
+    try std.testing.expectEqual(@as(usize, 0), session.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), session.report_calls.items.len);
+    // The session stays until it closes.
+    try std.testing.expectEqual(@as(usize, 1), server.sessionCount(&state));
+    // With no host left, a second call has nothing to do.
+    server.stopSubagentsForSwitch(session);
+    try std.testing.expect(session.subagent_host == null);
+    server.closeSession(&state, session);
+    try std.testing.expectEqual(@as(usize, 0), server.sessionCount(&state));
 }
 
 /// One `session/list` answer read back from the test's capture file: its session ids in order, and its nextCursor.
@@ -3760,9 +4360,11 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
 
     var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
     defer capture.close(io);
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     // 101 v2 root sessions: one more than a page holds, so the listing takes two pages.
     const v2_session_count: u64 = 101;
@@ -3770,7 +4372,7 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     var i: u64 = 0;
     while (i < v2_session_count) : (i += 1) {
         const id = try std.mem.print(&id_buf, "list-{d:0>3}", .{i});
-        const s = try state.sessions_v2.?.manager.openImport(.{ .id = id, .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+        const s = try state.host.store.?.manager.openImport(.{ .id = id, .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
         defer s.release();
         _ = try s.appendAt(&.{ .turn_started, .turn_committed }, 5000 + i);
         try s.publishImport();
@@ -3881,13 +4483,80 @@ test "a paged session/list reads v1's sessions once for the whole listing" {
     try std.testing.expectEqual(@as(usize, 1), dropped_by_new_listing);
 }
 
-test "a reload under another cwd and a libfx/new drop what the host they replace queued" {
+test "a session list leaves updatedAt out for a time past 9999 and keeps a normal one" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+
+    var capture = try tmp.dir.createFile(io, "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io);
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+
+    const normal = try state.host.store.?.manager.openImport(.{ .id = "list-normal", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer normal.release();
+    _ = try normal.appendAt(&.{ .turn_started, .turn_committed }, 5000);
+    try normal.publishImport();
+
+    const late = try state.host.store.?.manager.openImport(.{ .id = "list-late", .workspace = workspace_path, .host = .ask, .created_ms = 1000 });
+    defer late.release();
+    _ = try late.appendAt(&.{ .turn_started, .turn_committed }, @as(u64, std.math.maxInt(i64)));
+    try late.publishImport();
+
+    var msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/list", .params_raw = null };
+    try handleListSessions(&state, arena, &msg);
+
+    const captured = try readCaptured(&capture, arena);
+    var lines = std.mem.splitScalar(u8, captured, '\n');
+    var last_line: []const u8 = "";
+    while (lines.next()) |raw| {
+        const text = std.mem.trim(u8, raw, " \r\t");
+        if (text.len > 0) last_line = text;
+    }
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, last_line, .{});
+    const result = parsed.object.get("result") orelse return error.TestUnexpectedResult;
+    const listed = result.object.get("sessions") orelse return error.TestUnexpectedResult;
+    var late_seen = false;
+    var normal_seen = false;
+    for (listed.array.items) |item| {
+        const id = (item.object.get("sessionId") orelse return error.TestUnexpectedResult).string;
+        const updated_at = item.object.get("updatedAt");
+        if (std.mem.eql(u8, id, "list-late")) {
+            late_seen = true;
+            try std.testing.expect(updated_at == null);
+        } else if (std.mem.eql(u8, id, "list-normal")) {
+            normal_seen = true;
+            try std.testing.expectEqualStrings("1970-01-01T00:00:05Z", (updated_at orelse return error.TestUnexpectedResult).string);
+        }
+    }
+    try std.testing.expect(late_seen and normal_seen);
+}
+
+test "a reload under another cwd is refused and keeps the queue, and a libfx/new drops what the host it replaces queued" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
     try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
 
@@ -3900,9 +4569,9 @@ test "a reload under another cwd and a libfx/new drop what the host they replace
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -3910,40 +4579,60 @@ test "a reload under another cwd and a libfx/new drop what the host they replace
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const subagents = state.subagent_host.?;
+    const session = server.firstSession(&state).?;
+    const subagents = session.subagent_host.?;
     try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .call_id = "call-1", .outcome = .completed, .output = "done" } });
     // A child's message sits between two reports, and no log of the parent holds it.
     try subagents.report_sink.?.post(subagents, .{ .message = .{ .to = .owner, .agent = "reviewer", .child_id = "child-1", .text = "a note for you" } });
     try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-3", .work_id = "work-3", .call_id = "call-3", .outcome = .completed, .output = "done" } });
-    try std.testing.expectEqual(@as(usize, 3), state.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 3), session.worker.queuedPromptCount());
 
-    // A reload under another cwd: the host is joined and the reports the log owes are dropped, which it posts again.
-    // The message stays queued for the reopened session, with its call, and the session stays until it is released.
-    server.stopSubagentsForReopen(&state);
-    try std.testing.expect(state.subagent_host == null);
-    try std.testing.expectEqual(@as(usize, 1), state.worker.queuedPromptCount());
-    try std.testing.expectEqual(@as(usize, 1), state.report_calls.items.len);
-    try std.testing.expect(state.report_calls.items[0].outcome == null);
-    try std.testing.expectEqualStrings("child-1", state.report_calls.items[0].child_id);
-    try std.testing.expect(state.active_session != null);
-    // With no session to reload, a second call has nothing to do.
-    try server.releaseActiveSession(&state);
-    server.stopSubagentsForReopen(&state);
+    // A load of the open session under another cwd is refused and changes nothing: the
+    // session keeps its host, its queue, and the calls the queue answers.
+    try tmp.dir.createDirPath(io_mod.getIo(), "other");
+    const other_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(other_path);
+    var reload_params: std.Io.Writer.Allocating = .init(arena);
+    defer reload_params.deinit();
+    try reload_params.writer.writeAll("{\"sessionId\":");
+    try writeJsonStr(session.session_id, &reload_params.writer);
+    try reload_params.writer.writeAll(",\"cwd\":");
+    try writeJsonStr(other_path, &reload_params.writer);
+    try reload_params.writer.writeAll(",\"mcpServers\":[]}");
+    var reload_msg = jsonrpc.Message{
+        .id = .{ .integer = 3 },
+        .method = "session/load",
+        .params_raw = reload_params.writer.buffered(),
+    };
+    try handleLoadSession(&state, arena, &reload_msg);
+    try std.testing.expectEqual(@as(usize, 1), server.sessionCount(&state));
+    try std.testing.expect(server.firstSession(&state).? == session);
+    try std.testing.expect(session.subagent_host.? == subagents);
+    try std.testing.expectEqual(@as(usize, 3), session.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 3), session.report_calls.items.len);
+    try capture.sync(io_mod.getIo());
+    {
+        var captured_file = try tmp.dir.openFile(io_mod.getIo(), "acp-output.jsonl", .{});
+        defer captured_file.close(io_mod.getIo());
+        const captured = try io_mod.readFileToEnd(alloc, &captured_file, 64 * 1024);
+        defer alloc.free(captured);
+        try std.testing.expect(std.mem.find(u8, captured, "Session is open in another workspace") != null);
+    }
 
-    // A libfx/new session replaces a session whose host queued a report, and drops all the mail, a message too.
-    try handleNewSession(&state, arena, &new_msg);
-    const next = state.subagent_host.?;
-    try next.report_sink.?.post(next, .{ .report = .{ .agent = "reviewer", .child_id = "child-2", .work_id = "work-2", .call_id = "call-2", .outcome = .completed, .output = "done" } });
-    try std.testing.expectEqual(@as(usize, 2), state.worker.queuedPromptCount());
+    // Where the connection holds one session, as the libfx kernel does, a libfx/new session
+    // replaces a session whose host queued reports, and drops all the mail, a message too.
+    state.host.cfg.minimal_kernel = true;
     var libfx_msg = jsonrpc.Message{
-        .id = .{ .integer = 2 },
+        .id = .{ .integer = 4 },
         .method = "libfx/new",
         .params_raw = "{}",
     };
     try handleNewLibfxSession(&state, arena, &libfx_msg);
-    try std.testing.expectEqual(@as(usize, 0), state.worker.queuedPromptCount());
-    try std.testing.expectEqual(@as(usize, 0), state.report_calls.items.len);
-    try std.testing.expect(state.subagent_host == null);
+    try std.testing.expectEqual(@as(usize, 1), server.sessionCount(&state));
+    const next = server.firstSession(&state).?;
+    try std.testing.expectEqual(@as(usize, 0), next.worker.queuedPromptCount());
+    try std.testing.expectEqual(@as(usize, 0), next.report_calls.items.len);
+    try std.testing.expect(next.subagent_host == null);
 }
 
 test "libfx/new uses a valid host session id and generates one when none is named" {
@@ -3973,6 +4662,764 @@ test "libfx/new rejects a session id that is not header and path safe" {
     }
     const long = "{\"sessionId\":\"" ++ text_utils.repeat("a", 256) ++ "\"}";
     try std.testing.expectError(error.InvalidSessionId, requestedLibfxSessionId(alloc, long));
+}
+
+/// A connection's frames in the order it wrote them, for the join tests.
+const JoinFrames = struct {
+    alloc: Allocator,
+    bytes: std.ArrayList(u8) = .empty,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        const self: *JoinFrames = @ptrCast(@alignCast(raw.?));
+        try self.bytes.appendSlice(self.alloc, frame);
+    }
+
+    fn deinit(self: *JoinFrames) void {
+        self.bytes.deinit(self.alloc);
+    }
+};
+
+/// A connection of the join tests: its writer keeps its frames, and it shares `shared`.
+fn joinTestState(alloc: Allocator, proc: *server.Host, frames: *JoinFrames, root: []const u8) !server.ServerState {
+    proc.cfg = acpSessionTestConfig();
+    return .{
+        .alloc = alloc,
+        .host = proc,
+        .writer = jsonrpc.Writer.initCallback(frames, JoinFrames.write),
+        .launch = .{ .root = try alloc.dupe(u8, root) },
+    };
+}
+
+/// Opens the owner's session `session_joined`, with no history and no turn.
+fn openJoinSession(owner: *server.ServerState) !*server.ActiveSessionState {
+    const session_id = try owner.alloc.dupe(u8, "session_joined");
+    const model = try owner.alloc.dupe(u8, "test/model");
+    return server.openSession(owner, .{
+        .session_id = session_id,
+        .model = model,
+        .mode = test_session_mode_registry.default_mode_id,
+        .workspace_root = &.{},
+        .api_key = &.{},
+        .agent_step_limit = 8,
+        .max_tool_result_bytes = 64 * 1024,
+        .fast_mode = false,
+        .effort = .auto,
+        .first_call_tool_choice = .auto,
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 100 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+        .pending_prompt_id = null,
+    }, null);
+}
+
+/// Saves one turn to the owner's history, as a finished turn does.
+fn commitJoinTestTurn(alloc: Allocator, session: *server.ActiveSessionState, question: []const u8, answer: []const u8) !void {
+    const turn: types.HistoryTurn = .{ .assistant = .{
+        .user = .{ .text = @constCast(question) },
+        .assistant = @constCast(answer),
+    } };
+    const prepared = try session.session_rt.prepareHistoryEntry(alloc, turn);
+    session.session_rt.commitPreparedHistoryEntry(alloc, prepared);
+}
+
+/// The owner's turn sends one agent thought, as its audience sees it.
+fn deliverOwnerThought(alloc: Allocator, session: *server.ActiveSessionState, text: []const u8) !void {
+    const params = try alloc.print(
+        "{{\"sessionId\":\"session_joined\",\"update\":{{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{{\"type\":\"text\",\"text\":\"{s}\"}}}}}}",
+        .{text},
+    );
+    defer alloc.free(params);
+    var audience = server.lockAudience(session);
+    defer audience.unlock();
+    try audience.deliver(alloc, "session/update", .none, params, null);
+}
+
+/// Asserts that `needle` occurs `expected` times in `bytes`.
+fn expectOccurrences(bytes: []const u8, needle: []const u8, expected: usize) !void {
+    var seen: usize = 0;
+    var rest = bytes;
+    while (std.mem.find(u8, rest, needle)) |at| {
+        seen += 1;
+        rest = rest[at + needle.len ..];
+    }
+    try std.testing.expectEqual(expected, seen);
+}
+
+test "a second connection of the process follows a loaded session: the saved turns, the running copy, the answer, then live updates" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try deliverOwnerThought(alloc, session, "thought before join");
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+
+    // The saved turn, then the copy's thought, then the answer with the owner's folder.
+    const history_at = std.mem.find(u8, joiner_frames.bytes.items, "question one") orelse return error.TestExpectedEqual;
+    const thought_at = std.mem.find(u8, joiner_frames.bytes.items, "thought before join") orelse return error.TestExpectedEqual;
+    const answer_at = std.mem.find(u8, joiner_frames.bytes.items, "\"sh.fx/cwd\":\"/tmp/workspace\"") orelse return error.TestExpectedEqual;
+    try std.testing.expect(history_at < thought_at and thought_at < answer_at);
+
+    // A live update after the join reaches both connections once, and the joiner gets it after the answer.
+    try deliverOwnerThought(alloc, session, "after join");
+    try expectOccurrences(owner_frames.bytes.items, "after join", 1);
+    try expectOccurrences(joiner_frames.bytes.items, "after join", 1);
+    try expectOccurrences(joiner_frames.bytes.items, "thought before join", 1);
+    try expectOccurrences(owner_frames.bytes.items, "thought before join", 1);
+    const live_at = std.mem.find(u8, joiner_frames.bytes.items, "after join") orelse return error.TestExpectedEqual;
+    try std.testing.expect(live_at > answer_at);
+}
+
+test "a joiner's first clients list names both clients, comes before its load answer, and marks the owner main" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    owner.extensions = .initMany(&.{.session_clients});
+    defer owner.deinit();
+    _ = try openJoinSession(&owner);
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    joiner.extensions = .initMany(&.{.session_clients});
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+
+    const list_at = std.mem.find(u8, joiner_frames.bytes.items, "_sh.fx/session/clients_update") orelse return error.TestExpectedEqual;
+    const answer_at = std.mem.find(u8, joiner_frames.bytes.items, "\"sh.fx/cwd\"") orelse return error.TestExpectedEqual;
+    try std.testing.expect(list_at < answer_at);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"clients\":[{\"clientId\":\"c1\",\"main\":true},{\"clientId\":\"c2\",\"main\":false}]") != null);
+}
+
+test "a resume joins a session another connection has open, with no replay" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try deliverOwnerThought(alloc, session, "thought before join");
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var resume_msg = jsonrpc.Message{
+        .id = .{ .integer = 3 },
+        .method = "session/resume",
+        .params_raw = "{\"sessionId\":\"session_joined\"}",
+    };
+    try handleResumeSession(&joiner, alloc, &resume_msg);
+
+    // No replay: neither the saved turn nor the copy is sent, only the answer.
+    try expectOccurrences(joiner_frames.bytes.items, "question one", 0);
+    try expectOccurrences(joiner_frames.bytes.items, "thought before join", 0);
+    try expectOccurrences(joiner_frames.bytes.items, "\"sh.fx/cwd\":\"/tmp/workspace\"", 1);
+
+    try deliverOwnerThought(alloc, session, "after resume");
+    try expectOccurrences(joiner_frames.bytes.items, "after resume", 1);
+    try expectOccurrences(owner_frames.bytes.items, "after resume", 1);
+}
+
+test "a follower's session/close detaches it, the session stays open for its owner, and later updates reach only the owner" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    try std.testing.expectEqual(@as(usize, 1), server.followerCountForTest(session));
+
+    var close_msg = jsonrpc.Message{
+        .id = .{ .integer = 4 },
+        .method = "session/close",
+        .params_raw = "{\"sessionId\":\"session_joined\"}",
+    };
+    try server.handleCloseSession(&joiner, alloc, &close_msg);
+    try std.testing.expectEqual(@as(usize, 0), server.followerCountForTest(session));
+    try std.testing.expectEqual(@as(usize, 0), server.followingCountForTest(&joiner));
+
+    // The owner's session is still open, and the owner gets the next update alone.
+    try std.testing.expect(server.findSession(&owner, "session_joined") != null);
+    try deliverOwnerThought(alloc, session, "after close");
+    try expectOccurrences(owner_frames.bytes.items, "after close", 1);
+    try expectOccurrences(joiner_frames.bytes.items, "after close", 0);
+}
+
+test "a follower connection that ends detaches from the session it followed" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    try std.testing.expectEqual(@as(usize, 1), server.followerCountForTest(session));
+
+    // The connection ends: its deinit leaves the session before anything it owns is freed.
+    joiner.deinit();
+    try std.testing.expectEqual(@as(usize, 0), server.followerCountForTest(session));
+
+    try deliverOwnerThought(alloc, session, "after end");
+    try expectOccurrences(owner_frames.bytes.items, "after end", 1);
+    try expectOccurrences(joiner_frames.bytes.items, "after end", 0);
+}
+
+/// A connection whose writer the test chooses, for the tests that need more than a capture.
+fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: jsonrpc.Writer, root: []const u8) !server.ServerState {
+    proc.cfg = acpSessionTestConfig();
+    return .{
+        .alloc = alloc,
+        .host = proc,
+        .writer = writer,
+        .launch = .{ .root = try alloc.dupe(u8, root) },
+    };
+}
+
+/// The number of times `needle` occurs in `bytes`.
+fn countOccurrences(bytes: []const u8, needle: []const u8) usize {
+    var seen: usize = 0;
+    var rest = bytes;
+    while (std.mem.find(u8, rest, needle)) |at| {
+        seen += 1;
+        rest = rest[at + needle.len ..];
+    }
+    return seen;
+}
+
+/// Sends an owner update from another thread as the joiner's answer is written.
+/// The join holds the session's audience lock while it writes the answer, so the
+/// thread waits until the joiner is listed, and the update then follows the answer.
+const SendOnAnswer = struct {
+    alloc: Allocator,
+    frames: *JoinFrames,
+    session: *server.ActiveSessionState,
+    thread: ?std.Thread = null,
+
+    fn write(raw: ?*anyopaque, frame: []const u8) anyerror!void {
+        const self: *SendOnAnswer = @ptrCast(@alignCast(raw.?));
+        try self.frames.bytes.appendSlice(self.frames.alloc, frame);
+        if (self.thread == null and std.mem.find(u8, frame, "sh.fx/cwd") != null) {
+            self.thread = try std.Thread.spawn(.{}, sendOwnerThought, .{ self.alloc, self.session });
+        }
+    }
+
+    fn sendOwnerThought(alloc: Allocator, session: *server.ActiveSessionState) void {
+        // A failed send leaves the update out of the joiner's frames, which the test reports.
+        deliverOwnerThought(alloc, session, "right after the join") catch {};
+    }
+};
+
+test "a joiner of a running turn whose copy dropped part of its output gets the kept start, the notice, then the answer" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+
+    // The copy keeps the first update. The second is larger than the copy's limit, so it is dropped, and so is every update after it.
+    try deliverOwnerThought(alloc, session, "kept start");
+    const prefix = "{\"sessionId\":\"session_joined\",\"update\":{\"sessionUpdate\":\"agent_thought_chunk\",\"content\":{\"type\":\"text\",\"text\":\"";
+    const suffix = "\"}}}";
+    const body_len = server.RunningCopy.limit_bytes + 1;
+    const oversized = try alloc.alloc(u8, prefix.len + body_len + suffix.len);
+    defer alloc.free(oversized);
+    @memcpy(oversized[0..prefix.len], prefix);
+    @memset(oversized[prefix.len..][0..body_len], 'x');
+    @memcpy(oversized[prefix.len + body_len ..], suffix);
+    {
+        var audience = server.lockAudience(session);
+        defer audience.unlock();
+        try audience.deliver(alloc, "session/update", .none, oversized, null);
+    }
+    try deliverOwnerThought(alloc, session, "after the drop");
+    try std.testing.expectEqual(@as(usize, 1), session.running_copy.entries.items.len);
+    try std.testing.expect(session.running_copy.dropped > 0);
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+
+    const kept_at = std.mem.find(u8, joiner_frames.bytes.items, "kept start") orelse return error.TestExpectedEqual;
+    const notice_at = std.mem.find(u8, joiner_frames.bytes.items, "fx kept only the start of this turn's output, so part of it isn't shown.") orelse return error.TestExpectedEqual;
+    const answer_at = std.mem.find(u8, joiner_frames.bytes.items, "\"sh.fx/cwd\"") orelse return error.TestExpectedEqual;
+    try std.testing.expect(kept_at < notice_at and notice_at < answer_at);
+    try expectOccurrences(joiner_frames.bytes.items, "fx kept only the start of this turn's output, so part of it isn't shown.", 1);
+    try expectOccurrences(joiner_frames.bytes.items, "after the drop", 0);
+    try expectOccurrences(owner_frames.bytes.items, "after the drop", 1);
+}
+
+test "a joiner's answer comes before an owner update sent right after the join" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+
+    var send = SendOnAnswer{ .alloc = alloc, .frames = &joiner_frames, .session = session };
+    var joiner = try joinTestStateOn(alloc, &test_host, jsonrpc.Writer.initCallback(&send, SendOnAnswer.write), "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    // Declared after the joiner, so the thread finishes before the joiner is freed.
+    defer if (send.thread) |thread| thread.join();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    if (send.thread) |thread| {
+        thread.join();
+        send.thread = null;
+    }
+
+    const answer_at = std.mem.find(u8, joiner_frames.bytes.items, "\"sh.fx/cwd\"") orelse return error.TestExpectedEqual;
+    const update_at = std.mem.find(u8, joiner_frames.bytes.items, "right after the join") orelse return error.TestExpectedEqual;
+    try std.testing.expect(answer_at < update_at);
+    try expectOccurrences(joiner_frames.bytes.items, "right after the join", 1);
+    try expectOccurrences(owner_frames.bytes.items, "right after the join", 1);
+}
+
+test "a repeat session/load of a followed session replays again and adds no second follower" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    try commitJoinTestTurn(alloc, session, "question one", "answer one");
+    try deliverOwnerThought(alloc, session, "thought before join");
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    const once = countOccurrences(joiner_frames.bytes.items, "question one");
+    try std.testing.expect(once > 0);
+
+    var repeat_msg = jsonrpc.Message{
+        .id = .{ .integer = 3 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &repeat_msg);
+
+    try std.testing.expectEqual(@as(usize, 1), server.followerCountForTest(session));
+    try std.testing.expectEqual(@as(usize, 1), server.followingCountForTest(&joiner));
+    try expectOccurrences(joiner_frames.bytes.items, "question one", 2 * once);
+    try expectOccurrences(joiner_frames.bytes.items, "thought before join", 2);
+    try expectOccurrences(joiner_frames.bytes.items, "\"sh.fx/cwd\"", 2);
+
+    try deliverOwnerThought(alloc, session, "after repeat");
+    try expectOccurrences(joiner_frames.bytes.items, "after repeat", 1);
+    try expectOccurrences(owner_frames.bytes.items, "after repeat", 1);
+}
+
+test "a follower's set_mode and set_config_option get -32600, and the owner's session is unchanged" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    joiner.initialized = true;
+
+    const mode_before = session.mode;
+    const owner_bytes_before = owner_frames.bytes.items.len;
+    const joiner_bytes_before = joiner_frames.bytes.items.len;
+
+    // A joined client's prompt is accepted, so it is not sent here. Its cancel is answered, not refused.
+    var mode_msg = jsonrpc.Message{
+        .id = .{ .integer = 11 },
+        .method = "session/set_mode",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"modeId\":\"plan\"}",
+    };
+    try server.dispatch(&joiner, alloc, &mode_msg);
+    var cancel_msg = jsonrpc.Message{
+        .id = .{ .integer = 12 },
+        .method = "session/cancel",
+        .params_raw = "{\"sessionId\":\"session_joined\"}",
+    };
+    try server.dispatch(&joiner, alloc, &cancel_msg);
+    var config_msg = jsonrpc.Message{
+        .id = .{ .integer = 13 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"configId\":\"model\",\"value\":\"test/other\"}",
+    };
+    try server.dispatch(&joiner, alloc, &config_msg);
+
+    const refused = joiner_frames.bytes.items[joiner_bytes_before..];
+    try expectOccurrences(refused, "\"code\":-32600", 2);
+    try expectOccurrences(refused, "This session is open on another connection; only that connection can change it.", 2);
+    try std.testing.expect(std.mem.find(u8, refused, "\"id\":12,\"result\":null") != null);
+    try std.testing.expectEqual(owner_bytes_before, owner_frames.bytes.items.len);
+    try std.testing.expectEqualStrings(mode_before, session.mode);
+    try std.testing.expect(session.prompt == null);
+    try std.testing.expectEqual(@as(usize, 1), server.followerCountForTest(session));
+}
+
+test "a client that joins while a prompt's turn runs gets the prompt once, in the replay" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    defer owner.deinit();
+    owner.connection_id = 1;
+    const session = try openJoinSession(&owner);
+
+    // The owner's prompt starts its turn before anyone joins. Its client gets no copy.
+    try server.announcePromptTurn(session, owner.connection_id, alloc, "joined-prompt", "JOINED_PROMPT", &.{});
+    try expectOccurrences(owner_frames.bytes.items, "JOINED_PROMPT", 0);
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    joiner.initialized = true;
+    try expectOccurrences(joiner_frames.bytes.items, "JOINED_PROMPT", 1);
+    try expectOccurrences(joiner_frames.bytes.items, "user_message_chunk", 1);
+}
+
+/// `session/new` params that send `text` as the client's system prompt.
+fn newParamsWithPrompt(alloc: Allocator, text: []const u8) ![]u8 {
+    return alloc.print("{{\"mcpServers\":[],\"systemPrompt\":{{\"mode\":\"append\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}", .{text});
+}
+
+/// `session/load` params that name the session and send `text` as its system prompt.
+fn loadParamsWithPrompt(alloc: Allocator, session_id: []const u8, text: []const u8) ![]u8 {
+    return alloc.print("{{\"sessionId\":\"{s}\",\"mcpServers\":[],\"systemPrompt\":{{\"mode\":\"append\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"}}]}}}}", .{ session_id, text });
+}
+
+/// The system prompt a turn starting now would take.
+fn turnPromptCopy(alloc: Allocator, session: *server.ActiveSessionState) ![]u8 {
+    session.settings_mutex.lockUncancelable(io_mod.getIo());
+    defer session.settings_mutex.unlock(io_mod.getIo());
+    return server.dupClientSystemPromptLocked(alloc, session);
+}
+
+fn readTraceText(alloc: Allocator, trace_path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+    defer file.close(io_mod.getIo());
+    var read_buf: [1024]u8 = undefined;
+    var reader = file.reader(io_mod.getIo(), &read_buf);
+    return reader.interface.allocRemaining(alloc, std.Io.Limit.limited(64 * 1024));
+}
+
+test "the owner's load with a new system prompt during a turn is answered, and the turn keeps the prompt it started with" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var frames = JoinFrames{ .alloc = alloc };
+    defer frames.deinit();
+    state.writer = jsonrpc.Writer.initCallback(&frames, JoinFrames.write);
+
+    const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
+    defer alloc.free(created_params);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = created_params };
+    try handleNewSession(&state, arena, &new_msg);
+    const active = server.firstSession(&state).?;
+
+    // The turn takes its copy of the prompt as it starts, then runs.
+    const turn_prompt = try turnPromptCopy(alloc, active);
+    defer alloc.free(turn_prompt);
+    try server.claimTurnForTest(&state, alloc, active);
+    defer server.releaseTurnForTest(active);
+
+    // The owner loads the session with a new prompt while the turn runs.
+    const load_params = try loadParamsWithPrompt(alloc, active.session_id, "NEW_CLIENT_PROMPT");
+    defer alloc.free(load_params);
+    var load_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = load_params };
+    try handleLoadSession(&state, arena, &load_msg);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"id\":2,\"result\"") != null);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"code\":-32600") == null);
+
+    // The running turn keeps the prompt it started with.
+    try std.testing.expect(std.mem.find(u8, turn_prompt, "OLD_CLIENT_PROMPT") != null);
+    try std.testing.expect(std.mem.find(u8, turn_prompt, "NEW_CLIENT_PROMPT") == null);
+
+    // The next turn takes the new one.
+    const next_prompt = try turnPromptCopy(alloc, active);
+    defer alloc.free(next_prompt);
+    try std.testing.expect(std.mem.find(u8, next_prompt, "NEW_CLIENT_PROMPT") != null);
+    try std.testing.expect(std.mem.find(u8, next_prompt, "OLD_CLIENT_PROMPT") == null);
+}
+
+test "a joined client's load with a new system prompt during the owner's turn is answered, and the joined turn keeps its prompt" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    // The owner's state grows the table with its arena, so the table frees with it.
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    state.writer = jsonrpc.Writer.initCallback(&owner_frames, JoinFrames.write);
+
+    const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
+    defer alloc.free(created_params);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = created_params };
+    try handleNewSession(&state, arena, &new_msg);
+    const active = server.firstSession(&state).?;
+
+    const turn_prompt = try turnPromptCopy(alloc, active);
+    defer alloc.free(turn_prompt);
+    try server.claimTurnForTest(&state, alloc, active);
+    defer server.releaseTurnForTest(active);
+
+    // A second connection loads the session with a new prompt while the owner's turn runs.
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, workspace_path);
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    const load_params = try loadParamsWithPrompt(alloc, active.session_id, "NEW_CLIENT_PROMPT");
+    defer alloc.free(load_params);
+    var load_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = load_params };
+    try handleLoadSession(&joiner, arena, &load_msg);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"sh.fx/cwd\"") != null);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"code\":-32600") == null);
+
+    try std.testing.expect(std.mem.find(u8, turn_prompt, "OLD_CLIENT_PROMPT") != null);
+    const next_prompt = try turnPromptCopy(alloc, active);
+    defer alloc.free(next_prompt);
+    try std.testing.expect(std.mem.find(u8, next_prompt, "NEW_CLIENT_PROMPT") != null);
+}
+
+test "a changed client system prompt is saved with its session, and a restore reads the saved one" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_path);
+    const workspace_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_path);
+    const test_home = try AcpSessionTestHome.install(alloc, home_path);
+    defer test_home.deinit();
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-output.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
+    defer state.deinit();
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
+    var frames = JoinFrames{ .alloc = alloc };
+    defer frames.deinit();
+    state.writer = jsonrpc.Writer.initCallback(&frames, JoinFrames.write);
+
+    const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
+    defer alloc.free(created_params);
+    var new_msg = jsonrpc.Message{ .id = .{ .integer = 1 }, .method = "session/new", .params_raw = created_params };
+    try handleNewSession(&state, arena, &new_msg);
+    const active = server.firstSession(&state).?;
+
+    const load_params = try loadParamsWithPrompt(alloc, active.session_id, "NEW_CLIENT_PROMPT");
+    defer alloc.free(load_params);
+    var load_msg = jsonrpc.Message{ .id = .{ .integer = 2 }, .method = "session/load", .params_raw = load_params };
+    try handleLoadSession(&state, arena, &load_msg);
+    try std.testing.expect(std.mem.find(u8, frames.bytes.items, "\"id\":2,\"result\"") != null);
+
+    // A restore reads the prompt from the saved session, as a fresh open does.
+    const saved = try restoredClientSystemPrompt(alloc, active.v2.?);
+    defer alloc.free(saved);
+    try std.testing.expect(std.mem.find(u8, saved, "NEW_CLIENT_PROMPT") != null);
+    try std.testing.expect(std.mem.find(u8, saved, "OLD_CLIENT_PROMPT") == null);
+}
+
+test "a joined client's hooks are traced and not applied, while its system prompt applies" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(folder);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ folder, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    defer debug_trace.resetForTest();
+
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    defer owner.deinit();
+    owner.connection_id = 1;
+    const session = try openJoinSession(&owner);
+
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    defer joiner.deinit();
+    joiner.connection_id = 2;
+    joiner.extensions = sh_fx.Set.initMany(&.{.hooks});
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"mcpServers\":[],\"systemPrompt\":{\"mode\":\"append\",\"content\":[{\"type\":\"text\",\"text\":\"JOINED_CLIENT_PROMPT\"}]},\"_meta\":{\"sh.fx/hooks\":{\"captureContent\":true}}}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+
+    // The hooks are traced and the session keeps none; the prompt applies.
+    const trace = try readTraceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "event=follower_change_ignored session=session_joined field=hooks") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "field=systemPrompt") == null);
+    try std.testing.expect(session.observer_hooks == null);
+    const applied = try turnPromptCopy(alloc, session);
+    defer alloc.free(applied);
+    try std.testing.expect(std.mem.find(u8, applied, "JOINED_CLIENT_PROMPT") != null);
 }
 
 test "eb03: formatPendingInputsNotice formats singular and plural notices with prompt texts" {
@@ -4010,13 +5457,15 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
 
         var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-pending.jsonl", .{ .read = true });
         defer capture.close(io_mod.getIo());
-        var state = try initAcpSessionTestState(arena, workspace_path, capture);
+        var test_host = server.testHost(arena);
+        defer test_host.deinit();
+        var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
         defer state.deinit();
-        state.cfg.auth_mode = .host_managed;
+        state.host.cfg.auth_mode = .host_managed;
         state.credential_source = .host_managed;
-        state.cfg.allow_acp_mcp = false;
-        state.cfg.home_override = home_path;
-        state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+        state.host.cfg.allow_acp_mcp = false;
+        state.host.cfg.home_override = home_path;
+        state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
         var new_msg = jsonrpc.Message{
             .id = .{ .integer = 1 },
@@ -4024,15 +5473,15 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
             .params_raw = "{\"mcpServers\":[]}",
         };
         try handleNewSession(&state, arena, &new_msg);
-        const v2 = state.active_session.?.v2.?;
+        const v2 = server.firstSession(&state).?.v2.?;
         try v2.commitTurn(.{ .assistant = .{
             .user = .{ .text = @constCast("initial turn") },
             .assistant = @constCast("initial reply"),
         } }, types.ConversationLanguage.default());
         _ = try v2.recordInputAccepted("undelivered steer one");
         _ = try v2.recordInputAccepted("undelivered steer two");
-        const sid = try arena.dupe(u8, state.active_session.?.session_id);
-        try server.releaseActiveSession(&state);
+        const sid = try arena.dupe(u8, server.firstSession(&state).?.session_id);
+        server.closeSession(&state, server.firstSession(&state).?);
 
         // Truncate the capture file before the first restore so we inspect only restore output.
         var restore_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-restore.jsonl", .{ .read = true });
@@ -4054,10 +5503,10 @@ test "eb03: ACP session/load and session/resume report pending accepted inputs o
         try std.testing.expect(std.mem.find(u8, first_out, "2 prompts you sent before fx stopped were not delivered:") != null);
         try std.testing.expect(std.mem.find(u8, first_out, "undelivered steer one") != null);
         try std.testing.expect(std.mem.find(u8, first_out, "undelivered steer two") != null);
-        try std.testing.expectEqual(@as(usize, 1), state.active_session.?.session_rt.agent.history.items.len);
+        try std.testing.expectEqual(@as(usize, 1), server.firstSession(&state).?.session_rt.agent.history.items.len);
 
         // A second restore does not report them again.
-        try server.releaseActiveSession(&state);
+        server.closeSession(&state, server.firstSession(&state).?);
         var second_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-restore-2.jsonl", .{ .read = true });
         defer second_capture.close(io_mod.getIo());
         state.writer = .{ .stdout = second_capture };
@@ -4088,13 +5537,15 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-init.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.cfg.auth_mode = .host_managed;
+    state.host.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
-    state.cfg.home_override = home_path;
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.cfg.allow_acp_mcp = false;
+    state.host.cfg.home_override = home_path;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -4102,14 +5553,14 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const v2 = state.active_session.?.v2.?;
+    const v2 = server.firstSession(&state).?.v2.?;
     try v2.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
     } }, types.ConversationLanguage.default());
     _ = try v2.recordInputAccepted("withdraw despite acp notice error");
-    const sid = try arena.dupe(u8, state.active_session.?.session_id);
-    try server.releaseActiveSession(&state);
+    const sid = try arena.dupe(u8, server.firstSession(&state).?.session_id);
+    server.closeSession(&state, server.firstSession(&state).?);
 
     const FailingWriter = struct {
         fn write(_: ?*anyopaque, _: []const u8) !void {
@@ -4118,8 +5569,8 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     };
     var sink: u8 = 0;
     state.writer = jsonrpc.Writer.initCallback(&sink, FailingWriter.write);
-    const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
-    state.active_session = .{
+    const reopened = try session_adapter.Session.resumeSession(alloc, &state.host.store.?, .{ .id = sid }, workspace_path, .acp);
+    var reopened_session: server.ActiveSessionState = .{
         .session_id = try alloc.dupe(u8, sid),
         .v2 = reopened,
         .model = try alloc.dupe(u8, "m"),
@@ -4138,14 +5589,15 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         .pending_prompt_id = null,
     };
     defer {
-        state.active_session.?.session_rt.deinit(alloc);
-        alloc.free(state.active_session.?.session_id);
-        alloc.free(state.active_session.?.model);
-        if (state.active_session.?.v2) |s| s.close();
-        state.active_session = null;
+        reopened_session.session_rt.deinit(alloc);
+        alloc.free(reopened_session.session_id);
+        alloc.free(reopened_session.model);
+        if (reopened_session.v2) |s| s.close();
     }
+    const member = try server.newMember(alloc, &state);
+    defer member.destroy();
 
-    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
     var remaining = try reopened.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
@@ -4159,7 +5611,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         }
     };
     state.writer = jsonrpc.Writer.initCallback(&second_calls, CountWriter.write);
-    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
     try std.testing.expectEqual(@as(usize, 0), second_calls);
 }
 
@@ -4180,13 +5632,15 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-init-lock.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.cfg.auth_mode = .host_managed;
+    state.host.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
-    state.cfg.home_override = home_path;
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.cfg.allow_acp_mcp = false;
+    state.host.cfg.home_override = home_path;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -4194,16 +5648,16 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const v2 = state.active_session.?.v2.?;
+    const v2 = server.firstSession(&state).?.v2.?;
     try v2.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
     } }, types.ConversationLanguage.default());
     _ = try v2.recordInputAccepted("lock-free acp scan");
-    const sid = try arena.dupe(u8, state.active_session.?.session_id);
-    try server.releaseActiveSession(&state);
+    const sid = try arena.dupe(u8, server.firstSession(&state).?.session_id);
+    server.closeSession(&state, server.firstSession(&state).?);
 
-    const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+    const reopened = try session_adapter.Session.resumeSession(alloc, &state.host.store.?, .{ .id = sid }, workspace_path, .acp);
 
     const SyncWriter = struct {
         mutex: *std.Io.Mutex,
@@ -4231,7 +5685,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         }
     };
 
-    state.active_session = .{
+    var reopened_session: server.ActiveSessionState = .{
         .session_id = try alloc.dupe(u8, sid),
         .v2 = reopened,
         .model = try alloc.dupe(u8, "m"),
@@ -4250,20 +5704,21 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
         .pending_prompt_id = null,
     };
     defer {
-        state.active_session.?.session_rt.deinit(alloc);
-        alloc.free(state.active_session.?.session_id);
-        alloc.free(state.active_session.?.model);
-        if (state.active_session.?.v2) |s| s.close();
-        state.active_session = null;
+        reopened_session.session_rt.deinit(alloc);
+        alloc.free(reopened_session.session_id);
+        alloc.free(reopened_session.model);
+        if (reopened_session.v2) |s| s.close();
     }
+    const member = try server.newMember(alloc, &state);
+    defer member.destroy();
 
-    var ctx = SyncWriter{ .mutex = &state.active_session.?.session_write_mutex };
+    var ctx = SyncWriter{ .mutex = &reopened_session.session_write_mutex };
     defer ctx.frames.deinit(alloc);
     state.writer = jsonrpc.Writer.initCallback(&ctx, SyncWriter.write);
 
     const holder = try std.Thread.spawn(.{}, SyncWriter.holdLock, .{&ctx});
     ctx.locked_ready.waitUncancelable(io_mod.getIo());
-    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
     holder.join();
 
     try std.testing.expect(ctx.saw_locked_during_scan.load(.acquire));
@@ -4290,13 +5745,15 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
 
     var capture = try tmp.dir.createFile(io_mod.getIo(), "acp-init-err.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
-    var state = try initAcpSessionTestState(arena, workspace_path, capture);
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace_path, capture);
     defer state.deinit();
-    state.cfg.auth_mode = .host_managed;
+    state.host.cfg.auth_mode = .host_managed;
     state.credential_source = .host_managed;
-    state.cfg.allow_acp_mcp = false;
-    state.cfg.home_override = home_path;
-    state.sessions_v2 = try session_adapter.Store.open(arena, home_path);
+    state.host.cfg.allow_acp_mcp = false;
+    state.host.cfg.home_override = home_path;
+    state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
 
     var new_msg = jsonrpc.Message{
         .id = .{ .integer = 1 },
@@ -4304,21 +5761,21 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .params_raw = "{\"mcpServers\":[]}",
     };
     try handleNewSession(&state, arena, &new_msg);
-    const v2 = state.active_session.?.v2.?;
+    const v2 = server.firstSession(&state).?.v2.?;
     try v2.commitTurn(.{ .assistant = .{
         .user = .{ .text = @constCast("initial turn") },
         .assistant = @constCast("initial reply"),
     } }, types.ConversationLanguage.default());
     _ = try v2.recordInputAccepted("keep across failed acp scan");
-    const sid = try arena.dupe(u8, state.active_session.?.session_id);
-    try server.releaseActiveSession(&state);
+    const sid = try arena.dupe(u8, server.firstSession(&state).?.session_id);
+    server.closeSession(&state, server.firstSession(&state).?);
 
     var notice_capture = try tmp.dir.createFile(io_mod.getIo(), "acp-err-notice.jsonl", .{ .read = true });
     defer notice_capture.close(io_mod.getIo());
     state.writer = .{ .stdout = notice_capture };
 
-    const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
-    state.active_session = .{
+    const reopened = try session_adapter.Session.resumeSession(alloc, &state.host.store.?, .{ .id = sid }, workspace_path, .acp);
+    var reopened_session: server.ActiveSessionState = .{
         .session_id = try alloc.dupe(u8, sid),
         .v2 = reopened,
         .model = try alloc.dupe(u8, "m"),
@@ -4336,13 +5793,15 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         .cancel_flag = std.atomic.Value(bool).init(false),
         .pending_prompt_id = null,
     };
-    defer if (state.active_session != null) {
-        state.active_session.?.session_rt.deinit(alloc);
-        alloc.free(state.active_session.?.session_id);
-        alloc.free(state.active_session.?.model);
-        if (state.active_session.?.v2) |s| s.close();
-        state.active_session = null;
+    var reopened_open = true;
+    defer if (reopened_open) {
+        reopened_session.session_rt.deinit(alloc);
+        alloc.free(reopened_session.session_id);
+        alloc.free(reopened_session.model);
+        if (reopened_session.v2) |s| s.close();
     };
+    const member = try server.newMember(alloc, &state);
+    defer member.destroy();
 
     const log_rel = try std.Io.Dir.path.join(alloc, &.{ "home", ".fx", "sessions", "v2", sid, "log.jsonl" });
     defer alloc.free(log_rel);
@@ -4354,7 +5813,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
         try f.writePositionalAll(io_mod.getIo(), "not valid json\n", 0);
     }
 
-    try notifyPendingAcceptedInputs(&state, alloc, sid);
+    try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
     try notice_capture.sync(io_mod.getIo());
     var read_out = try tmp.dir.openFile(io_mod.getIo(), "acp-err-notice.jsonl", .{});
     defer read_out.close(io_mod.getIo());
@@ -4362,18 +5821,273 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
     defer alloc.free(out);
     try std.testing.expect(std.mem.find(u8, out, "Couldn't restore prompts sent before fx stopped: corrupt.") != null);
 
-    // Close active_session, restore log.jsonl, and verify the accepted record is still pending.
-    state.active_session.?.session_rt.deinit(alloc);
-    alloc.free(state.active_session.?.session_id);
-    alloc.free(state.active_session.?.model);
-    if (state.active_session.?.v2) |s| s.close();
-    state.active_session = null;
+    // Close the reopened session, restore log.jsonl, and verify the accepted record is still pending.
+    reopened_open = false;
+    reopened_session.session_rt.deinit(alloc);
+    alloc.free(reopened_session.session_id);
+    alloc.free(reopened_session.model);
+    if (reopened_session.v2) |s| s.close();
 
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = log_rel, .data = saved_log });
-    const retry = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
+    const retry = try session_adapter.Session.resumeSession(alloc, &state.host.store.?, .{ .id = sid }, workspace_path, .acp);
     defer retry.close();
     var remaining = try retry.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), remaining.ids.len);
     try std.testing.expectEqualStrings("keep across failed acp scan", remaining.texts[0]);
+}
+
+test "ACP profileMcpServers loads mod MCP servers and clash notes through shared helper" {
+    if (comptime build_options.libfx) return;
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    try tmp.dir.createDirPath(io, "src-beta");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
+    defer alloc.free(beta_src);
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"mod_srv\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-beta/mod.json",
+        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
+    });
+
+    const mods_mod = @import("../core/mods/mods.zig");
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
+
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    test_host.cfg = .{
+        .default_model = "m",
+        .default_agent_step_limit = 1,
+        .gateway_retry_count = 0,
+        .gateway_chat_url = "",
+        .gateway_models_path = "",
+        .gateway_provider = test_builtin_gateway.provider,
+        .provider_set = provider_set.gateway_only(acp_session_test_bundle),
+        .secret_store = host.unavailable_secret_store,
+        .prompt_policy = .{ .system_prompt = "" },
+        .ignored_list_entries = &.{},
+        .max_list_entries = 0,
+        .max_read_file_bytes = 0,
+        .max_read_file_lines = 0,
+        .max_read_file_line_len = 0,
+        .max_command_output_bytes = 0,
+        .max_tool_result_bytes = 1024,
+        .max_history_turns = 10,
+        .context_registry = undefined,
+        .mode_registry = undefined,
+        .home_override = home,
+    };
+    var state: server.ServerState = .{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = undefined,
+    };
+
+    var configs: mcp_servers.OwnedServerConfigs = .{};
+    defer configs.deinit(alloc);
+    try appendMcpConfigs(&state, alloc, "{\"_meta\":{\"sh.fx/profileMcpServers\":true}}", workspace, &configs);
+
+    try std.testing.expectEqual(@as(usize, 1), configs.items.items.len);
+    try std.testing.expectEqualStrings("mod_srv", configs.items.items[0].name);
+    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items.items[0].source);
+    try std.testing.expectEqualStrings("alpha", configs.items.items[0].mod_name.?);
+    try std.testing.expect(configs.mod_pins != null);
+    try std.testing.expectEqual(@as(usize, 1), configs.notes.len);
+    try std.testing.expect(std.mem.find(u8, configs.notes[0], "alpha, beta") != null);
+}
+
+test "FXC-2427: an MCP identity lookup that runs out of memory fails the session replay" {
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
+    var runtime: mcp_runtime.Runtime = undefined;
+    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
+    defer runtime.deinit();
+    var mcp: mcp_host.Host = undefined;
+    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
+    defer mcp.catalog.deinit();
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+    {
+        var check = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer check.deinit();
+        try std.testing.expect((try mcp.catalog.toolIdentity(check.allocator(), "mcp_fake_echo")) != null);
+    }
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(std.testing.allocator);
+    const replay_sources: ReplaySources = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+    };
+    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    var recorded_server = "recorded_server".*;
+    var recorded_tool = "recorded_tool".*;
+    var recorded_title = "Recorded title".*;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(std.testing.allocator);
+    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
+        .server = recorded_server[0..],
+        .tool = recorded_tool[0..],
+        .title = recorded_title[0..],
+    });
+
+    // Each allocation in turn fails, once. An out-of-memory error that the
+    // replay swallows shows up as a success after the induced failure.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+
+    // FXC-2586: without a live catalog the replay reads the recorded
+    // identity, and its out-of-memory errors fail the replay too.
+    fail_index = 0;
+    while (true) : (fail_index += 1) {
+        var backing = std.heap.ArenaAllocator.init(testing_allocator.no_resize);
+        defer backing.deinit();
+        var once: testing_allocator.OneShotFailure = .{ .child = backing.allocator(), .fail_index = fail_index };
+        if (planToolCallFrame(once.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null)) |_| {
+            if (once.induced) {
+                const swallowed: anyerror = error.SwallowedOutOfMemory;
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), swallowed);
+            }
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+        }
+    }
+}
+
+test "FXC-2586: session replay uses the live MCP identity over the recorded one, and the recorded one without a live catalog" {
+    var fixture: fake_server.Fixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = fixture.server }};
+    var runtime: mcp_runtime.Runtime = undefined;
+    try runtime.start(std.testing.allocator, std.testing.io, &configs, &fixture.inherited, fixture.options());
+    defer runtime.deinit();
+    var mcp: mcp_host.Host = undefined;
+    try mcp.catalog.init(std.testing.allocator, std.testing.io, &runtime, .{});
+    defer mcp.catalog.deinit();
+    try std.testing.expect(mcp.catalog.hasTool("mcp_fake_echo", .unrestricted));
+
+    var recorded_server = "recorded_server".*;
+    var recorded_tool = "recorded_tool".*;
+    var recorded_title = "Recorded title".*;
+    var identities: tool_call_identities.Record = .{};
+    defer identities.deinit(std.testing.allocator);
+    try identities.remember(std.testing.allocator, .none, "mcp_fake_echo", .{
+        .server = recorded_server[0..],
+        .tool = recorded_tool[0..],
+        .title = recorded_title[0..],
+    });
+
+    var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
+    defer sources.deinit(std.testing.allocator);
+    const replay_sources: ReplaySources = .{
+        .alloc = std.testing.allocator,
+        .workspace_root = "/tmp/workspace",
+        .sources = &sources,
+    };
+    const call: types.ToolCall = .{ .id = "call_1", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const live = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, &mcp, &identities, replay_sources, call, null);
+    try std.testing.expectEqualStrings("echo", live.title);
+    try std.testing.expectEqualStrings("fake", live.meta.mcp.?.server);
+
+    const recorded = try planToolCallFrame(arena_state.allocator(), builtin_tools.registry, null, &identities, replay_sources, call, null);
+    try std.testing.expectEqualStrings("Recorded title", recorded.title);
+}
+
+test "FXC-2245: ACP history replay uses display_output when present and falls back to output" {
+    const new_output = "Path not found: nowhere&quot;dir";
+    const old_output = "Path not found: old&quot;dir";
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var capture = try tmp.dir.createFile(io_mod.getIo(), "fxc2245-replay.jsonl", .{ .read = true });
+    defer capture.close(io_mod.getIo());
+    var test_host = server.testHost(arena);
+    defer test_host.deinit();
+    var state = try initAcpSessionTestState(&test_host, arena, workspace, capture);
+    defer state.deinit();
+
+    var calls = [_]types.ToolCall{
+        .{ .id = "call_new", .name = "read_file", .arguments_json = "{\"path\":\"nowhere\\\"dir\"}" },
+        .{ .id = "call_old", .name = "read_file", .arguments_json = "{\"path\":\"old\\\"dir\"}" },
+    };
+    var results = [_]types.PersistedToolResult{
+        .{
+            .tool_call_id = @constCast("call_new"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast(new_output),
+            .display_output = @constCast("Path not found: nowhere\"dir"),
+            .output_bytes = new_output.len,
+            .stored_output_bytes = new_output.len,
+        },
+        .{
+            .tool_call_id = @constCast("call_old"),
+            .tool_name = @constCast("read_file"),
+            .status = .failure,
+            .output = @constCast(old_output),
+            .output_bytes = old_output.len,
+            .stored_output_bytes = old_output.len,
+        },
+    };
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try sendTestHistoryTurn(&state, arena, "session-fxc2245", .{ .assistant = .{
+        .user = .{ .text = @constCast("replay failures") },
+        .assistant = @constCast("Done."),
+        .execution = .{ .tool_steps = steps[0..] },
+    } });
+
+    const captured = try readCaptured(&capture, alloc);
+    defer alloc.free(captured);
+
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: nowhere\\\"dir") != null);
+    try std.testing.expect(std.mem.find(u8, captured, "nowhere&quot;dir") == null);
+    try std.testing.expect(std.mem.find(u8, captured, "Path not found: old&quot;dir") != null);
 }

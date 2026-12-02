@@ -10,11 +10,13 @@ const model_catalog_metadata = @import("../core/gateway/model_catalog_metadata.z
 const classifier = @import("../core/permissions/auto_classifier.zig");
 const gateway_step = @import("../core/agent/runtime/gateway_step.zig");
 const review_messages = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const io = @import("../core/shared/io.zig");
 const types = @import("../core/shared/types.zig");
 const model_provider = @import("../core/config/model_provider.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const sse = @import("sse.zig");
+const gateway_client = @import("client.zig");
 const transport = @import("configured_transport.zig");
 const responses = @import("configured_responses.zig");
 const responses_protocol = @import("responses_protocol.zig");
@@ -30,7 +32,9 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
         // is on only when the settings name one.
         .capabilities = .{ .vision_fallback = definition.vision_model != null, .vision_model = definition.vision_model, .declares_effort_levels = true },
         .title_model = definition.title_model,
-        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol) },
+        // Each protocol sends signed or encrypted reasoning back, so a model
+        // that binds it does here too.
+        .agent_stream = .{ .context = context, .stream_fn = stream, .build_request_fn = build, .project_replay_fn = replay_projection(definition.protocol), .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm },
         .model_catalog = model_catalog_provider(definition),
         .cli_model_catalog = .{ .context = context, .fetch_fn = fetch_cli_catalog },
         .permission_reviewer = .{ .context = context, .review_fn = review },
@@ -40,9 +44,23 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
 /// The models the definition declares, and the server's own when its
 /// settings turn `fetch_models` on. Borrows the definition, which must
 /// outlive the provider.
-pub fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+fn model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
     const context: *anyopaque = @ptrCast(@constCast(definition));
-    return .{ .context = context, .fetch_fn = fetch_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
+    return .{
+        .context = context,
+        .fetch_fn = fetch_catalog,
+        .lookup_capabilities_fn = lookup_capabilities,
+        .provider_id = bound_identity(definition),
+        .fetch_starts_helper = definition.auth == .command and definition.fetch_models,
+    };
+}
+
+/// The models the definition declares, with no request of its own: for a
+/// host that owns the network and refuses `fetch_models`. Borrows the
+/// definition, which must outlive the provider.
+pub fn declared_model_catalog_provider(definition: *const definitions.Definition) catalog.Provider {
+    const context: *anyopaque = @ptrCast(@constCast(definition));
+    return .{ .context = context, .fetch_fn = fetch_declared_catalog, .lookup_capabilities_fn = lookup_capabilities, .provider_id = bound_identity(definition) };
 }
 
 fn definition_at(raw: ?*anyopaque) *const definitions.Definition {
@@ -242,6 +260,11 @@ fn fetch_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) 
     return .{ .catalog = loaded.entries };
 }
 
+fn fetch_declared_catalog(raw: ?*anyopaque, alloc: Allocator, input: catalog.FetchInput) Allocator.Error!catalog.ProviderResult {
+    if (input.cancel_flag) |flag| if (flag.load(.seq_cst)) return .{ .failure = .{ .category = .cancellation } };
+    return .{ .catalog = try declared_entries(definition_at(raw), alloc) };
+}
+
 const LoadedModels = struct {
     /// Owned entries: the declared models in the settings' order, then
     /// the ones only the server lists, in its order.
@@ -250,16 +273,22 @@ const LoadedModels = struct {
     failure: ?transport.ModelsFailure = null,
 };
 
-/// The declared models, with the server's after them when the settings turn
-/// `fetch_models` on. A model only the server lists takes `model_defaults`.
-/// A failed request leaves the declared models
-/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
-fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+fn declared_entries(definition: *const definitions.Definition, alloc: Allocator) Allocator.Error!std.ArrayList(catalog.ModelCatalogEntry) {
     var entries: std.ArrayList(catalog.ModelCatalogEntry) = .empty;
     errdefer catalog.freeModelCatalog(alloc, &entries);
     for (definition.model_metadata) |declared| {
         try append_entry(alloc, &entries, definition.metadata_for(declared.id).?);
     }
+    return entries;
+}
+
+/// The declared models, with the server's after them when the settings turn
+/// `fetch_models` on. A model only the server lists takes `model_defaults`.
+/// A failed request leaves the declared models
+/// (`tests/tla/configured_provider/ConfiguredCatalog.tla` FallbackIsDeclared).
+fn load_models(definition: *const definitions.Definition, alloc: Allocator, cancel_flag: ?*std.atomic.Value(bool)) Allocator.Error!LoadedModels {
+    var entries = try declared_entries(definition, alloc);
+    errdefer catalog.freeModelCatalog(alloc, &entries);
     if (!definition.fetch_models) return .{ .entries = entries };
     var served = try transport.fetchModelIds(alloc, definition, cancel_flag);
     switch (served) {
@@ -290,6 +319,15 @@ fn append_entry(alloc: Allocator, entries: *std.ArrayList(catalog.ModelCatalogEn
     try entries.append(alloc, entry);
 }
 
+test "configured connections never claim an authoritative model catalog" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"http://localhost:1234/v1","auth":{"type":"none"},"fetch_models":true}}
+    );
+    defer registry.deinit(alloc);
+    try std.testing.expect(!bundle(registry.get("local").?).capabilities.authoritative_model_catalog);
+}
+
 test "configured capability lookup matches catalog projection and preserves unknowns" {
     const alloc = std.testing.allocator;
     var registry = try definitions.Registry.parse_json(alloc,
@@ -314,6 +352,29 @@ test "configured capability lookup matches catalog projection and preserves unkn
     try std.testing.expect(provider.lookupCapabilities("partial").?.context_window == null);
     try std.testing.expect(provider.lookupCapabilities("unknown").?.max_output_tokens == null);
     try model_capabilities.expectCapabilitiesEqualForTest(.{}, provider.lookupCapabilities("missing-fast").?);
+}
+
+test "a declared-only model catalog lists the declared models in order and stops on cancel" {
+    const alloc = std.testing.allocator;
+    var registry = try definitions.Registry.parse_json(alloc,
+        \\{"local":{"protocol":"openai-chat-completions","base_url":"https://models.example/v1","auth":{"type":"none"},"model_metadata":{"first":{"context_window":8192},"second":{"context_window":32768}}}}
+    );
+    defer registry.deinit(alloc);
+    const provider = declared_model_catalog_provider(registry.get("local").?);
+    var listed = try provider.fetch(alloc, .{ .endpoint = "unused" });
+    defer catalog.freeModelCatalog(alloc, &listed.catalog);
+    try std.testing.expectEqual(@as(usize, 2), listed.catalog.items.len);
+    try std.testing.expectEqualStrings("first", listed.catalog.items[0].id);
+    try std.testing.expectEqualStrings("second", listed.catalog.items[1].id);
+
+    var cancel_flag = std.atomic.Value(bool).init(true);
+    var cancelled = try provider.fetch(alloc, .{ .endpoint = "unused", .cancel_flag = &cancel_flag });
+    defer switch (cancelled) {
+        .catalog => |*entries| catalog.freeModelCatalog(alloc, entries),
+        .failure => {},
+    };
+    try std.testing.expect(cancelled == .failure);
+    try std.testing.expectEqual(catalog.FailureCategory.cancellation, cancelled.failure.category);
 }
 
 fn fetch_cli_catalog(raw: ?*anyopaque, alloc: Allocator, input: gateway_provider.CliModelCatalogInput) gateway_provider.CliModelCatalogResult {
@@ -399,7 +460,11 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     var delivery: streams.DeliveryCertainty = .init();
     var evidence: streams.AttemptEvidence = .{};
     var event_context: u8 = 0;
-    var result = gateway_step.streamModelCompletion(bundle(state.definition).agent_stream.?, alloc, .{
+    // This stream does not come from `provider_set.Set.select`, so it names
+    // the connection for the trace itself, as `select` does.
+    var review_stream = bundle(state.definition).agent_stream.?;
+    review_stream.trace_name = state.definition.id;
+    var result = gateway_step.streamModelCompletion(review_stream, alloc, .{
         .credential = .{ .direct = .{ .secret_bytes = state.input.credential, .source = state.input.credential_source } },
         .model = model,
         .retry_count = 1,
@@ -418,17 +483,20 @@ fn send_review(raw: *anyopaque, alloc: Allocator, model: []const u8, payload: []
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Cancelled => return .cancelled,
-        error.Timeout => return .timed_out,
         error.RequiredToolMissing => return .{ .completion = .{ .completion = .{} } },
-        else => return .permanent_failure,
+        else => return .{ .failed = classifier.TransportFailure.ofError(err, gateway_client.networkFailureCause(err)) },
     };
     errdefer result.deinit(alloc);
+    if (result == .failed) {
+        const failure = classifier.TransportFailure.ofProvider(result.failed);
+        result.deinit(alloc);
+        return .{ .failed = failure };
+    }
     // A review the output limit cut off holds no decision, and the same
     // review would be cut off again, so it stays unavailable.
-    const cut_off = result == .completed and result.completed.completion.finish_reason == .length;
-    if (result == .failed or cut_off) {
+    if (result.completed.completion.finish_reason == .length) {
         result.deinit(alloc);
-        return .permanent_failure;
+        return .{ .failed = .{ .kind = .rejected, .error_name = "output_limit" } };
     }
     const owned = try alloc.create(streams.Result);
     owned.* = result;

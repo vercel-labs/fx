@@ -238,7 +238,7 @@ pub const ProvisionalToolStatuses = struct {
             return;
         }
         self.tracked.items[index].shown = true;
-        hooks.push_tool_lifecycle(hooks.ctx, .{
+        hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .provisional = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
                 .presentation_group_id = self.presentation_group_id,
@@ -246,16 +246,16 @@ pub const ProvisionalToolStatuses = struct {
                 .activity_kind = observed_kind,
                 .arguments_json = try wholeArguments(scratch.allocator(), arguments_json),
             },
-        }) catch |err| {
+        } } }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
             return err;
         };
-        hooks.push_tool_lifecycle(hooks.ctx, .{
+        hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .progress = .{
                 .id = .{ .turn_id = turn_id, .call_id = tool_id },
                 .text = label,
             },
-        }) catch {};
+        } } }) catch {};
     }
 
     /// Names a streaming call's row as soon as its arguments so far say what
@@ -310,12 +310,12 @@ pub const ProvisionalToolStatuses = struct {
             "{s} failed: {s}",
             .{ fallbackToolDisplay(hooks.tool_registry, call.name), if (call.argument_integrity == .non_object_json) "non-object arguments" else "invalid JSON arguments" },
         );
-        try hooks.push_tool_lifecycle(hooks.ctx, .{
+        try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
             .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = call_id },
                 .outcome = .{ .kind = .failed, .summary = summary },
             },
-        });
+        } } });
     }
 
     pub fn finishMalformedProviderToolArguments(
@@ -571,10 +571,10 @@ pub const ProvisionalToolStatuses = struct {
                 diff.max_encoded_label_bytes,
             );
             const summary = try arena.print("Cancelled {s}", .{encoded.bytes});
-            try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
+            try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .cancelled, .summary = summary },
-            } });
+            } } } });
             self.forget(alloc, status.id);
         }
     }
@@ -642,10 +642,10 @@ pub const ProvisionalToolStatuses = struct {
                 diff.max_encoded_label_bytes,
             );
             const summary = try arena.print(summary_format, .{encoded.bytes});
-            try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
+            try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
                 .id = .{ .turn_id = turn_id, .call_id = status.id },
                 .outcome = .{ .kind = .failed, .summary = summary },
-            } });
+            } } } });
             self.forget(alloc, status.id);
         }
     }
@@ -877,7 +877,21 @@ pub fn activityKindForCall(
         debug_trace.logf("tool", "toolbox run kind not resolved call={s} err={s}", .{ call.id, @errorName(err) });
         break :blk null;
     };
-    return tool_dispatch.toolActivityKindForCall(alloc, registry, shown orelse call);
+    return tool_dispatch.toolActivityKindForCall(registry, shown orelse call);
+}
+
+test "a call's kind is read without keeping a parse of its arguments in the turn" {
+    var arguments: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer arguments.deinit();
+    try arguments.writer.writeAll("{\"path\":\"notes.txt\",\"note\":\"");
+    for (0..32 * 1024 / "a line\\n".len) |_| try arguments.writer.writeAll("a line\\n");
+    try arguments.writer.writeAll("\"}");
+    const read: ToolCall = .{ .id = "r", .name = "read_file", .arguments_json = arguments.written() };
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    // The agent loop asks this with its turn's arena several times a call.
+    try std.testing.expectEqual(types.ToolActivityKind.read, activityKindForCall(turn.allocator(), test_builtin_tools.advertisement_set.registry, read));
+    try std.testing.expectEqual(@as(usize, 0), turn.requested_bytes);
 }
 
 test "a toolbox run of a built-in tool does what that tool does" {
@@ -1221,7 +1235,7 @@ pub noinline fn startToolVisibleLifecycle(
         display_target,
         advertised_dynamic_tool_names,
     ) else null;
-    try hooks.push_tool_lifecycle(hooks.ctx, .{ .authoritative_started = .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .presentation_group_id = presentation_group_id,
         .reconciles_provisional_call_id = call.provisional_id,
@@ -1231,12 +1245,12 @@ pub noinline fn startToolVisibleLifecycle(
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
-    } });
+    } } } });
     if (activity_line) |line| {
-        try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
+        try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .text = line,
-        } });
+        } } } });
     }
     return true;
 }
@@ -1281,13 +1295,13 @@ fn finishDeferredToolStatus(
         types.context_deferred_tool_status_label,
         advertised_dynamic_tool_names,
     );
-    try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .outcome = .{
             .kind = .deferred,
             .summary = line,
         },
-    } });
+    } } } });
 }
 
 fn finishDeniedToolStatusInternal(
@@ -1321,7 +1335,7 @@ fn finishDeniedToolStatusInternal(
         if (call.command_placement) |placement| memory.command_placement = placement;
         break :blk memory;
     } else null;
-    try hooks.push_tool_lifecycle(hooks.ctx, .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
@@ -1337,7 +1351,7 @@ fn finishDeniedToolStatusInternal(
             .result_memory = presentation_memory,
             .command_artifact_handle = command_artifact_handle,
         },
-    });
+    } } });
 }
 
 pub fn finishCancelledToolStatus(
@@ -1381,7 +1395,7 @@ pub fn finishCancelledToolStatus(
         if (call.command_placement) |placement| memory.command_placement = placement;
         break :blk memory;
     } else null;
-    try hooks.push_tool_lifecycle(hooks.ctx, .{ .terminal = .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .outcome = .{
             .kind = .cancelled,
@@ -1389,7 +1403,7 @@ pub fn finishCancelledToolStatus(
         },
         .result_memory = cancelled_memory,
         .command_artifact_handle = command_artifact_handle,
-    } });
+    } } } });
 }
 
 fn isShellWaitCall(arena: Allocator, call: ToolCall) Allocator.Error!bool {
@@ -1444,11 +1458,7 @@ pub fn publishSubagentCompletionPreview(
             arena,
             call,
             null,
-            try tooling_presentation.subagentFailureLabel(
-                arena,
-                call,
-                result.model_output,
-            ),
+            try tooling_presentation.subagentFailureLabel(call, result.model_output),
             advertised_dynamic_tool_names,
         ),
     };
@@ -1456,10 +1466,10 @@ pub fn publishSubagentCompletionPreview(
         renderedSubagentSummary(hooks, arena, base_line, status)
     else
         base_line;
-    try hooks.push_tool_lifecycle(hooks.ctx, .{ .progress = .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = turn_id, .call_id = call.id },
         .text = line,
-    } });
+    } } } });
     return true;
 }
 
@@ -1488,6 +1498,13 @@ pub fn finishExecutedToolStatus(
     else
         null;
     const outcome_decision = command_decision orelse terminal_action_decision;
+    // Only the prepared display text is shown: `prepareToolExecutionOutput`
+    // sanitizes it and leaves it out when the result was truncated, so the
+    // row and Ctrl+O stay within `max_tool_result_bytes`.
+    const display_result = if (result.status == .failure)
+        result_memory.display_output orelse safe_result
+    else
+        safe_result;
     const base_line = if (try tooling_presentation.subagentStatusLine(arena, call, result.model_output)) |line|
         line
     else if (outcome_decision) |decision| blk: {
@@ -1520,16 +1537,16 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 display_target,
-                try tooling_presentation.subagentFailureLabel(arena, call, safe_result),
+                try tooling_presentation.subagentFailureLabel(call, display_result),
                 advertised_dynamic_tool_names,
             );
             if (std.mem.eql(u8, call.name, "shell")) {
-                if (try tool_result_errors.isTerminalEndedFailure(arena, safe_result)) {
+                if (try tool_result_errors.isTerminalEndedFailure(arena, display_result)) {
                     break :blk try arena.print("{s} · ended when fx exited", .{base});
                 }
                 if (try tool_result_errors.inspectTerminalActionFieldCorrection(
                     arena,
-                    safe_result,
+                    display_result,
                 )) |correction| {
                     break :blk try arena.print(
                         "{s} · {d} invalid field{s}",
@@ -1545,7 +1562,7 @@ pub fn finishExecutedToolStatus(
                 arena,
                 call,
                 result,
-                safe_result,
+                display_result,
                 advertised_dynamic_tool_names,
             )) orelse break :blk base;
             if (detail.len == 0) break :blk base;
@@ -1569,12 +1586,14 @@ pub fn finishExecutedToolStatus(
         arena,
         call,
         activity_kind,
-        if (shell_command) result.model_output else safe_result,
+        if (shell_command) (result_memory.display_output orelse result.model_output) else display_result,
     );
     var presentation_memory = result_memory;
-    if (shell_command) {
+    if (shell_command or (result.status == .failure and result_memory.display_output != null)) {
         presentation_memory.output_handle = null;
         presentation_memory.preview = presentation_result;
+    }
+    if (shell_command) {
         presentation_memory.notice = try tool_result_notice.visibleNotice(arena, result.model_output);
     }
     if (call.command_placement) |placement| {
@@ -1585,7 +1604,7 @@ pub fn finishExecutedToolStatus(
         try commandArtifactHandle(arena, result.command_result_json)
     else
         null;
-    try hooks.push_tool_lifecycle(hooks.ctx, .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
@@ -1603,7 +1622,7 @@ pub fn finishExecutedToolStatus(
             .check_found_command_ended = shell_command and try checkFoundCommandEnded(arena, call, result.model_output),
             .resolved_path = readFileResolvedPath(call, result.status == .success, safe_result),
         },
-    });
+    } } });
 }
 
 /// The file a completed read_file call read, as core resolved it with
@@ -2108,7 +2127,7 @@ pub fn finishCommittedFileStatus(
         preview.deletions,
         hooks.diff_marker_styles,
     );
-    try hooks.push_tool_lifecycle(hooks.ctx, .{
+    try hooks.emit(.{ .worker = .{ .tool_lifecycle = .{
         .terminal = .{
             .id = .{ .turn_id = turn_id, .call_id = call.id },
             .outcome = .{
@@ -2117,7 +2136,7 @@ pub fn finishCommittedFileStatus(
             },
             .resolved_path = resolved_path,
         },
-    });
+    } } });
 }
 
 test "a committed file change tells the transcript the file core resolved" {
@@ -2247,13 +2266,7 @@ const ProvisionalStatusTestCapture = struct {
             .publish_committed_file_handoff = noopPublishCommittedFileHandoff,
             .propagate_history_turn = noopPropagateHistoryTurn,
             .propagate_grant = noopPropagateGrant,
-            .push_event = noopPushEvent,
-            .push_text = noopPushText,
-            .push_tool_lifecycle = captureToolLifecycle,
-            .push_diff_block = noopPushDiffBlock,
-            .push_system_notice = noopPushSystemNotice,
-            .push_command_output_complete = noopPushCommandOutputComplete,
-            .push_http_error = noopPushHttpError,
+            .emit_event = captureTurnEvent,
             .format_tool_execution_error = noopFormatToolExecutionError,
         };
     }
@@ -2279,12 +2292,13 @@ const ProvisionalStatusTestCapture = struct {
     }
     fn noopPropagateHistoryTurn(_: *anyopaque, _: types.HistoryTurn) !void {}
     fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
-    fn noopPushEvent(_: *anyopaque, _: @import("../worker_runtime.zig").WorkerEvent) !void {}
-    fn noopPushText(_: *anyopaque, _: runtime_deps.TextEmission) !void {}
-    fn noopPushDiffBlock(_: *anyopaque, _: DiffEntryPayload) !void {}
-    fn noopPushSystemNotice(_: *anyopaque, _: []const u8) !void {}
-    fn noopPushCommandOutputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
-    fn noopPushHttpError(_: *anyopaque, _: std.http.Status, _: []const u8, _: ?types.CredentialSource) !void {}
+    /// Keeps the tool lifecycle it is shown, and nothing else.
+    fn captureTurnEvent(raw: *anyopaque, event: runtime_deps.TurnEvent) !void {
+        switch (event) {
+            .worker => |worker| if (worker == .tool_lifecycle) try captureToolLifecycle(raw, worker.tool_lifecycle),
+            else => {},
+        }
+    }
     fn noopFormatToolExecutionError(_: *anyopaque, arena: Allocator, _: []const u8, err: anyerror) ![]const u8 {
         return arena.print("{s}", .{@errorName(err)});
     }
@@ -3482,6 +3496,38 @@ test "subagent completion preview updates progress without publishing a terminal
             try std.testing.expectEqualStrings("● reviewer still running · inspect auth", progress.text);
         },
         else => return error.TestExpectedEqual,
+    }
+}
+
+test "a subagent row reads its result without keeping a parse of it in the turn" {
+    const note = text_utils.repeat("a line\\n", 4096);
+    const call = ToolCall{
+        .id = "child",
+        .name = "subagent",
+        .arguments_json = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"inspect auth\"}",
+    };
+    const cases = [_]struct { result: ToolExecutionResult, line: []const u8 }{
+        // The status line reads the result.
+        .{ .result = .{ .model_output = "{\"ok\":true,\"pending\":true,\"note\":\"" ++ note ++ "\"}" }, .line = "● reviewer still running · inspect auth" },
+        // The status line reads it and finds nothing; the failure label reads it again.
+        .{ .result = .{ .status = .failure, .model_output = "{\"ok\":false,\"error_code\":\"child_busy\",\"note\":\"" ++ note ++ "\"}" }, .line = "Busy subagent" },
+    };
+    for (cases) |case| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = std.testing.allocator };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var turn: testing_allocator.TurnArena = .init();
+        defer turn.deinit();
+        // The agent loop passes its turn's arena.
+        try std.testing.expect(try publishSubagentCompletionPreview(&hooks, turn.allocator(), 3, call, case.result, &.{}));
+        try std.testing.expectEqual(@as(usize, 1), capture.events.items.len);
+        switch (capture.events.items[0]) {
+            .progress => |progress| try std.testing.expectEqualStrings(case.line, progress.text),
+            else => return error.TestExpectedEqual,
+        }
+        // The turn keeps the row. Each parse of the 28 KiB result went back
+        // when its helper returned.
+        try std.testing.expect(turn.requested_bytes < 1024);
     }
 }
 

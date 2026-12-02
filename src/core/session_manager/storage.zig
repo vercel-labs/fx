@@ -221,10 +221,30 @@ pub const Storage = struct {
         return file.handle.length(s.io) catch |err| translate(err);
     }
 
+    /// Stats an open file's own handle, so a name that another process
+    /// appends to cannot be swapped under the read. Size and modification
+    /// time together are what a reader uses to tell whether what it cached
+    /// from this file is still current.
+    pub fn statFile(s: Storage, file: File) Error!Stat {
+        try s.alive();
+        const st = file.handle.stat(s.io) catch |err| return translate(err);
+        return .{
+            .size = st.size,
+            .kind = switch (st.kind) {
+                .file => .file,
+                .directory => .directory,
+                else => .other,
+            },
+            .mode = st.permissions.toMode() & 0o777,
+            .mtime_ms = st.mtime.toMilliseconds(),
+        };
+    }
+
     /// Reads into `buffer` from `offset` until it is full or the file ends.
     /// Returns the number of bytes read.
     pub fn readAt(s: Storage, file: File, buffer: []u8, offset: u64) Error!usize {
         try s.alive();
+        if (hooks) if (s.fault) |f| if (f.takeReadFailure()) return f.fail_error;
         var done: usize = 0;
         while (done < buffer.len) {
             const n = file.handle.readPositional(s.io, &.{buffer[done..]}, offset + done) catch |err|
@@ -319,7 +339,7 @@ pub const Storage = struct {
 
     /// The PID the lock file's writer recorded, or null when none is readable.
     pub fn readLockPid(s: Storage, file: File) ?i64 {
-        var buf: [lock_pid_max_bytes]u8 = undefined;
+        var buf: [lock_read_max_bytes]u8 = undefined;
         var done: usize = 0;
         while (done < buf.len) {
             const n = file.handle.readPositional(s.io, &.{buf[done..]}, done) catch return null;
@@ -400,19 +420,36 @@ pub const Storage = struct {
     }
 };
 
-/// Bytes read from a lock file to find its writer's PID. A signed 64-bit
-/// number has at most 19 digits, so this leaves room for the newline.
+/// Bytes of a PID line a lock writer writes. A signed 64-bit number has at
+/// most 19 digits, so this leaves room for the newline.
 const lock_pid_max_bytes: usize = 32;
+/// Bytes read from a lock file to find its writer's PID. They hold a PID line
+/// or the leader record an `fx acp` leader writes in its place, whose socket
+/// path takes at most 1,024 bytes of the lock line (`src/acp/takeover.zig`).
+const lock_read_max_bytes: usize = 2048;
+/// Bytes the decoder of a leader record may allocate.
+const lock_record_decode_bytes: usize = 4096;
 
-/// The PID a lock file's writer recorded: digits only, with surrounding
-/// whitespace allowed, naming a positive process. Anything else is null.
+/// The PID a lock file's writer recorded, naming a positive process: digits
+/// only, with surrounding whitespace allowed, or the `pid` of a leader record
+/// (`{"socket":...,"pid":N}`). Anything else is null.
 pub fn parseLockPid(bytes: []const u8) ?i64 {
     const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
     if (trimmed.len == 0) return null;
+    if (trimmed[0] == '{') return parseLeaderRecordPid(trimmed);
     for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
     const pid = std.fmt.parseInt(i64, trimmed, 10) catch return null;
     if (pid <= 0) return null;
     return pid;
+}
+
+fn parseLeaderRecordPid(text: []const u8) ?i64 {
+    var buffer: [lock_record_decode_bytes]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
+    const Record = struct { pid: i64 };
+    const record = std.json.parseFromSliceLeaky(Record, fixed.allocator(), text, .{ .ignore_unknown_fields = true }) catch return null;
+    if (record.pid <= 0) return null;
+    return record.pid;
 }
 
 pub const Listing = struct {
@@ -657,6 +694,14 @@ test "parseLockPid reads a positive PID and refuses every other shape" {
     try testing.expectEqual(@as(?i64, null), parseLockPid("99999999999999999999999\n"));
 }
 
+test "parseLockPid reads the PID of an fx acp leader record and refuses a record without a positive one" {
+    try testing.expectEqual(@as(?i64, 3), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":3}\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\"}\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":0}\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":-3}\n"));
+    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"pid\":3"));
+}
+
 test "a lock file records its writer's PID, a shorter one replaces it, and a clear empties it" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -695,6 +740,13 @@ test "a lock file with bytes that are not a PID reads as no PID" {
 
 test "lock pid parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
+}
+
+test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds" {
+    // The session manager imports nothing from fx, so this is `fuzz_seed.expectSavedSlices` in its own form.
+    for (@import("build_options").fuzz_corpus_session_lock_pid) |input| {
+        try testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4);
+    }
 }
 
 fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {

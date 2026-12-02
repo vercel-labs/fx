@@ -1,18 +1,18 @@
 ------------------------- MODULE AcpPromptDelivery -------------------------
 (***************************************************************************)
 (* Steering and queued prompts in fx's ACP server, as the sh.fx spec's    *)
-(* "Steering and queued prompts" section defines them                      *)
-(* (src/protocol/spec/sh-fx.md). The rules have not landed in             *)
-(* src/acp/ yet: `Rules` set to FALSE gives fx's ACP path today, and the  *)
+(* "Steering and queued prompts" section defines them                     *)
+(* (src/protocol/spec/sh-fx.md), which fx's ACP path follows.            *)
+(* `Rules` set to FALSE gives the path before it followed them, and the   *)
 (* AcpPromptDeliveryToday-*.cfg configs show each rule failing there.     *)
 (* tests/tla/sdk/DurableSteer.tla models the same rules for libfx's host  *)
-(* steering, which the fx CLI follows.                                     *)
-(*                                                                         *)
+(* steering, which the fx CLI follows.                                    *)
+(*                                                                        *)
 (* A client sends prompts while a turn runs, each with a delivery in      *)
-(* `_meta["sh.fx/delivery"]`:                                              *)
-(*                                                                         *)
-(*  - A prompt that arrives while no turn runs starts one. Its answer is   *)
-(*    the normal prompt answer, with no delivery result.                   *)
+(* `_meta["sh.fx/delivery"]`:                                             *)
+(*                                                                        *)
+(*  - A prompt that arrives while no turn runs starts one. Its answer is  *)
+(*    the normal prompt answer, with no delivery result.                  *)
 (*  - A prompt with no delivery that arrives during a turn fails with     *)
 (*    -32600.                                                             *)
 (*  - A steer that joins a running turn holds text only; one with an      *)
@@ -33,23 +33,21 @@
 (*    with -32800; session/close answers each one with -32800.            *)
 (*  - Each prompt gets exactly one answer: a turn's stopReason, and for a *)
 (*    steer the delivery: absorbed into the running turn, or next_turn.   *)
-(*                                                                         *)
-(* Today (Rules = FALSE): a steer never cuts a reply short; a steer that  *)
-(* waits when the reply ends goes on in the same turn, as under the rules *)
-(* (tests/tla/drivers/acp/prompt_delivery/driver.ts shows it); one that   *)
-(* arrives while the turn finishes fails with -32600; a stop answers       *)
-(* waiting steers as cancelled and dropped; a late steer runs as its own  *)
-(* next turn; a queued prompt is a prompt during a turn, which fails with *)
-(* -32600; $/cancel_request takes back a waiting steer and answers it     *)
-(* with success, cancelled and dropped (handleRequestCancellation in      *)
-(* src/acp/server.zig); and session/close answers waiting steers the same *)
-(* way (publishSteeringOutcomes).                                          *)
-(*                                                                         *)
+(*                                                                        *)
+(* Before (Rules = FALSE): a steer never cut a reply short; a steer that  *)
+(* waited when the reply ended went on in the same turn, as under the     *)
+(* rules; one that arrived while the turn finished failed with -32600; a  *)
+(* stop failed the waiting steers with -32800; a late steer ran as its    *)
+(* own next turn; fx listed only the steer delivery, so a queued prompt   *)
+(* failed with -32602; $/cancel_request took back a waiting steer and     *)
+(* answered it with success, cancelled and dropped; and session/close     *)
+(* answered waiting steers the same way.                                  *)
+(*                                                                        *)
 (* The phases of the running turn: "gen" while the model streams a reply, *)
 (* "decide" once the reply has streamed and before the turn's next        *)
 (* request, "tool" while a tool runs, "finishing" once the turn has found *)
 (* no steer waiting at the reply's end but still takes input, and         *)
-(* "closing" once it has stopped taking input.                             *)
+(* "closing" once it has stopped taking input.                            *)
 (***************************************************************************)
 EXTENDS Integers, Sequences, FiniteSets
 
@@ -188,8 +186,8 @@ Send(m) ==
                      /\ queue' = Append(queue, m)
                      /\ UNCHANGED <<running, phase, cur, waiting, late, answers, placed, started>>
               [] OTHER ->
-                     \* Today a queued prompt is a prompt during a turn.
-                     /\ answers' = [answers EXCEPT ![m] = Err(-32600)]
+                     \* Before the rules, fx listed only the steer delivery and refused a queued one.
+                     /\ answers' = [answers EXCEPT ![m] = Err(-32602)]
                      /\ UNCHANGED <<running, phase, cur, waiting, late, queue, placed, started>>
 
 \* The model finishes streaming a reply.
@@ -248,8 +246,7 @@ Finish ==
     /\ UNCHANGED <<sent, waiting, tools, cancels, closed>>
 
 \* session/cancel stops the running turn. Under the rules its waiting steers
-\* run next with the late ones; today they are answered as
-\* cancelled and dropped.
+\* run next with the late ones; today they fail with -32800.
 Cancel ==
     /\ running /\ phase # "closing" /\ cancels < MaxCancels
     /\ cancels' = cancels + 1
@@ -280,12 +277,12 @@ Cancel ==
                         /\ UNCHANGED <<phase, late, queue, placed, started>>
        ELSE /\ answers' = [m \in Msgs |->
                     IF m \in cur.ctx THEN Ok("cancelled", Delivery(cur, m))
-                    ELSE IF m \in Range(waiting) THEN Ok("cancelled", "dropped")
+                    ELSE IF m \in Range(waiting) THEN Err(-32800)
                     ELSE answers[m]]
             /\ StartNext
 
-\* $/cancel_request withdraws a steer or queued prompt that hasn't run. Today
-\* it takes back only a waiting steer, and answers it with success.
+\* $/cancel_request withdraws a steer or queued prompt that hasn't run. Before
+\* the rules it took back only a waiting steer, and answered it with success.
 Withdraw(m) ==
     /\ IF Rules
        THEN m \in Range(waiting) \cup Range(late) \cup Range(queue)
@@ -297,13 +294,13 @@ Withdraw(m) ==
     /\ UNCHANGED <<sent, running, phase, cur, placed, started, tools, cancels, closed>>
 
 \* session/close stops the running turn and answers what hasn't run with -32800.
-\* Today it answers a waiting steer with success instead.
+\* Before the rules it answered a waiting steer with success instead.
 Close ==
     /\ AllowClose /\ ~closed
     /\ closed' = TRUE
     /\ answers' = [m \in Msgs |->
             IF running /\ m \in cur.ctx THEN Ok("cancelled", Delivery(cur, m))
-            \* Today fx refuses a late steer (libfx_steering.zig:398, :444), so this Ok is not fx's answer.
+            \* Before the rules fx refused a late steer, so this Ok was not fx's answer.
             ELSE IF m \in Range(waiting) \cup Range(late) \cup Range(queue)
             THEN (IF Rules THEN Err(-32800) ELSE Ok("cancelled", "dropped"))
             ELSE answers[m]]
@@ -362,6 +359,10 @@ OwnerHasNoDelivery ==
     [][(running /\ cur.direct) =>
         ((answers[cur.owner].kind = "none" /\ answers'[cur.owner].kind # "none")
          => answers'[cur.owner].delivery = NoDelivery)]_vars
+
+\* A stop fails no prompt: the steers it finds waiting run next.
+StopKeepsSteers ==
+    [][cancels' > cancels => \A m \in Msgs : answers[m].kind = "none" => answers'[m].kind # "err"]_vars
 
 \* Queued prompts start their turns in the order fx received them.
 SentIndex(m) == CHOOSE k \in DOMAIN sent : sent[k] = m

@@ -43,6 +43,7 @@ const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
+const runtime_request_recovery = @import("../request_recovery.zig");
 const runtime_tool_contracts = @import("../tool_contracts.zig");
 
 const Allocator = std.mem.Allocator;
@@ -188,13 +189,18 @@ fn testExecutionAuthority(call: ToolCall) command_admission.ToolExecutionAuthori
 pub const FakeCompletion = struct {
     status: std.http.Status = .ok,
     daily_limit: bool = false,
+    needs_account_change: bool = false,
     err_body: ?[]const u8 = null,
     failure_schema: ?[]const u8 = null,
     failure_request_shape: ?[]const u8 = null,
+    renews_credential_on_replay: bool = false,
     retry_after_seconds: ?u64 = null,
     pre_admission_error: ?anyerror = null,
     pre_send_error: ?anyerror = null,
     stream_error: ?anyerror = null,
+    /// Recorded with `stream_error`, as a custom connection records the
+    /// wait its own bound ended.
+    expired_wait: ?agent_stream_provider.ExpiredWait = null,
     stream_error_after_chunks: ?anyerror = null,
     stream_error_after_tool_starts: ?anyerror = null,
     chunks: []const []const u8 = &.{},
@@ -212,6 +218,8 @@ pub const FakeCompletion = struct {
     omit_finish: bool = false,
     usage: types.Usage = .{},
     generation_id: ?[]const u8 = null,
+    /// The model the reply names, when it names one (`config/served_model.zig`).
+    served_model: ?[]const u8 = null,
     delivery_ambiguous: bool = false,
     cancel_before_output: bool = false,
     cancel_after_chunks: bool = false,
@@ -258,6 +266,14 @@ pub const FakeGateway = struct {
     /// A continued tail means history projection ended on an assistant
     /// message. Only tests of that repair may accept it.
     allow_assistant_tail_continuation: bool = false,
+    /// A provider compaction request sends the start of the conversation,
+    /// which ends on a reply; the compaction option is what it asks for.
+    /// Only tests that answer one with a block may accept it.
+    allow_compaction_reply_tail: bool = false,
+    /// False builds each request as the custom connections and the direct
+    /// routes do, without looking at the cancel; the Gateway's own build
+    /// returns `error.Cancelled` once the cancel is set.
+    build_sees_cancel: bool = true,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -282,7 +298,14 @@ pub const FakeGateway = struct {
         var result = builtin_gateway.agent_stream_provider;
         result.context = self;
         result.stream_fn = fakeGatewayStream;
+        if (!self.build_sees_cancel) result.build_request_fn = buildIgnoringCancel;
         return result;
+    }
+
+    fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        var unchecked = request;
+        unchecked.budget = null;
+        return builtin_gateway.buildAgentRequest(alloc, unchecked);
     }
 
     fn stream(
@@ -294,7 +317,9 @@ pub const FakeGateway = struct {
         const payload = request.prepared_request_body orelse
             try builtin_gateway.buildAgentRequest(alloc, request.data());
         defer if (request.prepared_request_body == null) alloc.free(payload);
-        try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        if (!(self.allow_compaction_reply_tail and request.purpose == .compaction)) {
+            try expectReplyablePromptTail(alloc, payload, self.allow_assistant_tail_continuation);
+        }
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
@@ -320,6 +345,7 @@ pub const FakeGateway = struct {
 
         if (completion.stream_error) |err| {
             recordNetworkFailureEvidence(request, err);
+            request.attempt_evidence.expired_wait = completion.expired_wait;
             return err;
         }
 
@@ -357,6 +383,7 @@ pub const FakeGateway = struct {
             return .{ .failed = .{
                 .kind = gateway_client.httpFailureKind(alloc, .fromHttpStatus(completion.status), err_body),
                 .daily_limit = completion.daily_limit,
+                .needs_account_change = completion.needs_account_change,
                 .http_status = completion.status,
                 .detail = err_body,
                 .retry_after_seconds = completion.retry_after_seconds,
@@ -364,6 +391,7 @@ pub const FakeGateway = struct {
                     .schema = failure_schema,
                     .request_shape = failure_request_shape,
                 },
+                .renews_credential_on_replay = completion.renews_credential_on_replay,
                 .ownership = .owned,
             } };
         }
@@ -384,6 +412,7 @@ pub const FakeGateway = struct {
                 .finish_reason_raw = types.ProviderFinishRaw.init(completion.finish_reason_raw),
                 .usage = completion.usage,
                 .generation_id = completion.generation_id,
+                .served_model = completion.served_model,
             },
         } };
     }
@@ -488,6 +517,8 @@ pub const FakeAgentRuntimeDeps = struct {
     /// Notices the core pushes as session notices, such as an effort the
     /// model does not offer. The CLI shows each one as a system notice.
     session_notices: std.ArrayList([]u8) = .empty,
+    /// The topic of each session notice, in the same order.
+    session_notice_topics: std.ArrayList([]u8) = .empty,
     interactive_notices: std.ArrayList(types.SemanticNotice) = .empty,
     context_notices: std.ArrayList([]u8) = .empty,
     route_recovery_statuses: std.ArrayList(types.RouteRecoveryStatus) = .empty,
@@ -505,6 +536,10 @@ pub const FakeAgentRuntimeDeps = struct {
     executed_call_ids: std.ArrayList([]u8) = .empty,
     rejected_names: std.ArrayList([]u8) = .empty,
     failed_names: std.ArrayList([]u8) = .empty,
+    /// The text each rejected or failed record shows, as ACP's
+    /// `tool_call_update` does: the display text, else the model's.
+    rejected_shown: std.ArrayList([]u8) = .empty,
+    failed_shown: std.ArrayList([]u8) = .empty,
     inner_usage_names: std.ArrayList([]u8) = .empty,
     inner_usages: std.ArrayList(types.ToolUsage) = .empty,
     validated_names: std.ArrayList([]u8) = .empty,
@@ -540,6 +575,7 @@ pub const FakeAgentRuntimeDeps = struct {
     permission_errors: []const ?anyerror = &.{},
     permission_human_approvals: []const command_admission.HumanApprovalProvenance = &.{},
     permission_request_override: ?PermissionRequestOverride = null,
+    validate_tool_call_texts_override: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!runtime_tool_contracts.ToolCallValidationTexts = null,
     permission_wait_index: ?usize = null,
     permission_waiting: ?*std.atomic.Value(bool) = null,
     permission_release: ?*std.atomic.Value(bool) = null,
@@ -622,6 +658,11 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// Asks for a compaction when a request is sent again, as a `/compact`
+    /// the person sends while it retries does: `runFakePrompt` points
+    /// `pending_compaction` at the running agent's `compaction_requested`.
+    compact_on_retrying: bool = false,
+    pending_compaction: ?*bool = null,
     /// Closes the sign-in (sets the flag) when a request waits for one.
     sign_in_closed_on_sign_in_wait: ?*std.atomic.Value(bool) = null,
     /// Records prompts handed back to the composer.
@@ -654,6 +695,12 @@ pub const FakeAgentRuntimeDeps = struct {
     out_of_credits_choices: []const runtime_deps.OutOfCreditsChoice = &.{},
     out_of_credits_index: usize = 0,
     out_of_credits_count: usize = 0,
+    /// The window closes while the out-of-credits picker is up: every
+    /// request in flight is closed, as SIGHUP does, before the answer.
+    close_window_at_out_of_credits: bool = false,
+    /// The Gateway model a subagent's waiting request continues on, as the
+    /// view's picker chose it; taken once. Null: the request keeps its model.
+    continue_model: ?[]const u8 = null,
     /// Answers to the daily-limit picker, in order; past the end it cancels.
     daily_limit_choices: []const runtime_deps.DailyLimitChoice = &.{},
     daily_limit_index: usize = 0,
@@ -709,6 +756,17 @@ pub const FakeAgentRuntimeDeps = struct {
     recovery_record_save_failures: usize = 0,
     /// The turn has pieces on disk, so a save between sends lands.
     recovery_turn_written: bool = true,
+    /// Wires `append_turn_piece` as a session log that keeps the turn open
+    /// until its end (`session_log_turns`), counting the pieces it takes.
+    enable_session_log: bool = false,
+    session_log_pieces: usize = 0,
+    /// Wires `save_prompt_images`, counting the saves: a session writes each
+    /// prompt image before the request, which opens an image turn on disk.
+    enable_prompt_image_save: bool = false,
+    prompt_image_saves: usize = 0,
+    /// Returned by `save_prompt_images` after it counts the save, as a host
+    /// whose save fails returns it; null saves.
+    prompt_image_save_error: ?anyerror = null,
     /// How many times the turn was marked as yielded (`mark_turn_yielded`).
     turn_yielded_marks: usize = 0,
     /// The host marks a yielded turn; false is a host that saves no session.
@@ -719,8 +777,9 @@ pub const FakeAgentRuntimeDeps = struct {
     restart_hold_end: ?AgentRuntimeDeps.RestartHoldEnd = null,
     /// How many times a turn held for a restart.
     restart_holds: usize = 0,
-    /// The stop request a `go_on` hold clears, as a cancelled restart does
-    /// (`WorkerRuntime.cancelYield`).
+    /// The stop request a `go_on` or `cancelled` hold clears, as a cancelled
+    /// restart does (`WorkerRuntime.cancelYield`). A prompt sent while the
+    /// restart waits cancels it and then the turn, so a turn can see either.
     restart_yield_flag: ?*std.atomic.Value(bool) = null,
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
@@ -777,6 +836,7 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.assistant_sources);
         freeStringList(self.alloc, &self.system_notices);
         freeStringList(self.alloc, &self.session_notices);
+        freeStringList(self.alloc, &self.session_notice_topics);
         freeStringList(self.alloc, &self.restored_prompts);
         for (self.interactive_notices.items) |notice| types.freeSemanticNotice(self.alloc, notice);
         self.interactive_notices.deinit(self.alloc);
@@ -798,6 +858,8 @@ pub const FakeAgentRuntimeDeps = struct {
         freeStringList(self.alloc, &self.executed_call_ids);
         freeStringList(self.alloc, &self.rejected_names);
         freeStringList(self.alloc, &self.failed_names);
+        freeStringList(self.alloc, &self.rejected_shown);
+        freeStringList(self.alloc, &self.failed_shown);
         freeStringList(self.alloc, &self.inner_usage_names);
         self.inner_usages.deinit(self.alloc);
         freeStringList(self.alloc, &self.validated_names);
@@ -865,6 +927,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .append_runtime_context = appendRuntimeContext,
             .append_static_context = appendStaticContext,
             .validate_tool_call = validateToolCall,
+            .validate_tool_call_texts = self.validate_tool_call_texts_override,
             .check_tool_availability = checkToolAvailability,
             .request_tool_permission = requestPermission,
             .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
@@ -884,22 +947,16 @@ pub const FakeAgentRuntimeDeps = struct {
             .restore_failed_prompt = if (self.capture_restored_prompts or self.record_restored_prompt) restoreFailedPrompt else null,
             .confirm_session_writer = confirmSessionWriter,
             .propagate_grant = @This().propagateGrant,
-            .push_event = pushEvent,
-            .push_text = pushText,
-            .push_tool_lifecycle = pushToolLifecycle,
-            .push_diff_block = pushDiff,
-            .push_system_notice = systemNotice,
-            .push_session_notice = sessionNotice,
-            .push_interactive_notice = if (self.enable_interactive_notices) interactiveNotice else null,
-            .push_context_notice = contextNotice,
-            .push_route_recovery_status = routeRecoveryStatus,
+            .emit_event = emitEvent,
             .save_route_recovery_status = savedRouteRecoveryStatus,
-            .push_command_output_complete = commandOutputComplete,
-            .push_http_error = httpError,
             .refresh_gateway_credential = refreshGatewayCredential,
             .ask_out_of_credits = askOutOfCredits,
+            .continue_selection = if (self.continue_model != null) continueSelection else null,
             .ask_daily_limit = askDailyLimit,
             .save_recovery_record = if (self.enable_recovery_record) saveRecoveryRecord else null,
+            .append_turn_piece = if (self.enable_session_log) appendSessionLogPiece else null,
+            .session_log_turns = self.enable_session_log,
+            .save_prompt_images = if (self.enable_prompt_image_save) savePromptImages else null,
             .mark_turn_yielded = if (self.enable_turn_yield_marks) markTurnYielded else null,
             .hold_for_restart = if (self.restart_hold_end != null) holdForRestart else null,
             .available_model_capabilities = availableModelCapabilities,
@@ -1110,6 +1167,17 @@ pub const FakeAgentRuntimeDeps = struct {
         };
     }
 
+    fn appendSessionLogPiece(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.session_log_pieces += 1;
+    }
+
+    fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        self.prompt_image_saves += 1;
+        if (self.prompt_image_save_error) |err| return err;
+    }
+
     fn saveRecoveryRecord(raw: *anyopaque, write: types.RecoveryRecordWrite) !bool {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         if (!self.recovery_turn_written) return false;
@@ -1147,13 +1215,21 @@ pub const FakeAgentRuntimeDeps = struct {
         self.restart_holds += 1;
         self.recovery_record_writes_at_hold = self.recovery_record_writes;
         const end = self.restart_hold_end.?;
-        if (end == .go_on) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
+        if (end != .stop) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;
+    }
+
+    fn continueSelection(raw: *anyopaque, alloc: Allocator) !?runtime_deps.CurrentSelection {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        const model = self.continue_model orelse return null;
+        self.continue_model = null;
+        return .{ .provider = .gateway, .model = try alloc.dupe(u8, model) };
     }
 
     fn askOutOfCredits(raw: *anyopaque) !runtime_deps.OutOfCreditsChoice {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.out_of_credits_count += 1;
+        if (self.close_window_at_out_of_credits) _ = runtime_request_recovery.RequestRecovery.closeActive();
         if (self.out_of_credits_index < self.out_of_credits_choices.len) {
             const choice = self.out_of_credits_choices[self.out_of_credits_index];
             self.out_of_credits_index += 1;
@@ -1838,15 +1914,17 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.recorded_usages.append(self.alloc, usage);
     }
 
-    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, _: []const u8, _: ?[]const u8) !void {
+    fn recordRejected(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.rejected_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
+        try self.rejected_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
         try self.record("rejected:{s}", .{call.name});
     }
 
-    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, _: []const u8, _: ?[]const u8) !void {
+    fn recordFailed(raw: *anyopaque, _: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, _: ?[]const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.failed_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
+        try self.failed_shown.append(self.alloc, try self.alloc.dupe(u8, display_output orelse model_output));
         try self.record("failed:{s}", .{call.name});
     }
 
@@ -1894,9 +1972,35 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("propagate_grant:{s}:{s}", .{ tool_name, target_path });
     }
 
+    /// The fake front end's one sink. Each lent event reaches the recorder
+    /// for its kind. A notice shows its semantic form only with
+    /// `enable_interactive_notices`, and its plain text otherwise, as a front
+    /// end without interactive notices does.
+    pub fn emitEvent(raw: *anyopaque, event: runtime_deps.TurnEvent) !void {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        switch (event) {
+            .worker => |worker| switch (worker) {
+                .tool_lifecycle => |lifecycle| try pushToolLifecycle(raw, lifecycle),
+                .diff_block => |payload| try pushDiff(raw, payload),
+                .route_recovery_status => |status| try routeRecoveryStatus(raw, status),
+                .command_output_complete => |lifecycle_id| try commandOutputComplete(raw, lifecycle_id),
+                else => try pushEvent(raw, worker),
+            },
+            .text => |emission| try pushText(raw, emission),
+            .reasoning_delta => {},
+            .session_notice => |notice| try sessionNotice(raw, notice.topic, notice.text),
+            .notice, .turn_failure_notice => |notice| {
+                if (self.enable_interactive_notices) if (notice.semantic) |semantic| return interactiveNotice(raw, semantic);
+                if (notice.plain) |text| try systemNotice(raw, text);
+            },
+            .hook_notice => |notice| try systemNotice(raw, notice.text),
+            .context_notice => |text| try contextNotice(raw, text),
+            .http_error => |failure| try httpError(raw, failure.status, failure.detail, failure.credential_source),
+        }
+    }
+
     fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
-        defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
         if (self.steering_worker) |worker| try worker.pushEvent(self.alloc, event);
         switch (event) {
             .model_call => |call| {
@@ -1970,7 +2074,7 @@ pub const FakeAgentRuntimeDeps = struct {
             },
             .assistant_rendered => |text| text,
             .assistant_restarted => |text| text,
-            .operational => |text| text,
+            .operational, .turn_failure, .saved_reply => |text| text,
         };
         try self.texts.append(self.alloc, try self.alloc.dupe(u8, text));
         if (self.cancel_on_text) |flag| {
@@ -2020,8 +2124,9 @@ pub const FakeAgentRuntimeDeps = struct {
         try self.record("system_notice:{s}", .{text});
     }
 
-    fn sessionNotice(raw: *anyopaque, text: []const u8) !void {
+    fn sessionNotice(raw: *anyopaque, topic: []const u8, text: []const u8) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        try self.session_notice_topics.append(self.alloc, try self.alloc.dupe(u8, topic));
         try self.session_notices.append(self.alloc, try self.alloc.dupe(u8, text));
     }
 
@@ -2053,6 +2158,9 @@ pub const FakeAgentRuntimeDeps = struct {
             return error.TestRouteRecoveryPublicationFailed;
         }
         try self.route_recovery_statuses.append(self.alloc, status);
+        if (status.kind == .retrying and self.compact_on_retrying) {
+            if (self.pending_compaction) |pending| pending.* = true;
+        }
         if (status.kind == .need_user) {
             if (self.continue_on_need_user) |flag| flag.store(true, .seq_cst);
             if (self.cancel_on_need_user) |flag| flag.store(true, .seq_cst);
@@ -2304,6 +2412,8 @@ pub fn runFakePromptWithLifecycle(
     var agent: runtime_agent.Agent = .{};
     defer agent.deinit(hooks.alloc);
     try agent.restoreHistory(hooks.alloc, job.history);
+    hooks.pending_compaction = &agent.compaction_requested;
+    defer hooks.pending_compaction = null;
     try runtime_orchestrator.processAgentPrompt(
         &agent,
         &deps,

@@ -493,10 +493,10 @@ for (const reason of [undefined, "handoff"]) {
   try {
     await drain(engine.prompt("hooks disabled"));
     const created = diagnostics.find(
-      (event) => event.type === "acp.send" && event.message?.method === "libfx/new",
+      (event) => event.type === "acp.send" && event.message?.method === "_sh.fx/session/new",
     );
     assert.equal(created.message.params.hooks, undefined);
-    assert.ok(!diagnostics.some((event) => event.message?.method === "libfx/hook"));
+    assert.ok(!diagnostics.some((event) => event.message?.method === "_sh.fx/hooks/event"));
   } finally {
     await engine.close();
   }
@@ -716,9 +716,11 @@ for (const propagateCorrelation of [false, true]) {
           handler({
             id: message.id,
             result:
-              message.method === "libfx/new"
-                ? { sessionId: "child-root", _meta: { fx: { hooksVersion: 1 } } }
-                : {},
+              message.method === "_sh.fx/session/new"
+                ? { sessionId: "child-root" }
+                : message.method === "initialize"
+                  ? { agentCapabilities: { _meta: { "sh.fx/hooks": {} } } }
+                  : {},
           }),
         );
     },
@@ -774,9 +776,9 @@ for (const propagateCorrelation of [false, true]) {
       executionId: "child-execution",
       data: { resumed: false },
     };
-    handler({ method: "libfx/hook", params: frame });
+    handler({ method: "_sh.fx/hooks/event", params: frame });
     handler({
-      method: "libfx/hook",
+      method: "_sh.fx/hooks/event",
       params: {
         ...frame,
         sessionId: "native-grandchild",
@@ -794,7 +796,7 @@ for (const propagateCorrelation of [false, true]) {
     const turn = engine.prompt("scope collision fixture");
     await promptStarted.promise;
     const emit = (overrides) =>
-      handler({ method: "libfx/hook", params: { ...frame, ...overrides } });
+      handler({ method: "_sh.fx/hooks/event", params: { ...frame, ...overrides } });
     const call = { callId: "same", name: "lookup", provenance: "fx_local" };
     emit({ type: "tool.start", executionId: "root-scope", data: { call, rerun: false } });
     emit({
@@ -820,6 +822,7 @@ for (const propagateCorrelation of [false, true]) {
     assert.ok(contexts[0].observation, "ending a descendant must retain another execution's scope");
     assert.equal(contexts[0].sessionId, "child-root");
     assert.equal(contexts[0].observation.childHooks().parent.sessionId, "child-root");
+    assert.deepEqual(contexts[0].observation.childObserve(), contexts[0].observation.childHooks());
     emit({
       type: "turn.end",
       executionId: "root-scope",
@@ -878,6 +881,44 @@ for (const propagateCorrelation of [false, true]) {
   assert.equal(await pending, accepted);
   assert.equal(calls, 1);
   assert.equal(eventsOf(events, "wait.end").length, 1);
+}
+
+// `observe` is the option's name. `hooks` still works and delivers the same events. Both names
+// together, and a bad `observe`, are refused with a message that names the option.
+{
+  const runWith = async (option) => {
+    const events = [];
+    const mock = gateway([answer("same events")]);
+    const engine = await createFxEngine({
+      ...base,
+      fetch: mock.fetch,
+      [option]: {
+        onEvent: (event) => {
+          events.push(event);
+        },
+      },
+    });
+    let types;
+    try {
+      const result = (await drain(engine.prompt("observe me", { turnId: "observe-turn" }))).result;
+      assert.equal(result.stopReason, "end_turn");
+      types = events.map((event) => event.type);
+    } finally {
+      // An open engine keeps its native core, and so this process, alive: every run closes its engine.
+      await engine.close();
+    }
+    return types;
+  };
+  const observed = await runWith("observe");
+  assert.ok(observed.includes("turn.start"));
+  assert.deepEqual(await runWith("hooks"), observed);
+  await assert.rejects(
+    createFxEngine({ ...base, hooks: { onEvent() {} }, observe: { onEvent() {} } }),
+    new TypeError("pass observe or hooks, not both; hooks is the old name of observe"),
+  );
+  for (const observe of [null, {}, { onEvent: true }, { onEvent() {}, captureContent: "yes" }, { onEvent() {}, onError: true }]) {
+    await assert.rejects(createFxEngine({ ...base, observe }), /observe/);
+  }
 }
 
 for (const hooks of [

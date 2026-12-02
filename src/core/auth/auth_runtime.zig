@@ -66,7 +66,7 @@ const SourceProbeFn = *const fn (?*anyopaque, Allocator, credentials.Source) any
 const CredentialLoaderFn = *const fn (?*anyopaque, Allocator, credentials.Source) anyerror!?credentials.Credential;
 const StoredKeyStoreFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
 
-const max_api_key_entry_bytes: usize = 8 * 1024;
+pub const max_api_key_entry_bytes: usize = 8 * 1024;
 const max_api_key_mask_glyphs = provider_picker_catalog.max_key_mask_glyphs;
 const max_manual_code_mask_glyphs: usize = 32;
 const max_team_query_bytes: usize = 256;
@@ -394,8 +394,8 @@ fn optionalBytesEqual(left: ?[]const u8, right: ?[]const u8) bool {
 /// (tests/tla/session_title/SessionTitle.tla BackgroundNeverRefreshes). Null
 /// when nothing usable is stored, or when the stored sign-in belongs to
 /// another account or team, and the caller keeps the token it has. The caller
-/// owns the result. The read can wait for another fx process that holds the
-/// store's lock.
+/// owns the result. The read never waits for the store's lock: writers replace
+/// the login in one step, so it gets the login from before or after a write.
 pub fn readStoredCredential(alloc: Allocator, sign_in: SharedSignIn) Allocator.Error!?credentials.Credential {
     var stored = (credentials.loadStoredSource(alloc, sign_in.source) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -2021,16 +2021,16 @@ pub const PickerView = struct {
 
     pub fn googlePlanLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Pro or Ultra)";
+            return "Sign in with Google (AI Ultra)";
         }
-        return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Pro or Ultra plan";
+        return if (self.google_plan_label.len > 0) self.google_plan_label else "Google AI Ultra plan";
     }
 
     pub fn googlePlanCurrentLabel(self: PickerView) []const u8 {
         if (!self.available_sources.contains(.google_subscription)) {
-            return "Sign in with Google (AI Pro or Ultra)";
+            return "Sign in with Google (AI Ultra)";
         }
-        return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Pro or Ultra plan · current";
+        return if (self.google_plan_current_label.len > 0) self.google_plan_current_label else "Google AI Ultra plan · current";
     }
 
     pub fn selectedDetailLines(self: PickerView) []const []const u8 {
@@ -2324,9 +2324,9 @@ pub const StatusSnapshot = struct {
                 .interactive => credentials.missing_grok_interactive_credential_message,
             },
             .gemini_api_key => "Gemini API key is unavailable. Set GEMINI_API_KEY; no other credential was selected.",
-            .google_subscription => "Google AI Pro or Ultra plan is not signed in; no other credential was selected.",
+            .google_subscription => "Google AI Ultra plan is not signed in; no other credential was selected.",
             .host_managed => automatic_help,
-            .configured => "The configured provider credential is unavailable. Check its auth environment variable in settings.json; no other provider was selected.",
+            .configured => "The configured provider credential is unavailable. Check the connection's auth in ~/.fx/settings.json; no other provider was selected.",
         };
     }
 
@@ -3139,7 +3139,7 @@ pub const Runtime = struct {
             self.google_plan_current_label_len = 0;
             return;
         }
-        const prefix = "Google AI Pro or Ultra plan · ";
+        const prefix = "Google AI Ultra plan · ";
         const suffix = " · current";
         const max_email = @min(email.len, self.google_plan_label_buf.len - prefix.len);
         const safe_email = text_utils.prefixTerminalSafeByWidth(email[0..max_email], max_email);
@@ -3544,7 +3544,7 @@ pub const Runtime = struct {
         }
         if (self.sign_in_code_input.capacity > 0) {
             self.sign_in_code_input.clearRetainingCapacity();
-            @memset(self.sign_in_code_input.allocatedSlice(), 0);
+            std.crypto.secureZero(u8, self.sign_in_code_input.allocatedSlice());
         }
         try self.sign_in_code_input.ensureTotalCapacityPrecise(alloc, login_flow.max_manual_code_bytes);
         self.sign_in_code_input.appendSliceAssumeCapacity(code);
@@ -3565,12 +3565,32 @@ pub const Runtime = struct {
     pub fn appendApiKeyByte(self: *Self, alloc: Allocator, byte: u8) !bool {
         if (!self.apiKeyEntryActive()) return false;
         if (self.api_key_input.items.len >= max_api_key_entry_bytes) return true;
-        if (byte < 0x20 or byte == 0x7f) return true;
+        if (!apiKeyTakesByte(byte)) return true;
         // Reserve the entry ceiling up front so growth never abandons an
         // unzeroed buffer holding part of the key.
         try self.api_key_input.ensureTotalCapacityPrecise(alloc, max_api_key_entry_bytes);
         self.api_key_input.appendAssumeCapacity(byte);
         return true;
+    }
+
+    pub const KeyPaste = enum { taken, too_long, no_key_field };
+
+    /// Adds pasted text to the key field whole, or not at all when the field
+    /// has no room for it. Bytes the field never takes are dropped, as when
+    /// typed.
+    pub fn appendApiKeySlice(self: *Self, alloc: Allocator, bytes: []const u8) !KeyPaste {
+        if (!self.apiKeyEntryActive()) return .no_key_field;
+        var kept: usize = 0;
+        for (bytes) |byte| {
+            if (apiKeyTakesByte(byte)) kept += 1;
+        }
+        if (kept > max_api_key_entry_bytes -| self.api_key_input.items.len) return .too_long;
+        for (bytes) |byte| _ = try self.appendApiKeyByte(alloc, byte);
+        return .taken;
+    }
+
+    fn apiKeyTakesByte(byte: u8) bool {
+        return byte >= 0x20 and byte != 0x7f;
     }
 
     pub fn deleteApiKeyByte(self: *Self) bool {
@@ -5976,7 +5996,7 @@ test "auth onboarding picker exposes the setup paths" {
     try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(1).?));
     try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(2).?));
     try std.testing.expect((Choice{ .action = .google_login }).eql(picker.choiceAt(3).?));
-    try std.testing.expectEqualStrings("Sign in with Google (AI Pro or Ultra)", picker.choiceLabel(picker.choiceAt(3).?));
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", picker.choiceLabel(picker.choiceAt(3).?));
     try std.testing.expect((Choice{ .action = .gemini_api_key }).eql(picker.choiceAt(4).?));
     try std.testing.expectEqualStrings("Gemini API key", picker.choiceLabel(picker.choiceAt(4).?));
     try std.testing.expect((Choice{ .action = .setup }).eql(picker.choiceAt(5).?));
@@ -5994,14 +6014,14 @@ test "setup provider and connections pickers expose Google on native builds" {
     try std.testing.expect(runtime.takePickerChoice(alloc) == null);
     const connections = runtime.pickerView();
     try std.testing.expectEqual(PickerStage.connections, connections.stage);
-    try std.testing.expectEqualStrings("Sign in with Google (AI Pro or Ultra)", connections.choiceLabel(.{ .action = .google_login }));
+    try std.testing.expectEqualStrings("Sign in with Google (AI Ultra)", connections.choiceLabel(.{ .action = .google_login }));
     try std.testing.expectEqualStrings("", connections.choiceDescription(.{ .action = .google_login }));
     try std.testing.expectEqualStrings("connected", connections.choiceDescription(.{ .action = .gemini_api_key }));
 
     runtime.source_inventory.insert(.google_subscription);
     runtime.setGooglePlanEmail("ultra@example.com");
     const linked = runtime.pickerView();
-    try std.testing.expectEqualStrings("Google AI Pro or Ultra plan · ultra@example.com", linked.choiceLabel(.{ .action = .google_login }));
+    try std.testing.expectEqualStrings("Google AI Ultra plan · ultra@example.com", linked.choiceLabel(.{ .action = .google_login }));
     try std.testing.expectEqualStrings("connected", linked.choiceDescription(.{ .action = .google_login }));
 
     runtime.openProviderPicker(alloc, .google);

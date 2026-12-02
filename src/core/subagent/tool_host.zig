@@ -297,9 +297,9 @@ pub const ChildRunner = struct {
         domain.AdmissionSnapshot,
         *std.atomic.Value(bool),
     ) execution.ServiceError!execution.RunOutcome = unavailableChildRun,
-    /// Whether the child agent's worker is asked to stop for an upgrade's
-    /// restart. The app knows the worker of every child, idle ones too.
-    restarting_fn: ?*const fn (?*anyopaque, []const u8) bool = null,
+    /// Whether fx waits to restart for an upgrade, so no subagent takes a
+    /// message. Read on the parent's thread.
+    restart_waits_fn: ?*const fn (?*anyopaque) bool = null,
 };
 
 fn unavailableChildRun(
@@ -1064,6 +1064,11 @@ pub const Runtime = struct {
                         // (`tests/tla/subagent/StopMessage.tla`
                         // RefusedOnlyWhenClosing).
                         if (self.closingIndexLocked(target.child_id) != null) return self.refuse(alloc, .child_closing);
+                        // Admission checked the restart with the lock released
+                        // after it, so a Ctrl+G since then refuses here too:
+                        // fx exits without the message once the turns stop
+                        // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
+                        if (self.restartWaits()) return self.refuse(alloc, .child_restarting);
                         var turned_away = false;
                         if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
                             var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
@@ -1094,6 +1099,7 @@ pub const Runtime = struct {
                                     // The child may have been closed, or a message may
                                     // have queued for it, while the lock was free.
                                     if (start_wait.closed or self.closingIndexLocked(target.child_id) != null) return self.refuse(alloc, .child_closing);
+                                    if (self.restartWaits()) return self.refuse(alloc, .child_restarting);
                                     if (self.hasPendingLocked(target.child_id) or self.inTurnWorkLocked(target.child_id)) {
                                         result = .waiting;
                                         break;
@@ -1130,7 +1136,12 @@ pub const Runtime = struct {
                             debug_trace.eventf("mailbox", "message_refused_unstartable", .{}, "child={s} work_id={s}", .{ target.child_id, target.work_id });
                             return self.refuse(alloc, .state_unavailable);
                         }
-                        // It waits, and starts the child's next turn.
+                        // It waits, and starts the child's next turn. Ctrl+G can
+                        // land while the lock is held, so the restart is read
+                        // once more; Ctrl+G reads the waiting messages again
+                        // under this lock after it asks the turns to stop
+                        // (`app_upgrade_runtime` `applyReadyUpgradeWithDeps`).
+                        if (self.restartWaits()) return self.refuse(alloc, .child_restarting);
                         self.queuePendingLocked(target.child_id, agent, operation_id, fingerprint, request.*, profiled, resolved_model) catch |err| {
                             if (err == error.QueueFull) return self.refuse(alloc, .{ .queue_full = .subagent });
                             return err;
@@ -1381,22 +1392,18 @@ pub const Runtime = struct {
     pub const cancel_poll: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } };
 
     /// For a runtime that finishes only once its tree is quiet, as `fx ask`
-    /// does: blocks until mail is queued for `worker`, nothing in this host
-    /// can still post, or `worker` is stopped. A child posts its report
-    /// before it stops counting as working, so `quiet` never leaves one
-    /// behind.
-    /// A set `cancel` stops it too. It is rechecked every `cancel_poll`, so
-    /// a signal handler may set it without waking anything.
-    /// `ask_unanswered` is true for callers that settle unanswered approvals
-    /// when main's turn ends (`fx ask` refuses them as `Fallback`, and ACP
-    /// asks the client as `AskClient` in
-    /// `tests/tla/subagent/ParentApproval.tla`): when the only work left is
-    /// noted approval requests, returns `.approvals_unanswered`.
+    /// and `fx acp` do: blocks until mail is queued for `worker`, nothing in
+    /// this host can still post, `worker` is stopped, or the only work left is
+    /// noted approval requests (`fx ask` refuses them as `Fallback`, and ACP
+    /// asks the client as `AskClient` in `tests/tla/subagent/ParentApproval.tla`).
+    /// A child posts its report before it stops counting as working, so `quiet`
+    /// never leaves one behind. A set `cancel` stops it too. It is rechecked
+    /// every `cancel_poll`, so a signal handler may set it without waking
+    /// anything.
     pub fn awaitMailOrQuiet(
         self: *Runtime,
         worker: *worker_runtime.WorkerRuntime,
         cancel: ?*const std.atomic.Value(bool),
-        ask_unanswered: bool,
     ) TreeWake {
         self.setWaiter(worker);
         defer self.setWaiter(null);
@@ -1406,17 +1413,13 @@ pub const Runtime = struct {
             if (!self.anyWorking()) return .quiet;
             // The registry check is cheap and the phase read loads the state
             // store, so the cheap one decides first.
-            if (ask_unanswered and self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
-            // With unanswered checks on, the timed wait is the wake: the mark
-            // after `PostNote` wakes nobody, and each re-check finds it
-            // (`ParentApproval.tla` `Wake`).
-            const wake = if (cancel != null or ask_unanswered)
-                worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue
-            else
-                worker.waitForPostOrNudge();
+            if (self.approvals.allPendingNoted(self.root_id) and self.onlyApprovalWaits()) return .approvals_unanswered;
+            // The timed wait is the wake: the mark after `PostNote` wakes
+            // nobody, and each re-check finds it (`ParentApproval.tla` `Wake`).
+            const wake = worker.waitForPostOrNudgeTimeout(cancel_poll) orelse continue;
             switch (wake) {
                 .posted => return .mail,
-                .nudged => continue,
+                .nudged, .nudged_for_restart => continue,
                 .stopped => return .stopped,
             }
         }
@@ -1472,65 +1475,45 @@ pub const Runtime = struct {
         cancel: ?*const std.atomic.Value(bool),
         check: UnansweredApprovalCheck,
     ) usize {
+        var snapshot_arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer snapshot_arena.deinit();
+        const request_ids = self.approvals.notedRequestIds(snapshot_arena.allocator(), self.root_id) catch |err| {
+            debug_trace.logf("subagent", "unanswered approval snapshot failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
+            return 0;
+        };
+
         var answered: usize = 0;
         var gone: usize = 0;
         var cancelled = if (cancel) |flag| flag.load(.seq_cst) else false;
-        while (true) {
+        for (request_ids) |request_id| {
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const a = arena.allocator();
-            var pending = (self.approvals.firstNotedRequest(a, self.root_id) catch |err| {
-                debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} err={s}", .{ self.ownerName(), @errorName(err) });
+            var pending = (self.approvals.pendingNotedById(a, self.root_id, request_id) catch |err| {
+                debug_trace.logf("subagent", "unanswered approval fetch failed owner={s} request_id={s} err={s}", .{ self.ownerName(), request_id, @errorName(err) });
                 break;
-            }) orelse break;
+            }) orelse continue;
             defer pending.deinit(a);
+            // A child a reload or a quit is stopping ends this wait with its turn
+            // (`interruptApprovalWaits`), so the person is not asked about it: its
+            // answer would reach no one. The stop drops the request.
+            if (self.managed.childStopping(pending.child_id)) {
+                debug_trace.eventf("subagent", "approval_ask_skipped", .{}, "child={s} reason=child_stopping", .{pending.child_id});
+                continue;
+            }
 
             const agent = self.agentNameForChild(a, pending.child_id) catch |err| blk: {
                 debug_trace.logf("subagent", "unanswered approval agent lookup failed child={s} err={s}", .{ pending.child_id, @errorName(err) });
                 break :blk pending.child_id;
             };
 
-            if (cancel) |flag| if (flag.load(.seq_cst)) {
-                cancelled = true;
-            };
-
-            var decision: types.ToolPermissionDecision = .once;
-            var feedback: ?[]const u8 = null;
-            var reason_tag: []const u8 = "allow";
-            if (cancelled) {
-                decision = .deny;
-                feedback = unanswered_cancelled_approval_feedback;
-                reason_tag = "cancelled";
-            } else {
-                const denial = check.check_fn(check.context, a, agent, pending.call) catch |err| blk: {
-                    if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
-                        cancelled = true;
-                        reason_tag = "cancelled";
-                        break :blk unanswered_cancelled_approval_feedback;
-                    }
-                    debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
-                    reason_tag = "check_error";
-                    break :blk unchecked_approval_feedback;
-                };
-                if (cancel) |flag| if (flag.load(.seq_cst)) {
-                    cancelled = true;
-                };
-                if (denial) |why| {
-                    decision = .deny;
-                    feedback = if (cancelled) unanswered_cancelled_approval_feedback else why;
-                    if (cancelled) reason_tag = "cancelled" else if (std.mem.eql(u8, reason_tag, "allow")) reason_tag = "deny";
-                } else if (cancelled) {
-                    decision = .deny;
-                    feedback = unanswered_cancelled_approval_feedback;
-                    reason_tag = "cancelled";
-                }
-            }
+            const outcome = decideUnansweredApproval(cancel, &cancelled, check, a, agent, pending.call);
 
             const resolution = self.approvals.resolve(
                 pending.request_id,
                 pending.child_id,
-                decision,
-                feedback,
+                outcome.decision,
+                outcome.feedback,
                 io_mod.milliTimestamp(),
             ) catch |err| switch (err) {
                 error.RequestNotFound => {
@@ -1539,14 +1522,14 @@ pub const Runtime = struct {
                     continue;
                 },
                 else => |other| {
-                    debug_trace.logf("subagent", "unanswered approval resolve failed agent={s} err={s}", .{ agent, @errorName(other) });
-                    continue;
+                    debug_trace.logf("subagent", "unanswered approval resolve failed request_id={s} agent={s} err={s}", .{ pending.request_id, agent, @errorName(other) });
+                    break;
                 },
             };
             switch (resolution) {
                 .accepted => {
                     answered += 1;
-                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(decision), reason_tag });
+                    debug_trace.eventf("mailbox", "approvals_asked_unanswered", .{}, "owner={s} agent={s} decision={s} reason={s}", .{ self.ownerName(), agent, @tagName(outcome.decision), outcome.reason_tag });
                 },
                 .rejected => {
                     gone += 1;
@@ -1555,6 +1538,49 @@ pub const Runtime = struct {
             }
         }
         return answered + gone;
+    }
+
+    const UnansweredDecision = struct {
+        decision: types.ToolPermissionDecision,
+        feedback: ?[]const u8,
+        reason_tag: []const u8,
+    };
+
+    fn decideUnansweredApproval(
+        cancel: ?*const std.atomic.Value(bool),
+        cancelled: *bool,
+        check: UnansweredApprovalCheck,
+        arena: Allocator,
+        agent: []const u8,
+        call: types.ToolCall,
+    ) UnansweredDecision {
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        var reason_tag: []const u8 = "allow";
+        const denial = check.check_fn(check.context, arena, agent, call) catch |err| blk: {
+            if (err == error.Cancelled or (if (cancel) |flag| flag.load(.seq_cst) else false)) {
+                cancelled.* = true;
+                reason_tag = "cancelled";
+                break :blk unanswered_cancelled_approval_feedback;
+            }
+            debug_trace.logf("subagent", "unanswered approval check failed agent={s} err={s}", .{ agent, @errorName(err) });
+            reason_tag = "check_error";
+            break :blk unchecked_approval_feedback;
+        };
+        if (cancel) |flag| if (flag.load(.seq_cst)) {
+            cancelled.* = true;
+        };
+        if (cancelled.*) {
+            return .{ .decision = .deny, .feedback = unanswered_cancelled_approval_feedback, .reason_tag = "cancelled" };
+        }
+        if (denial) |why| {
+            return .{ .decision = .deny, .feedback = why, .reason_tag = if (std.mem.eql(u8, reason_tag, "allow")) "deny" else reason_tag };
+        }
+        return .{ .decision = .once, .feedback = null, .reason_tag = reason_tag };
     }
 
     /// How trace lines name this host's owner: `main` for a root host, as the
@@ -1718,7 +1744,8 @@ pub const Runtime = struct {
 
     /// The leftovers of an ended work that could not be queued again, by
     /// their index in `WorkEnd.leftovers`. Filled under the lock with no
-    /// allocation: the drop is an out-of-memory one.
+    /// allocation: records the error of the first drop the mask holds
+    /// (defaulting to out-of-memory), since only those drops are reported.
     const LeftoverDrops = struct {
         mask: u64 = 0,
         /// Drops at an index the mask cannot hold. They are logged, not reported.
@@ -1726,14 +1753,20 @@ pub const Runtime = struct {
         /// Messages lost for memory before the slot kept them: a count only, as
         /// they have no index.
         lost: usize = 0,
+        err: anyerror = error.OutOfMemory,
 
         const mask_bits = @bitSizeOf(u64);
         comptime {
             if (managed_owner.max_unread_feedback > mask_bits) @compileError("the leftover mask cannot hold every unread message the owner allows");
         }
 
-        fn note(self: *LeftoverDrops, index: usize) void {
-            if (index < mask_bits) self.mask |= @as(u64, 1) << @intCast(index) else self.beyond += 1;
+        fn note(self: *LeftoverDrops, index: usize, err: anyerror) void {
+            if (index >= mask_bits) {
+                self.beyond += 1;
+                return;
+            }
+            if (self.mask == 0) self.err = err;
+            self.mask |= @as(u64, 1) << @intCast(index);
         }
         fn any(self: LeftoverDrops) bool {
             return self.mask != 0 or self.beyond != 0 or self.lost != 0;
@@ -1777,7 +1810,20 @@ pub const Runtime = struct {
         }
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
-        const name = self.childName(scratch.allocator(), end.child_id) catch end.child_id;
+        const name = self.childName(scratch.allocator(), end.child_id) catch |err| {
+            var dropped: usize = 0;
+            for (end.leftovers, 0..) |work, index| {
+                const queued = for (self.pending.items) |item| {
+                    if (std.mem.eql(u8, item.work.id, work.id)) break true;
+                } else false;
+                if (queued) continue;
+                debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ end.child_id, work.id, @errorName(err) });
+                drops.note(index, err);
+                dropped += 1;
+            }
+            if (dropped > 0) debug_trace.logf("mailbox", "leftovers dropped child={s} count={d} err={s}", .{ end.child_id, dropped, @errorName(err) });
+            return;
+        };
         var at: usize = self.pending.items.len;
         for (self.pending.items, 0..) |item, index| if (std.mem.eql(u8, item.child_id, end.child_id)) {
             at = index;
@@ -1791,7 +1837,7 @@ pub const Runtime = struct {
             const inserted: anyerror!void = if (start_test_controls.leftoverInsertFails(index)) error.OutOfMemory else self.insertPendingLocked(at, end.child_id, name, work);
             inserted catch |err| {
                 debug_trace.eventf("mailbox", "dropped", .{}, "child={s} work_id={s} reason={s}", .{ end.child_id, work.id, @errorName(err) });
-                drops.note(index);
+                drops.note(index, err);
                 continue;
             };
             at += 1;
@@ -2023,7 +2069,8 @@ pub const Runtime = struct {
         }
 
         self.holdContinueLocked(child.id, old_work_id, new_work_id) catch |err| {
-            self.endUnstartedContinue(child.id, new_work_id, err);
+            // The open's `resumeReports`, which runs next, posts its owed report.
+            if (self.endUnstartedContinue(child.id, new_work_id, err)) |end| end.deinit(self.alloc);
             return;
         };
         debug_trace.eventf("mailbox", "continue_held", .{}, "child={s} old_work_id={s} work_id={s}", .{ child.id, old_work_id, new_work_id });
@@ -2054,30 +2101,77 @@ pub const Runtime = struct {
     /// before the copy would hand its turn to the local, which no loop reads.
     pub fn startHeldContinues(self: *Runtime) void {
         if (!self.continues_held.load(.acquire)) return;
+        var failed: std.ArrayList(FailedContinue) = .empty;
+        defer failed.deinit(self.alloc);
+        self.startHeldContinuesLocked(&failed);
+        // The open's `resumeReports` already ran, so only a post now tells the
+        // owner that a continuation failed. It goes with the lock released, as
+        // every failed start's report does.
+        for (failed.items) |*item| {
+            defer item.deinit(self.alloc);
+            _ = self.reportFailedStart(item.held.child_id, item.start);
+        }
+    }
+
+    /// Starts each held continuation's slot under `admission_mutex`, and moves
+    /// each one whose slot did not start, with its end, into `failed`.
+    fn startHeldContinuesLocked(self: *Runtime, failed: *std.ArrayList(FailedContinue)) void {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
+        failed.ensureTotalCapacity(self.alloc, self.held_continues.items.len) catch |err| {
+            debug_trace.eventf("mailbox", "continue_reports_deferred", .{}, "count={d} err={s} reason=no_room", .{ self.held_continues.items.len, @errorName(err) });
+        };
         for (self.held_continues.items) |*held| {
-            defer held.deinit(self.alloc);
             _ = self.managed.startContinue(held.child_id) catch |err| {
                 debug_trace.eventf("mailbox", "start_blocked", .{}, "child={s} work_id={s} error={s} stage=spawn", .{ held.child_id, held.work_id, @errorName(err) });
                 self.clearBusyLocked(held.child_id);
-                self.endUnstartedContinue(held.child_id, held.work_id, err);
+                const end = self.endUnstartedContinue(held.child_id, held.work_id, err) orelse {
+                    held.deinit(self.alloc);
+                    continue;
+                };
+                if (failed.items.len == failed.capacity) {
+                    // Its report stays owed in the log, and the next open posts it.
+                    debug_trace.eventf("mailbox", "continue_report_deferred", .{}, "child={s} work_id={s} reason=no_room", .{ held.child_id, held.work_id });
+                    end.deinit(self.alloc);
+                    held.deinit(self.alloc);
+                    continue;
+                }
+                failed.appendAssumeCapacity(.{ .held = held.*, .start = .{
+                    .work_id = end.work_id,
+                    .report_owed = end.report_owed,
+                    .end = end.end,
+                    .err = err,
+                    .messages = 0,
+                    .saved = true,
+                } });
                 continue;
             };
             debug_trace.eventf("mailbox", "continue_yielded", .{}, "child={s} old_work_id={s} work_id={s} reason=continue_yielded", .{ held.child_id, held.old_work_id, held.work_id });
+            held.deinit(self.alloc);
         }
         self.held_continues.clearRetainingCapacity();
         self.continues_held.store(false, .release);
     }
 
+    /// A held continuation whose slot did not start, and its end, until its
+    /// report goes (`startHeldContinues`). Owns both.
+    const FailedContinue = struct {
+        held: HeldContinue,
+        start: FailedStart,
+
+        fn deinit(self: *FailedContinue, alloc: Allocator) void {
+            self.start.deinit(alloc);
+            self.held.deinit(alloc);
+        }
+    };
+
     /// Ends a continuation whose slot did not start, as any unstarted work
-    /// ends: it owes its report.
-    fn endUnstartedContinue(self: *Runtime, child_id: []const u8, work_id: []const u8, err: anyerror) void {
-        const ended = if (self.managed.endUnstarted(child_id, work_id, err, true)) |end| done: {
-            end.deinit(self.alloc);
-            break :done true;
-        } else false;
-        debug_trace.eventf("mailbox", "start_failed", .{}, "child={s} work_id={s} error={s} ended={}", .{ child_id, work_id, @errorName(err), ended });
+    /// ends: it owes its report. Null when the end could not be recorded. The
+    /// caller owns the end.
+    fn endUnstartedContinue(self: *Runtime, child_id: []const u8, work_id: []const u8, err: anyerror) ?managed_owner.Owner.UnstartedEnd {
+        const end = self.managed.endUnstarted(child_id, work_id, err, true);
+        debug_trace.eventf("mailbox", "start_failed", .{}, "child={s} work_id={s} error={s} ended={}", .{ child_id, work_id, @errorName(err), end != null });
+        return end;
     }
 
     /// Posts the reports `session`'s log still owes its owner, oldest first,
@@ -2135,7 +2229,10 @@ pub const Runtime = struct {
             }) catch "")
         else
             self.reportOutput(a, reported) catch (if (end.start_failure != null) start_failed_report_fallback else "");
-        const agent = self.childName(a, end.child_id) catch end.child_id;
+        const agent = self.childName(a, end.child_id) catch |err| blk: {
+            debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ end.child_id, @errorName(err) });
+            break :blk end.child_id;
+        };
         const idle = !notice and facts.idle();
         sink.post(self, .{ .report = .{
             .agent = agent,
@@ -2576,7 +2673,7 @@ pub const Runtime = struct {
                 .work_id = work.id,
                 .report_owed = owed,
                 .end = .{ .started_by = .parent },
-                .err = error.OutOfMemory,
+                .err = drops.err,
                 .messages = 1,
                 .saved = false,
             })) posted = true;
@@ -2719,7 +2816,11 @@ pub const Runtime = struct {
                 .result = try mailArrivedText(roster_arena.allocator(), senders, read),
                 .subagents = waited_for,
             }),
-            .nudged => self.encodeManaged(alloc, .{ .ok = true, .result = nudgedWaitResult(worker.yield_requested.load(.seq_cst)), .subagents = waited_for }),
+            // The wake names the restart's nudge, read with it under the
+            // worker's lock: a cancel that lands after it still leaves this
+            // wait ended by the restart.
+            .nudged => self.encodeManaged(alloc, .{ .ok = true, .result = nudgedWaitResult(false), .subagents = waited_for }),
+            .nudged_for_restart => self.encodeManaged(alloc, .{ .ok = true, .result = nudgedWaitResult(true), .subagents = waited_for }),
             .stopped => error.Cancelled,
         };
     }
@@ -3345,14 +3446,15 @@ pub const Runtime = struct {
         agent: []const u8,
         child_id: ?[]const u8,
         err: anyerror,
-    ) void {
+    ) Allocator.Error!void {
         if (state.first_err == null) state.first_err = err;
         debug_trace.logf(
             "mailbox",
             "close failed child={s} agent={s} err={s}",
             .{ child_id orelse "unknown", agent, @errorName(err) },
         );
-        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return;
+        // An allocating writer fails only when it cannot grow.
+        writer.print("The close of {s} failed, so it is still open.\n", .{agent}) catch return error.OutOfMemory;
         state.lines_written += 1;
     }
 
@@ -3392,10 +3494,8 @@ pub const Runtime = struct {
                 state.any_not_saved = true;
                 return;
             },
-            else => {
-                recordBatchCloseError(writer, state, agent, id, err);
-                return;
-            },
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return recordBatchCloseError(writer, state, agent, id, err),
         };
         const closed = closed_opt orelse {
             try recordBatchNotOpen(writer, state, agent);
@@ -3448,7 +3548,7 @@ pub const Runtime = struct {
                 // Once close_fn closed the child, never report it as failed/open.
                 if (state.closed_count > closed_before) return error.OutOfMemory;
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                recordBatchCloseError(&out.writer, &state, agent, null, err);
+                try recordBatchCloseError(&out.writer, &state, agent, null, err);
             };
         }
 
@@ -3644,7 +3744,10 @@ pub const Runtime = struct {
         const sink = self.report_sink orelse return self.refuse(alloc, .{ .no_parent = .unreachable_now });
         var arena = std.heap.ArenaAllocator.init(alloc);
         defer arena.deinit();
-        const agent = if (from_root) "" else self.childName(arena.allocator(), options.caller_id) catch options.caller_id;
+        const agent = if (from_root) "" else self.childName(arena.allocator(), options.caller_id) catch |err| blk: {
+            debug_trace.logf("mailbox", "child name unavailable child={s} err={s}", .{ options.caller_id, @errorName(err) });
+            break :blk options.caller_id;
+        };
         // What the user typed in the turn that sends it, from that turn's
         // own worker, so the parent sees the user's own words.
         const typed: []const []const u8 = if (options.caller_worker) |worker|
@@ -3832,22 +3935,16 @@ pub const Runtime = struct {
 
     /// Resolves a creation-time model override against the model catalog before
     /// any child session exists, so an unknown or ambiguous name fails fast
-    /// with actionable guidance instead of dying in the child after a wasted
-    /// gateway request. Without a resolver (or a ready catalog) the raw
-    /// override passes through and the gateway remains the final arbiter.
+    /// with actionable guidance instead of failing in the child after a model
+    /// request. The surface's resolver answers `no_catalog` when the active
+    /// provider's catalog is not authoritative (`Bundle.Capabilities`) or not
+    /// ready; the raw override then passes through and the provider decides.
     fn resolveOverrideModel(
         alloc: Allocator,
         override: model_contract.Override,
         options: ExecuteOptions,
     ) !OverrideModelResolution {
         const raw_model = override.model orelse return .{ .accepted = null };
-        // Only the gateway catalog is an authoritative model list. Configured
-        // providers (OpenAI-compatible endpoints) accept arbitrary model IDs,
-        // so overrides for those children pass through to the provider.
-        if (options.defaults.provider != .gateway) {
-            debug_trace.logf("subagent", "model override resolution skipped raw={s} reason=non_gateway_provider", .{raw_model});
-            return .{ .accepted = null };
-        }
         const resolver = options.model_override_resolver orelse {
             debug_trace.logf("subagent", "model override resolution skipped raw={s} reason=no_resolver", .{raw_model});
             return .{ .accepted = null };
@@ -4008,11 +4105,11 @@ pub const Runtime = struct {
         return admitted;
     }
 
-    /// Whether the child's worker is asked to stop for an upgrade's restart,
-    /// so it takes no message. A wasm host never restarts itself.
-    fn childRestarting(self: *const Runtime, child_id: []const u8) bool {
-        const ask = self.child_runner.restarting_fn orelse return false;
-        return ask(self.child_runner.context, child_id);
+    /// Whether fx waits to restart for an upgrade. A wasm host never restarts
+    /// itself.
+    fn restartWaits(self: *const Runtime) bool {
+        const ask = self.child_runner.restart_waits_fn orelse return false;
+        return ask(self.child_runner.context);
     }
 
     fn admitManagedWork(
@@ -4086,6 +4183,19 @@ pub const Runtime = struct {
         switch (request) {
             .wait, .status, .stop, .close, .approve, .deny => unreachable,
             .message => |message| {
+                // While fx waits to restart, no subagent takes a message: a
+                // new or unopened one would open a worker no one asked to
+                // stop, and a waiting message or a new work would not start
+                // before fx exits, with nothing to carry it across.
+                if (self.restartWaits()) {
+                    const existing = if (registry.findPersistent(message.agent)) |child| child.id else null;
+                    debug_trace.logf(
+                        "subagent",
+                        "admission rejected operation={s} child_id={s} agent={s} code=child_restarting reason=upgrade_restart",
+                        .{ operation_id, existing orelse "", message.agent },
+                    );
+                    return managedAdmissionRejected(alloc, existing, .child_restarting);
+                }
                 if (registry.findPersistent(message.agent)) |child| {
                     // Closing, it takes nothing; once gone, the name starts a new one.
                     if (self.closingIndexLocked(child.id) != null) return managedAdmissionRejected(alloc, child.id, .child_closing);
@@ -4101,17 +4211,6 @@ pub const Runtime = struct {
                             child.id,
                             .override_after_create,
                         );
-                    }
-                    // A child whose worker stops for the restart takes no
-                    // message: a waiting one or a new work would not start
-                    // before fx exits, and nothing carries it across.
-                    if (self.childRestarting(child.id)) {
-                        debug_trace.logf(
-                            "subagent",
-                            "admission rejected operation={s} child_id={s} code=child_restarting reason=upgrade_restart",
-                            .{ operation_id, child.id },
-                        );
-                        return managedAdmissionRejected(alloc, child.id, .child_restarting);
                     }
                     // A child whose slot still runs works between turns too:
                     // the message joins or waits, never starts a second run.
@@ -4274,9 +4373,7 @@ pub const Runtime = struct {
         return .{
             .success = result.ok,
             .pending = result.pending,
-            .body = model_contract.encodeResultAlloc(alloc, result) catch |err| switch (err) {
-                error.WriteFailed, error.OutOfMemory => return error.OutOfMemory,
-            },
+            .body = try model_contract.encodeResultAlloc(alloc, result),
         };
     }
 
@@ -4368,9 +4465,13 @@ const MailboxFixture = struct {
     /// The worker of the child agent that runs each turn, as the app's does:
     /// set, the runs are hosted (`bind`), and a hosted run saves nothing.
     hosted: ?*worker_runtime.WorkerRuntime = null,
-    /// The worker `restarting` reads for every child, as the app's child
-    /// worker is: its restart request keeps messages out.
+    /// The worker `restartWaits` reads, as the app reads main's: its restart
+    /// request keeps messages out.
     restart_worker: ?*worker_runtime.WorkerRuntime = null,
+    /// While set, the next `restartWaits` answers from `restart_worker` and
+    /// then asks it to stop, as a Ctrl+G that lands just after the host's
+    /// admission check does.
+    yield_after_next_ask: std.atomic.Value(bool) = .init(false),
     /// While set, a hosted run fails to bind to its agent (`bind`), so its work
     /// ends before its worker attaches.
     bind_fails: std.atomic.Value(bool) = .init(false),
@@ -4413,10 +4514,12 @@ const MailboxFixture = struct {
         return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
     }
 
-    fn restarting(raw: ?*anyopaque, _: []const u8) bool {
+    fn restartWaits(raw: ?*anyopaque) bool {
         const self: *MailboxFixture = @ptrCast(@alignCast(raw.?));
         const worker = self.restart_worker orelse return false;
-        return worker.yield_requested.load(.seq_cst);
+        const waits = worker.yield_requested.load(.seq_cst);
+        if (self.yield_after_next_ask.swap(false, .seq_cst)) worker.requestYield();
+        return waits;
     }
 
     fn bind(raw: ?*anyopaque, turn: *execution.TurnContext, cancel: *std.atomic.Value(bool)) execution.ServiceError!void {
@@ -4554,7 +4657,7 @@ fn hostedMailboxRuntime(alloc: Allocator, fixture: *MailboxFixture, parent: *chi
 }
 
 fn mailboxRuntime(alloc: Allocator, fixture: *MailboxFixture, parent: *child_state.TestParent) !*Runtime {
-    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     runtime.report_sink = .{ .context = fixture, .post_fn = MailboxFixture.post };
     return runtime;
 }
@@ -4579,17 +4682,20 @@ fn callToolResult(runtime: *Runtime, arena: Allocator, input: model_contract.Req
 
 /// What a `wait` that a nudge ended returns: a subagent's turn ended without
 /// a report, or fx asked the caller's turn to stop for an upgrade's restart,
-/// which the subagents pause for too (`WorkerRuntime.requestYield`).
+/// which the subagents pause for too (`WorkerRuntime.requestYield`). A prompt
+/// sent before fx exits puts that restart off and the turn goes on with this
+/// result, so it never says the restart is under way (`tests/e2e/tui-resume.test.ts`
+/// "upgrade ctrl-g put off by a prompt does not tell the waiting model that fx is restarting").
 fn nudgedWaitResult(restarting: bool) []const u8 {
     return if (restarting)
-        "fx is restarting for an upgrade. This wait ends now. Subagents pause and resume after the restart; their reports still arrive."
+        "An upgrade restart ended this wait early. If fx restarts now, subagents pause and resume after it; if the restart is put off, they keep working. Their reports still arrive either way; wait again to read them."
     else
         "A subagent's turn ended without a report. Call status to see where things stand, or wait again.";
 }
 
 test "a wait that the upgrade's restart ends says the reports still arrive" {
     try std.testing.expectEqualStrings(
-        "fx is restarting for an upgrade. This wait ends now. Subagents pause and resume after the restart; their reports still arrive.",
+        "An upgrade restart ended this wait early. If fx restarts now, subagents pause and resume after it; if the restart is put off, they keep working. Their reports still arrive either way; wait again to read them.",
         nudgedWaitResult(true),
     );
     try std.testing.expectEqualStrings(
@@ -4948,7 +5054,7 @@ test "a message to a child whose restart was asked is refused with its text and 
     worker.requestYield();
     const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
-    try std.testing.expect(std.mem.find(u8, refused, "This subagent is pausing for an upgrade restart. Send again after the restart.") != null);
+    try std.testing.expect(std.mem.find(u8, refused, "fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later.") != null);
     try std.testing.expect(!runtime.hasWaitingMessage(child_id));
     try std.testing.expectEqual(@as(usize, 1), fixture.runs.load(.seq_cst));
 
@@ -4960,6 +5066,116 @@ test "a message to a child whose restart was asked is refused with its text and 
 
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
     fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
+test "a message to a busy child that Ctrl+G overtakes after admission is refused and queues nothing" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .restart_worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    // Bounds the start wait the message can meet before it would queue.
+    start_test_controls.test_wait_limit_ms = 50;
+    defer start_test_controls.test_wait_limit_ms = null;
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try waitForRuns(&fixture, 1);
+    const child_id = try reviewerId(runtime, arena);
+
+    // Admission reads no restart; Ctrl+G asks the turns to stop right after.
+    fixture.yield_after_next_ask.store(true, .seq_cst);
+    const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
+    try std.testing.expect(worker.stopsForRestart());
+    try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    try std.testing.expect(!runtime.hasWaitingMessage(child_id));
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs.load(.seq_cst));
+
+    worker.cancelYield();
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
+test "a message waiting for a starting child's turn is refused once Ctrl+G asks the turns to stop" {
+    defer HeldStart.clear();
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .restart_worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    // Without the check in the start wait, the message waits this long and
+    // then queues.
+    start_test_controls.test_wait_limit_ms = 200;
+    defer start_test_controls.test_wait_limit_ms = null;
+
+    // The work main started is held before its worker attaches, so a
+    // message to it waits for its turn to begin (`message_waits_start`).
+    HeldStart.arm();
+    defer HeldStart.release();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try HeldStart.waitHeld();
+    const child_id = try reviewerId(runtime, arena);
+
+    fixture.yield_after_next_ask.store(true, .seq_cst);
+    const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
+    try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    try std.testing.expect(!runtime.hasWaitingMessage(child_id));
+
+    worker.cancelYield();
+    HeldStart.release();
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
+    try waitUntilQuiet(runtime);
+}
+
+test "a message to a new subagent while fx waits to restart is refused and starts nothing" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .restart_worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // A new subagent would open a worker that no one asked to stop, so it
+    // would run its whole turn into the restart.
+    worker.requestYield();
+    const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "fresh", .message = "start" } }, "call-0", null);
+    try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    try std.testing.expect(std.mem.find(u8, refused, "fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later.") != null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.runs.load(.seq_cst));
+    {
+        var reg = try runtime.managed.state_store.load(arena);
+        try std.testing.expect(reg.findPersistent("fresh") == null);
+    }
+
+    // Once the restart is cancelled, the same message starts it.
+    worker.cancelYield();
+    const admitted = try callTool(runtime, arena, .{ .message = .{ .agent = "fresh", .message = "start" } }, "call-1", null);
+    try std.testing.expect(std.mem.find(u8, admitted, "child_restarting") == null);
+    try waitForRuns(&fixture, 1);
     try waitUntilQuiet(runtime);
 }
 
@@ -5021,7 +5237,7 @@ test "continueYieldedWorks continues a cancelled child with yielded turn and sav
     defer children2.deinit();
     var fixture2 = MailboxFixture{ .hold = true };
     defer fixture2.deinit();
-    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
@@ -5082,7 +5298,7 @@ test "a continuation's slot starts only from startHeldContinues, so it runs thro
     defer before.deinit();
     var after = MailboxFixture{ .hold = true };
     defer after.deinit();
-    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &before, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &before, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &before, .post_fn = MailboxFixture.post };
 
@@ -5126,7 +5342,7 @@ test "a host closed before it starts its held continuations runs none and leaves
     var fixture2 = MailboxFixture{ .hold = true };
     defer fixture2.deinit();
     const continuation_id = blk: {
-        const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+        const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
         defer runtime2.deinit();
         runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
         runtime2.continueYieldedWorks();
@@ -5140,6 +5356,40 @@ test "a host closed before it starts its held continuations runs none and leaves
     const store: child_state.Store = .{ .children = &children2, .parent_id = parent.parent.id() };
     var reg = try store.load(arena);
     try std.testing.expectEqualStrings(continuation_id, reg.findById(child_id).?.active.?.id);
+}
+
+test "a held continuation whose slot cannot start reports to its parent at once, with the cause and the next step" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const child_id, _ = try yieldedReviewer(alloc, arena, &parent);
+
+    var children2 = child_state.V2Children.init(alloc, parent.parent, parent.home);
+    defer children2.deinit();
+    var fixture2 = MailboxFixture{ .hold = true };
+    defer fixture2.deinit();
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+    defer runtime2.deinit();
+    runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
+
+    // The open already resumed the owed reports, and skipped the stopped
+    // work's: only a post now tells the parent this one failed.
+    runtime2.continueYieldedWorks();
+    start_test_controls.test_fail_spawn = true;
+    defer start_test_controls.test_fail_spawn = false;
+    runtime2.startHeldContinues();
+
+    try std.testing.expectEqual(@as(usize, 0), fixture2.runs.load(.seq_cst));
+    try std.testing.expect(!runtime2.managed.hasRunningChild(child_id));
+    try std.testing.expectEqual(@as(usize, 1), fixture2.reportCount());
+    const report = fixture2.reports.items[0];
+    try std.testing.expect(std.mem.find(u8, report, " failed ") != null);
+    try std.testing.expect(std.mem.find(u8, report, "could not continue the turn that the upgrade restart stopped: fx could not start a thread for it.") != null);
+    try std.testing.expect(std.mem.find(u8, report, "Send it a message to go on.") != null);
 }
 
 test "continueYieldedWorks skips a cancelled child whose log does not end in a yielded turn" {
@@ -5172,7 +5422,7 @@ test "continueYieldedWorks skips a cancelled child whose log does not end in a y
     defer children2.deinit();
     var fixture2 = MailboxFixture{};
     defer fixture2.deinit();
-    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
@@ -5211,7 +5461,7 @@ test "continueYieldedWorks skips a yielded child with no saved admission and lea
     defer children2.deinit();
     var fixture2 = MailboxFixture{};
     defer fixture2.deinit();
-    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
@@ -5257,7 +5507,7 @@ test "continueYieldedWorks skips a closed child" {
     defer children2.deinit();
     var fixture2 = MailboxFixture{};
     defer fixture2.deinit();
-    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restarting_fn = MailboxFixture.restarting });
+    const runtime2 = try Runtime.create(alloc, &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     defer runtime2.deinit();
     runtime2.report_sink = .{ .context = &fixture2, .post_fn = MailboxFixture.post };
 
@@ -8221,6 +8471,41 @@ test "wait returns at once when nothing works, and when a report arrives" {
     try std.testing.expectEqual(types.MessageAuthor.child, queued.author);
 }
 
+test "a wait that the restart's nudge ended says so even when the restart is put off before it answers" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-1", &worker);
+    try waitForRuns(&fixture, 1);
+    // The restart's nudge is waiting for the wait to take it, and a prompt
+    // has already put the restart off: the moment between the wait taking
+    // the nudge and reading the restart flag.
+    {
+        worker.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer worker.worker_mutex.unlock(io_mod.getIo());
+        worker.mail_nudged = true;
+        worker.yield_nudged = true;
+    }
+    try std.testing.expect(!worker.yield_requested.load(.seq_cst));
+    const ended = try callTool(runtime, arena, .wait, "call-2", &worker);
+    try std.testing.expect(std.mem.find(u8, ended, "An upgrade restart ended this wait early") != null);
+    try std.testing.expect(std.mem.find(u8, ended, "ended without a report") == null);
+
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
 /// A report sink that keeps each report in a hand-off until the test gives
 /// it to the caller's worker, as the app's does until its main loop runs
 /// (`deliverReports` in src/core/app/app_agents_runtime.zig).
@@ -8552,9 +8837,7 @@ const GapTrace = struct {
 
     /// Reads the first 64 KiB, which holds every line a test of this scope
     /// writes. The host appends to the file while a test polls it, so this
-    /// reads from offset 0 into a fixed buffer. `readFileToEnd` sizes the file
-    /// first, and a file that grows during the read makes `std.Io.Writer`'s
-    /// `sendFile` subtract past that size and panic.
+    /// reads from offset 0 into a fixed buffer.
     fn has(self: *const GapTrace, needle: []const u8) bool {
         var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{}) catch return false;
         defer file.close(io_mod.getIo());
@@ -9167,7 +9450,7 @@ test "every refusal the host returns tells the model what happened and what to d
     runtime.report_sink = .{ .context = null, .post_fn = postRestarting };
     const restarting = try callTool(runtime, arena, .{ .message = .{ .agent = "parent", .message = "done" } }, "call-11r", null);
     try checkRefusalSentence(&problems, "the parent restarts for an upgrade", "no_parent", restarting);
-    if (std.mem.find(u8, restarting, "restarting for an upgrade") == null) try problems.print(alloc, "the parent restarts for an upgrade: the refusal does not name the restart: {s}\n", .{restarting});
+    if (std.mem.find(u8, restarting, "stop for an upgrade restart") == null) try problems.print(alloc, "the parent restarts for an upgrade: the refusal does not name the restart: {s}\n", .{restarting});
     runtime.report_sink = sink;
 
     // A subagent that is being closed.
@@ -9958,6 +10241,8 @@ const OverrideResolverFixture = struct {
     runs: usize = 0,
     observed_model: ?[]u8 = null,
     catalog: []const []const u8 = &.{ "openai/gpt-5.6-terra", "openai/gpt-5.6-terra-fast", "openai/gpt-6-astra" },
+    /// False answers as a surface does when its active provider has no authoritative catalog.
+    catalog_authoritative: bool = true,
 
     fn resolve(_: ?*anyopaque, alloc: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
         return authority.HostAuthority.capture(alloc, &.{}, &.{}, .{}, &.{});
@@ -9980,6 +10265,7 @@ const OverrideResolverFixture = struct {
 
     fn resolveModel(raw: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!model_contract.ModelCatalogMatch {
         const self: *@This() = @ptrCast(@alignCast(raw.?));
+        if (!self.catalog_authoritative) return .no_catalog;
         return model_contract.matchCatalogModel(alloc, self.catalog, raw_model);
     }
 };
@@ -10073,32 +10359,129 @@ test "unknown and ambiguous model overrides reject before any child session" {
     try std.testing.expectEqual(@as(usize, 0), registry.children.len);
 }
 
-test "model override passes through for non-gateway providers" {
+/// The catalog a Codex account lists, as the Codex provider serves it.
+const codex_catalog = [_][]const u8{ "gpt-5.6-luna", "gpt-5.4-mini" };
+
+/// Sends one message that names `model` (or none) as `provider`, through `fixture`'s resolver.
+fn executeOverrideMessage(
+    arena: Allocator,
+    alloc: Allocator,
+    runtime: *Runtime,
+    parent: *child_state.TestParent,
+    fixture: *OverrideResolverFixture,
+    provider: model_provider.ProviderId,
+    model: ?[]const u8,
+    invocation_id: []const u8,
+) !ManagedExecutionResult {
+    var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "probe", .message = "probe", .model = model } });
+    defer request.deinit(alloc);
+    return runtime.executeManaged(arena, &request, .{
+        .caller_id = parent.parent.id(),
+        .invocation_id = invocation_id,
+        .defaults = .{ .provider = provider, .model = "parent-model", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+        .model_override_resolver = .{ .context = fixture, .resolve_fn = OverrideResolverFixture.resolveModel },
+    });
+}
+
+test "a Codex model override is checked against the catalog before child creation" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
     defer parent.deinit();
-    var fixture = OverrideResolverFixture{};
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog };
     defer if (fixture.observed_model) |model| alloc.free(model);
     const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
 
-    var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "probe", .message = "probe", .model = "unknown-model" } });
-    defer request.deinit(alloc);
-    const result = try runtime.executeManaged(arena, &request, .{
-        .caller_id = parent.parent.id(),
-        .invocation_id = "override-non-gateway",
-        .defaults = .{ .provider = .codex, .model = "parent-model", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
-        .max_result_bytes = 4096,
-        .timestamp_ms = 1,
-        .model_override_resolver = .{ .context = &fixture, .resolve_fn = OverrideResolverFixture.resolveModel },
-    });
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "gpt-5.4-unlisted", "codex-unlisted");
+    try std.testing.expect(!result.success);
+    try std.testing.expect(std.mem.find(u8, result.body, "\"error_code\":\"unknown_model\"") != null);
+    try std.testing.expect(std.mem.find(u8, result.body, "gpt-5.4-unlisted") != null);
+    try std.testing.expectEqual(@as(usize, 0), fixture.runs);
+    var lock = runtime.managed.state_store.acquireLock();
+    defer lock.release();
+    var registry = try runtime.managed.state_store.load(alloc);
+    defer registry.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), registry.children.len);
+}
 
-    // The configured provider accepts arbitrary model IDs, so the raw override
-    // reaches the child even though the gateway catalog lacks it.
+test "a Codex model override resolves to the catalog's model ID" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "GPT-5.4-MINI", "codex-listed");
+    try std.testing.expect(result.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("gpt-5.4-mini", fixture.observed_model.?);
+}
+
+test "a Codex model override passes through when the catalog is unavailable" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &.{} };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, "any-codex-model", "codex-unavailable");
+    try std.testing.expect(result.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("any-codex-model", fixture.observed_model.?);
+}
+
+test "a Codex subagent without a model override keeps the parent's model" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, .codex, null, "codex-inherit");
+    try std.testing.expect(result.success);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqual(@as(usize, 1), fixture.runs);
+    try std.testing.expectEqualStrings("parent-model", fixture.observed_model.?);
+}
+
+test "a configured provider's model override passes through without a catalog check" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = OverrideResolverFixture{ .catalog = &codex_catalog, .catalog_authoritative = false };
+    defer if (fixture.observed_model) |model| alloc.free(model);
+    const runtime = try overrideResolverFixtureRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // A configured connection accepts arbitrary model IDs, so the raw override reaches the child.
+    var provider = model_provider.parse("fixture-provider").?;
+    provider.configured.binding = @splat(0);
+    const result = try executeOverrideMessage(arena_state.allocator(), alloc, runtime, &parent, &fixture, provider, "unknown-model", "configured-passthrough");
     try std.testing.expect(result.success);
     try waitUntilQuiet(runtime);
     try std.testing.expectEqual(@as(usize, 1), fixture.runs);
@@ -10457,6 +10840,12 @@ fn startFailedStuckResult(buf: []u8, agent: []const u8, cause: []const u8) []con
 /// `status` before the message is sent again, because the subagent's record
 /// still holds an earlier work. Allocated in `a`.
 fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: bool) ![]const u8 {
+    // A continuation carries no message: the upgrade restart stopped the turn
+    // partway, and nothing resumes it until the owner writes again.
+    if (messages == 0) {
+        if (held) return a.print("The subagent could not continue the turn that the upgrade restart stopped: {s}. Call status before you send it a message to go on.", .{cause});
+        return a.print("The subagent could not continue the turn that the upgrade restart stopped: {s}. Send it a message to go on.", .{cause});
+    }
     if (messages > 1) {
         if (held) return a.print("The subagent could not start the work your {d} messages made: {s}. They never ran. Call status before you send them again.", .{ messages, cause });
         return a.print("The subagent could not start the work your {d} messages made: {s}. They never ran. Send them again if they are still needed.", .{ messages, cause });
@@ -10468,6 +10857,13 @@ fn startFailedReport(a: Allocator, cause: []const u8, messages: usize, held: boo
 /// A failed start's report when fx cannot build `startFailedReport`'s text: it
 /// names no cause and no count, and is true for any of them.
 const start_failed_report_fallback = "The subagent could not start the work you sent it. It never ran. Call status before you send it again.";
+
+test "a continuation that cannot start while the subagent's record holds an earlier work says to call status first" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const text = try startFailedReport(arena_state.allocator(), "fx could not start a thread for it", 0, true);
+    try std.testing.expectEqualStrings("The subagent could not continue the turn that the upgrade restart stopped: fx could not start a thread for it. Call status before you send it a message to go on.", text);
+}
 
 /// What decides whether a child is idle once its work's report goes
 /// (`Runtime.idleFactsAfterEnd`).
@@ -10800,10 +11196,20 @@ fn modelOverrideFailureMessage(
     comptime kind: enum { ambiguous, unknown },
     raw_model: []const u8,
     candidates: []const []const u8,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    const writer = &out.writer;
+    // An allocating writer fails only when it cannot grow.
+    writeModelOverrideFailureMessage(&out.writer, kind, raw_model, candidates) catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+fn writeModelOverrideFailureMessage(
+    writer: *std.Io.Writer,
+    comptime kind: anytype,
+    raw_model: []const u8,
+    candidates: []const []const u8,
+) std.Io.Writer.Error!void {
     switch (kind) {
         .ambiguous => {
             try writer.print("model override '{s}' matches multiple catalog models: ", .{raw_model});
@@ -10828,7 +11234,6 @@ fn modelOverrideFailureMessage(
             try writer.writeAll(" Run `fx models ls --json` to list the exact IDs, or omit model to inherit the parent's model.");
         },
     }
-    return out.toOwnedSlice();
 }
 
 /// Resolves the defaults used to seed a new child session. When the override
@@ -11279,6 +11684,7 @@ const Leftovers = struct {
         fixture.release.set(io_mod.getIo());
     }
 
+    const start_wait_limit_ms: u64 = 200;
     const dropped_stop = "Stopped reviewer: its turn ended, and the message waiting for it was dropped.";
     /// A stop after the end is recorded finds no turn to stop.
     const dropped_not_working = "reviewer was not working; the message waiting for it was dropped.";
@@ -11778,6 +12184,8 @@ test "the user's close that lands as the next work is installed ends it, and its
 }
 
 test "a message sent after a stop that landed before the end hook runs starts the next work once, and the dropped one does not" {
+    start_test_controls.test_wait_limit_ms = Leftovers.start_wait_limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
     HeldRecorded.arm();
     defer HeldRecorded.clear();
     var t: StopFixture = undefined;
@@ -11980,6 +12388,8 @@ fn endSecondWorkUnread(runtime: *Runtime, fixture: *MailboxFixture, arena: Alloc
 }
 
 test "a stop of a work's end counts what that work left unread after an earlier stop counted what its work left" {
+    start_test_controls.test_wait_limit_ms = Leftovers.start_wait_limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
     HeldRecordedTwice.arm();
     defer HeldRecordedTwice.clear();
     var t: StopFixture = undefined;
@@ -11999,6 +12409,8 @@ test "a stop of a work's end counts what that work left unread after an earlier 
 }
 
 test "the message a work left unread runs as the next work after an earlier stop dropped what its work left" {
+    start_test_controls.test_wait_limit_ms = Leftovers.start_wait_limit_ms;
+    defer start_test_controls.test_wait_limit_ms = null;
     HeldRecordedTwice.arm();
     defer HeldRecordedTwice.clear();
     var t: StopFixture = undefined;
@@ -13442,7 +13854,7 @@ test "the waiting loop answers the fallback after a request is marked noted" {
     var done: std.Io.Event = .unset;
     const Runner = struct {
         fn run(rt: *Runtime, w: *worker_runtime.WorkerRuntime, c: *std.atomic.Value(bool), out: *?Runtime.TreeWake, event: *std.Io.Event) void {
-            out.* = rt.awaitMailOrQuiet(w, c, true);
+            out.* = rt.awaitMailOrQuiet(w, c);
             event.set(io_mod.getIo());
         }
     };
@@ -13740,6 +14152,153 @@ test "askUnansweredApprovals resolves each noted approval through the check and 
     try std.testing.expectEqual(@as(usize, 2), check.calls);
     try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), worker3.decision);
     try expectAnswerHas(worker3.feedbackText(), "The prompt was cancelled before this request was answered.");
+}
+
+test "askUnansweredApprovals does not ask about a child that is being stopped" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    // What `interruptApprovalWaits` sets first when a reload stops the child:
+    // its running turn's cancel, before the join that drops the request.
+    const managed = &t.runtime.managed;
+    const SlotType = std.meta.Child(std.meta.Elem(@TypeOf(managed.slots.items)));
+    const slot = try managed.alloc.create(SlotType);
+    slot.* = .{ .owner = managed, .child_id = try managed.alloc.dupe(u8, "child-1") };
+    slot.cancel.store(true, .seq_cst);
+    try managed.slots.append(managed.alloc, slot);
+
+    const Check = struct {
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return null;
+        }
+    };
+    var check = Check{};
+    var cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectEqual(@as(usize, 0), t.runtime.askUnansweredApprovals(&cancel, .{ .context = &check, .check_fn = Check.ask }));
+    try std.testing.expectEqual(@as(usize, 0), check.calls);
+    try std.testing.expect(t.worker.decision == null);
+
+    // A child whose turn runs on is asked about as before.
+    slot.cancel.store(false, .seq_cst);
+    try std.testing.expectEqual(@as(usize, 1), t.runtime.askUnansweredApprovals(&cancel, .{ .context = &check, .check_fn = Check.ask }));
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+}
+
+test "askUnansweredApprovals stops on non-RequestNotFound resolve error without looping" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    const orig_alloc = t.runtime.approvals.alloc;
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    t.runtime.approvals.alloc = failing.allocator();
+    defer t.runtime.approvals.alloc = orig_alloc;
+
+    const Check = struct {
+        approvals: *approval_registry.Registry,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, _: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls >= 3) {
+                self.approvals.withdraw("approval-1");
+                return null;
+            }
+            return error.OutOfMemory;
+        }
+    };
+    var check = Check{ .approvals = &t.runtime.approvals };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 0), resolved);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-1")) != null);
+}
+
+test "askUnansweredApprovals only asks approvals noted on entry and leaves new ones for main" {
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+
+    var registry = try t.runtime.managed.state_store.load(t.arena());
+    try registry.appendPersistent(t.arena(), "child-2", "planner", "", .{ .id = @constCast("work-2"), .message = @constCast("plan"), .created_at_ms = 2 });
+    try registry.finish(t.arena(), "child-2", "work-2", .completed, null);
+    try t.parent.stateStore().save(t.arena(), registry);
+
+    const Notes = struct {
+        posts: usize = 0,
+        fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (delivery) {
+                .report => return,
+                .message => self.posts += 1,
+            }
+        }
+    };
+    var notes: Notes = .{};
+    t.runtime.report_sink = .{ .context = &notes, .post_fn = Notes.post };
+
+    try t.register("run touch one");
+    t.runtime.approvals.markNoted("approval-1");
+
+    var worker2 = ApprovalWorker{};
+
+    const Check = struct {
+        runtime: *Runtime,
+        worker2: *ApprovalWorker,
+        calls: usize = 0,
+
+        fn ask(raw: *anyopaque, _: Allocator, agent: []const u8, _: types.ToolCall) anyerror!?[]const u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (std.mem.eql(u8, agent, "reviewer")) {
+                try self.runtime.approvals.registerTool(
+                    "approval-2",
+                    "child-2",
+                    self.runtime.root_id,
+                    "work-2",
+                    .{ .id = 8, .label = "write two" },
+                    .{ .id = "call-2", .name = "write_file", .arguments_json = "{\"path\":\"two.txt\"}" },
+                    &.{},
+                    self.worker2.route(),
+                    2,
+                );
+                _ = self.runtime.noteChildApproval("child-2", "planner", "write two");
+                self.runtime.approvals.markNoted("approval-2");
+                return null;
+            }
+            return error.TestUnexpectedResult;
+        }
+    };
+    var check = Check{ .runtime = t.runtime, .worker2 = &worker2 };
+    var cancel = std.atomic.Value(bool).init(false);
+
+    const resolved = t.runtime.askUnansweredApprovals(&cancel, .{
+        .context = &check,
+        .check_fn = Check.ask,
+    });
+    try std.testing.expectEqual(@as(usize, 1), resolved);
+    try std.testing.expectEqual(@as(usize, 1), check.calls);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .once), t.worker.decision);
+    try std.testing.expect(worker2.decision == null);
+    try std.testing.expectEqual(@as(usize, 1), notes.posts);
+    try std.testing.expect((try t.runtime.approvals.firstPendingForChild(t.arena(), "child-2")) != null);
 }
 
 /// Posts a note to the owner as child `child_id`'s own message, and traces one
@@ -14354,4 +14913,682 @@ test "batch close propagates roster error when closed_count is zero" {
     const status = try callTool(runtime, arena, .{ .status = .{} }, "call-2", null);
     try expectBodyHas(status, "alpha");
     try std.testing.expect(std.mem.find(u8, status, "Closed") == null);
+}
+
+test "FXC-1882: recordBatchCloseError propagates OutOfMemory on writer failure instead of dropping line" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "beta", .message = "two" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubFailClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            return error.Unexpected;
+        }
+    };
+
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var out: std.Io.Writer.Allocating = .init(failing.allocator());
+    defer out.deinit();
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "beta", &out.writer, &direct_state, StubFailClose.close),
+    );
+    try std.testing.expectEqual(@as(usize, 0), direct_state.lines_written);
+}
+
+test "FXC-1882: closeManyAgent and closeManyWith propagate close_fn OutOfMemory" {
+    const alloc = testing_allocator.no_resize;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "alpha", .message = "one" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+
+    const StubOomClose = struct {
+        fn close(rt: *Runtime, child_id: []const u8, by: Runtime.CloseBy) anyerror!?Runtime.Closed {
+            _ = rt;
+            _ = child_id;
+            _ = by;
+            var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+            _ = try failing.allocator().alloc(u8, 32);
+            unreachable;
+        }
+    };
+
+    var direct_out: std.Io.Writer.Allocating = .init(arena);
+    var direct_state: Runtime.BatchCloseState = .{};
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyAgent(arena, "alpha", &direct_out.writer, &direct_state, StubOomClose.close),
+    );
+    try std.testing.expectError(
+        error.OutOfMemory,
+        runtime.closeManyWith(arena, &.{"alpha"}, StubOomClose.close),
+    );
+}
+
+test "FXC-1882: modelOverrideFailureMessage returns OutOfMemory instead of WriteFailed on writer OOM" {
+    const alloc = testing_allocator.no_resize;
+    var saw_ambiguous_oom = false;
+    var saw_unknown_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .ambiguous, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_ambiguous_oom = true;
+        }
+    }
+    fail_index = 0;
+    while (fail_index < 16) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        if (modelOverrideFailureMessage(failing.allocator(), .unknown, "model", &.{ "m1", "m2" })) |msg| {
+            alloc.free(msg);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_unknown_oom = true;
+        }
+    }
+    try std.testing.expect(saw_ambiguous_oom);
+    try std.testing.expect(saw_unknown_oom);
+}
+
+const SingleShotFailAllocator = struct {
+    backing: Allocator,
+    fail_from: ?usize = null,
+    fail_count: usize = 0,
+    calls: usize = 0,
+
+    fn allocator(self: *SingleShotFailAllocator) Allocator {
+        return .{ .ptr = self, .vtable = &vtable };
+    }
+
+    fn armRange(self: *SingleShotFailAllocator, from: usize, count: usize) void {
+        self.calls = 0;
+        self.fail_from = from;
+        self.fail_count = count;
+    }
+
+    fn disarm(self: *SingleShotFailAllocator) void {
+        self.fail_from = null;
+        self.fail_count = 0;
+    }
+
+    fn shouldFail(self: *SingleShotFailAllocator) bool {
+        const index = self.calls;
+        self.calls += 1;
+        const from = self.fail_from orelse return false;
+        return index >= from and index < from + self.fail_count;
+    }
+
+    const vtable: Allocator.VTable = .{
+        .alloc = allocFn,
+        .resize = resizeFn,
+        .remap = remapFn,
+        .free = freeFn,
+    };
+
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        if (self.shouldFail()) return null;
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+
+    fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(memory, alignment, new_len, ret_addr);
+    }
+
+    fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(memory, alignment, new_len, ret_addr);
+    }
+
+    fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *SingleShotFailAllocator = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+test "FXC-2139 T1: queueLeftoversLocked drops leftovers with OOM and trace instead of falling back to child_id" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t1.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(shot.allocator(), &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    try std.testing.expect(!std.mem.eql(u8, child_id, "reviewer"));
+
+    const leftover = child_state.ActiveWork{
+        .id = try arena.dupe(u8, "work-leftover"),
+        .message = try arena.dupe(u8, "follow up"),
+        .created_at_ms = 2,
+    };
+    const leftovers = [_]child_state.ActiveWork{leftover};
+
+    var drops: Runtime.LeftoverDrops = .{};
+    // Fail only the childName arena chunk allocation so insertPendingLocked would
+    // still succeed on main if queueLeftoversLocked fell back to child_id.
+    shot.armRange(0, 1);
+    {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        runtime.queueLeftoversLocked(.{
+            .child_id = child_id,
+            .work_id = "call-1",
+            .outcome = .completed,
+            .report_owed = false,
+            .leftovers = &leftovers,
+        }, &drops);
+    }
+    shot.disarm();
+
+    try std.testing.expect(drops.has(0));
+    {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        try std.testing.expectEqual(@as(usize, 0), runtime.pending.items.len);
+    }
+    try std.testing.expect(runtime.reportDroppedLeftovers(.{
+        .child_id = child_id,
+        .work_id = "call-1",
+        .outcome = .completed,
+        .report_owed = false,
+        .leftovers = &leftovers,
+    }, drops));
+    try std.testing.expect(std.mem.find(u8, fixture.reports.items[fixture.reports.items.len - 1], "fx ran out of memory") != null);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped child=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
+}
+
+test "FXC-2139 T2: postReportWith falls back to child_id on childName OOM and logs debug_trace" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t2.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(shot.allocator(), &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    // A drop notice skips idleFactsAfterEnd; fail both the notice print and
+    // childName's arena chunk so childName hits OutOfMemory while MailboxFixture
+    // still receives the report with agent == child_id.
+    shot.armRange(0, 2);
+    const posted = runtime.deliverEnd(.{
+        .child_id = child_id,
+        .work_id = "",
+        .outcome = .cancelled,
+        .report_owed = false,
+        .dropped_by_user = 1,
+    });
+    shot.disarm();
+
+    try std.testing.expect(posted);
+    try std.testing.expect(std.mem.startsWith(u8, fixture.reports.items[fixture.reports.items.len - 1], child_id));
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "child name unavailable child=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
+}
+
+test "FXC-2139 T3: messageParent falls back to caller_id on childName OOM and logs debug_trace" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t3.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    const Capture = struct {
+        agent: ?[]u8 = null,
+        child_id: ?[]u8 = null,
+
+        fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            switch (delivery) {
+                .message => |msg| {
+                    if (self.agent) |old| std.testing.allocator.free(old);
+                    if (self.child_id) |old| std.testing.allocator.free(old);
+                    self.agent = try std.testing.allocator.dupe(u8, msg.agent);
+                    self.child_id = try std.testing.allocator.dupe(u8, msg.child_id);
+                },
+                .report => {},
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.agent) |v| std.testing.allocator.free(v);
+            if (self.child_id) |v| std.testing.allocator.free(v);
+        }
+    };
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+
+    var capture: Capture = .{};
+    defer capture.deinit();
+    runtime.report_sink = .{ .context = &capture, .post_fn = Capture.post };
+
+    var req = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "parent", .message = "hello parent" } });
+    defer req.deinit(alloc);
+
+    // Sweep fail index until childName's arena chunk fails inside executeManaged
+    // -> messageParent while encodeManaged still succeeds.
+    var hit_fallback = false;
+    var fail_idx: usize = 0;
+    while (fail_idx < 12) : (fail_idx += 1) {
+        capture.deinit();
+        capture = .{};
+        shot.armRange(fail_idx, 1);
+        const maybe_res = runtime.executeManaged(shot.allocator(), &req, .{
+            .caller_id = child_id,
+            .invocation_id = "child-call-1",
+            .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+            .max_result_bytes = 4096,
+            .timestamp_ms = 2,
+        });
+        shot.disarm();
+        const res = maybe_res catch |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        defer shot.allocator().free(res.body);
+        try std.testing.expect(std.mem.find(u8, res.body, "\"ok\":true") != null);
+        if (std.mem.eql(u8, capture.agent.?, child_id)) {
+            hit_fallback = true;
+            try std.testing.expectEqualStrings(child_id, capture.child_id.?);
+            break;
+        }
+    }
+    try std.testing.expect(hit_fallback);
+
+    var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+    defer trace_file.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "child name unavailable child=") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "err=OutOfMemory") != null);
+}
+
+test "FXC-2139 T4: Store.load OOM callers keep safe fallbacks and emit trace diagnostics" {
+    const alloc = testing_allocator.no_resize;
+    var shot = SingleShotFailAllocator{ .backing = alloc };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // 1. onlyApprovalWaits + idleFactsAfterEnd
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t4a.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var fixture = MailboxFixture{};
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(shot.allocator(), &fixture, &parent);
+        defer runtime.deinit();
+
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "seed" } }, "call-1", null);
+        try waitUntilQuiet(runtime);
+        const child_id = try reviewerId(runtime, arena);
+
+        {
+            runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.admission_mutex.unlock(io_mod.getIo());
+            const busy_copy = try runtime.alloc.dupe(u8, child_id);
+            try runtime.busy.append(runtime.alloc, busy_copy);
+        }
+        defer {
+            runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.admission_mutex.unlock(io_mod.getIo());
+            while (runtime.busy.items.len > 0) runtime.alloc.free(runtime.busy.pop().?);
+        }
+
+        shot.armRange(0, 1);
+        try std.testing.expect(!runtime.onlyApprovalWaits());
+        shot.disarm();
+
+        var idle_arena_state = std.heap.ArenaAllocator.init(shot.allocator());
+        defer idle_arena_state.deinit();
+        shot.armRange(0, 1);
+        const facts = runtime.idleFactsAfterEnd(idle_arena_state.allocator(), .{
+            .child_id = child_id,
+            .work_id = "call-1",
+            .outcome = .completed,
+            .report_owed = false,
+        });
+        shot.disarm();
+        try std.testing.expect(!facts.open);
+
+        var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+        defer trace_file.close(io_mod.getIo());
+        const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, "approval wait check failed err=OutOfMemory") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "event=idle_unknown child=") != null);
+    }
+
+    // 2. continueYieldedWorks and continueOneYieldedChildLocked
+    {
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        _ = try yieldedReviewer(alloc, arena, &parent);
+
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t4b.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var children2 = child_state.V2Children.init(shot.allocator(), parent.parent, parent.home);
+        defer children2.deinit();
+        var fixture2 = MailboxFixture{ .hold = true };
+        defer fixture2.deinit();
+        const runtime2 = try Runtime.create(shot.allocator(), &children2, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = &fixture2, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
+        defer runtime2.deinit();
+
+        // Fail the initial load in continueYieldedWorks.
+        shot.armRange(0, 1);
+        runtime2.continueYieldedWorks();
+        shot.disarm();
+        {
+            var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{ .mode = .read_only });
+            defer trace_file.close(io_mod.getIo());
+            const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+            defer alloc.free(trace);
+            try std.testing.expect(std.mem.find(u8, trace, "event=continue_yielded_skipped reason=state_load err=OutOfMemory") != null);
+        }
+
+        // Fail the inner load in continueOneYieldedChildLocked: use a separate trace file and match child= and reason=state_load on the same line.
+        const inner_trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-t4b-inner.log" });
+        defer alloc.free(inner_trace_path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, inner_trace_path);
+
+        var saw_inner_state_load = false;
+        var fail_idx: usize = 1;
+        while (fail_idx < 64) : (fail_idx += 1) {
+            shot.armRange(fail_idx, 1);
+            runtime2.continueYieldedWorks();
+            shot.disarm();
+            var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), inner_trace_path, .{ .mode = .read_only });
+            defer trace_file.close(io_mod.getIo());
+            const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+            defer alloc.free(trace);
+            var lines = std.mem.splitScalar(u8, trace, '\n');
+            while (lines.next()) |line| {
+                if (std.mem.find(u8, line, "event=continue_yielded_skipped") != null and
+                    std.mem.find(u8, line, "child=") != null and
+                    std.mem.find(u8, line, "reason=state_load err=OutOfMemory") != null)
+                {
+                    saw_inner_state_load = true;
+                    break;
+                }
+            }
+            if (saw_inner_state_load) break;
+        }
+        try std.testing.expect(saw_inner_state_load);
+    }
+}
+
+test "FXC-2246: reportDroppedLeftovers reports non-OOM childName error instead of OutOfMemory" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // After Runtime.create succeeds, append an open child spawn with no outcome
+    // and clear the cached registry so childName's state_store.load fails with error.InvalidState.
+    try parent.parent.appendChildLines(&.{.{ .spawned = .{ .child = "bad-child", .work_id = "w-bad", .data = "{\"kind\":\"persistent\"}" } }});
+    if (parent.children.registry) |*reg| {
+        reg.deinit(alloc);
+        parent.children.registry = null;
+    }
+
+    const leftover = child_state.ActiveWork{
+        .id = try arena.dupe(u8, "work-leftover"),
+        .message = try arena.dupe(u8, "follow up"),
+        .created_at_ms = 2,
+    };
+    const leftovers = [_]child_state.ActiveWork{leftover};
+
+    var drops: Runtime.LeftoverDrops = .{};
+    {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        runtime.queueLeftoversLocked(.{
+            .child_id = "bad-child",
+            .work_id = "w-bad",
+            .outcome = .completed,
+            .report_owed = false,
+            .leftovers = &leftovers,
+        }, &drops);
+    }
+    try std.testing.expect(drops.has(0));
+    try std.testing.expect(runtime.reportDroppedLeftovers(.{
+        .child_id = "bad-child",
+        .work_id = "w-bad",
+        .outcome = .completed,
+        .report_owed = false,
+        .leftovers = &leftovers,
+    }, drops));
+    const report = fixture.reports.items[fixture.reports.items.len - 1];
+    try std.testing.expect(std.mem.find(u8, report, "InvalidState") != null);
+    try std.testing.expect(std.mem.find(u8, report, "fx ran out of memory") == null);
+}
+
+test "FXC-2246: a drop past the mask does not name the error of the reported drops" {
+    var past_first: Runtime.LeftoverDrops = .{};
+    past_first.note(Runtime.LeftoverDrops.mask_bits, error.InvalidState);
+    past_first.note(0, error.OutOfMemory);
+    try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), past_first.err);
+    try std.testing.expectEqual(@as(usize, 1), past_first.beyond);
+    try std.testing.expect(past_first.has(0));
+
+    var in_mask: Runtime.LeftoverDrops = .{};
+    in_mask.note(0, error.InvalidState);
+    in_mask.note(1, error.OutOfMemory);
+    try std.testing.expectEqual(@as(anyerror, error.InvalidState), in_mask.err);
+}
+
+fn readTraceFile(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{ .mode = .read_only });
+    defer file.close(io_mod.getIo());
+    return io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+}
+
+test "FXC-2422: leftovers dropped trace counts only the leftovers dropped, and is silent when all are queued" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    // A child whose name cannot load, so queueLeftoversLocked takes its childName error branch.
+    try parent.parent.appendChildLines(&.{.{ .spawned = .{ .child = "bad-child", .work_id = "w-bad", .data = "{\"kind\":\"persistent\"}" } }});
+    if (parent.children.registry) |*reg| {
+        reg.deinit(alloc);
+        parent.children.registry = null;
+    }
+    {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        try std.testing.expectError(error.InvalidState, runtime.childName(arena, "bad-child"));
+    }
+
+    const work_a = child_state.ActiveWork{
+        .id = try arena.dupe(u8, "work-a"),
+        .message = try arena.dupe(u8, "first"),
+        .created_at_ms = 2,
+    };
+    const work_b = child_state.ActiveWork{
+        .id = try arena.dupe(u8, "work-b"),
+        .message = try arena.dupe(u8, "second"),
+        .created_at_ms = 3,
+    };
+    const leftovers = [_]child_state.ActiveWork{ work_a, work_b };
+    const end: managed_owner.WorkEnd = .{
+        .child_id = "bad-child",
+        .work_id = "w-bad",
+        .outcome = .completed,
+        .report_owed = false,
+        .leftovers = &leftovers,
+    };
+
+    // work_a is already queued, so only work_b is dropped and the trace counts 1.
+    {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-2422-partial.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var drops: Runtime.LeftoverDrops = .{};
+        {
+            runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.admission_mutex.unlock(io_mod.getIo());
+            try runtime.insertPendingLocked(0, "bad-child", "reviewer", work_a);
+            runtime.queueLeftoversLocked(end, &drops);
+            try std.testing.expectEqual(@as(usize, 1), runtime.pending.items.len);
+        }
+        try std.testing.expect(!drops.has(0));
+        try std.testing.expect(drops.has(1));
+
+        const trace = try readTraceFile(alloc, trace_path);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped child=bad-child count=1 err=InvalidState") != null);
+        try std.testing.expect(std.mem.find(u8, trace, "work_id=work-a") == null);
+    }
+
+    // Both leftovers are queued already, so nothing is dropped and no drop line is written.
+    {
+        const trace_path = try std.Io.Dir.path.join(alloc, &.{ parent.home, "trace-2422-all.log" });
+        defer alloc.free(trace_path);
+        debug_trace.resetForTest();
+        defer debug_trace.resetForTest();
+        try debug_trace.configureForTest(alloc, trace_path);
+
+        var drops: Runtime.LeftoverDrops = .{};
+        {
+            runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+            defer runtime.admission_mutex.unlock(io_mod.getIo());
+            try runtime.insertPendingLocked(1, "bad-child", "reviewer", work_b);
+            runtime.queueLeftoversLocked(end, &drops);
+            try std.testing.expectEqual(@as(usize, 2), runtime.pending.items.len);
+        }
+        try std.testing.expect(!drops.any());
+
+        const trace = try readTraceFile(alloc, trace_path);
+        defer alloc.free(trace);
+        try std.testing.expect(std.mem.find(u8, trace, "leftovers dropped") == null);
+    }
 }

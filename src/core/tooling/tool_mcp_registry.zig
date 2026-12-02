@@ -78,13 +78,15 @@ fn call(
     const runtime_context = ctx.mcp_ctx orelse return unsupported(ctx);
     const call_tool = ctx.mcp_call_tool orelse return unsupported(ctx);
     const input = erased.as(DynamicInput);
+    var options = ctx.mcp_call_options;
+    options.view = .model;
     var output = call_tool(
         runtime_context,
         ctx.allocator,
         ctx.tool_call_name,
         input.arguments_json,
         resultBytes(ctx),
-        ctx.mcp_call_options,
+        options,
     ) catch |err| {
         if (ctx.mcp_execution_error_sink) |sink| sink.* = err;
         return .{ .failure = try ctx.allocator.dupe(u8, "") };
@@ -111,15 +113,27 @@ fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
 /// is set) was admitted, so its tool went away since, and its result says so
 /// in toolbox's words. A direct call gets the generic text. Either way the
 /// name is the model's, so the result writes it as visible text.
-pub fn unsupportedOutput(alloc: Allocator, name: []const u8, carried_by: ?[]const u8) Allocator.Error![]u8 {
-    if (carried_by != null) return alloc.print("{f} is no longer available. Use toolbox search to find current tools.", .{model_context_encoding.scalar(name)});
-    return tool_dispatch.unsupportedToolOutput(alloc, .{}, name);
+pub fn unsupportedOutputTexts(
+    alloc: Allocator,
+    name: []const u8,
+    carried_by: ?[]const u8,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (carried_by != null) {
+        return model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "{f} is no longer available. Use toolbox search to find current tools.",
+            .{model_context_encoding.scalar(name)},
+        );
+    }
+    return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
 }
 
 fn unsupported(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return .{ .failure = try unsupportedOutput(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by) };
+    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by);
+    tool_dispatch.recordFailureDisplayOutput(ctx, texts.display);
+    return .{ .failure = texts.model };
 }
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -155,7 +169,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
         .{ .name = "a\xffb", .shown = "Unsupported tool: a\xffb", .visible = false },
     };
     for (cases) |case| {
-        const shown = try unsupportedOutput(arena, case.name, null);
+        const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
         std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
             std.debug.print("name: {f}\n", .{std.zig.fmtString(case.name)});
             return failure;
@@ -167,11 +181,11 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     const prefix = "Unsupported tool: ";
     const long = try arena.alloc(u8, 100_000);
     @memset(long, 'a');
-    const long_shown = try unsupportedOutput(arena, long, null);
+    const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
     try std.testing.expectEqualStrings(long, long_shown[prefix.len..]);
     @memset(long, 0x1b);
-    const escaped_shown = try unsupportedOutput(arena, long, null);
+    const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
     try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
     for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
@@ -201,7 +215,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
 
     const prefix = "Unsupported tool: ";
-    const shown = try unsupportedOutput(arena, name, null);
+    const shown = (try unsupportedOutputTexts(arena, name, null)).model;
     try std.testing.expect(std.mem.startsWith(u8, shown, prefix));
     const encoded = shown[prefix.len..];
     for (encoded) |byte| {
@@ -330,5 +344,37 @@ fn callRecordingBytes(
 ) anyerror!?tool_mcp_runtime.CallResult {
     const seen: *usize = @ptrCast(@alignCast(raw));
     seen.* = max_bytes;
+    return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
+}
+
+test "a model's MCP call asks for the model's view of the result" {
+    var seen: tool_mcp_runtime.ResultView = .as_sent;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{ .context = @ptrCast(&seen), .call_tool = callRecordingView };
+    const tool = switch (resolve(&advertised, runtime, "mcp_fs_read")) {
+        .registered => |registered| registered,
+        else => return error.TestUnexpectedResult,
+    };
+    const tools = [_]tool_dispatch.Tool{tool};
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = std.testing.allocator,
+        .tool_call_name = "mcp_fs_read",
+        .mcp_ctx = @ptrCast(&seen),
+        .mcp_call_tool = callRecordingView,
+    }, .{ .tools = tools[0..] }, .{ .id = "view-test", .name = "mcp_fs_read", .arguments_json = "{}" });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tool_mcp_runtime.ResultView.model, seen);
+}
+
+fn callRecordingView(
+    raw: *anyopaque,
+    alloc: Allocator,
+    _: []const u8,
+    _: []const u8,
+    _: usize,
+    options: tool_mcp_runtime.CallOptions,
+) anyerror!?tool_mcp_runtime.CallResult {
+    const seen: *tool_mcp_runtime.ResultView = @ptrCast(@alignCast(raw));
+    seen.* = options.view;
     return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
 }

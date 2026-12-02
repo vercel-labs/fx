@@ -18,6 +18,8 @@ const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const context_contract = @import("../../workspace/context_contract.zig");
 const compaction_activity = @import("../../output/compaction_activity.zig");
+const turn_event = @import("turn_event.zig");
+const debug_trace = @import("../../shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -25,11 +27,11 @@ const HistoryTurn = types.HistoryTurn;
 const PermissionGrant = types.PermissionGrant;
 const PermissionMode = types.PermissionMode;
 const ToolCall = types.ToolCall;
-const WorkerEvent = worker_runtime.WorkerEvent;
 
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
 const DiffEntryPayload = tool_contracts.DiffEntryPayload;
 const ToolCallValidationResult = tool_contracts.ToolCallValidationResult;
+const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
 const TransportPublicationOutcome = tool_contracts.TransportPublicationOutcome;
@@ -151,8 +153,6 @@ pub const ToolActivityRecorder = struct {
 };
 
 fn acknowledgePromptFinalization(_: *anyopaque, _: u64, _: types.TurnPresentationOutcome, _: ?types.ProviderCompletionDisposition) !void {}
-fn discardToolLifecycle(_: *anyopaque, _: types.ToolLifecycleEvent) !void {}
-fn discardRouteRecoveryStatus(_: *anyopaque, _: types.RouteRecoveryStatus) !void {}
 fn localAvailableModelCapabilities(_: *anyopaque, model: []const u8) model_capabilities.Capabilities {
     return model_capabilities.capabilitiesForModel(model);
 }
@@ -187,13 +187,8 @@ pub const CredentialRefreshMode = auth_runtime.CredentialRefreshMode;
 
 /// Ordered text emitted by the agent runtime. Payloads are borrowed for the
 /// duration of the callback.
-pub const TextEmission = union(enum) {
-    assistant_started,
-    assistant_source: []const u8,
-    assistant_rendered: []const u8,
-    assistant_restarted: []const u8,
-    operational: []const u8,
-};
+pub const TextEmission = turn_event.TextEmission;
+pub const TurnEvent = turn_event.TurnEvent;
 
 /// Accent colors for diff add/remove markers. Named fields so the two styles
 /// cannot be swapped silently at a call site. Empty means the neutral accent.
@@ -214,6 +209,9 @@ pub const RefreshedGatewayCredential = struct {
     /// That team's slug, which fx shows the user.
     gateway_team_label: ?[]u8 = null,
 };
+
+pub const HookNoticeTone = turn_event.HookNoticeTone;
+pub const HookNotice = turn_event.HookNotice;
 
 /// The provider and model a waiting request continues with, as the worker
 /// holds them: its own copy, set under that worker's lock.
@@ -299,6 +297,7 @@ pub const AgentRuntimeDeps = struct {
     append_runtime_context: *const fn (ctx: *anyopaque, arena: Allocator, model: []const u8, messages: *std.ArrayList(ChatMessage)) anyerror!void,
     append_static_context: ?*const fn (ctx: *anyopaque, arena: Allocator, messages: *std.ArrayList(ChatMessage)) anyerror!void = null,
     validate_tool_call: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationResult = null,
+    validate_tool_call_texts: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall) anyerror!ToolCallValidationTexts = null,
     snapshot_mcp_definition: ?*const fn (*anyopaque, Allocator, []const u8, types.McpToolBinding) anyerror!@import("../../tooling/tool_mcp_runtime.zig").DefinitionSnapshot = null,
     /// Resolves a model call naming a live MCP tool that this step did not
     /// advertise. A returned definition is advertised before admission, so
@@ -333,6 +332,12 @@ pub const AgentRuntimeDeps = struct {
     /// pieces on disk yet. Null on hosts that never resume a request, which
     /// keep no record.
     save_recovery_record: ?*const fn (ctx: *anyopaque, record: types.RecoveryRecordWrite) anyerror!bool = null,
+    /// `append_turn_piece` writes to a session log, which keeps the turn
+    /// open until its end is written: a failure that ends the turn with no
+    /// reply ends it there as failed (`tests/tla/recovery/Resume.tla`
+    /// EndFail). False on a host whose store ends such a turn itself, as the
+    /// libfx journal does with `turn_progress_cleared`.
+    session_log_turns: bool = false,
     /// Marks the open turn as one that stopped between steps for its host,
     /// after its record was saved clean, so the next launch continues it as
     /// the same turn (`tests/tla/recovery/Resume.tla` Hold). Null on
@@ -380,22 +385,10 @@ pub const AgentRuntimeDeps = struct {
     /// Another process may have taken the session over.
     confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
-    push_event: *const fn (ctx: *anyopaque, event: WorkerEvent) anyerror!void,
-    push_text: *const fn (ctx: *anyopaque, emission: TextEmission) anyerror!void,
-    push_reasoning_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) anyerror!void = null,
-    push_tool_lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void = discardToolLifecycle,
-    push_diff_block: *const fn (ctx: *anyopaque, payload: DiffEntryPayload) anyerror!void,
-    push_system_notice: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
-    push_interactive_notice: ?*const fn (ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void = null,
-    /// Source-limit notices use a session-scoped deduplicating path when the
-    /// host provides one; ordinary system notices remain unaffected.
-    push_context_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
-    /// A notice the person should see once in a live session, however many
-    /// turns repeat its cause. The host shows it where they read the
-    /// transcript and drops a text it has already shown. Null: the host has
-    /// no session to remember it in, and the notice is not shown.
-    push_session_notice: ?*const fn (ctx: *anyopaque, text: []const u8) anyerror!void = null,
-    push_route_recovery_status: *const fn (ctx: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void = discardRouteRecoveryStatus,
+    /// The front end's one sink for every `TurnEvent`. The event is lent to
+    /// it for the call, so it copies what it keeps
+    /// (`tests/tla/agent_runtime/TurnEvents.tla` MemorySafe).
+    emit_event: *const fn (ctx: *anyopaque, event: TurnEvent) anyerror!void,
     /// Saves a recovery status in the session log's open turn, as a
     /// `model_recovery` item. `RequestRecovery` calls it when the status's
     /// kind or attempt changes, and for the request's outcome. Null: the host
@@ -411,8 +404,6 @@ pub const AgentRuntimeDeps = struct {
     /// Records `input_withdrawn` when a failed turn hands a queued prompt back
     /// to the composer so resume does not restore it a second time.
     withdraw_accepted_input: ?*const fn (ctx: *anyopaque, input_id: u64) anyerror!void = null,
-    push_command_output_complete: *const fn (ctx: *anyopaque, lifecycle_id: ?types.ToolLifecycleId) anyerror!void,
-    push_http_error: *const fn (ctx: *anyopaque, status: std.http.Status, detail: []const u8, credential_source: ?types.CredentialSource) anyerror!void,
     /// `rejected_token` is the access token the provider just answered 401
     /// for, with `.force`; see `auth_runtime.refreshCredentialForAccount`.
     refresh_gateway_credential: ?*const fn (ctx: *anyopaque, alloc: Allocator, source: types.CredentialSource, mode: CredentialRefreshMode, expected_account_id: ?[]const u8, rejected_token: ?[]const u8) anyerror!?RefreshedGatewayCredential = null,
@@ -439,12 +430,12 @@ pub const AgentRuntimeDeps = struct {
     /// cannot tell, and capability drops stay quiet.
     model_catalog_failure: ?*const fn (ctx: *anyopaque) ?model_catalog.FailureCategory = null,
     format_tool_execution_error: *const fn (ctx: *anyopaque, arena: Allocator, tool_name: []const u8, err: anyerror) anyerror![]const u8,
-    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_rejected: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
     /// Records a call that reached the tool's own preflight/content checks and
     /// failed them (never denied, never fully executed its effect). Kept
     /// distinct from record_tool_call_rejected so diagnostics do not report
     /// content failures as permission rejections.
-    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, command_result_json: ?[]const u8) anyerror!void = null,
+    record_tool_call_failed: ?*const fn (ctx: *anyopaque, arena: Allocator, call: ToolCall, model_output: []const u8, display_output: ?[]const u8, command_result_json: ?[]const u8) anyerror!void = null,
     report_usage: ?*const fn (ctx: *anyopaque, usage: types.Usage) void = null,
     report_inner_tool_usage: ?*const fn (ctx: *anyopaque, tool_name: []const u8, usage: types.ToolUsage) void = null,
     // Accent for the +N / -N counts in a committed file's status line.
@@ -452,15 +443,11 @@ pub const AgentRuntimeDeps = struct {
     // colors never change after startup (they are theme-independent).
     diff_marker_styles: DiffMarkerStyles = .{},
 
-    pub fn pushContextNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_context_notice) |push| return push(self.ctx, text);
-        return self.push_system_notice(self.ctx, text);
-    }
-
-    /// A warning in the transcript where the host shows one, else the plain system notice.
-    pub fn pushWarningNotice(self: *const AgentRuntimeDeps, text: []const u8) !void {
-        if (self.push_interactive_notice) |push| return push(self.ctx, .{ .topic = "", .tone = .warning, .body = text });
-        return self.push_system_notice(self.ctx, text);
+    /// Tells the front end about the running turn. The event is lent: its
+    /// payload is valid only during the call, and the caller frees what it
+    /// allocated once `emit` returns.
+    pub fn emit(self: *const AgentRuntimeDeps, event: TurnEvent) !void {
+        return self.emit_event(self.ctx, event);
     }
 
     pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {

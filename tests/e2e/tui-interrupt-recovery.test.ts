@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
 import { savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
@@ -21,6 +22,7 @@ import {
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -52,22 +54,6 @@ type HoldState = {
 let session: TmuxSession | null = null;
 let gateway: GatewayHandle | null = null;
 let root: string | null = null;
-
-// A static Linux binary has no ELF interpreter, so nothing acts on
-// LD_PRELOAD. macOS binaries always load through dyld.
-function loadsPreloadedLibraries(binary: string): boolean {
-  if (process.platform !== "linux" || !existsSync(binary)) return true;
-  const elf = readFileSync(binary);
-  const PT_INTERP = 3;
-  if (elf.readUInt32BE(0) !== 0x7f454c46 || elf[4] !== 2 || elf[5] !== 1) return true;
-  const offset = Number(elf.readBigUInt64LE(0x20));
-  const size = elf.readUInt16LE(0x36);
-  const count = elf.readUInt16LE(0x38);
-  for (let i = 0; i < count; i++) {
-    if (elf.readUInt32LE(offset + i * size) === PT_INTERP) return true;
-  }
-  return false;
-}
 
 afterEach(async () => {
   if (session) {
@@ -112,8 +98,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const saved = readFileSync(eventPath);
       const stderrPath = join(root, "stderr.log"), tracePath = join(root, "trace.log");
       const arm = join(root, "armed"), receipt = join(root, "injected.txt");
-      const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-      session = await TmuxSession.create({ cmd: `${quote(FX_BIN)} --resume ${quote(id)}`, cwd: workspace,
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
         isolated: true, remainOnExit: true, width: 110, height: 36, stderrPath,
         env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
           FX_TEST_SYNC_TARGET: eventPath, FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,

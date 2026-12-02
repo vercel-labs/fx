@@ -5,13 +5,15 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
-const app_lifecycle = @import("../app/app_lifecycle.zig");
+const startup_state = @import("../config/startup_state.zig");
 const shared_theme = @import("../shared/theme.zig");
 const ui_render = @import("../../ui/render.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
-const app_runtime_setup = @import("../app/app_runtime_setup.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const skill_loading = @import("../skills/skill_loading.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const command_auth = @import("../auth/command_auth.zig");
 const credentials = @import("../auth/credentials.zig");
 const secret = @import("../auth/secret.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
@@ -27,6 +29,7 @@ const host = @import("../hosts/host.zig");
 const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const process_group = @import("../shared/process_group.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
@@ -35,6 +38,7 @@ const gateway_client = @import("../../gateway/client.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
+const hooks_host = @import("../hooks_host/hooks_host.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
@@ -48,9 +52,9 @@ const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
-const token_pass_check = @import("../app/token_pass_check.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const mcp_elicitation = @import("../mcp/elicitation.zig");
@@ -153,6 +157,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         if (std_builtin.is_test) null else {};
 
     fn handle(signal: std.posix.SIG) callconv(.c) void {
+        // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
+        hooks_host.killLiveGroups();
         _ = requested_signal.cmpxchgStrong(
             0,
             @intCast(@backingInt(signal)),
@@ -193,6 +199,8 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             }
             std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint_action);
             std.posix.sigaction(std.posix.SIG.TERM, &action, &scope.old_sigterm_action);
+            // A hang-up has no turn to cancel: it stops the hook groups and ends the process (R3.9).
+            hooks_host.installExitSignals(&hooks_host.hangup_exit_signals);
             coordinator_active = true;
             scope.installed = true;
             return scope;
@@ -205,12 +213,20 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             std.debug.assert(coordinator_active);
             std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint_action, null);
             std.posix.sigaction(std.posix.SIG.TERM, &self.old_sigterm_action, null);
+            hooks_host.restoreExitSignals(&hooks_host.hangup_exit_signals);
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
             }
             if (redeliver and cancel_requested.load(.seq_cst)) {
                 const signal: std.posix.SIG = @fromBackingInt(@intCast(requested_signal.load(.seq_cst)));
+                // A cancelled sign-in helper may still be stopping in its own
+                // process group (`tests/tla/process_group/ProcessGroup.tla`
+                // `OwnerStop`).
+                process_group.stopAll();
                 _ = std.c.raise(signal);
+                // A test's restored handler returns and the test binary goes
+                // on, so later tests must be able to start runs again.
+                if (std_builtin.is_test) process_group.resetStopForTest();
             }
             coordinator_active = false;
             self.installed = false;
@@ -315,7 +331,7 @@ fn runAskChild(
     var tool_context = child_setup.tool_context;
     sign_in.apply(&tool_context);
     return subagent_agent_adapter.run(.{
-        .toolbox_behind = ctx.toolbox_behind.slice(),
+        .toolbox_behind = child_projection.toolbox_builtins,
         .host = ctx.subagent_host orelse return error.ProviderFailed,
         .tool_context = tool_context,
         .provider_set = ctx.cfg.provider_set,
@@ -330,7 +346,75 @@ fn runAskChild(
         .project_context = ctx.modelVisibleProjectContext(),
         .lifecycle_view = ctx.lifecycle_view,
         .workspace_capture = if (ctx.workspaceCaptureContext()) |context| .{ .home = context.home, .path = context.path } else null,
+        .user_hooks = if (ctx.user_hooks) |*rt| rt else null,
+        .hooks_trust_required = true,
     }, turn, message, admission, cancel);
+}
+
+/// One notice a run showed on stderr, kept for `fx ask --json`. `topic` and
+/// `tone` are static strings; `text` is owned.
+const JsonNotice = struct {
+    topic: []const u8,
+    tone: []const u8,
+    text: []u8,
+};
+
+/// The notices a run showed, kept for `fx ask --json`. Each text is cut to
+/// `max_text_bytes` on a UTF-8 boundary. Past `max_count`, a notice is only
+/// counted in `dropped`.
+const JsonNoticeLog = struct {
+    const max_count = 100;
+    const max_text_bytes = 2000;
+
+    items: std.ArrayList(JsonNotice) = .empty,
+    dropped: usize = 0,
+
+    pub fn record(self: *JsonNoticeLog, alloc: Allocator, topic: []const u8, tone: []const u8, text: []const u8) void {
+        if (self.items.items.len >= max_count) {
+            self.dropped += 1;
+            debug_trace.logf("ask", "dropped {s} notice from fx ask --json: the {d}-notice limit is full", .{ topic, max_count });
+            return;
+        }
+        const kept = text_utils.utf8PrefixByBytes(text, max_text_bytes);
+        if (kept.len < text.len) {
+            debug_trace.logf("ask", "cut {s} notice for fx ask --json from {d} to {d} bytes", .{ topic, text.len, kept.len });
+        }
+        const owned = alloc.dupe(u8, kept) catch {
+            self.dropped += 1;
+            debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its copy could not be made", .{topic});
+            return;
+        };
+        self.items.append(alloc, .{ .topic = topic, .tone = tone, .text = owned }) catch {
+            alloc.free(owned);
+            self.dropped += 1;
+            debug_trace.logf("ask", "dropped {s} notice from fx ask --json: its list could not grow", .{topic});
+        };
+    }
+
+    pub fn deinit(self: *JsonNoticeLog, alloc: Allocator) void {
+        freeJsonNoticeTexts(alloc, self.items.items);
+        self.items.deinit(alloc);
+    }
+};
+
+fn freeJsonNoticeTexts(alloc: Allocator, notices: []const JsonNotice) void {
+    for (notices) |notice| alloc.free(notice.text);
+}
+
+/// Copies notices into a result, which then owns the copies.
+fn dupeJsonNotices(alloc: Allocator, notices: []const JsonNotice) ![]JsonNotice {
+    if (notices.len == 0) return @constCast(&.{});
+    const out = try alloc.alloc(JsonNotice, notices.len);
+    var copied: usize = 0;
+    errdefer {
+        freeJsonNoticeTexts(alloc, out[0..copied]);
+        alloc.free(out);
+    }
+    for (notices, 0..) |notice, i| {
+        out[i] = .{ .topic = notice.topic, .tone = notice.tone, .text = try alloc.dupe(u8, notice.text) };
+        copied += 1;
+    }
+    return out;
 }
 
 pub const PromptRunResult = struct {
@@ -347,6 +431,10 @@ pub const PromptRunResult = struct {
     /// the turn was still saved.
     output_write_failed: bool = false,
     output_reader_gone: bool = false,
+    /// The answer could not be written because the stdout terminal hung up. The run ends with `error.TerminalHungUp`, which exits 129.
+    output_terminal_hung_up: bool = false,
+    /// A question found the terminal hung up. The run ends with `error.TerminalHungUp`, which exits 129.
+    mcp_terminal_hung_up: bool = false,
     model: []u8 = &.{},
     session_id: []u8 = &.{},
     tool_calls: []ToolCallRecord = &.{},
@@ -354,6 +442,9 @@ pub const PromptRunResult = struct {
     /// Owned slug of the provider that served the last gateway request;
     /// empty when the provider did not report routing metadata.
     resolved_provider: []u8 = &.{},
+    /// Owned name of the model that answered in place of the requested one;
+    /// empty when the reply named the requested model or none.
+    served_model: []u8 = &.{},
     error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     recovery: ?types.RouteRecoveryStatus = null,
@@ -362,6 +453,10 @@ pub const PromptRunResult = struct {
     /// each first ran; empty when none did. Not part of `usage`, which is
     /// main's alone.
     subagents: []subagent_usage.Entry = &.{},
+    /// Owned. The notices the run showed, for `fx ask --json`; empty when none.
+    notices: []JsonNotice = &.{},
+    /// Notices the run showed but did not keep: past the limit, or a copy failed.
+    notices_dropped: usize = 0,
 
     fn isPartial(self: PromptRunResult) bool {
         return self.exit_code != 0 and self.has_model_output and self.final_output.len == 0;
@@ -374,7 +469,10 @@ pub const PromptRunResult = struct {
         if (self.final_source.len > 0) alloc.free(self.final_source);
         if (self.model.len > 0) alloc.free(self.model);
         if (self.resolved_provider.len > 0) alloc.free(self.resolved_provider);
+        if (self.served_model.len > 0) alloc.free(self.served_model);
         if (self.session_id.len > 0) alloc.free(self.session_id);
+        freeJsonNoticeTexts(alloc, self.notices);
+        if (self.notices.len > 0) alloc.free(self.notices);
         freeToolCallRecords(alloc, self.tool_calls);
     }
 };
@@ -418,6 +516,7 @@ const AskOptions = struct {
 
     fn deinit(self: *AskOptions, alloc: Allocator) void {
         self.settings_overrides.deinit(alloc);
+        if (self.resume_target) |*target| freeAskResumeTarget(alloc, target);
         alloc.free(self.prompt);
         for (self.image_paths.items) |p| alloc.free(p);
         self.image_paths.deinit(alloc);
@@ -511,15 +610,17 @@ const PermissionApprovalPromptResult = enum {
 const NotifyAttentionFn = *const fn (?*anyopaque) void;
 const PermissionApprovalPromptFn = *const fn (?*anyopaque, ?*anyopaque, WriteFn, []const u8, ?*anyopaque, NotifyAttentionFn) anyerror!PermissionApprovalPromptResult;
 const IsTtyFn = *const fn (?*anyopaque) bool;
+const StdinHungUpFn = *const fn (?*anyopaque) bool;
+const ReadStdinLineFn = *const fn (?*anyopaque, Allocator) anyerror![]u8;
 /// The final `?[]const u8` is the run's --model, which stands in for a provider without a saved model.
-const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!app_lifecycle.StartupState;
-const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!app_lifecycle.StartupState;
+const LoadStartupStateFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
+const LoadStartupStateWithAuthModeFn = *const fn (Allocator, oauth_transport.Provider, host.SecretStore, []const u8, usize, credentials.AuthMode, ?model_provider.ProviderId, ?[]const u8, []const config_runtime.SettingOverride) anyerror!startup_state.StartupState;
 const InitializeSessionStoresFn = *const fn (*AskContext) anyerror!void;
 const LoadSkillsFn = *const fn (
     Allocator,
     []const u8,
     skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills;
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills;
 const ProcessQueuedPromptFn = *const fn (*agent_runtime.Agent, *const agent_runtime.AgentRuntimeDeps, ?agent_runtime.SemanticPresentationSink, agent_runtime.LifecycleContext, agent_runtime.Config, worker_runtime.QueuedPrompt) anyerror!void;
 const PersistYoloAcknowledgmentFn = *const fn (Allocator) config_runtime.CommitAttempt;
 
@@ -532,12 +633,14 @@ const RunDeps = struct {
     write_stderr: WriteFn = writeRealStderr,
     permission_approval_prompt: PermissionApprovalPromptFn = promptRealPermissionApproval,
     stdin_is_tty: IsTtyFn = realStdinIsTty,
+    read_stdin_line: ReadStdinLineFn = readOwnedStdinLine,
+    stdin_hung_up: StdinHungUpFn = realStdinHungUp,
     stdout_is_tty: IsTtyFn = realStdoutIsTty,
     stderr_is_tty: IsTtyFn = realStderrIsTty,
     load_startup_state: LoadStartupStateFn = loadStartupStateDefault,
-    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = app_lifecycle.loadStartupStateForRunWithOverrides,
+    load_startup_state_with_auth_mode: LoadStartupStateWithAuthModeFn = startup_state.loadStartupStateForRunWithOverrides,
     initialize_session_stores: InitializeSessionStoresFn = initializeSessionStoresDefault,
-    load_skills: LoadSkillsFn = app_runtime_setup.loadSkills,
+    load_skills: LoadSkillsFn = skill_loading.loadSkills,
     context_registry: context_contract.Registry,
     tool_set: tool_set_contract.ToolSet,
     load_mcp_host: ?mcp_host.LoadFn = null,
@@ -701,6 +804,9 @@ const AskContext = struct {
     /// Owned slug of the provider that served the latest gateway request this
     /// run, reported by the gateway's routing metadata.
     resolved_provider: ?[]u8 = null,
+    /// Owned name of the model that answered in place of the requested one,
+    /// from the latest model call that had one.
+    served_model: ?[]u8 = null,
     first_call_tool_choice: types.ToolChoice = .auto,
     permission_mode: PermissionMode = .ask,
     permission_rules: types.PermissionRuleSet = .{},
@@ -713,7 +819,7 @@ const AskContext = struct {
     managed_executions: managed_execution.Runtime,
     ephemeral_command_replay: command_replay_store.EphemeralStore,
     subagent_host: ?*subagent_tool_host.Runtime = null,
-    loaded_skills: app_runtime_setup.LoadedSkills = .{},
+    loaded_skills: skill_loading.LoadedSkills = .{},
     v2_store: ?session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
     /// The v2 parent's children (D22), borrowed by `subagent_host`.
@@ -743,6 +849,10 @@ const AskContext = struct {
     /// turn still finishes and is saved; the run then ends on it.
     output_write_failed: bool = false,
     output_reader_gone: bool = false,
+    output_terminal_hung_up: bool = false,
+    /// Set (release) when a question found the terminal hung up. Every later question reads it (acquire),
+    /// so none is asked on the dead terminal, including one that a command asks on the bridge's task.
+    mcp_terminal_hung_up: std.atomic.Value(bool) = .init(false),
     typed_error_code: ?[]const u8 = null,
     auth_failure: ?auth_runtime.FailureSnapshot = null,
     output_mode: OutputMode = .raw,
@@ -762,6 +872,8 @@ const AskContext = struct {
     assistant_output: std.ArrayList(u8) = .empty,
     final_output: std.ArrayList(u8) = .empty,
     final_source: std.ArrayList(u8) = .empty,
+    /// Copies of the notices the run showed, kept only in `--json` mode.
+    notice_log: JsonNoticeLog = .{},
     tool_call_records: std.ArrayList(ToolCallRecord) = .empty,
     tool_call_records_mutex: std.Io.Mutex = .init,
     stream_events_mutex: std.Io.Mutex = .init,
@@ -776,6 +888,8 @@ const AskContext = struct {
     capability_resolver: gateway_provider.CapabilityResolver = .{},
     lifecycle_runtime: hooks.Runtime,
     lifecycle_view: hooks.RuntimeView,
+    /// The user's hooks runtime for this run, or null when hooks are off.
+    user_hooks: ?hooks_host.Runtime = null,
     active_turn_id: u64 = 0,
     /// The turn of this `fx ask` process, set once at its start. Mail turns that
     /// follow run under it too (the known U4 gap).
@@ -822,6 +936,10 @@ const AskContext = struct {
     }
 
     fn deinit(self: *AskContext) void {
+        // The subagents joined below push tool events to the presenter, so it must still be alive here.
+        if (self.presenter) |presenter| {
+            if (presenter.freed) debug_trace.logf("ask", "the presentation was freed before the ask's subagents were joined", .{});
+        }
         // Terminals end with this process. Ending them first also releases
         // any subagent still waiting on one.
         self.terminal_client.closeOwnedTerminals();
@@ -847,6 +965,7 @@ const AskContext = struct {
         if (self.refreshed_credential) |*credential| credential.deinit(self.alloc);
         self.capability_resolver.deinit(self.alloc);
         self.lifecycle_runtime.deinit();
+        if (self.user_hooks) |*rt| rt.deinit();
         if (self.v2) |v2| v2.close();
         self.v2 = null;
         if (self.v2_store) |*store| store.deinit(self.alloc);
@@ -867,6 +986,7 @@ const AskContext = struct {
         self.assistant_output.deinit(self.alloc);
         self.final_output.deinit(self.alloc);
         self.final_source.deinit(self.alloc);
+        self.notice_log.deinit(self.alloc);
         for (self.pending_tool_progress.items) |progress| progress.deinit(self.alloc);
         self.pending_tool_progress.deinit(self.alloc);
         for (self.deferred_tool_progress.items) |progress| self.alloc.free(progress);
@@ -876,6 +996,7 @@ const AskContext = struct {
         }
         self.tool_call_records.deinit(self.alloc);
         if (self.resolved_provider) |provider| self.alloc.free(provider);
+        if (self.served_model) |model| self.alloc.free(model);
         self.loaded_skills.deinit(self.alloc);
     }
 
@@ -888,6 +1009,8 @@ const AskContext = struct {
                 .session_id = self.activeSessionId(),
             },
             .outcome_allocator = self.alloc,
+            .user_hooks = if (self.user_hooks) |*rt| rt else null,
+            .trust_required = true,
         };
     }
 
@@ -1034,7 +1157,7 @@ const AskContext = struct {
             }, self.workspace_root, .ask) catch |err| {
                 if (store.conversionProblem()) |problem| {
                     self.writeStderr("fx ask: the session can't be converted: ") catch {};
-                    self.writeLine(problem) catch {};
+                    self.writeSafeLine(problem);
                     // Said in full: the caller adds no second line for it.
                     if (err == error.InvalidSessionFormat) return error.SessionConversionRefused;
                 }
@@ -1198,7 +1321,7 @@ const AskContext = struct {
             .user_turn_id = self.user_turn_id,
         };
         if (self.mcp_host) |h| h.catalog.wire(&tc);
-        tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities);
+        tc.mcp_input_responder = askInputResponder(@ptrCast(self), self.mcp_elicitation_capabilities, &self.mcp_terminal_hung_up);
         return tc;
     }
 
@@ -1234,6 +1357,8 @@ const AskContext = struct {
         self.deps.write_stdout(self.deps.stdout_ctx, text) catch |err| {
             if (err == error.OutputReaderGone or err == error.BrokenPipe) {
                 self.output_reader_gone = true;
+            } else if (err == error.TerminalHungUp) {
+                self.output_terminal_hung_up = true;
             } else {
                 self.output_write_failed = true;
             }
@@ -1256,7 +1381,20 @@ const AskContext = struct {
     fn conversionNotice(context: ?*anyopaque, text: []const u8) void {
         const self: *AskContext = @ptrCast(@alignCast(context.?));
         self.writeStderr("fx ask: ") catch return;
-        self.writeLine(text) catch {};
+        self.writeSafeLine(text);
+    }
+
+    /// Writes a line that names files of a v1 session folder, which is
+    /// outside text, as terminal-safe text (R4.6). A failed write drops it:
+    /// stderr is the only place it could go.
+    fn writeSafeLine(self: *AskContext, text: []const u8) void {
+        const safe = text_utils.dupeTerminalSafeText(self.alloc, text) catch |err| {
+            debug_trace.logf("convert", "action=NoticeDropped err={s} bytes={d}", .{ @errorName(err), text.len });
+            return;
+        };
+        defer self.alloc.free(safe);
+        // A failed write to stderr has nowhere else to go.
+        self.writeLine(safe) catch {};
     }
 
     fn writeLine(self: *AskContext, text: []const u8) !void {
@@ -1435,6 +1573,7 @@ fn askElicitationCapabilities(
 fn askInputResponder(
     context: *anyopaque,
     capabilities: mcp_elicitation.Capabilities,
+    hung_up: *const std.atomic.Value(bool),
 ) ?tool_mcp_runtime.InputResponder {
     if (!capabilities.any()) return null;
     return .{
@@ -1443,6 +1582,7 @@ fn askInputResponder(
         .legacy_url_manual_completion = true,
         .callback = respondToAskMcpInput,
         .declined_notice = tellAskMcpDeclined,
+        .hung_up = hung_up,
     };
 }
 
@@ -1454,6 +1594,15 @@ fn checkHeadlessCancellation(deps: RunDeps) !void {
             return error.Cancelled;
         }
     }
+}
+
+/// The flag a Ctrl-C sets in this run, or `never` when the run installs no
+/// interrupt handler, as `checkHeadlessCancellation` reads it.
+fn startupCancelFlag(deps: RunDeps, never: *std.atomic.Value(bool)) *std.atomic.Value(bool) {
+    if (comptime supports_headless_interrupt) {
+        if (deps.install_headless_interrupt) return &headless_interrupt.cancel_requested;
+    }
+    return never;
 }
 
 fn writeAskUsage(deps: RunDeps, usage: []const u8) !void {
@@ -1605,6 +1754,7 @@ fn runWithParsedOptions(
     }
     // The answer is in the saved session, but the reader never got it.
     if (result.output_reader_gone) return error.OutputReaderGone;
+    if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
 
     if (options.json_output or options.stream_events) {
@@ -1664,6 +1814,7 @@ pub fn runPrompt(alloc: Allocator, prompt: []const u8, agent: agent_run_flags.Ov
     const result = try runPromptWithRunFlags(alloc, prompt, agent, cfg, context_registry, tool_set, .raw);
     defer result.deinit(alloc);
     if (result.output_reader_gone) return error.OutputReaderGone;
+    if (result.mcp_terminal_hung_up or result.output_terminal_hung_up) return error.TerminalHungUp;
     if (result.output_write_failed) return error.OutputWriteFailed;
     return result.exit_code;
 }
@@ -1727,10 +1878,19 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     defer alloc.free(owned_prompt);
 
     try checkHeadlessCancellation(options.deps);
+    // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
+    // refresh sends, it runs to its end and saves the new login, and the
+    // check after it exits 130 before the gateway warm-up starts.
+    var never_interrupted = std.atomic.Value(bool).init(false);
+    var startup_transport: oauth_transport.Cancellable = .{
+        .inner = cfg.gateway_provider.oauth_transport,
+        .cancel_flag = startupCancelFlag(options.deps, &never_interrupted),
+        .cancel_until_sent = true,
+    };
     var startup = if (cfg.auth_mode == .host_managed)
         try options.deps.load_startup_state_with_auth_mode(
             alloc,
-            cfg.gateway_provider.oauth_transport,
+            startup_transport.provider(),
             cfg.secret_store,
             cfg.default_model,
             cfg.default_agent_step_limit,
@@ -1742,7 +1902,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     else
         try options.deps.load_startup_state(
             alloc,
-            cfg.gateway_provider.oauth_transport,
+            startup_transport.provider(),
             cfg.secret_store,
             cfg.default_model,
             cfg.default_agent_step_limit,
@@ -1751,6 +1911,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             options.settings_overrides,
         );
     defer startup.deinit(alloc);
+    defer command_auth.shutdown();
+    try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
     // Bind gateway chat traffic to a per-process connection pool and warm one
@@ -1771,7 +1933,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             pool.warmAsync(gateway_client.resolveChatUrlForWarmup(cfg.gateway_chat_url));
         } else |_| {}
     }
-    try checkHeadlessCancellation(options.deps);
 
     var permission_mode = toCorePermissionMode(startup.permission_mode);
     const mode_id: []const u8 = cfg.mode_registry.default_mode_id;
@@ -1799,7 +1960,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try options.deps.write_stderr(options.deps.stderr_ctx, notice);
     }
 
-    try app_lifecycle.applyWorkspaceLaunch(
+    try startup_state.applyWorkspaceLaunch(
         &startup,
         alloc,
         cfg.additional_directories,
@@ -1822,12 +1983,13 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     var owned_resumed_model: ?[]u8 = null;
     defer if (owned_resumed_model) |model| alloc.free(model);
+    // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
+    var presenter: ?ask_presentation.Runtime = null;
+    defer if (presenter) |*value| value.deinit();
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
     defer ctx.deinit();
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
-    var presenter: ?ask_presentation.Runtime = null;
-    defer if (presenter) |*value| value.deinit();
     var worker_events_drained = false;
     ctx.workspace_access = startup.takeWorkspaceAccess();
     ctx.output_mode = options.output_mode;
@@ -1861,6 +2023,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     ctx.permission_rules = try takeCorePermissionRules(alloc, &startup);
     ctx.context_enabled = startup.context_enabled;
     ctx.workspace_capture = startup.workspace_capture;
+    ctx.user_hooks = hooks_host.Runtime.init(std.heap.c_allocator, .{
+        .enabled = startup.experimental_hooks,
+        .home = io_mod.homeDir(),
+        .workspace_root = ctx.workspace_root,
+    }) catch |err| blk: {
+        debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+        break :blk null;
+    };
     if (comptime !host_target.is_wasm) {
         if (startup.sandbox_execution) ctx.sandbox_policy = sandbox_policy.loadForProcess(alloc);
     }
@@ -1993,17 +2163,22 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         null;
     if (token_pass_source) |source| {
         if (token_pass_check.name(alloc, source, ctx.api_key, ctx.account_id, ctx.gateway_team)) |named| {
-            token_pass_run = .{ .named = named, .home = io_mod.homeDir() };
+            token_pass_run = .{
+                .named = named,
+                .home = io_mod.homeDir(),
+                // A run that saves nothing (`--no-save`) leaves the saved answer as it was.
+                .use = if (options.save_session) .read_and_save else .read_only,
+            };
             token_pass_run.?.begin(
                 alloc,
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
                 .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
             );
-            token_pass_run.?.awaitAnswer(alloc, null);
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
                 ctx.requested_resume == null and
                 ctx.session.agent.history.items.len == 0;
+            if (nothing_chose_model) token_pass_run.?.awaitAnswer(alloc, null);
             // Without an answer, the catalog's Token Pass marks can answer for
             // the team; the turn reuses the catalog this loads.
             if (nothing_chose_model and !token_pass_run.?.has_pass and !token_pass_run.?.answered) {
@@ -2059,10 +2234,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     loaded_skills.dir = &.{};
     if (startup.context_enabled) {
         try ctx.checkCancellation();
+        var instructions: runtime_user_hooks.InstructionFilterState = .{ .lifecycle = ctx.lifecycleContext() };
         ctx.context_snapshot = try ctx.deps.context_registry.gatherDefaultSnapshot(alloc, .{
             .workspace_root = startup.workspace_root,
             .access_scope = ctx.workspace_access.scope(ctx.workspace_root),
             .context_limits = ctx.context_limits,
+            .instruction_filter = instructions.filter(),
         });
         try ctx.checkCancellation();
         for (ctx.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);
@@ -2134,7 +2311,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .model_prompt_overlay = cfg.prompt_policy.modelPromptOverlay(ctx.model),
         .skill_catalog = .{ .skills = loaded_skills.skills, .diagnostics = loaded_skills.diagnostics },
         .toolbox_mcp_servers = toolbox_mcp_servers,
-        .toolbox_behind = ctx.toolbox_behind.slice(),
+        .toolbox_behind = tool_projection.toolbox_builtins,
         .gateway_retry_count = cfg.gateway_retry_count,
         .gateway_chat_url = cfg.gateway_chat_url,
         .advertised_tool_names = tool_projection.advertised_names,
@@ -2178,11 +2355,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // When fx ask's own turn ended because its retry budget ran out, stop
     // waiting and let `ctx.deinit()` cancel and join any running subagents.
     while (ctx.subagent_host) |tree| {
+        try stopTreeOnTerminalHangUp(&ctx, tree, .none);
         if (ctx.retry_budget_exhausted) {
             tree.closeTree();
             break;
         }
-        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag(), true)) {
+        switch (tree.awaitMailOrQuiet(&ctx.worker, ctx.cancelFlag())) {
             .quiet, .stopped => break,
             .mail => {},
             // fx ask cannot show an approval, and main had its turn: refuse
@@ -2209,6 +2387,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         try ctx.checkCancellation();
         const history = try ctx.session.snapshotHistory(alloc);
         defer types.freeHistoryTurnSlice(alloc, history);
+        // The images the session holds, as the app's turns get them, so a
+        // message to a subagent names their saved files on this turn too.
+        const image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
+        defer types.freeImageAttachmentSlice(alloc, image_catalog);
         ctx.active_turn_id = turn_id;
         var follow = job;
         follow.turn_id = ctx.active_turn_id;
@@ -2216,9 +2398,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         follow.author = next.author;
         follow.delivery = .continuation;
         follow.images = &.{};
-        follow.authorized_image_catalog = &.{};
+        follow.authorized_image_catalog = image_catalog;
         follow.history = history;
         follow.unversioned_history_count = ctx.session.unversionedHistoryEnd();
+        try stopTreeOnTerminalHangUp(&ctx, tree, .dropped);
         debug_trace.eventf("mailbox", "ask_next_turn", .{ .turn_id = ctx.active_turn_id }, "author={s}", .{@tagName(next.author)});
         // runAskTurn ends the turn the take marked.
         turn_marked = false;
@@ -2233,10 +2416,20 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     return takePromptRunResult(&ctx, alloc);
 }
 
-/// Starts background title generation for a fresh saved session. The task runs
-/// concurrently with the first turn and is applied by `completeAskTitleTask`
-/// on every exit path. The locally derived title remains when generation is
-/// skipped or unavailable.
+/// Whether the mail loop had already taken a queued prompt when the terminal
+/// hung up. A taken prompt is dropped: its turn never runs.
+const QueuedPromptAtHangUp = enum { none, dropped };
+
+/// A terminal that hung up at a tool question ends the whole ask, not only the
+/// child that asked (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+/// `tree` is the ask's subagent host, or any value with a `closeTree` method.
+fn stopTreeOnTerminalHangUp(ctx: *AskContext, tree: anytype, queued_prompt: QueuedPromptAtHangUp) error{TerminalHungUp}!void {
+    if (!ctx.mcp_terminal_hung_up.load(.acquire)) return;
+    tree.closeTree();
+    debug_trace.logf("cli_ask", "terminal hung up: closed the subagent tree, queued_prompt_dropped={} reason=terminal_hung_up", .{queued_prompt == .dropped});
+    return error.TerminalHungUp;
+}
+
 /// Runs one of the ask's turns. Returns the ask's result when the turn ends
 /// it early: a permission it cannot ask for, or a failure in JSON output.
 /// `marked` says the worker already marks the turn, as the take of its mail
@@ -2263,7 +2456,9 @@ fn runAskTurn(
     ctx.takeTurnUsage();
     processed catch |err| switch (err) {
         error.NonInteractivePermissionRequired => {
-            try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            if (ctx.output_mode.streamsEvents() and !ctx.processInterruptRequested()) {
+                try flushUnclosedStreamToolEnds(ctx, .denied, "NonInteractivePermissionRequired");
+            }
             var result = try takePromptRunResult(ctx, alloc);
             result.exit_code = 1;
             result.error_code = "NonInteractivePermissionRequired";
@@ -2290,6 +2485,10 @@ fn runAskTurn(
     return null;
 }
 
+/// Starts background title generation for a fresh saved session. The task runs
+/// concurrently with the first turn and is applied by `completeAskTitleTask`
+/// on every exit path. The locally derived title remains when generation is
+/// skipped or unavailable.
 fn maybeStartAskTitleTask(
     ctx: *AskContext,
     setting_enabled: bool,
@@ -2414,6 +2613,11 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     else
         @constCast(&.{});
     errdefer if (resolved_provider.len > 0) alloc.free(resolved_provider);
+    const served_name: []u8 = if (ctx.served_model) |kept|
+        try alloc.dupe(u8, kept)
+    else
+        @constCast(&.{});
+    errdefer if (served_name.len > 0) alloc.free(served_name);
     const session_id = if (ctx.v2) |v2|
         // A session exists once its log is on disk (D90).
         try alloc.dupe(u8, if (v2.saved()) v2.id() else "")
@@ -2423,6 +2627,12 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
     const subagents = try takeSubagentUsage(ctx, alloc);
     errdefer subagent_usage.freeEntries(alloc, subagents);
 
+    const notices = try dupeJsonNotices(alloc, ctx.notice_log.items.items);
+    errdefer {
+        freeJsonNoticeTexts(alloc, notices);
+        if (notices.len > 0) alloc.free(notices);
+    }
+
     const tool_calls = try takeToolCallRecords(ctx, alloc);
 
     return .{
@@ -2431,11 +2641,16 @@ fn takePromptRunResult(ctx: *AskContext, alloc: Allocator) !PromptRunResult {
         .has_model_output = ctx.has_model_output,
         .final_output = final_output,
         .final_source = final_source,
+        .notices = notices,
+        .notices_dropped = ctx.notice_log.dropped,
         .interrupted = ctx.processInterruptRequested(),
         .output_write_failed = ctx.output_write_failed,
         .output_reader_gone = ctx.output_reader_gone,
+        .output_terminal_hung_up = ctx.output_terminal_hung_up,
+        .mcp_terminal_hung_up = ctx.mcp_terminal_hung_up.load(.acquire),
         .model = model,
         .resolved_provider = resolved_provider,
+        .served_model = served_name,
         .session_id = session_id,
         .tool_calls = tool_calls,
         .step_count = ctx.step_count,
@@ -2482,6 +2697,7 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
         .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
         .check_tool_availability = checkToolAvailability,
@@ -2499,23 +2715,15 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .commit_context_compaction = .{ .commit = commitContextCompaction },
         .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
         .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .session_log_turns = ctx.v2 != null,
         .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
         .record_usage = if (ctx.v2 != null) recordUsage else null,
         .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
         .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
         .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
         .propagate_grant = propagateGrant,
-        .push_event = pushEvent,
-        .push_text = pushText,
-        .push_tool_lifecycle = pushToolLifecycle,
-        .push_diff_block = pushDiffBlock,
-        .push_system_notice = pushSystemNotice,
-        .push_context_notice = pushContextNotice,
-        .push_session_notice = pushSessionNotice,
-        .push_route_recovery_status = pushRouteRecoveryStatus,
+        .emit_event = emitEvent,
         .begin_route_recovery_request = beginRouteRecoveryRequest,
-        .push_command_output_complete = pushCommandOutputComplete,
-        .push_http_error = pushHttpError,
         .refresh_gateway_credential = refreshGatewayCredential,
         .available_model_capabilities = availableModelCapabilities,
         .resolve_model_capabilities = resolveModelCapabilities,
@@ -2636,6 +2844,7 @@ fn availableModelCapabilities(raw_ctx: *anyopaque, model: []const u8) model_capa
 fn resolveModelOverride(raw_ctx: ?*anyopaque, alloc: Allocator, raw_model: []const u8) Allocator.Error!subagent_model_contract.ModelCatalogMatch {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx.?));
     const bundle = ctx.cfg.provider_set.select(ctx.provider);
+    if (!bundle.capabilities.authoritative_model_catalog) return .no_catalog;
     const catalog_provider = bundle.model_catalog orelse return .no_catalog;
     _ = ctx.capability_resolver.resolveWithin(
         ctx.alloc,
@@ -2721,11 +2930,17 @@ fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const
 }
 
 fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
+    const texts = try validateToolCallTexts(raw_ctx, arena, call);
+    if (texts.display_output) |d| arena.free(d);
+    return texts.result;
+}
+
+fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (try ctx.cfg.mode_registry.toolPolicyDeniedJson(arena, ctx.deps.tool_set, ctx.mode_id, call.name)) |reason| {
-        return .{ .failure = reason };
+        return .{ .result = .{ .failure = reason } };
     }
-    return tool_runtime.validateToolCall(ctx.toolContext(), arena, call);
+    return tool_runtime.validateToolCallTexts(ctx.toolContext(), arena, call);
 }
 
 fn checkToolAvailability(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -2743,7 +2958,8 @@ fn cliAdmissionContext(
         advertised_dynamic_tool_names,
     );
     tool_ctx.permission_review_turn = review_turn;
-    if (cliContextPermissionPromptAllowed(ctx)) {
+    const hung_up_prompt = cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle);
+    if (cliContextPermissionPromptAllowed(ctx) or hung_up_prompt) {
         tool_ctx.permission_prompter = .{
             .context = @ptrCast(ctx),
             .request_fn = requestCliPermission,
@@ -2876,6 +3092,7 @@ fn finishCliPermissionOutcome(
         call,
         "Permission required",
         null,
+        null,
     );
     return failPermissionOutcome(error.NonInteractivePermissionRequired);
 }
@@ -2945,6 +3162,7 @@ fn promptCliPermissionApproval(
     ctx: *AskContext,
     label: []const u8,
 ) !PermissionApprovalPromptResult {
+    if (cliPermissionPromptHungUp(ctx.output_mode, ctx.prompt_permissions, std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!cliContextPermissionPromptAllowed(ctx)) return .unavailable;
     // The approval prompt writes rows only when it can read an answer, which needs a
     // terminal on stdin. Only then does the presentation restart around it.
@@ -2975,6 +3193,13 @@ fn cliPermissionPromptAllowed(
         .raw, .terminal, .terminal_no_color => true,
         .json, .stream_events, .quiet => prompt_permissions and stdin_is_tty,
     };
+}
+
+/// Whether a permission prompt that would be allowed on a terminal stdin finds
+/// stdin hung up. Such a prompt ends the run quietly instead of refusing the
+/// action as noninteractive (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+fn cliPermissionPromptHungUp(output_mode: OutputMode, prompt_permissions: bool, stdin_fd: std.posix.fd_t) bool {
+    return cliPermissionPromptAllowed(output_mode, prompt_permissions, true) and terminal_hangup.terminalHungUp(stdin_fd);
 }
 
 fn cliContextPermissionPromptAllowed(ctx: *const AskContext) bool {
@@ -3158,6 +3383,7 @@ fn recordToolCallRejected(
     _: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    _: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
@@ -3181,6 +3407,7 @@ fn recordToolCallFailed(
     _: Allocator,
     call: ToolCall,
     model_output: []const u8,
+    _: ?[]const u8,
     command_result_json: ?[]const u8,
 ) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
@@ -3570,10 +3797,32 @@ fn reachWorkspace(raw_ctx: *anyopaque, dir: []const u8, tool_name: []const u8) v
 
 fn propagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
 
-fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
-    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
-    defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+/// fx ask's one sink for the agent loop's events, each lent for the call
+/// (`tests/tla/agent_runtime/TurnEvents.tla` InOrder).
+fn emitEvent(raw_ctx: *anyopaque, event: agent_runtime.TurnEvent) !void {
     switch (event) {
+        .worker => |worker| try pushWorkerEvent(raw_ctx, worker),
+        .text => |emission| try pushText(raw_ctx, emission),
+        // fx ask doesn't show the model's reasoning.
+        .reasoning_delta => {},
+        // fx ask shows no semantic notices, so it writes the plain text, and
+        // nothing for a notice that has none.
+        // A turn's failure text shows as any other notice.
+        .notice, .turn_failure_notice => |notice| if (notice.plain) |text| try pushSystemNotice(raw_ctx, text),
+        .hook_notice => |notice| try pushHookNotice(raw_ctx, notice.tone, notice.text),
+        .context_notice => |text| try pushContextNotice(raw_ctx, text),
+        .session_notice => |notice| try pushSessionNotice(raw_ctx, notice.topic, notice.text),
+        .http_error => |failure| try pushHttpError(raw_ctx, failure.status, failure.detail, failure.credential_source),
+    }
+}
+
+fn pushWorkerEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    switch (event) {
+        .tool_lifecycle => |lifecycle| try pushToolLifecycle(raw_ctx, lifecycle),
+        .diff_block => |payload| try pushDiffBlock(raw_ctx, payload),
+        .route_recovery_status => |status| try pushRouteRecoveryStatus(raw_ctx, status),
+        .command_output_complete => |lifecycle_id| try pushCommandOutputComplete(raw_ctx, lifecycle_id),
         .clear_route_recovery_status => {
             ctx.last_recovery_status = null;
             ctx.last_recovery_notice_kind = null;
@@ -3582,6 +3831,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: WorkerEvent) !void {
             if (ctx.resolved_provider) |old| ctx.alloc.free(old);
             ctx.resolved_provider = try ctx.alloc.dupe(u8, slug);
         },
+        .model_call => |record| try noteServedModel(ctx, record.served_model),
         .turn_phase_update => |update| {
             if (ctx.presenter) |presenter| {
                 presenter.setThinking(update.phase == .thinking) catch |err| {
@@ -3633,7 +3883,7 @@ fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => {},
         },
-        .operational => |text| switch (ctx.output_mode) {
+        .operational, .turn_failure, .saved_reply => |text| switch (ctx.output_mode) {
             .terminal, .terminal_no_color => try ctx.presenter.?.pushText(text),
             .quiet, .json, .stream_events, .raw => try ctx.writeStderr(text),
         },
@@ -3758,15 +4008,33 @@ fn resolvePathOrParent(alloc: Allocator, path: []const u8) Allocator.Error!?[]u8
         // Unresolvable targets stay unchanged at their original path.
         else => {},
     }
-    const dir = std.Io.Dir.path.dirname(path) orelse return null;
-    const base = std.Io.Dir.path.basename(path);
-    if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
-    const resolved_parent = io_mod.realpathAlloc(alloc, dir) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        // Unresolvable parent folders keep the original model path.
-        else => return null,
-    };
-    return try std.Io.Dir.path.join(alloc, &.{ resolved_parent, base });
+    var suffix_parts: std.ArrayList([]const u8) = .empty;
+    defer suffix_parts.deinit(alloc);
+
+    var cur = path;
+    while (true) {
+        const dir = std.Io.Dir.path.dirname(cur) orelse return null;
+        const base = std.Io.Dir.path.basename(cur);
+        if (base.len == 0 or std.mem.eql(u8, base, ".") or std.mem.eql(u8, base, "..")) return null;
+        try suffix_parts.append(alloc, base);
+        if (io_mod.realpathAlloc(alloc, dir)) |resolved_ancestor| {
+            defer alloc.free(resolved_ancestor);
+            var joined = try alloc.dupe(u8, resolved_ancestor);
+            errdefer alloc.free(joined);
+            var idx = suffix_parts.items.len;
+            while (idx > 0) {
+                idx -= 1;
+                const next = try std.Io.Dir.path.join(alloc, &.{ joined, suffix_parts.items[idx] });
+                alloc.free(joined);
+                joined = next;
+            }
+            return joined;
+        } else |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            // Walk up to the nearest existing ancestor; keep original path if none resolves.
+            else => cur = dir,
+        }
+    }
 }
 
 fn resolveStreamTargetInWorkspace(
@@ -4073,17 +4341,56 @@ fn onWebFetchProgress(raw_ctx: *anyopaque, _: []const u8, progress: types.WebFet
 
 fn pushSystemNotice(raw_ctx: *anyopaque, text: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    recordNotice(ctx, "system", "neutral", text);
     if (ctx.presenter) |presenter| return presenter.pushNotice(.{
         .topic = "",
         .tone = .neutral,
         .body = text,
     });
+    try writeNoticeLine(ctx, text);
+}
+
+fn pushHookNotice(raw_ctx: *anyopaque, tone: agent_runtime.HookNoticeTone, text: []const u8) !void {
+    const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    recordNotice(ctx, "hooks", switch (tone) {
+        .neutral => "neutral",
+        .warning => "warning",
+    }, text);
+    if (ctx.presenter) |presenter| return presenter.pushNotice(.{
+        .topic = "hooks",
+        .tone = switch (tone) {
+            .neutral => .neutral,
+            .warning => .warning,
+        },
+        .body = text,
+    });
+    // fx's text output has no warning prefix, so both tones print `[notice]`.
+    try writeNoticeLine(ctx, text);
+}
+
+/// Keeps a copy of a notice for `fx ask --json`. The notice still prints on stderr either way.
+fn recordNotice(ctx: *AskContext, topic: []const u8, tone: []const u8, text: []const u8) void {
+    if (!ctx.output_mode.capturesJson()) return;
+    ctx.notice_log.record(ctx.alloc, topic, tone, text);
+}
+
+fn writeNoticeLine(ctx: *AskContext, text: []const u8) !void {
     try ctx.writeStderr("[notice] ");
     try ctx.writeStderr(text);
     try ctx.writeStderr("\n");
 }
 
-fn pushSessionNotice(raw_ctx: *anyopaque, text: []const u8) !void {
+/// Keeps the model that answered in place of the requested one for
+/// `fx ask --json`. The last model call of the run decides: a call that
+/// matched the requested model clears what an earlier call kept. The
+/// person's notice comes from the agent's session notice path.
+fn noteServedModel(ctx: *AskContext, served: ?[]const u8) !void {
+    const kept: ?[]u8 = if (served) |name| try ctx.alloc.dupe(u8, name) else null;
+    if (ctx.served_model) |old| ctx.alloc.free(old);
+    ctx.served_model = kept;
+}
+
+fn pushSessionNotice(raw_ctx: *anyopaque, _: []const u8, text: []const u8) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (!try ctx.session.claimContextNotice(ctx.alloc, text)) return;
     try pushSystemNotice(raw_ctx, text);
@@ -4142,7 +4449,6 @@ fn pushRouteRecoveryStatus(raw_ctx: *anyopaque, status: types.RouteRecoveryStatu
 fn pushDiffBlock(raw_ctx: *anyopaque, payload: agent_runtime.DiffEntryPayload) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     if (ctx.presenter) |presenter| return presenter.pushDiffBlock(payload);
-    defer diff_mod.freeDiffEntryPayload(std.heap.c_allocator, payload);
     try ctx.writeStderr(payload.preview);
 }
 
@@ -4234,6 +4540,7 @@ fn respondToAskMcpInput(
     required: tool_mcp_runtime.InputRequired,
 ) anyerror![]const u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    if (ctx.mcp_terminal_hung_up.load(.acquire)) return error.TerminalHungUp;
     if (!ctx.mcp_elicitation_capabilities.any()) return error.McpInputRequired;
     return mcp_elicitation_interaction.respond(alloc, origin, required, .{
         .questioner = .{ .context = raw_ctx, .ask_fn = askTerminalMcpQuestion },
@@ -4250,18 +4557,68 @@ fn askTerminalMcpQuestion(
     lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
 ) anyerror!?[][]u8 {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    return askTerminalMcpQuestionAnswers(ctx, alloc, entries, deadline_ms, lifecycle_cancel_flag) catch |err| {
+        if (err == error.TerminalHungUp) ctx.mcp_terminal_hung_up.store(true, .release);
+        return err;
+    };
+}
+
+fn askTerminalMcpQuestionAnswers(
+    ctx: *AskContext,
+    alloc: Allocator,
+    entries: []const types.QuestionBatchEntry,
+    deadline_ms: i64,
+    lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
+) anyerror!?[][]u8 {
     if (!ctx.mcp_elicitation_capabilities.any()) return null;
+    // Checked before the presentation draws, so a terminal that hung up gets none of its rows (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+    if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) {
+        ctx.mcp_terminal_hung_up.store(true, .release);
+        return error.TerminalHungUp;
+    }
     const answers = try alloc.alloc([]u8, entries.len);
     var answered: usize = 0;
-    errdefer {
+    var keep = false;
+    var drop_reason: []const u8 = "error";
+    defer if (!keep) {
+        // Answers the user typed are dropped, so the trace names how many and why, never what (RULES.md R3.8).
+        if (answered > 0) debug_trace.logf("cli_ask", "dropped mcp question answers count={d} reason={s}", .{ answered, drop_reason });
         for (answers[0..answered]) |answer| alloc.free(answer);
         alloc.free(answers);
-    }
+    };
     // The prompt writes rows the presentation does not track, so the presentation
     // draws first and restarts below the prompt once the answers are read.
     if (ctx.presenter) |presenter| try presenter.beginOutsidePrompt();
     defer if (ctx.presenter) |presenter| presenter.endOutsidePrompt();
+    const complete = readAskMcpAnswers(ctx, alloc, entries, answers, &answered, deadline_ms, lifecycle_cancel_flag) catch |err| {
+        drop_reason = if (err == error.TerminalHungUp) "terminal_hung_up" else @errorName(err);
+        // Set before the defer above releases the lock, so a question that waits for the lock sees it.
+        if (err == error.TerminalHungUp) ctx.mcp_terminal_hung_up.store(true, .release);
+        return err;
+    };
+    if (!complete) {
+        drop_reason = "input_ended";
+        return null;
+    }
+    keep = true;
+    return answers;
+}
+
+/// Asks each entry on the terminal and stores its answer in `answers`. Returns false when the input ends with no answer.
+fn readAskMcpAnswers(
+    ctx: *AskContext,
+    alloc: Allocator,
+    entries: []const types.QuestionBatchEntry,
+    answers: [][]u8,
+    answered: *usize,
+    deadline_ms: i64,
+    lifecycle_cancel_flag: ?*const std.atomic.Value(bool),
+) anyerror!bool {
+    // Another question may have found the terminal gone while this one waited for the prompt.
+    if (ctx.mcp_terminal_hung_up.load(.acquire)) return error.TerminalHungUp;
     for (entries) |entry| {
+        // Checked before each prompt, so a terminal that hung up writes no prompt (`tests/tla/cli_hangup/CliHangup.tla` `GoneIsQuiet`).
+        if (ctx.deps.stdin_hung_up(ctx.deps.stdin_ctx)) return error.TerminalHungUp;
         try ctx.writeStderr("\n");
         try ctx.writeStderr(entry.question);
         try ctx.writeStderr("\n");
@@ -4289,13 +4646,13 @@ fn askTerminalMcpQuestion(
             lifecycle_cancel_flag,
         ) orelse {
             if (askAwakeMillis() >= deadline_ms) return error.McpInputTimedOut;
-            return null;
+            return false;
         };
         defer alloc.free(line);
-        answers[answered] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
-        answered += 1;
+        answers[answered.*] = try mapTerminalAnswer(alloc, entry.submission, entry.options, line);
+        answered.* += 1;
     }
-    return answers;
+    return true;
 }
 
 fn mapTerminalAnswer(
@@ -4380,7 +4737,7 @@ fn readAskTerminalLine(
         .deadline_ms = deadline_ms,
         .lifecycle_cancel_flag = lifecycle_cancel_flag,
     } });
-    select.concurrent(.line, readOwnedStdinLine, .{alloc}) catch |err| {
+    select.concurrent(.line, readAskStdinLine, .{ ctx.deps.read_stdin_line, ctx.deps.stdin_ctx, alloc }) catch |err| {
         watch.finish(&select);
         return err;
     };
@@ -4391,7 +4748,7 @@ fn readAskTerminalLine(
     return switch (event) {
         .line => |line_result| result: {
             watch.finish(&select);
-            break :result line_result catch null;
+            break :result try askLineFromResult(line_result);
         },
         // The stdin read cannot be stopped any other way, so it is cancelled.
         .watch => result: {
@@ -4401,11 +4758,34 @@ fn readAskTerminalLine(
     };
 }
 
-fn readOwnedStdinLine(alloc: Allocator) anyerror![]u8 {
+fn readAskStdinLine(read: ReadStdinLineFn, stdin_ctx: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
+    return read(stdin_ctx, alloc);
+}
+
+fn readOwnedStdinLine(_: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
+    return readOwnedLine(alloc, std.Io.File.stdin());
+}
+
+fn readOwnedLine(alloc: Allocator, file: std.Io.File) anyerror![]u8 {
     var read_buffer: [64 * 1024]u8 = undefined;
-    var reader = std.Io.File.stdin().reader(io_mod.getIo(), &read_buffer);
-    const line = try reader.interface.takeDelimiter('\n') orelse return error.EndOfStream;
-    return alloc.dupe(u8, line);
+    var reader = file.reader(io_mod.getIo(), &read_buffer);
+    const line = reader.interface.takeDelimiter('\n') catch |err| {
+        if (terminal_hangup.lineReadGone(file.handle, err, reader.err)) return error.TerminalHungUp;
+        return err;
+    };
+    const text = line orelse {
+        if (terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
+        return error.EndOfStream;
+    };
+    return alloc.dupe(u8, text);
+}
+
+fn askLineFromResult(line_result: anyerror![]u8) anyerror!?[]u8 {
+    const line = line_result catch |err| {
+        if (err == error.TerminalHungUp) return err;
+        return null;
+    };
+    return line;
 }
 
 fn askAwakeMillis() i64 {
@@ -4471,6 +4851,7 @@ const AskUsageProblem = union(enum) {
     flag: cli_flags.Failure,
     invalid_value: struct { flag: []const u8, value: []const u8 },
     config: cli_config.OverrideProblem,
+    resume_folder: []const u8,
 };
 
 const AskFlag = enum {
@@ -4566,7 +4947,9 @@ fn parseAskOptions(alloc: Allocator, args: []const [:0]const u8, stdin: StdinSou
             .@"resume" => {
                 const target = std.mem.trim(u8, value, " \t\r\n");
                 if (target.len == 0) return invalidAskValue(problem, match, value);
-                opts.resume_target = if (std.mem.eql(u8, target, "last")) .last else .{ .id = target };
+                const next = try parseAskResumeTarget(alloc, problem, target);
+                if (opts.resume_target) |*previous| freeAskResumeTarget(alloc, previous);
+                opts.resume_target = next;
             },
             // The parser rejects removed spellings before they get here.
             .resume_id => unreachable,
@@ -4608,9 +4991,32 @@ fn writeAskUsageProblem(alloc: Allocator, deps: RunDeps, problem: AskUsageProble
             defer alloc.free(message);
             try out.writer.print("fx ask: {s}", .{message});
         },
+        .resume_folder => |folder| try out.writer.print("fx ask: {f} is not a session folder in this profile", .{text_utils.terminalSafe(folder)}),
     }
     try out.writer.writeByte('\n');
     try deps.write_stderr(deps.stderr_ctx, out.written());
+}
+
+/// The resume target `fx ask --resume` names. A folder becomes the ID of the
+/// session it holds, and any other value is an ID. The caller owns an ID.
+fn parseAskResumeTarget(alloc: Allocator, problem: *AskUsageProblem, target: []const u8) !ResumeTarget {
+    if (std.mem.eql(u8, target, "last")) return .last;
+    if (!std.mem.startsWith(u8, target, "/")) return .{ .id = try alloc.dupe(u8, target) };
+    const id = session_adapter.sessionIdFromProfileFolder(alloc, io_mod.homeDir(), target) catch |err| switch (err) {
+        error.NotSessionFolder => {
+            problem.* = .{ .resume_folder = target };
+            return error.InvalidAskArgs;
+        },
+        error.OutOfMemory => return err,
+    };
+    return .{ .id = id };
+}
+
+fn freeAskResumeTarget(alloc: Allocator, target: *ResumeTarget) void {
+    switch (target.*) {
+        .last => {},
+        .id => |id| alloc.free(@constCast(id)),
+    }
 }
 
 fn invalidAskValue(problem: *AskUsageProblem, match: cli_flags.Match, value: []const u8) error{InvalidAskArgs} {
@@ -4701,6 +5107,7 @@ fn readPromptFromStdinSourceWithLimit(
 ) ![]u8 {
     const input = switch (stdin) {
         .real => blk: {
+            if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
             if (try std.Io.File.stdin().isTty(io_mod.getIo())) return error.MissingPrompt;
             break :blk try readPromptFromStdin(alloc, resource_byte_limit);
         },
@@ -4723,30 +5130,25 @@ fn readPromptFromStdinSourceWithLimit(
 }
 
 fn readPromptFromStdin(alloc: Allocator, resource_byte_limit: usize) ![]u8 {
-    const zio = io_mod.getIo();
-    var read_buf: [8192]u8 = undefined;
-    var r = std.Io.File.stdin().reader(zio, &read_buf);
-    return readPromptFromReader(alloc, &r.interface, resource_byte_limit);
+    return readPromptFromFile(alloc, std.Io.File.stdin(), resource_byte_limit);
 }
 
-fn readPromptFromReader(
-    alloc: Allocator,
-    reader: *std.Io.Reader,
-    resource_byte_limit: usize,
-) ![]u8 {
+fn readPromptFromFile(alloc: Allocator, file: std.Io.File, resource_byte_limit: usize) ![]u8 {
     const detection_limit = std.math.add(usize, resource_byte_limit, 1) catch
         return error.PromptResourceLimitExceeded;
-    const input = reader.allocRemaining(alloc, .limited(detection_limit)) catch |err| switch (err) {
+    var prompt_file = file;
+    var reader_err: ?anyerror = null;
+    const input = io_mod.readFileToEndWithReaderErr(alloc, &prompt_file, detection_limit, &reader_err) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.StreamTooLong => return error.PromptResourceLimitExceeded,
         else => {
-            if (ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+            if (terminal_hangup.lineReadGone(file.handle, error.ReadFailed, reader_err)) return error.TerminalHungUp;
             return error.PromptInputReadFailed;
         },
     };
-    if (input.len > resource_byte_limit) {
+    if (input.len == 0 and terminal_hangup.terminalInputGone(file.handle)) {
         alloc.free(input);
-        return error.PromptResourceLimitExceeded;
+        return error.TerminalHungUp;
     }
     return input;
 }
@@ -4832,6 +5234,10 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     try writer.print(",\"exit_code\":{d}", .{result.exit_code});
     try writer.writeAll(",\"model\":");
     try std.json.Stringify.value(result.model, .{}, writer);
+    if (result.served_model.len > 0) {
+        try writer.writeAll(",\"served_model\":");
+        try std.json.Stringify.value(result.served_model, .{}, writer);
+    }
     try writer.writeAll(",\"resolved_provider\":");
     if (result.resolved_provider.len > 0) {
         try std.json.Stringify.value(result.resolved_provider, .{}, writer);
@@ -4926,6 +5332,22 @@ fn writeFinalJsonFields(writer: *std.Io.Writer, result: PromptRunResult) !void {
     if (result.isPartial()) {
         try writer.writeAll(",\"partial\":true");
     }
+    // `notices` is always present, so a script reads what a person saw on stderr.
+    try writer.writeAll(",\"notices\":[");
+    for (result.notices, 0..) |notice, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"topic\":");
+        try std.json.Stringify.value(notice.topic, .{}, writer);
+        try writer.writeAll(",\"tone\":");
+        try std.json.Stringify.value(notice.tone, .{}, writer);
+        try writer.writeAll(",\"text\":");
+        try std.json.Stringify.value(notice.text, .{}, writer);
+        try writer.writeByte('}');
+    }
+    try writer.writeByte(']');
+    if (result.notices_dropped > 0) {
+        try writer.print(",\"notices_dropped\":{d}", .{result.notices_dropped});
+    }
 }
 
 /// The `usage` object of the result and of each of its `subagents`: one shape,
@@ -4954,7 +5376,7 @@ fn toCorePermissionMode(mode: anytype) PermissionMode {
     };
 }
 
-fn takeCorePermissionRules(_: Allocator, startup: *app_lifecycle.StartupState) !types.PermissionRuleSet {
+fn takeCorePermissionRules(_: Allocator, startup: *startup_state.StartupState) !types.PermissionRuleSet {
     return startup.takePermissionRules();
 }
 
@@ -4986,8 +5408,8 @@ fn loadStartupStateDefault(
     provider_override: ?model_provider.ProviderId,
     model_override: ?[]const u8,
     settings_overrides: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
-    return app_lifecycle.loadStartupStateForRunWithOverrides(
+) !startup_state.StartupState {
+    return startup_state.loadStartupStateForRunWithOverrides(
         alloc,
         transport,
         secret_store,
@@ -5022,6 +5444,7 @@ fn promptRealPermissionApproval(
 ) !PermissionApprovalPromptResult {
     const zio = io_mod.getIo();
     const stdin_tty = std.Io.File.stdin().isTty(zio) catch false;
+    if (terminal_hangup.terminalHungUp(std.Io.File.stdin().handle)) return error.TerminalHungUp;
     if (!stdin_tty) return .unavailable;
 
     try write_stderr(stderr_ctx, "fx wants to run:\n  ");
@@ -5032,10 +5455,10 @@ fn promptRealPermissionApproval(
     var read_buf: [256]u8 = undefined;
     var reader = std.Io.File.stdin().reader(zio, &read_buf);
     const line = reader.interface.takeDelimiter('\n') catch |err| {
-        if (ui_terminal.terminalGone(std.posix.STDIN_FILENO, err)) return error.TerminalHungUp;
+        if (terminal_hangup.lineReadGone(std.posix.STDIN_FILENO, err, reader.err)) return error.TerminalHungUp;
         return .deny;
     };
-    if (line == null and ui_terminal.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
+    if (line == null and terminal_hangup.terminalInputGone(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     const answer = std.mem.trim(u8, line orelse "", " \t\r\n");
     if (answer.len == 1 and (answer[0] == 'y' or answer[0] == 'Y')) return .approve;
     return .deny;
@@ -5049,13 +5472,18 @@ fn realStdinIsTty(_: ?*anyopaque) bool {
     return std.Io.File.stdin().isTty(io_mod.getIo()) catch false;
 }
 
+fn realStdinHungUp(_: ?*anyopaque) bool {
+    if (comptime host_target.is_wasm) return false;
+    return terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO);
+}
+
 fn realStdoutIsTty(_: ?*anyopaque) bool {
     return std.Io.File.stdout().isTty(io_mod.getIo()) catch false;
 }
 
 fn classifyRealOutputError(fd: std.posix.fd_t, err: anyerror, fallback: anyerror) anyerror {
     if (err == error.BrokenPipe) return error.OutputReaderGone;
-    if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+    if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
     return fallback;
 }
 
@@ -5210,8 +5638,8 @@ fn testConfig() Config {
     };
 }
 
-fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
-    var state = app_lifecycle.StartupState{ .agent_step_limit = default_agent_step_limit };
+fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
+    var state = startup_state.StartupState{ .agent_step_limit = default_agent_step_limit };
     errdefer state.deinit(alloc);
     state.workspace_root = try alloc.dupe(u8, "/tmp/fx-test");
     state.selected_model = try alloc.dupe(u8, default_model);
@@ -5219,8 +5647,8 @@ fn testMissingKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.
     return state;
 }
 
-fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
-    var state = app_lifecycle.StartupState{ .agent_step_limit = default_agent_step_limit };
+fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
+    var state = startup_state.StartupState{ .agent_step_limit = default_agent_step_limit };
     errdefer state.deinit(alloc);
     state.workspace_root = try alloc.dupe(u8, "/tmp/fx-test");
     state.credential = .{
@@ -5232,13 +5660,13 @@ fn testPresentKeyStartup(alloc: Allocator, _: oauth_transport.Provider, _: host.
     return state;
 }
 
-fn testMissingKeyAcknowledgedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testMissingKeyAcknowledgedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testMissingKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     state.yolo_acknowledged = true;
     return state;
 }
 
-fn testMissingKeyDiagnosticStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testMissingKeyDiagnosticStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testMissingKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.config_diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 1);
@@ -5249,7 +5677,7 @@ fn testMissingKeyDiagnosticStartup(alloc: Allocator, transport: oauth_transport.
     return state;
 }
 
-fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     errdefer state.deinit(alloc);
     state.configured_model = try alloc.dupe(u8, default_model);
@@ -5257,8 +5685,8 @@ fn testPresentKeySavedStartup(alloc: Allocator, transport: oauth_transport.Provi
 }
 
 fn testPushAssistantText(deps: *const agent_runtime.AgentRuntimeDeps, text: []const u8) !void {
-    try deps.push_text(deps.ctx, .{ .assistant_source = text });
-    try deps.push_text(deps.ctx, .{ .assistant_rendered = text });
+    try deps.emit(.{ .text = .{ .assistant_source = text } });
+    try deps.emit(.{ .text = .{ .assistant_rendered = text } });
 }
 
 fn testProcessQueuedPrompt(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, lifecycle: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
@@ -5272,11 +5700,11 @@ fn testProcessQueuedPromptRecoveryLifecycle(_: *agent_runtime.Agent, deps: *cons
     try std.testing.expect(semantic_presentation == null);
     try std.testing.expectEqual(hooks.ScopeKind.ask, lifecycle.scope.kind);
     // One-second refreshes of the same kind print once.
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 });
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying · attempt 2 · 2s"), .attempt = 2 });
-    try deps.push_event(deps.ctx, .clear_route_recovery_status);
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 2s · 0s"), .attempt = 1 } } });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{ .kind = .waiting, .text = testRecoveryText("Offline · next try in 1s · 1s"), .attempt = 1 } } });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{ .kind = .retrying, .text = testRecoveryText("Offline · retrying (try 2) · 2s"), .attempt = 2 } } });
+    try deps.emit(.{ .worker = .clear_route_recovery_status });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{ .kind = .recovered, .attempt = 2 } } });
     try testPushAssistantText(deps, "assistant text");
 }
 
@@ -5287,27 +5715,27 @@ fn testProcessQueuedPromptRecoveredThenFailed(_: *agent_runtime.Agent, deps: *co
     const begin = deps.begin_route_recovery_request.?;
     // The first step's request recovers from a 503.
     begin(deps.ctx);
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 1s · attempt 1 · 0s"), .attempt = 1 });
-    try deps.push_event(deps.ctx, .clear_route_recovery_status);
-    try deps.push_route_recovery_status(deps.ctx, .{ .kind = .recovered, .attempt = 2 });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{ .kind = .waiting, .text = testRecoveryText("Gateway error · next try in 1s · attempt 1 · 0s"), .attempt = 1 } } });
+    try deps.emit(.{ .worker = .clear_route_recovery_status });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{ .kind = .recovered, .attempt = 2 } } });
     // The second step's request fails with HTTP 400 on its first try.
     begin(deps.ctx);
-    try deps.push_http_error(deps.ctx, .bad_request, "bad request body", null);
+    try deps.emit(.{ .http_error = .{ .status = .bad_request, .detail = "bad request body", .credential_source = null } });
     return error.ModelError;
 }
 
 fn testProcessQueuedPromptRetryAdmissionFailure(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try deps.push_route_recovery_status(deps.ctx, .{
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{
         .kind = .waiting,
         .text = testRecoveryText("Gateway error · next try in 4s · attempt 1 · 0s"),
         .attempt = 1,
-    });
-    try deps.push_route_recovery_status(deps.ctx, .{
+    } } });
+    try deps.emit(.{ .worker = .{ .route_recovery_status = .{
         .kind = .terminal_provider_error,
         .attempt = 1,
         .diagnostic = types.ModelFailureDiagnostic.init("TestProviderSerializationFailed"),
-    });
+    } } });
     return error.TestProviderSerializationFailed;
 }
 
@@ -5332,8 +5760,8 @@ fn testProcessQueuedPromptRepeatsSkillDiagnostic(agent: *agent_runtime.Agent, de
     var notice: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer notice.deinit();
     try skill_runtime.writeDiagnosticSummary(std.testing.allocator, &notice.writer, &diagnostics);
-    try deps.push_context_notice.?(deps.ctx, notice.written());
-    try deps.push_context_notice.?(deps.ctx, notice.written());
+    try deps.emit(.{ .context_notice = notice.written() });
+    try deps.emit(.{ .context_notice = notice.written() });
     try testProcessQueuedPrompt(agent, deps, semantic_presentation, lifecycle, cfg, job);
 }
 
@@ -5415,39 +5843,24 @@ fn testProcessQueuedPromptChecksInjectedToolSet(_: *agent_runtime.Agent, deps: *
 
 fn testProcessQueuedPromptHttp413(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try deps.push_http_error(
-        deps.ctx,
-        .payload_too_large,
-        "provider payload rejected\n\nprompt_too_long=true\nProvider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed.",
-        null,
-    );
+    try deps.emit(.{ .http_error = .{ .status = .payload_too_large, .detail = "provider payload rejected\n\nprompt_too_long=true\nProvider rejected the prompt as too large. Latest local tool evidence remains in session history/result handles; no local tool actions were replayed.", .credential_source = null } });
 }
 
 fn testProcessQueuedPromptRestrictedProvider(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, _: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try deps.push_http_error(
-        deps.ctx,
-        .forbidden,
-        "{\"error\":{\"message\":\"Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer\",\"type\":\"no_providers_available\",\"param\":{\"name\":\"RestrictedProvidersError\",\"message\":\"Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer\"}},\"providerMetadata\":{\"gateway\":{\"routing\":{}}}}",
-        null,
-    );
+    try deps.emit(.{ .http_error = .{ .status = .forbidden, .detail = "{\"error\":{\"message\":\"Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer\",\"type\":\"no_providers_available\",\"param\":{\"name\":\"RestrictedProvidersError\",\"message\":\"Your team has restricted access to this provider. Contact the owner of the account for more details. Providers considered: wafer\"}},\"providerMetadata\":{\"gateway\":{\"routing\":{}}}}", .credential_source = null } });
 }
 
 fn testProcessQueuedPromptUnauthorized(_: *agent_runtime.Agent, deps: *const agent_runtime.AgentRuntimeDeps, semantic_presentation: ?agent_runtime.SemanticPresentationSink, _: agent_runtime.LifecycleContext, _: agent_runtime.Config, job: worker_runtime.QueuedPrompt) !void {
     try std.testing.expect(semantic_presentation == null);
-    try deps.push_http_error(
-        deps.ctx,
-        .unauthorized,
-        "provider rejected secret-key body",
-        job.credential_source,
-    );
+    try deps.emit(.{ .http_error = .{ .status = .unauthorized, .detail = "provider rejected secret-key body", .credential_source = job.credential_source } });
 }
 
 var test_initialize_session_store_calls: usize = 0;
 var test_image_preflight_startup_calls: usize = 0;
 var test_image_preflight_process_calls: usize = 0;
 
-fn testCountImagePreflightStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testCountImagePreflightStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     test_image_preflight_startup_calls += 1;
     return testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
 }
@@ -5512,7 +5925,7 @@ fn testLoadNoSkills(
     _: Allocator,
     _: []const u8,
     _: skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills {
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills {
     return .{};
 }
 
@@ -5520,7 +5933,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
     alloc: Allocator,
     _: []const u8,
     _: skill_contract.RootPolicy,
-) app_runtime_setup.LoadSkillsError!app_runtime_setup.LoadedSkills {
+) skill_loading.LoadSkillsError!skill_loading.LoadedSkills {
     const skills = try alloc.alloc(skill_runtime.Skill, 1);
     errdefer alloc.free(skills);
     const name = try alloc.dupe(u8, "visible");
@@ -5553,7 +5966,7 @@ fn testLoadTruncatedSkillsWithDiagnostic(
     };
 }
 
-fn testPresentKeyTruncatedSkillCatalogStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testPresentKeyTruncatedSkillCatalogStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testPresentKeyNoContextStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     state.context_limits.skill_catalog_bytes = .{
         .value = .{ .bytes = 0 },
@@ -5724,7 +6137,7 @@ const test_cli_context_registry = context_contract.Registry{ .default_provider =
     .append_transient_fn = TestContextRegistryFixture.appendTransient,
 } };
 
-fn testPresentKeyNoContextStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !app_lifecycle.StartupState {
+fn testPresentKeyNoContextStartup(alloc: Allocator, transport: oauth_transport.Provider, secret_store: host.SecretStore, default_model: []const u8, default_agent_step_limit: usize, _: ?model_provider.ProviderId, _: ?[]const u8, _: []const config_runtime.SettingOverride) !startup_state.StartupState {
     var state = try testPresentKeyStartup(alloc, transport, secret_store, default_model, default_agent_step_limit, null, null, &.{});
     state.context_enabled = false;
     return state;
@@ -5742,7 +6155,13 @@ fn testPromptRunDeps(stdout_capture: *TestCapture, stderr_capture: *TestCapture,
         .context_registry = test_no_context_registry,
         .tool_set = builtin_tools.advertisement_set,
         .process_queued_prompt = testProcessQueuedPrompt,
+        .stdin_hung_up = testStdinNotHungUp,
     };
+}
+
+/// Keeps a test's MCP questions off the test runner's own stdin.
+fn testStdinNotHungUp(_: ?*anyopaque) bool {
+    return false;
 }
 
 fn testPromptRunDepsWithProcess(stdout_capture: *TestCapture, stderr_capture: *TestCapture, process: ProcessQueuedPromptFn) RunDeps {
@@ -6686,17 +7105,50 @@ test "parse options names a missing flag value and reports empty tty input as mi
     try std.testing.expectError(error.MissingPrompt, parseOptionsWithStdin(std.testing.allocator, &.{}, .tty));
 }
 
-test "stdin prompt resource limit accepts exact bytes and rejects one over without a partial prompt" {
+fn promptFromPipeForTest(alloc: Allocator, bytes: []const u8, resource_byte_limit: usize) ![]u8 {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer read_end.close(io_mod.getIo());
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try write_end.writeStreamingAll(io_mod.getIo(), bytes);
+    write_end.close(io_mod.getIo());
+    return readPromptFromFile(alloc, read_end, resource_byte_limit);
+}
+
+test "FXC-2444: readPromptFromFile reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
+    defer file.close(io_mod.getIo());
+    const input = try readPromptFromFile(std.testing.allocator, file, 1 << 20);
+    defer std.testing.allocator.free(input);
+    try std.testing.expect(std.mem.startsWith(u8, input, "Name:"));
+}
+
+test "FXC-2444: readPromptFromFile reads a piped prompt and keeps the exact resource limit" {
     const alloc = std.testing.allocator;
-    var exact_reader = std.Io.Reader.fixed("12345678");
-    const exact = try readPromptFromReader(alloc, &exact_reader, 8);
+    const piped = try promptFromPipeForTest(alloc, "piped prompt\n", 64);
+    defer alloc.free(piped);
+    try std.testing.expectEqualStrings("piped prompt\n", piped);
+
+    const exact = try promptFromPipeForTest(alloc, "12345678", 8);
     defer alloc.free(exact);
     try std.testing.expectEqualStrings("12345678", exact);
 
-    var over_reader = std.Io.Reader.fixed("123456789");
     try std.testing.expectError(
         error.PromptResourceLimitExceeded,
-        readPromptFromReader(alloc, &over_reader, 8),
+        promptFromPipeForTest(alloc, "123456789", 8),
+    );
+}
+
+test "stdin prompt resource limit accepts exact bytes and rejects one over without a partial prompt" {
+    const alloc = std.testing.allocator;
+    const exact = try promptFromPipeForTest(alloc, "12345678", 8);
+    defer alloc.free(exact);
+    try std.testing.expectEqualStrings("12345678", exact);
+
+    try std.testing.expectError(
+        error.PromptResourceLimitExceeded,
+        promptFromPipeForTest(alloc, "123456789", 8),
     );
 
     try std.testing.expectError(
@@ -6714,11 +7166,91 @@ test "stdin prompt reader propagates allocation failure" {
         testing_allocator.no_resize,
         .{ .fail_index = 0 },
     );
-    var reader = std.Io.Reader.fixed("prompt");
     try std.testing.expectError(
         error.OutOfMemory,
-        readPromptFromReader(failing.allocator(), &reader, 8),
+        promptFromPipeForTest(failing.allocator(), "prompt", 8),
     );
+}
+
+test "a prompt read on a revoked terminal is a hang-up, not a failed read" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    try std.testing.expectError(error.TerminalHungUp, readPromptFromFile(std.testing.allocator, slave, 64));
+}
+
+test "an MCP question line read on a revoked terminal is a hang-up, not an empty answer" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    try std.testing.expectError(error.TerminalHungUp, readOwnedLine(std.testing.allocator, slave));
+}
+
+test "a hang-up while reading an MCP question ends the ask, and any other read error only declines it" {
+    try std.testing.expectError(error.TerminalHungUp, askLineFromResult(error.TerminalHungUp));
+    try std.testing.expect((try askLineFromResult(error.EndOfStream)) == null);
+}
+
+test "json notices keep at most 100 copies, each cut to 2000 bytes on a character boundary" {
+    const alloc = std.testing.allocator;
+    var log: JsonNoticeLog = .{};
+    defer log.deinit(alloc);
+    const long = try alloc.alloc(u8, 2001);
+    defer alloc.free(long);
+    @memset(long, 'a');
+    long[1999] = 0xC3; // the first byte of a two-byte character that starts before the cut
+    long[2000] = 0xA9; // its second byte, which the cut must not keep
+    log.record(alloc, "hooks", "neutral", long);
+    try std.testing.expectEqual(@as(usize, 1), log.items.items.len);
+    const kept = log.items.items[0].text;
+    try std.testing.expectEqual(@as(usize, 1999), kept.len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+    for (0..101) |_| log.record(alloc, "system", "neutral", "again");
+    try std.testing.expectEqual(@as(usize, 100), log.items.items.len);
+    try std.testing.expectEqual(@as(usize, 2), log.dropped);
+}
+
+test "final ask json lists the notices the run showed, in order, and counts the ones it did not keep" {
+    const alloc = std.testing.allocator;
+    var log: JsonNoticeLog = .{};
+    defer log.deinit(alloc);
+    log.record(alloc, "hooks", "warning", "Hook guard failed: exited with code 1");
+    log.record(alloc, "system", "neutral", "A hook blocked this prompt: blocked by policy");
+    log.dropped = 3;
+    const result = PromptRunResult{
+        .exit_code = 1,
+        .assistant_output = try alloc.dupe(u8, "ok"),
+        .notices = try dupeJsonNotices(alloc, log.items.items),
+        .notices_dropped = log.dropped,
+    };
+    defer result.deinit(alloc);
+    const rendered = try renderFinalJsonResult(alloc, result);
+    defer alloc.free(rendered);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, rendered, .{});
+    defer parsed.deinit();
+    const items = parsed.value.object.get("notices").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), items.len);
+    try std.testing.expectEqualStrings("hooks", items[0].object.get("topic").?.string);
+    try std.testing.expectEqualStrings("warning", items[0].object.get("tone").?.string);
+    try std.testing.expectEqualStrings("Hook guard failed: exited with code 1", items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("system", items[1].object.get("topic").?.string);
+    try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("notices_dropped").?.integer);
 }
 
 test "stdin prompt errors keep exact structured names" {
@@ -6726,14 +7258,14 @@ test "stdin prompt errors keep exact structured names" {
     const overflow = try renderResultObject(alloc, .{ .exit_code = 1, .assistant_output = &.{}, .error_code = "PromptResourceLimitExceeded" }, false);
     defer alloc.free(overflow);
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptResourceLimitExceeded\"}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptResourceLimitExceeded\",\"notices\":[]}\n",
         overflow,
     );
 
     const read_failure = try renderResultObject(alloc, .{ .exit_code = 1, .assistant_output = &.{}, .error_code = "PromptInputReadFailed" }, false);
     defer alloc.free(read_failure);
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptInputReadFailed\"}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptInputReadFailed\",\"notices\":[]}\n",
         read_failure,
     );
 }
@@ -6750,7 +7282,7 @@ test "image preparation failure has stable text and JSON contracts" {
     const json = try renderResultObject(alloc, .{ .exit_code = 1, .assistant_output = &.{}, .error_code = @errorName(error.ImagePreparationFailed) }, false);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"ImagePreparationFailed\"}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"ImagePreparationFailed\",\"notices\":[]}\n",
         json,
     );
 }
@@ -6779,7 +7311,7 @@ test "unresolved image capability has actionable text and stable JSON code" {
     }, false);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"ModelImageCapabilityUnavailable\"}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"ModelImageCapabilityUnavailable\",\"notices\":[]}\n",
         json,
     );
 }
@@ -6810,7 +7342,7 @@ test "stdin read failure has distinct text and JSON output contracts" {
         try runWithDeps(alloc, &.{"--json"}, testConfig(), deps),
     );
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptInputReadFailed\"}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"PromptInputReadFailed\",\"notices\":[]}\n",
         stdout_capture.bytes.items,
     );
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
@@ -7060,7 +7592,7 @@ fn testLoadStartupStateWithCancellation(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     const state = try testPresentKeyStartup(
         alloc,
         transport,
@@ -7238,6 +7770,11 @@ test "headless ask redelivers consumed SIGINT after restoring the previous handl
     scope.restoreAndRedeliver();
 
     try std.testing.expectEqual(@as(usize, 1), test_previous_sigint_count.load(.seq_cst));
+    // Redelivery stops every process group run, as fx does before it ends;
+    // the test binary goes on, so a later test must still start one.
+    const later = try process_group.run(std.testing.allocator, std.testing.io, .{ .argv = &.{ "/bin/sh", "-c", "exit 0" } });
+    std.testing.allocator.free(later.stdout);
+    std.testing.allocator.free(later.stderr);
 }
 
 test "headless ask returns nonzero when the restored SIGINT handler returns" {
@@ -7455,14 +7992,16 @@ test "fx ask's prompt channel needs a terminal, not an MCP host" {
         .{ .mode = .terminal, .stdin_tty = false, .stderr_tty = true, .expected = false },
         .{ .mode = .terminal, .stdin_tty = true, .stderr_tty = false, .expected = false },
     };
+    var hung_up = std.atomic.Value(bool).init(false);
     for (cases) |case| {
         const capabilities = askElicitationCapabilities(case.mode, case.stdin_tty, case.stderr_tty);
-        const responder = askInputResponder(&anchor, capabilities);
+        const responder = askInputResponder(&anchor, capabilities, &hung_up);
         try std.testing.expectEqual(case.expected, responder != null);
         if (responder) |value| {
             try std.testing.expect(value.capabilities.form);
             try std.testing.expect(value.legacy_url_manual_completion);
             try std.testing.expect(value.context == @as(*anyopaque, &anchor));
+            try std.testing.expect(value.hung_up == &hung_up);
         }
     }
 }
@@ -7654,7 +8193,7 @@ test "fx ask skips sound notification handlers and terminal bells even when soun
             provider_override: ?model_provider.ProviderId,
             model_override: ?[]const u8,
             settings_overrides: []const config_runtime.SettingOverride,
-        ) !app_lifecycle.StartupState {
+        ) !startup_state.StartupState {
             var state = try testPresentKeyStartup(
                 gpa,
                 transport,
@@ -7689,7 +8228,7 @@ test "fx ask skips sound notification handlers and terminal bells even when soun
                 .invocation = .{ .scope = lifecycle.scope, .turn_id = job.turn_id },
                 .outcome = .completed,
             });
-            try runtime_deps.push_text(runtime_deps.ctx, .{ .assistant_source = "silent\n" });
+            try runtime_deps.emit(.{ .text = .{ .assistant_source = "silent\n" } });
         }
     };
     Fixture.calls = 0;
@@ -7782,6 +8321,23 @@ test "fx ask permission prompt policy requires explicit captured-mode opt in and
             ),
         );
     }
+}
+
+test "a permission prompt that stdin would allow is a hang-up only when stdin hung up" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, true, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    _ = std.c.close(pty.master);
+    try std.testing.expect(cliPermissionPromptHungUp(.json, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.stream_events, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.quiet, true, pty.slave));
+    try std.testing.expect(cliPermissionPromptHungUp(.terminal, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.json, false, pty.slave));
+    try std.testing.expect(!cliPermissionPromptHungUp(.quiet, false, pty.slave));
 }
 
 test "fx ask captured permission prompt opt in uses the existing prompter" {
@@ -8617,6 +9173,15 @@ test "parse options rejects model-unsafe prompt text from arguments and stdin" {
     );
 }
 
+test "fx ask --resume refuses a folder that is not a session folder in the profile" {
+    var problem: AskUsageProblem = .none;
+    try std.testing.expectError(
+        error.InvalidAskArgs,
+        parseAskOptions(std.testing.allocator, &.{ "--resume", "/Users/example/outside/session-789", "continue" }, .tty, &problem),
+    );
+    try std.testing.expectEqualStrings("/Users/example/outside/session-789", problem.resume_folder);
+}
+
 test "the removed --resume-id spelling fails with a hint" {
     var problem: AskUsageProblem = .none;
     try std.testing.expectError(
@@ -8870,7 +9435,7 @@ test "ask JSON lists each subagent with its own usage in the shape of the result
         "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[]," ++
             "\"usage\":{\"input_tokens\":1,\"output_tokens\":2}," ++
             "\"subagents\":[{\"name\":\"alpha\",\"id\":\"child_a\",\"usage\":{\"input_tokens\":7000,\"output_tokens\":70,\"cache_read_tokens\":700,\"cache_write_tokens\":0}}," ++
-            "{\"name\":null,\"id\":\"child_b\",\"usage\":{\"input_tokens\":null,\"output_tokens\":null}}]}\n",
+            "{\"name\":null,\"id\":\"child_b\",\"usage\":{\"input_tokens\":null,\"output_tokens\":null}}],\"notices\":[]}\n",
         json,
     );
 }
@@ -8885,7 +9450,7 @@ test "ask JSON has no subagents field when no subagent worked" {
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "subagents") == null);
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2},\"notices\":[]}\n",
         json,
     );
 }
@@ -8911,7 +9476,7 @@ test "render final JSON preserves shape escaping order and newline" {
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
-        "{\"output\":\"hello \\\"zig\\\"\\n\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model-x\",\"resolved_provider\":null,\"session_id\":\"123\",\"steps\":2,\"tool_calls\":[{\"name\":\"read_file\",\"status\":\"success\"}],\"usage\":{\"input_tokens\":null,\"output_tokens\":null}}\n",
+        "{\"output\":\"hello \\\"zig\\\"\\n\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model-x\",\"resolved_provider\":null,\"session_id\":\"123\",\"steps\":2,\"tool_calls\":[{\"name\":\"read_file\",\"status\":\"success\"}],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n",
         json,
     );
 }
@@ -8928,7 +9493,7 @@ test "render final JSON emits empty tool call array" {
     defer alloc.free(json);
 
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null}}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n",
         json,
     );
 }
@@ -8950,7 +9515,7 @@ test "render final JSON reports the successful recovery attempt" {
     // The module shape (decision 38): `recovered` carries the attempt and,
     // when a send failed, the cause. This status has no failure, so it
     // carries only the attempt, with no message, budget, or delay fields.
-    try std.testing.expect(std.mem.find(u8, json, ",\"recovery\":{\"state\":\"recovered\",\"attempt\":3}}") != null);
+    try std.testing.expect(std.mem.find(u8, json, ",\"recovery\":{\"state\":\"recovered\",\"attempt\":3},\"notices\":[]}") != null);
 }
 
 test "render final JSON names what a needs-you status needs" {
@@ -9193,7 +9758,7 @@ test "fx ask JSON records permission-denied tool calls as error status" {
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", "{\"kind\":\"command\"}");
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, "{\"kind\":\"command\"}");
 
     try std.testing.expectEqual(@as(usize, 1), ctx.tool_call_records.items.len);
     try std.testing.expectEqualStrings("shell", ctx.tool_call_records.items[0].name);
@@ -9289,7 +9854,7 @@ test "fx ask JSON preserves shell action and runtime error identity" {
         .id = "shell-invalid-action",
         .name = "shell",
         .arguments_json = "{\"action\":\"legacy\"}",
-    }, "Invalid shell action", null);
+    }, "Invalid shell action", null, null);
 
     const records = try takeToolCallRecords(&ctx, alloc);
     const result = PromptRunResult{
@@ -9419,7 +9984,7 @@ test "fx ask JSON permission-denied capture is best effort under allocation fail
         .id = "cmd",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf secret\"}",
-    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null);
+    }, "{\"error\":{\"type\":\"tool_permission_denied\"}}", null, null);
 
     try std.testing.expectEqual(@as(usize, 0), ctx.tool_call_records.items.len);
 }
@@ -9674,7 +10239,7 @@ test "json run with missing API key prints diagnostic then final object" {
     try std.testing.expectEqual(@as(u8, 1), exit_code);
     try std.testing.expectEqualStrings("fx ask: " ++ credentials.missing_credential_message ++ "\n", stderr_capture.bytes.items);
     try std.testing.expectEqualStrings(
-        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"MissingCredentials\"}\n",
+        "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"MissingCredentials\",\"notices\":[]}\n",
         stdout_capture.bytes.items,
     );
 }
@@ -9833,8 +10398,8 @@ test "default fx ask preserves project context gathering error mappings" {
         json: ?[]const u8,
     }{
         .{ .err = error.OutOfMemory, .json = null },
-        .{ .err = error.NoSpaceLeft, .json = "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"NoSpaceLeft\"}\n" },
-        .{ .err = error.WriteFailed, .json = "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"WriteFailed\"}\n" },
+        .{ .err = error.NoSpaceLeft, .json = "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"NoSpaceLeft\",\"notices\":[]}\n" },
+        .{ .err = error.WriteFailed, .json = "{\"output\":\"\",\"final_output\":\"\",\"exit_code\":1,\"model\":\"\",\"resolved_provider\":null,\"session_id\":\"\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"error\":\"WriteFailed\",\"notices\":[]}\n" },
     };
 
     for (cases) |case| {
@@ -9888,7 +10453,7 @@ test "quiet suppresses streaming while quiet json captures final output" {
     const json_exit = try runWithDeps(alloc, &.{ "--quiet", "--json", "hello" }, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup));
     try std.testing.expectEqual(@as(u8, 0), json_exit);
     try std.testing.expect(std.mem.startsWith(u8, stdout_capture.bytes.items, "{\"output\":\"assistant text\",\"final_output\":\"\",\"exit_code\":0,\"model\":\"model\",\"resolved_provider\":null,\"session_id\":\""));
-    try std.testing.expect(std.mem.endsWith(u8, stdout_capture.bytes.items, "\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null}}\n"));
+    try std.testing.expect(std.mem.endsWith(u8, stdout_capture.bytes.items, "\",\"steps\":0,\"tool_calls\":[],\"usage\":{\"input_tokens\":null,\"output_tokens\":null},\"notices\":[]}\n"));
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
@@ -9915,7 +10480,7 @@ test "fx ask JSON recovery keeps stdout structured and reports progress on stder
     try std.testing.expect(recovery.get("message") == null);
     // A host that cannot redraw prints a status only when its kind or attempt changes.
     try std.testing.expectEqualStrings(
-        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying · attempt 2 · 2s\n",
+        "[notice] Offline · next try in 2s · 0s\n[notice] Offline · retrying (try 2) · 2s\n",
         stderr_capture.bytes.items,
     );
 }
@@ -10045,31 +10610,31 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
     ctx.output_mode = .raw;
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.push_text(deps.ctx, .{ .assistant_rendered = rendered_span });
-    for (source_spans) |span| try deps.push_text(deps.ctx, .{ .assistant_source = span });
+    try deps.emit(.{ .text = .{ .assistant_rendered = rendered_span } });
+    for (source_spans) |span| try deps.emit(.{ .text = .{ .assistant_source = span } });
 
     try std.testing.expectEqualStrings(source_output, stdout_capture.bytes.items);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
     try std.testing.expectEqual(@as(usize, 0), ctx.assistant_output.items.len);
 
-    try deps.push_tool_lifecycle(deps.ctx, .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{
         .authoritative_started = .{
             .id = .{ .turn_id = 1, .call_id = "read_1" },
             .reconciles_provisional_call_id = null,
             .tool_name = "read_file",
             .activity_kind = .read,
         },
-    });
+    } } });
     try std.testing.expectEqual(@as(usize, 1), ctx.step_count);
-    try deps.push_tool_lifecycle(deps.ctx, .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{
         .progress = .{
             .id = .{ .turn_id = 1, .call_id = "read_1" },
             .text = "Reading src/main.zig",
         },
-    });
+    } } });
     try std.testing.expectEqualStrings("Reading src/main.zig\n", stderr_capture.bytes.items);
-    try deps.push_text(deps.ctx, .{ .assistant_source = "after **tool**\n" });
-    try deps.push_text(deps.ctx, .{ .operational = "diagnostic\n" });
+    try deps.emit(.{ .text = .{ .assistant_source = "after **tool**\n" } });
+    try deps.emit(.{ .text = .{ .operational = "diagnostic\n" } });
 
     try std.testing.expectEqualStrings(
         source_output ++ "\nafter **tool**\n",
@@ -10096,9 +10661,9 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
     json_ctx.output_mode = .json;
 
     const json_deps = agentRuntimeDeps(&json_ctx);
-    try json_deps.push_text(json_deps.ctx, .{ .assistant_rendered = rendered_span });
-    for (source_spans) |span| try json_deps.push_text(json_deps.ctx, .{ .assistant_source = span });
-    try json_deps.push_text(json_deps.ctx, .{ .operational = "diagnostic\n" });
+    try json_deps.emit(.{ .text = .{ .assistant_rendered = rendered_span } });
+    for (source_spans) |span| try json_deps.emit(.{ .text = .{ .assistant_source = span } });
+    try json_deps.emit(.{ .text = .{ .operational = "diagnostic\n" } });
     const finished = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
         .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("prompt") },
@@ -10106,7 +10671,8 @@ test "CLI tagged stream routes source output rendering and diagnostics by mode" 
         } },
         .terminal_outcome = .completed,
     });
-    try json_deps.push_event(json_deps.ctx, .{ .finish_prompt = finished });
+    defer types.freeFinishedPrompt(std.heap.c_allocator, finished);
+    try json_deps.emit(.{ .worker = .{ .finish_prompt = finished } });
 
     try std.testing.expectEqualStrings(source_output, json_ctx.assistant_output.items);
     try std.testing.expectEqualStrings("final answer", json_ctx.final_output.items);
@@ -10149,7 +10715,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            try deps.push_text(deps.ctx, .{ .assistant_source = "One question first." });
+            try deps.emit(.{ .text = .{ .assistant_source = "One question first." } });
             _ = try executeToolCallAuthorized(@ptrCast(&ctx), .{
                 .call_allocator = arena,
                 .result_allocator = arena,
@@ -10159,7 +10725,7 @@ test "a question starts a new paragraph in raw and JSON output, as a tool does" 
                 .advertised_dynamic_tool_names = &.{},
                 .max_tool_result_bytes = 4096,
             });
-            try deps.push_text(deps.ctx, .{ .assistant_source = "Done after the question." });
+            try deps.emit(.{ .text = .{ .assistant_source = "Done after the question." } });
 
             const written = if (mode == .json) ctx.assistant_output.items else stdout_capture.bytes.items;
             try std.testing.expectEqualStrings("One question first.\n\nDone after the question.", written);
@@ -10182,22 +10748,22 @@ test "CLI response restart preserves completed output and removes only the faile
     defer ctx.deinit();
     ctx.output_mode = .json;
     const deps = agentRuntimeDeps(&ctx);
-    try deps.push_text(deps.ctx, .assistant_started);
-    try deps.push_text(deps.ctx, .{ .assistant_source = "Completed tool commentary." });
-    try deps.push_text(deps.ctx, .assistant_started);
-    try deps.push_text(deps.ctx, .{ .assistant_source = "DISCARDED partial" });
-    try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart notice\n" });
+    try deps.emit(.{ .text = .assistant_started });
+    try deps.emit(.{ .text = .{ .assistant_source = "Completed tool commentary." } });
+    try deps.emit(.{ .text = .assistant_started });
+    try deps.emit(.{ .text = .{ .assistant_source = "DISCARDED partial" } });
+    try deps.emit(.{ .text = .{ .assistant_restarted = "Restart notice\n" } });
     try std.testing.expectEqualStrings("Completed tool commentary.DISCARDED partial", ctx.assistant_output.items);
-    try deps.push_text(deps.ctx, .assistant_started);
-    try deps.push_text(deps.ctx, .{ .assistant_source = "Replacement." });
+    try deps.emit(.{ .text = .assistant_started });
+    try deps.emit(.{ .text = .{ .assistant_source = "Replacement." } });
     try std.testing.expectEqualStrings("Completed tool commentary.\n\nReplacement.", ctx.assistant_output.items);
     try std.testing.expectEqualStrings("Restart notice\n", stderr_capture.bytes.items);
     try std.testing.expectEqualStrings("", stdout_capture.bytes.items);
 
     ctx.output_mode = .raw;
-    try deps.push_text(deps.ctx, .{ .assistant_source = "partial" });
-    try deps.push_text(deps.ctx, .{ .assistant_restarted = "\n\nRestart notice\n\n" });
-    try deps.push_text(deps.ctx, .{ .assistant_source = "Replacement." });
+    try deps.emit(.{ .text = .{ .assistant_source = "partial" } });
+    try deps.emit(.{ .text = .{ .assistant_restarted = "\n\nRestart notice\n\n" } });
+    try deps.emit(.{ .text = .{ .assistant_source = "Replacement." } });
     try std.testing.expectEqualStrings("partial\n\nRestart notice\n\nReplacement.", stdout_capture.bytes.items);
 }
 
@@ -10217,12 +10783,12 @@ test "CLI keeps an unreplaced preview on failure and discards it on completion" 
         defer ctx.deinit();
         ctx.output_mode = .json;
         const deps = agentRuntimeDeps(&ctx);
-        try deps.push_text(deps.ctx, .assistant_started);
-        try deps.push_text(deps.ctx, .{ .assistant_source = "Completed commentary.\n\n" });
-        try deps.push_text(deps.ctx, .assistant_started);
-        try deps.push_text(deps.ctx, .{ .assistant_source = "Retained preview." });
-        try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-        try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
+        try deps.emit(.{ .text = .assistant_started });
+        try deps.emit(.{ .text = .{ .assistant_source = "Completed commentary.\n\n" } });
+        try deps.emit(.{ .text = .assistant_started });
+        try deps.emit(.{ .text = .{ .assistant_source = "Retained preview." } });
+        try deps.emit(.{ .text = .{ .assistant_restarted = "Restart\n" } });
+        try deps.emit(.{ .text = .{ .assistant_restarted = "Restart\n" } });
         try deps.finalize_turn(deps.ctx, 1, outcome, null);
         try std.testing.expectEqualStrings(
             if (outcome == .completed) "Completed commentary.\n\n" else "Completed commentary.\n\nRetained preview.",
@@ -10288,7 +10854,8 @@ test "CLI final output admits only completed assistant finish prompts" {
 
     for (cases) |source| {
         const owned = try types.dupeFinishedPrompt(std.heap.c_allocator, source);
-        try deps.push_event(deps.ctx, .{ .finish_prompt = owned });
+        defer types.freeFinishedPrompt(std.heap.c_allocator, owned);
+        try deps.emit(.{ .worker = .{ .finish_prompt = owned } });
         try std.testing.expectEqual(@as(usize, 0), ctx.final_output.items.len);
         try std.testing.expectEqual(@as(usize, 0), ctx.final_source.items.len);
     }
@@ -10311,10 +10878,10 @@ test "CLI final source keeps only the completed response with its Markdown" {
     const deps = agentRuntimeDeps(&ctx);
 
     const draft = "Add note probe\n\n## Summary\n\n- Uses **bold** and `inline code`.";
-    try deps.push_text(deps.ctx, .assistant_started);
-    try deps.push_text(deps.ctx, .{ .assistant_source = "Let me check the note first." });
-    try deps.push_text(deps.ctx, .assistant_started);
-    try deps.push_text(deps.ctx, .{ .assistant_source = draft });
+    try deps.emit(.{ .text = .assistant_started });
+    try deps.emit(.{ .text = .{ .assistant_source = "Let me check the note first." } });
+    try deps.emit(.{ .text = .assistant_started });
+    try deps.emit(.{ .text = .{ .assistant_source = draft } });
     const finished = try types.dupeFinishedPrompt(std.heap.c_allocator, .{
         .turn = .{ .assistant = .{
             .user = .{ .text = @constCast("prompt") },
@@ -10322,7 +10889,8 @@ test "CLI final source keeps only the completed response with its Markdown" {
         } },
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = finished });
+    defer types.freeFinishedPrompt(std.heap.c_allocator, finished);
+    try deps.emit(.{ .worker = .{ .finish_prompt = finished } });
 
     const result = try takePromptRunResult(&ctx, alloc);
     defer result.deinit(alloc);
@@ -10338,7 +10906,8 @@ test "CLI final source keeps only the completed response with its Markdown" {
         .presentation_text = "Earlier candidate.\n\n" ++ draft,
         .terminal_outcome = .completed,
     });
-    try deps.push_event(deps.ctx, .{ .finish_prompt = displayed });
+    defer types.freeFinishedPrompt(std.heap.c_allocator, displayed);
+    try deps.emit(.{ .worker = .{ .finish_prompt = displayed } });
     try std.testing.expectEqualStrings(draft, ctx.final_source.items);
     try std.testing.expect(std.mem.startsWith(u8, ctx.final_output.items, "Earlier candidate."));
 }
@@ -10387,123 +10956,123 @@ test "CLI nonterminal progress preserves distinct not-run labels without duplica
     ctx.output_mode = .raw;
 
     const deps = agentRuntimeDeps(&ctx);
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 1, .call_id = "deferred_write" },
         .reconciles_provisional_call_id = null,
         .tool_name = "write_file",
         .activity_kind = .write,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 1, .call_id = "deferred_write" },
         .text = "Writing file",
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .terminal = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = 1, .call_id = "deferred_write" },
         .outcome = .{ .kind = .deferred, .summary = "Reading project instructions before continuing: Writing file" },
-    } });
+    } } } });
     try std.testing.expectEqualStrings("Writing file\n", stderr_capture.bytes.items);
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 2, .call_id = "retry_write" },
         .reconciles_provisional_call_id = null,
         .tool_name = "write_file",
         .activity_kind = .write,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 2, .call_id = "retry_write" },
         .text = "Writing file",
-    } });
+    } } } });
     try std.testing.expectEqualStrings("Writing file\n", stderr_capture.bytes.items);
-    try deps.push_tool_lifecycle(deps.ctx, .{ .terminal = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = 2, .call_id = "retry_write" },
         .outcome = .{ .kind = .deferred, .summary = "Reading project instructions before continuing: Writing file" },
-    } });
+    } } } });
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 3, .call_id = "final_retry_write" },
         .reconciles_provisional_call_id = null,
         .tool_name = "write_file",
         .activity_kind = .write,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 3, .call_id = "final_retry_write" },
         .text = "Writing file",
-    } });
+    } } } });
     try std.testing.expectEqualStrings("Writing file\n", stderr_capture.bytes.items);
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 4, .call_id = "resolved_write" },
         .reconciles_provisional_call_id = null,
         .tool_name = "write_file",
         .activity_kind = .write,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 4, .call_id = "resolved_write" },
         .text = "Writing build/pkg/proof.txt",
-    } });
+    } } } });
     try std.testing.expectEqualStrings(
         "Writing file\nWriting build/pkg/proof.txt\n",
         stderr_capture.bytes.items,
     );
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 5, .call_id = "invalid_fetch" },
         .reconciles_provisional_call_id = null,
         .tool_name = "web_fetch",
         .activity_kind = .read,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 5, .call_id = "invalid_fetch" },
         .text = "Fetching",
-    } });
+    } } } });
     try std.testing.expectEqualStrings(
         "Writing file\nWriting build/pkg/proof.txt\n",
         stderr_capture.bytes.items,
     );
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .provisional = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .provisional = .{
         .id = .{ .turn_id = 6, .call_id = "streamed_read" },
         .tool_name = "read_file",
         .activity_kind = .read,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 6, .call_id = "streamed_read" },
         .text = "Reading streamed input",
-    } });
+    } } } });
     try std.testing.expectEqualStrings(
         "Writing file\nWriting build/pkg/proof.txt\nReading streamed input\n",
         stderr_capture.bytes.items,
     );
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 7, .call_id = "legacy_deferred_write" },
         .reconciles_provisional_call_id = null,
         .tool_name = "write_file",
         .activity_kind = .write,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 7, .call_id = "legacy_deferred_write" },
         .text = "Writing legacy file",
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .terminal = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .terminal = .{
         .id = .{ .turn_id = 7, .call_id = "legacy_deferred_write" },
         .outcome = .{ .kind = .denied, .summary = "Not executed: Writing legacy file" },
-    } });
+    } } } });
     try std.testing.expectEqualStrings(
         "Writing file\nWriting build/pkg/proof.txt\nReading streamed input\nWriting legacy file\n",
         stderr_capture.bytes.items,
     );
 
-    try deps.push_tool_lifecycle(deps.ctx, .{ .authoritative_started = .{
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .authoritative_started = .{
         .id = .{ .turn_id = 8, .call_id = "legacy_retry_write" },
         .reconciles_provisional_call_id = null,
         .tool_name = "write_file",
         .activity_kind = .write,
-    } });
-    try deps.push_tool_lifecycle(deps.ctx, .{ .progress = .{
+    } } } });
+    try deps.emit(.{ .worker = .{ .tool_lifecycle = .{ .progress = .{
         .id = .{ .turn_id = 8, .call_id = "legacy_retry_write" },
         .text = "Writing legacy file",
-    } });
+    } } } });
     try std.testing.expectEqualStrings(
         "Writing file\nWriting build/pkg/proof.txt\nReading streamed input\nWriting legacy file\n",
         stderr_capture.bytes.items,
@@ -10581,8 +11150,499 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
     try std.testing.expectEqualSlices(u8, &rec2, &(interrupted.record orelse return error.TestUnexpectedResult));
 }
 
+const RefusedStderr = struct {
+    written: usize = 0,
+
+    fn write(raw_ctx: ?*anyopaque, text: []const u8) !void {
+        const self: *RefusedStderr = @ptrCast(@alignCast(raw_ctx.?));
+        self.written += text.len;
+        return error.OutputWriteFailed;
+    }
+};
+
+const HungUpStdout = struct {
+    fn write(_: ?*anyopaque, _: []const u8) !void {
+        return error.TerminalHungUp;
+    }
+};
+
+test "an answer write that finds the stdout terminal hung up sets the hang-up flag, not the write failure" {
+    var stdout: TestCapture = .{};
+    defer stdout.deinit(std.testing.allocator);
+    var ctx: AskContext = undefined;
+    ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
+    ctx.deps.write_stdout = HungUpStdout.write;
+    ctx.output_write_failed = false;
+    ctx.output_reader_gone = false;
+    ctx.output_terminal_hung_up = false;
+
+    try std.testing.expectError(error.TerminalHungUp, ctx.writeStdout("answer"));
+    try std.testing.expect(ctx.output_terminal_hung_up);
+    try std.testing.expect(!ctx.output_write_failed);
+    try std.testing.expect(!ctx.output_reader_gone);
+}
+
+test "an MCP question with the terminal already hung up asks nothing and returns TerminalHungUp" {
+    var stdout: TestCapture = .{};
+    defer stdout.deinit(std.testing.allocator);
+    var stderr: RefusedStderr = .{};
+    var ctx: AskContext = undefined;
+    ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
+    ctx.deps.stderr_ctx = &stderr;
+    ctx.deps.write_stderr = RefusedStderr.write;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    ctx.mcp_terminal_hung_up = .init(true);
+    const origin: tool_mcp_runtime.InputOrigin = .{
+        .wire = .modern_mcp,
+        .kind = .host,
+        .server_name = "",
+        .operation = .{ .tools_call = "" },
+        .connection_generation = 0,
+        .client_generation = 0,
+        .catalog_generation = 0,
+        .request_generation = 0,
+        .auth_generation = 0,
+        .deadline_ms = 0,
+    };
+    const required: tool_mcp_runtime.InputRequired = .{
+        .input_requests_json = "{\"team\":{\"method\":\"elicitation/create\",\"params\":{\"message\":\"Team?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"team\":{\"type\":\"string\",\"oneOf\":[{\"const\":\"design\",\"title\":\"Design\"}]}},\"required\":[\"team\"]}}}}",
+    };
+    try std.testing.expectError(error.TerminalHungUp, respondToAskMcpInput(@ptrCast(&ctx), std.testing.allocator, origin, required));
+    try std.testing.expectEqual(@as(usize, 0), stderr.written);
+}
+
+test "an MCP question that waited while the terminal hung up writes nothing and returns TerminalHungUp" {
+    // A second question can pass respondToAskMcpInput's check before the first
+    // finds the terminal gone, then wait for the prompt; it must check again.
+    var stdout: TestCapture = .{};
+    defer stdout.deinit(std.testing.allocator);
+    var stderr: RefusedStderr = .{};
+    var ctx: AskContext = undefined;
+    ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
+    ctx.deps.stderr_ctx = &stderr;
+    ctx.deps.write_stderr = RefusedStderr.write;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    ctx.mcp_terminal_hung_up = .init(true);
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Team?", .options = &.{} }};
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestion(@ptrCast(&ctx), std.testing.allocator, &entries, 0, null));
+    try std.testing.expectEqual(@as(usize, 0), stderr.written);
+}
+
+/// Two MCP questions share one presentation lock. The first finds the terminal
+/// gone inside the lock. Its answers slice is freed after the lock is released
+/// and before the wrapper marks the hang-up, so the second question gets the
+/// lock at that point. Events are the only waits, each bounded, so a failure
+/// cannot hang.
+const OutsideLockRace = struct {
+    stderr_calls: std.atomic.Value(usize) = .init(0),
+    leaked_writes: std.atomic.Value(usize) = .init(0),
+    second_may_start: std.Io.Event = .unset,
+    second_done: std.Io.Event = .unset,
+    free_blocked: std.atomic.Value(bool) = .init(false),
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    fn timeout() std.Io.Timeout {
+        return .{ .duration = .{ .raw = .fromMilliseconds(10_000), .clock = .awake } };
+    }
+
+    /// The first write runs inside the lock: it starts the second question, then
+    /// finds the terminal gone. Any later write is the second question on the dead terminal.
+    fn writeStderr(raw_ctx: ?*anyopaque, _: []const u8) !void {
+        const self: *OutsideLockRace = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.stderr_calls.fetchAdd(1, .seq_cst) == 0) {
+            self.second_may_start.set(std.testing.io);
+        } else {
+            _ = self.leaked_writes.fetchAdd(1, .seq_cst);
+        }
+        return error.TerminalHungUp;
+    }
+
+    const gate_vtable: std.mem.Allocator.VTable = .{
+        .alloc = gateAlloc,
+        .resize = std.mem.Allocator.noResize,
+        .remap = std.mem.Allocator.noRemap,
+        .free = gateFree,
+    };
+
+    fn allocator(self: *OutsideLockRace) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &gate_vtable };
+    }
+
+    fn gateAlloc(_: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        return std.testing.allocator.rawAlloc(len, alignment, ret_addr);
+    }
+
+    /// The first free is the answers slice. It waits until the second question has finished.
+    fn gateFree(raw_ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *OutsideLockRace = @ptrCast(@alignCast(raw_ctx));
+        if (!self.free_blocked.swap(true, .seq_cst)) {
+            self.second_done.waitTimeout(std.testing.io, timeout()) catch self.timed_out.store(true, .seq_cst);
+        }
+        std.testing.allocator.rawFree(memory, alignment, ret_addr);
+    }
+};
+
+fn runFirstMcpQuestion(race: *OutsideLockRace, ctx: *AskContext, entries: []const types.QuestionBatchEntry, result: *anyerror!?[][]u8) void {
+    result.* = askTerminalMcpQuestion(@ptrCast(ctx), race.allocator(), entries, 0, null);
+}
+
+fn runSecondMcpQuestion(race: *OutsideLockRace, ctx: *AskContext, entries: []const types.QuestionBatchEntry, result: *anyerror!?[][]u8) void {
+    race.second_may_start.waitTimeout(std.testing.io, OutsideLockRace.timeout()) catch {
+        race.timed_out.store(true, .seq_cst);
+        return;
+    };
+    result.* = askTerminalMcpQuestion(@ptrCast(ctx), std.testing.allocator, entries, 0, null);
+    race.second_done.set(std.testing.io);
+}
+
+test "an MCP question that waits for the presentation lock after a hang-up writes nothing" {
+    var stdout: TestCapture = .{};
+    defer stdout.deinit(std.testing.allocator);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-mcp-lock-race.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        std.testing.allocator,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer presenter.deinit();
+
+    var race: OutsideLockRace = .{};
+    var ctx: AskContext = undefined;
+    ctx.deps = testPromptRunDeps(&stdout, &stdout, testPresentKeyStartup);
+    ctx.deps.stderr_ctx = &race;
+    ctx.deps.write_stderr = OutsideLockRace.writeStderr;
+    ctx.presenter = &presenter;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    ctx.mcp_terminal_hung_up = .init(false);
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const entry_slice: []const types.QuestionBatchEntry = &entries;
+    var first_result: anyerror!?[][]u8 = error.NotRun;
+    var second_result: anyerror!?[][]u8 = error.NotRun;
+    const second_thread = try std.Thread.spawn(.{}, runSecondMcpQuestion, .{ &race, &ctx, entry_slice, &second_result });
+    const first_thread = try std.Thread.spawn(.{}, runFirstMcpQuestion, .{ &race, &ctx, entry_slice, &first_result });
+    first_thread.join();
+    second_thread.join();
+
+    try std.testing.expect(!race.timed_out.load(.seq_cst));
+    try std.testing.expectError(error.TerminalHungUp, first_result);
+    try std.testing.expectError(error.TerminalHungUp, second_result);
+    try std.testing.expectEqual(@as(usize, 0), race.leaked_writes.load(.seq_cst));
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+/// Answers an MCP question from a script in place of stdin, then reports end of input.
+const ScriptedStdin = struct {
+    lines: []const []const u8,
+    next: usize = 0,
+
+    fn read(raw_ctx: ?*anyopaque, alloc: Allocator) anyerror![]u8 {
+        const self: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
+        if (self.next >= self.lines.len) return error.EndOfStream;
+        defer self.next += 1;
+        return alloc.dupe(u8, self.lines[self.next]);
+    }
+};
+
+test "an MCP question that ends before its last answer returns null and frees the answers it read" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{"design"} };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null);
+    try std.testing.expect(answers == null);
+    try std.testing.expectEqual(@as(usize, 1), stdin.next);
+}
+
+test "an MCP question whose input ends before its first answer returns null and frees its answer list" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{} };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null);
+    try std.testing.expect(answers == null);
+    try std.testing.expectEqual(@as(usize, 0), stdin.next);
+}
+
+test "an MCP question on a stdin that hung up ends before its first prompt, and reads no line" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{"design"} };
+    const HungUp = struct {
+        fn yes(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.deps.stdin_hung_up = HungUp.yes;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+    };
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+    try std.testing.expectEqual(@as(usize, 0), stdin.next);
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+test "an MCP question batch whose stdin hangs up after the first answer writes no second prompt, and frees the first answer" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{ "design", "eu" } };
+    const HungUpAfterFirstLine = struct {
+        fn check(raw_ctx: ?*anyopaque) bool {
+            const script: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
+            return script.next >= 1;
+        }
+    };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.deps.stdin_hung_up = HungUpAfterFirstLine.check;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+    };
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+    try std.testing.expectEqual(@as(usize, 1), stdin.next);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Team?") != null);
+    try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, "Region?") == null);
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+test "an MCP question on a stdin that hung up leaves the presentation untouched" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var output = try tmp.dir.createFile(std.testing.io, "ask-mcp-hung-up.log", .{ .read = true });
+    defer output.close(io_mod.getIo());
+    var presenter = try ask_presentation.Runtime.initConfiguredForTest(
+        alloc,
+        .{ .model = "openai/gpt-5" },
+        false,
+        output,
+        .{
+            .rows = 20,
+            .cols = 60,
+            .content_bottom = 20,
+            .divider_top_row = 20,
+            .input_row = 20,
+            .divider_bottom_row = 20,
+            .hint_row = 20,
+        },
+        .{ .row = 1, .col = 1 },
+        true,
+    );
+    defer presenter.deinit();
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture = TestCapture{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    const HungUp = struct {
+        fn yes(_: ?*anyopaque) bool {
+            return true;
+        }
+    };
+    ctx.deps.stdin_hung_up = HungUp.yes;
+    ctx.presenter = &presenter;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+    };
+    const before = (try output.stat(io_mod.getIo())).size;
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+    try std.testing.expectEqual(before, (try output.stat(io_mod.getIo())).size);
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+    try std.testing.expect(ctx.mcp_terminal_hung_up.load(.acquire));
+}
+
+test "an MCP question batch that drops typed answers traces how many and why, never what" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+    };
+
+    // The input ends after one of the two answers.
+    var ended: ScriptedStdin = .{ .lines = &.{"design"} };
+    ctx.deps.stdin_ctx = &ended;
+    try std.testing.expect((try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)) == null);
+
+    // The terminal hangs up after one of the two answers.
+    const HungUpAfterFirstLine = struct {
+        fn check(raw_ctx: ?*anyopaque) bool {
+            const script: *ScriptedStdin = @ptrCast(@alignCast(raw_ctx.?));
+            return script.next >= 1;
+        }
+    };
+    var hung_up: ScriptedStdin = .{ .lines = &.{ "design", "eu" } };
+    ctx.deps.stdin_ctx = &hung_up;
+    ctx.deps.stdin_hung_up = HungUpAfterFirstLine.check;
+    try std.testing.expectError(error.TerminalHungUp, askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null));
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "[cli_ask] dropped mcp question answers"));
+    try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] dropped mcp question answers count=1 reason=input_ended\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "[cli_ask] dropped mcp question answers count=1 reason=terminal_hung_up\n") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "design") == null);
+}
+
+test "an MCP question answered in full returns every answer to its caller" {
+    const alloc = std.testing.allocator;
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    var stdin: ScriptedStdin = .{ .lines = &.{ "design", "eu", "fx" } };
+    ctx.deps.stdin_ctx = &stdin;
+    ctx.deps.read_stdin_line = ScriptedStdin.read;
+    ctx.presenter = null;
+    ctx.mcp_elicitation_capabilities = .{ .form = true };
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Team?", .options = &.{} },
+        .{ .question = "Region?", .options = &.{} },
+        .{ .question = "Name?", .options = &.{} },
+    };
+    const answers = (try askTerminalMcpQuestionAnswers(&ctx, alloc, &entries, std.math.maxInt(i64), null)) orelse return error.TestExpectedAnswers;
+    defer {
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+    try std.testing.expectEqual(@as(usize, 3), answers.len);
+    try std.testing.expectEqualStrings("design", answers[0]);
+    try std.testing.expectEqualStrings("eu", answers[1]);
+    try std.testing.expectEqualStrings("fx", answers[2]);
+    try std.testing.expectEqual(@as(usize, 3), stdin.next);
+}
+
+const RecordingTree = struct {
+    closed: bool = false,
+
+    fn closeTree(self: *RecordingTree) void {
+        self.closed = true;
+    }
+};
+
+test "a hang-up closes the subagent tree and traces whether a queued prompt was dropped" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "cli_ask");
+
+    var stdout_capture = TestCapture{};
+    defer stdout_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stdout_capture, testPresentKeyStartup), "/tmp/workspace");
+    defer ctx.deinit();
+    ctx.presenter = null;
+
+    // With no hang-up, the tree keeps running and nothing is traced.
+    var running: RecordingTree = .{};
+    try stopTreeOnTerminalHangUp(&ctx, &running, .dropped);
+    try std.testing.expect(!running.closed);
+
+    ctx.mcp_terminal_hung_up.store(true, .release);
+    var waiting: RecordingTree = .{};
+    try std.testing.expectError(error.TerminalHungUp, stopTreeOnTerminalHangUp(&ctx, &waiting, .none));
+    try std.testing.expect(waiting.closed);
+    var taken: RecordingTree = .{};
+    try std.testing.expectError(error.TerminalHungUp, stopTreeOnTerminalHangUp(&ctx, &taken, .dropped));
+    try std.testing.expect(taken.closed);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = "[cli_ask] terminal hung up: closed the subagent tree, queued_prompt_dropped=";
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, line));
+    const none_at = std.mem.find(u8, trace, line ++ "false reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
+    const dropped_at = std.mem.find(u8, trace, line ++ "true reason=terminal_hung_up\n") orelse return error.TestExpectedTraceLine;
+    // The `.none` stop ran first, so its line comes first.
+    try std.testing.expect(none_at < dropped_at);
+}
+
 test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and preserves open-file write errors" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    const test_pty = @import("../shared/test_pty.zig");
     try std.testing.expectEqual(@as(anyerror, error.OutputReaderGone), classifyRealOutputError(-1, error.BrokenPipe, error.OutputWriteFailed));
 
     var tmp = std.testing.tmpDir(.{});
@@ -10591,8 +11651,8 @@ test "cli ask output classifier maps closed TestPty EIO to TerminalHungUp and pr
     defer file.close(io_mod.getIo());
     try std.testing.expectEqual(@as(anyerror, error.OutputWriteFailed), classifyRealOutputError(file.handle, error.InputOutput, error.OutputWriteFailed));
 
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-    const pty = try shell_runtime.TestPty.open();
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
@@ -10676,8 +11736,8 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
     const ws_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             const deps = agentRuntimeDeps(ctx);
-            try deps.push_text(deps.ctx, .assistant_started);
-            try deps.push_text(deps.ctx, .{ .assistant_source = "  \n\t " });
+            try deps.emit(.{ .text = .assistant_started });
+            try deps.emit(.{ .text = .{ .assistant_source = "  \n\t " } });
             ctx.failed = true;
         }
     }.f);
@@ -10697,10 +11757,10 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
     const discarded_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             const deps = agentRuntimeDeps(ctx);
-            try deps.push_text(deps.ctx, .assistant_started);
-            try deps.push_text(deps.ctx, .{ .assistant_source = "DISCARDED partial" });
-            try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
-            try deps.push_text(deps.ctx, .assistant_started);
+            try deps.emit(.{ .text = .assistant_started });
+            try deps.emit(.{ .text = .{ .assistant_source = "DISCARDED partial" } });
+            try deps.emit(.{ .text = .{ .assistant_restarted = "Restart\n" } });
+            try deps.emit(.{ .text = .assistant_started });
             ctx.failed = true;
         }
     }.f);
@@ -10712,9 +11772,9 @@ test "isPartial ignores whitespace-only model text, HTTP errors, and discarded p
     const kept_preview_json = try renderModeJson(alloc, &struct {
         fn f(ctx: *AskContext) !void {
             const deps = agentRuntimeDeps(ctx);
-            try deps.push_text(deps.ctx, .assistant_started);
-            try deps.push_text(deps.ctx, .{ .assistant_source = "OBSOLETE_PREVIEW " });
-            try deps.push_text(deps.ctx, .{ .assistant_restarted = "Restart\n" });
+            try deps.emit(.{ .text = .assistant_started });
+            try deps.emit(.{ .text = .{ .assistant_source = "OBSOLETE_PREVIEW " } });
+            try deps.emit(.{ .text = .{ .assistant_restarted = "Restart\n" } });
             try deps.finalize_turn(deps.ctx, 1, .failed, null);
         }
     }.f);
@@ -10885,7 +11945,7 @@ fn testFailStartupAccessDenied(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     return error.AccessDenied;
 }
 
@@ -10898,7 +11958,7 @@ fn testFailStartupTerminalHungUp(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     return error.TerminalHungUp;
 }
 
@@ -10911,7 +11971,7 @@ fn testFailStartupInvalidProfile(
     _: ?model_provider.ProviderId,
     _: ?[]const u8,
     _: []const config_runtime.SettingOverride,
-) !app_lifecycle.StartupState {
+) !startup_state.StartupState {
     return error.InvalidProfileConfiguration;
 }
 
@@ -11155,6 +12215,63 @@ test "NonInteractivePermissionRequired closes started stream tools and fills mod
     try std.testing.expectEqualStrings("NonInteractivePermissionRequired", p4.value.object.get("error").?.string);
 }
 
+fn testProcessQueuedPromptPermissionDeniedWhenInterrupted(
+    agent: *agent_runtime.Agent,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    _: ?agent_runtime.SemanticPresentationSink,
+    _: agent_runtime.LifecycleContext,
+    _: agent_runtime.Config,
+    _: worker_runtime.QueuedPrompt,
+) !void {
+    agent.startTurn();
+    agent.observeUsage(.{ .input_tokens = 11, .output_tokens = 2 });
+    const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
+    try ctx.tool_call_records.append(ctx.alloc, .{
+        .name = try ctx.alloc.dupe(u8, "write_file"),
+        .status = try ctx.alloc.dupe(u8, "error"),
+    });
+    try pushToolLifecycle(deps.ctx, .{ .authoritative_started = .{
+        .id = .{ .turn_id = 1, .call_id = "call_perm_int_1" },
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"out.txt\",\"content\":\"hi\"}",
+    } });
+    ctx.use_process_interrupt_flag = true;
+    headless_interrupt.cancel_requested.store(true, .seq_cst);
+    return error.NonInteractivePermissionRequired;
+}
+
+test "NonInteractivePermissionRequired skips flushUnclosedStreamToolEnds when interrupt requested" {
+    const alloc = std.testing.allocator;
+    headless_interrupt.cancel_requested.store(false, .seq_cst);
+    defer headless_interrupt.cancel_requested.store(false, .seq_cst);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+
+    const deps = testPromptRunDepsWithProcess(&stdout_capture, &stderr_capture, testProcessQueuedPromptPermissionDeniedWhenInterrupted);
+    const exit_code = try runWithDeps(alloc, &.{ "--stream-events", "--no-save", "hello" }, testConfig(), deps);
+    try std.testing.expectEqual(interruptStreamResultExitCode(true), exit_code);
+
+    const out = std.mem.trimEnd(u8, stdout_capture.bytes.items, "\n");
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const l1 = lines.next() orelse return error.TestExpectedEqual;
+    const l2 = lines.next() orelse return error.TestExpectedEqual;
+    try std.testing.expect(lines.next() == null);
+
+    var p1 = try std.json.parseFromSlice(std.json.Value, alloc, l1, .{});
+    defer p1.deinit();
+    try std.testing.expectEqualStrings("turn_start", p1.value.object.get("type").?.string);
+
+    var p2 = try std.json.parseFromSlice(std.json.Value, alloc, l2, .{});
+    defer p2.deinit();
+    try std.testing.expectEqualStrings("tool_start", p2.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("call_perm_int_1", p2.value.object.get("call_id").?.string);
+}
+
 test "pushRouteRecoveryStatus suppresses content_filter and safety notices in stream_events like json" {
     const alloc = std.testing.allocator;
     for ([_]OutputMode{ .json, .stream_events }) |mode| {
@@ -11311,4 +12428,33 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
     }, null);
     defer alloc.free(unresolvable_target);
     try std.testing.expectEqualStrings(unresolvable_path, unresolvable_target);
+}
+
+test "formatStreamStartTarget abbreviates nested new files under symlinked workspace" {
+    const alloc = std.testing.allocator;
+    const registry = builtin_tools.advertisement_set.registry;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/a");
+    try tmp.dir.symLink(io_mod.getIo(), "real", "link", .{ .is_directory = true });
+
+    const tmp_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(tmp_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "real");
+    defer alloc.free(workspace_root);
+    const link_root = try std.Io.Dir.path.join(alloc, &.{ tmp_root, "link" });
+    defer alloc.free(link_root);
+
+    const nested_new = try std.Io.Dir.path.join(alloc, &.{ link_root, "a", "b", "c", "new.txt" });
+    defer alloc.free(nested_new);
+    const nested_args = try std.json.Stringify.valueAlloc(alloc, .{ .path = nested_new, .content = "hi" }, .{});
+    defer alloc.free(nested_args);
+    const target = try formatStreamStartTarget(alloc, registry, workspace_root, .{
+        .id = "w_nested",
+        .name = "write_file",
+        .arguments_json = nested_args,
+    }, null);
+    defer alloc.free(target);
+    try std.testing.expectEqualStrings("a/b/c/new.txt", target);
 }

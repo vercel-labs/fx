@@ -48,6 +48,9 @@ const stopsAfterEnd = new Set(["omega"]);
 const brittle = "brittle";
 const shattered = "shattered";
 const endsLate = new Set(["late"]);
+// An input whose turn ends with an error whose message is not ASCII.
+const faulting = "faulty";
+const faultMessage = "ünïcode 😀 中 failed";
 // How many engines the scripted harness opened and closed, how long each
 // takes to close, and a promise each open waits for while a test holds it.
 const opened = { count: 0 };
@@ -106,6 +109,10 @@ function scriptedHarness({ steps = 3 } = {}) {
           await sleep(5);
           if (input === brittle && signal.aborted) throw new Error("aborted");
           throw harnessStopped("the engine exited mid-turn");
+        }
+        if (input === faulting) {
+          await append({ turnId, end: true }, [{ end: true }]);
+          return { stopReason: "error", error: { name: "Error", message: faultMessage } };
         }
         let first = true;
         for (let step = turnOf(turnId).length; step < steps; step += 1) {
@@ -268,6 +275,7 @@ async function textOf(turn) {
 
 async function readLines(stream, count, quietMs = 300) {
   const reader = stream.getReader();
+  const streamDecoder = new TextDecoder();
   let buffered = "";
   const lines = [];
   while (lines.length < count) {
@@ -276,7 +284,7 @@ async function readLines(stream, count, quietMs = 300) {
     const { value, done } = await Promise.race([reader.read(), quiet]);
     clearTimeout(timer);
     if (done) break;
-    buffered += decoder.decode(value, { stream: true });
+    buffered += streamDecoder.decode(value, { stream: true });
     for (let index = buffered.indexOf("\n"); index >= 0; index = buffered.indexOf("\n")) {
       lines.push(JSON.parse(buffered.slice(0, index)));
       buffered = buffered.slice(index + 1);
@@ -1782,6 +1790,152 @@ test("a failed image write rejects a steer before it is sent", async () => {
   assert.deepEqual(kinds(seen), ["first", "after"]);
   await agent.close();
 });
+
+if (durabilityKind === "memory") {
+  const steerText = "keep it short";
+
+  // An agent on memory() whose log reads a test can fail, and whose turns
+  // record the steers they take, as fx's engine takes them. With
+  // `faults.holdNext`, the next read waits for `faults.failHeld()` and then
+  // fails; with `faults.failAll`, every read fails.
+  const agentWithFailingReads = (steerId) => {
+    const reads = [];
+    const steers = [];
+    const faults = { holdNext: false, failAll: false };
+    const failing = new Promise((resolve) => { faults.failHeld = resolve; });
+    const base = memory();
+    const durability = {
+      ...base,
+      create() {
+        const backend = base.create();
+        return {
+          ...backend,
+          async session(id) {
+            const log = await backend.session(id);
+            return {
+              ...log,
+              async readSince(cursor) {
+                const read = { failed: false, foundSteer: false };
+                reads.push(read);
+                if (faults.failAll) {
+                  // Fails after a turn of the event loop, as I/O does, so a
+                  // read loop that never stops still lets the test time out.
+                  await new Promise((resolve) => setImmediate(resolve));
+                  read.failed = true;
+                  throw new Error("the log is unreachable");
+                }
+                if (faults.holdNext) {
+                  faults.holdNext = false;
+                  await failing;
+                  read.failed = true;
+                  throw new Error("the log is unreachable");
+                }
+                const entries = await log.readSince(cursor);
+                read.foundSteer = entries.some(({ entry }) => entry.k === "input" && entry.messageId === steerId);
+                return entries;
+              },
+            };
+          },
+        };
+      },
+    };
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          const engine = await scriptedHarness()().open(args);
+          return {
+            ...engine,
+            prompt(input, options) {
+              const turn = engine.prompt(input, options);
+              return {
+                ...turn,
+                async steer(text, id) {
+                  steers.push(text);
+                  await args.store.append({ idempotencyKey: `steer:${id}`, data: encoder.encode("{}"), marks: [{ accepted: id }, { placed: id }] });
+                },
+              };
+            },
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    return { agent: create({ durability }), store: base.create().store, reads, steers, faults };
+  };
+
+  // The steer readers of the turns running for `session` in this process.
+  const runningSteerReaders = (store, session) => globalThis[Symbol.for("libfx.runningSteerReaders")].get(JSON.stringify([store, session.id]));
+
+  test("a steer joins the running turn when the log read in flight as it is stored fails", async () => {
+    const steerId = "steer-during-failed-read";
+    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("steady-0");
+    const turn = session.prompt("steady", { messageId: "steady" });
+    const failAfterTurnReader = async () => { faults.failHeld(); };
+    let readers;
+    try {
+      await held.holding;
+      readers = runningSteerReaders(store, session);
+      assert.equal(readers?.size, 1, "the running turn has one steer reader");
+      // A read through the turn's own reader ends every read in flight, so
+      // the next read is the one the steer starts.
+      const [turnReader] = readers;
+      await turnReader();
+      // steer() calls this right after the turn's reader, which has asked
+      // for one more read by then; the read in flight then fails.
+      readers.add(failAfterTurnReader);
+      faults.holdNext = true;
+      const readsBefore = reads.length;
+      await session.steer(steerText, { messageId: steerId });
+      assert.deepEqual(steers, [steerText], "the steer missed the running turn");
+      const readsSinceSteer = reads.slice(readsBefore);
+      assert.equal(readsSinceSteer[0]?.failed, true, "the read the steer started failed");
+      assert.ok(readsSinceSteer.slice(1).some((read) => read.foundSteer), "a read after the failed one applied the steer");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["steady"], "the steer ran as no turn of its own");
+    } finally {
+      readers?.delete(failAfterTurnReader);
+      held.release();
+      await agent.close();
+    }
+  });
+
+  test("a steer whose log reads all fail still resolves, and the next read that works gives it to the turn", async () => {
+    const steerId = "steer-while-reads-fail";
+    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("stalled-0");
+    const turn = session.prompt("stalled", { messageId: "stalled" });
+    try {
+      await held.holding;
+      const [turnReader] = runningSteerReaders(store, session);
+      await turnReader();
+      faults.failAll = true;
+      const readsBefore = reads.length;
+      // A read loop that kept going after its reads failed would never let
+      // steer() resolve.
+      await session.steer(steerText, { messageId: steerId });
+      const readsSinceSteer = reads.slice(readsBefore);
+      assert.ok(readsSinceSteer.length > 0 && readsSinceSteer.every((read) => read.failed), "every read since the steer failed");
+      assert.deepEqual(steers, [], "no read gave the turn the steer");
+      faults.failAll = false;
+      await turnReader();
+      assert.deepEqual(steers, [steerText], "the steer stayed in the log for the next read");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["stalled"], "the steer ran as no turn of its own");
+    } finally {
+      held.release();
+      await agent.close();
+    }
+  });
+}
 
 test("a retried image prompt the log already holds is answered without writing its images again", async () => {
   const fault = {};
@@ -4314,6 +4468,374 @@ if (durabilityKind === "queue") {
     for (const closing of [first, second]) await closing.close();
   });
 }
+
+// A World whose read from line 1 hands over its first chunk cut inside the
+// first multi-byte character after that line, so a reader that falls back to
+// the start still holds the character's first byte when it does.
+function cutAfterLineOne(lines) {
+  const bytesFrom = (line) => encoder.encode(lines.slice(line).join(""));
+  return {
+    createRunId: () => "01TESTRUN00000000000000000",
+    createQueueHandler: () => async () => {},
+    queue: async () => ({ messageId: "m1" }),
+    streams: {
+      async get(_runId, _stream, from = 0) {
+        const full = bytesFrom(from);
+        const cut = from === 1 ? full.indexOf(0xc3) + 1 : full.length;
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(full.subarray(0, cut));
+            if (cut < full.length) controller.enqueue(full.subarray(cut));
+            controller.close();
+          },
+        });
+      },
+    },
+  };
+}
+
+test("stream(cursor) after a line with no epoch reads from the start with its own decoder", async () => {
+  const lines = [
+    { type: "turn_start", messageId: "t1", epoch: 5 },
+    { type: "legacy_note", messageId: "t1" },
+    { type: "text_delta", messageId: "t1", epoch: 1, delta: "STALE_é" },
+    { type: "text_delta", messageId: "t1", epoch: 5, delta: "CURRENT_é" },
+  ].map((line) => JSON.stringify(line) + "\n");
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(cutAfterLineOne(lines)),
+  })();
+  try {
+    const session = agent.session("wrun_01TESTRUN00000000000000000");
+    const fromStart = (await readLines(session.stream(0), 8, 100)).filter((event) => event.cursor > 2);
+    const fromTwo = await readLines(session.stream(2), 8, 100);
+    assert.deepEqual(fromTwo, fromStart, "a reconnect at cursor 2 shows what a read from the start shows after it");
+    assert.deepEqual(fromTwo.map((event) => event.delta), ["CURRENT_é"], "line 0 sets the rank, so the stale line stays hidden");
+  } finally {
+    await agent.close();
+  }
+});
+
+// A World whose reads hand over part of a line and then wait, and that
+// records each read it opens and each one a reader cancels.
+function holdingWorld() {
+  const opened = [];
+  const cancelled = [];
+  return {
+    opened,
+    cancelled,
+    world: {
+      createRunId: () => "01TESTRUN00000000000000000",
+      createQueueHandler: () => async () => {},
+      queue: async () => ({ messageId: "m1" }),
+      streams: {
+        async get(_runId, _stream, from = 0) {
+          opened.push(from);
+          return new ReadableStream({
+            start(controller) { controller.enqueue(encoder.encode('{"type":"legacy_note"')); },
+            cancel() { cancelled.push(from); },
+          });
+        },
+      },
+    },
+  };
+}
+
+test("cancelling stream(cursor) while it reads the cursor's line cancels that read and opens no other", async () => {
+  const held = holdingWorld();
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(held.world),
+  })();
+  try {
+    const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(2).getReader();
+    const pending = reader.read();
+    for (let turn = 0; turn < 50 && held.opened.length === 0; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(held.opened, [1], "the read starts at the cursor's own line");
+    await reader.cancel();
+    assert.deepEqual(await pending, { value: undefined, done: true });
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(held.cancelled, [1], "the cancel reaches the read of the cursor's line");
+    assert.deepEqual(held.opened, [1], "no read from the start opens after the cancel");
+  } finally {
+    await agent.close();
+  }
+});
+
+// A World whose reads open only when the test lets them, and that records
+// each read it opens and each one a reader cancels.
+function gatedWorld() {
+  const opened = [];
+  const cancelled = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  return {
+    opened,
+    cancelled,
+    release: () => release(),
+    world: {
+      createRunId: () => "01TESTRUN00000000000000000",
+      createQueueHandler: () => async () => {},
+      queue: async () => ({ messageId: "m1" }),
+      streams: {
+        async get(_runId, _stream, from = 0) {
+          await gate;
+          opened.push(from);
+          return new ReadableStream({
+            start(controller) { controller.enqueue(encoder.encode('{"type":"legacy_note"')); },
+            cancel() { cancelled.push(from); },
+          });
+        },
+      },
+    },
+  };
+}
+
+const settle = async (turns) => { for (let turn = 0; turn < turns; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+test("cancelling a stream while the World still opens its read cancels the read once it opens", async () => {
+  const gated = gatedWorld();
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(gated.world),
+  })();
+  try {
+    const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(0).getReader();
+    const pending = reader.read();
+    await settle(20);
+    await reader.cancel();
+    assert.deepEqual(await pending, { value: undefined, done: true });
+    gated.release();
+    await settle(20);
+    assert.deepEqual(gated.cancelled, gated.opened, "each read that opens after the cancel is cancelled");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Builds memory()'s read of a session's UI lines and keeps each of the
+// stream's own pulls and what they enqueue, so a test can see whether a pull
+// ends after a cancel.
+async function memoryUiRead(id, from) {
+  const backend = memory().create();
+  const log = await backend.session(id);
+  const Real = globalThis.ReadableStream;
+  const pulls = [];
+  const enqueued = [];
+  globalThis.ReadableStream = class extends Real {
+    constructor(underlying, strategy) {
+      super({
+        ...underlying,
+        pull(controller) {
+          const pulling = underlying.pull({ enqueue: (chunk) => { enqueued.push(chunk); controller.enqueue(chunk); } });
+          pulls.push(pulling);
+          return pulling;
+        },
+      }, strategy);
+    }
+  };
+  let stream;
+  try {
+    stream = log.ui.read(from);
+  } finally {
+    globalThis.ReadableStream = Real;
+  }
+  // The stream starts, then pulls once on its own; the pull waits for a line.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(pulls.length, 1);
+  return { log, stream, pulls, enqueued };
+}
+
+const settledAfterOneTurn = (promise) => Promise.race([
+  promise.then(() => "settled", () => "settled"),
+  new Promise((resolve) => setImmediate(() => resolve("pending"))),
+]);
+
+test("a cancelled memory() read of UI lines ends its wait and reads nothing more", async () => {
+  // A cancel while the pull waits for a line wakes the wait: the pull must end, not wait again forever.
+  {
+    const { stream, pulls, enqueued } = await memoryUiRead("ses_memcancel01", 0);
+    await stream.cancel();
+    assert.equal(await settledAfterOneTurn(pulls[0]), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+  // A line written in the same turn as the cancel must not be handed to the cancelled stream.
+  {
+    const { log, stream, pulls, enqueued } = await memoryUiRead("ses_memcancel02", 0);
+    const cancelling = stream.cancel();
+    await log.ui.write(["late"]);
+    await cancelling;
+    assert.equal(await settledAfterOneTurn(pulls[0]), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+});
+
+test("a cancel at any point while stream(cursor) opens leaves no World read open", async () => {
+  for (const cursor of [0, 2]) {
+    for (let wait = 0; wait <= 60; wait += 1) {
+      const held = holdingWorld();
+      const agent = createDurableAgentFactory({
+        harness: () => ({ open: async () => { throw new Error("unused"); } }),
+        defaultDurability: () => world(held.world),
+      })();
+      try {
+        const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(cursor).getReader();
+        const pending = reader.read();
+        for (let tick = 0; tick < wait; tick += 1) await Promise.resolve();
+        await reader.cancel();
+        await pending;
+        await settle(20);
+        assert.deepEqual(held.cancelled, held.opened, `cursor ${cursor}, cancel after ${wait} microtasks`);
+      } finally {
+        await agent.close();
+      }
+    }
+  }
+});
+
+// A stream that hands out one byte per read, each after a turn of the event
+// loop, so a character arrives in pieces and two readers that read at once
+// take turns byte by byte.
+function oneByteAtATime(stream) {
+  const reader = stream.getReader();
+  let pending = new Uint8Array(0);
+  return new ReadableStream({
+    async pull(controller) {
+      await new Promise((resolve) => setImmediate(resolve));
+      while (pending.length === 0) {
+        const { value, done } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        pending = typeof value === "string" ? encoder.encode(value) : value;
+      }
+      controller.enqueue(pending.subarray(0, 1));
+      pending = pending.subarray(1);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+// A durability whose World reads its streams one byte at a time. memory()
+// hands a line over whole, so only a World can cut one.
+function byteAtATime(durability) {
+  if (typeof durability.world !== "function") return durability;
+  const worldOf = durability.world;
+  return {
+    ...durability,
+    async world() {
+      const world = await worldOf();
+      const streams = new Proxy(world.streams, {
+        get(target, key) {
+          if (key !== "get") return bound(target, key);
+          return async (...args) => oneByteAtATime(await target.get(...args));
+        },
+      });
+      return new Proxy(world, { get: (target, key) => (key === "streams" ? streams : bound(target, key)) });
+    },
+  };
+}
+
+function bound(target, key) {
+  const value = Reflect.get(target, key);
+  return typeof value === "function" ? value.bind(target) : value;
+}
+
+test("two UI streams read at once each get every character whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const input = "héllo 😀";
+    const { result } = await textOf(session.prompt(input, { messageId: "turn-utf8" }));
+    assert.equal(result.stopReason, "end_turn");
+    const words = [0, 1, 2].map((step) => `${input}-${step}`);
+    const [first, second] = await Promise.all([readLines(session.stream(0), 16), readLines(session.stream(0), 16)]);
+    assert.deepEqual(deltasOf(first).map((delta) => delta.trim()), words, "the first reader shows each word whole");
+    assert.deepEqual(deltasOf(second).map((delta) => delta.trim()), words, "the second reader shows each word whole");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Each turn view reads the UI stream with its own decoder. A World that cuts a
+// read at every byte, with 1-, 2-, 3- and 4-byte characters in every word, puts
+// the bytes of two readers next to each other, so a decoder shared between them
+// would show a replacement character.
+test("two turn views and a stream read at once each get every character whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const inputs = ["aé€😀𘟀", "中ü🎉€é"];
+    const wordsOf = (input) => [0, 1, 2].map((step) => `${input}-${step}`);
+    const [one, two, lines] = await Promise.all([
+      textOf(session.prompt(inputs[0], { messageId: "turn-a" })),
+      textOf(session.prompt(inputs[1], { messageId: "turn-b" })),
+      readLines(session.stream(0), 40),
+    ]);
+    assert.equal(one.result.stopReason, "end_turn");
+    assert.equal(one.text, wordsOf(inputs[0]).join(" "), "the first view shows each word whole");
+    assert.equal(two.result.stopReason, "end_turn");
+    assert.equal(two.text, wordsOf(inputs[1]).join(" "), "the second view shows each word whole");
+    const deltas = deltasOf(lines).map((delta) => delta.trim());
+    for (const input of inputs) {
+      assert.deepEqual(deltas.filter((delta) => delta.startsWith(input)), wordsOf(input), "the stream shows each word whole");
+    }
+  } finally {
+    await agent.close();
+  }
+});
+
+// A retry of a running turn attaches to it, reading the lines after where the
+// stream stands; the attached view reads where the stream stands with the
+// first view and a stream reader going, all cut at every byte.
+test("a turn view attached to a running turn reads its rest whole, while the first view and a stream read at once", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const input = "ü中😀a€";
+    let started;
+    const holding = new Promise((resolve) => { started = resolve; });
+    let release;
+    holds.set(`${input}-1`, { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    const first = textOf(session.prompt(input, { messageId: "turn-h" }));
+    await holding;
+    holds.delete(`${input}-1`);
+    const before = await readLines(session.stream(0), 40);
+    assert.ok(deltasOf(before).map((delta) => delta.trim()).includes(`${input}-0`), "the first word is on the stream before the attach");
+    const attaching = session.prompt(input, { messageId: "turn-h" });
+    const attached = textOf(attaching);
+    await attaching.accepted;
+    release();
+    const [whole, rest, lines] = await Promise.all([first, attached, readLines(session.stream(0), 40)]);
+    assert.equal(whole.text, `${input}-0 ${input}-1 ${input}-2`, "the first view shows every word whole");
+    assert.equal(rest.result.stopReason, "end_turn");
+    assert.equal(rest.text, `${input}-1 ${input}-2`, "the attached view shows the words after its attach, whole");
+    assert.deepEqual(deltasOf(lines).map((delta) => delta.trim()), [0, 1, 2].map((step) => `${input}-${step}`), "the stream shows every word whole");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Two retries of a turn that ended in an error read its message from the stream
+// at once, and each must get the message whole.
+test("two retries of a turn that ended in an error read its message whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const failed = await textOf(session.prompt(faulting, { messageId: "turn-err" }));
+    assert.equal(failed.result.stopReason, "error");
+    assert.equal(failed.result.error.message, faultMessage);
+    const retries = await Promise.all([0, 1].map(() => textOf(session.prompt(faulting, { messageId: "turn-err" }))));
+    for (const { result } of retries) {
+      assert.equal(result.stopReason, "error");
+      assert.equal(result.error.message, faultMessage, "a retry reads the error message whole");
+      assert.equal(result.repeated, true, "a retry of a turn that ended reports it as repeated");
+    }
+  } finally {
+    await agent.close();
+  }
+});
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;

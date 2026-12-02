@@ -26,9 +26,11 @@ pub const mcp_credentials_file_name = "credentials.json";
 const settings_file_name = "settings.json";
 const mcp_config_file_name = "mcp.json";
 const managed_skills_dir_name = "skills";
+const mods_dir_name = "mods";
 const logs_dir_name = "logs";
 const trace_log_file_name = "trace.log";
 const recordings_dir_name = "recordings";
+const review_records_dir_name = "review-records";
 
 /// The folder `FX_HOME` names, set once at startup by `useFxHome` before any
 /// other thread runs. Null means fx keeps its files in `~/.fx`.
@@ -163,6 +165,17 @@ pub fn managedSkillsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{managed_skills_dir_name});
 }
 
+pub fn modsDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{mods_dir_name});
+}
+
+/// The mods folder that sits beside a managed skills folder under the same
+/// fx folder (`rootPath` joins both). Null when the path has no parent.
+pub fn modsDirBesideSkills(alloc: Allocator, managed_skills_dir: []const u8) !?[]u8 {
+    const fx_folder = std.Io.Dir.path.dirname(managed_skills_dir) orelse return null;
+    return try std.Io.Dir.path.join(alloc, &.{ fx_folder, mods_dir_name });
+}
+
 /// `managedSkillsDir` inside `root_parent`, the folder that holds fx's
 /// folder, such as the real path of `rootParent`. The caller owns the result.
 pub fn managedSkillsDirIn(alloc: Allocator, root_parent: []const u8) ![]u8 {
@@ -174,7 +187,7 @@ pub fn managedSkillsDirIn(alloc: Allocator, root_parent: []const u8) ![]u8 {
 pub const agents_dir_name = "agents";
 
 pub fn agentsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return std.Io.Dir.path.join(alloc, &.{ home, root_dir_name, agents_dir_name });
+    return rootPath(alloc, home, &.{agents_dir_name});
 }
 
 pub fn authPath(alloc: Allocator, home: []const u8) ![]u8 {
@@ -204,7 +217,7 @@ pub fn sessionsDir(alloc: Allocator, home: []const u8) ![]u8 {
 /// The host records, which list the sessions that ran together in one fx
 /// process.
 pub fn hostsDir(alloc: Allocator, home: []const u8) ![]u8 {
-    return std.Io.Dir.path.join(alloc, &.{ home, root_dir_name, hosts_dir_name });
+    return rootPath(alloc, home, &.{hosts_dir_name});
 }
 
 pub fn promptHistoryPath(alloc: Allocator, home: []const u8) ![]u8 {
@@ -244,6 +257,12 @@ pub fn recordingsDir(alloc: Allocator, home: []const u8) ![]u8 {
     return rootPath(alloc, home, &.{recordings_dir_name});
 }
 
+/// The folder where `FX_DEBUG_REVIEW_RECORD=1` saves each auto-mode review
+/// request and the reviewer's answer. It sits under the profile folder.
+pub fn reviewRecordsDir(alloc: Allocator, home: []const u8) ![]u8 {
+    return rootPath(alloc, home, &.{review_records_dir_name});
+}
+
 test "profile path helpers preserve current default locations" {
     const alloc = std.testing.allocator;
 
@@ -276,6 +295,10 @@ test "profile path helpers preserve current default locations" {
     const skills = try managedSkillsDir(alloc, "/tmp/fake-home");
     defer alloc.free(skills);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/skills", skills);
+
+    const mods = try modsDir(alloc, "/tmp/fake-home");
+    defer alloc.free(mods);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/mods", mods);
 
     const auth = try authPath(alloc, "/tmp/fake-home");
     defer alloc.free(auth);
@@ -320,6 +343,10 @@ test "profile path helpers preserve current default locations" {
     const recordings = try recordingsDir(alloc, "/tmp/fake-home");
     defer alloc.free(recordings);
     try std.testing.expectEqualStrings("/tmp/fake-home/.fx/recordings", recordings);
+
+    const review_records = try reviewRecordsDir(alloc, "/tmp/fake-home");
+    defer alloc.free(review_records);
+    try std.testing.expectEqualStrings("/tmp/fake-home/.fx/review-records", review_records);
 }
 
 test "FX_HOME moves every profile path and how messages name it" {
@@ -361,6 +388,9 @@ test "FX_HOME moves every profile path and how messages name it" {
     const trace = try traceLogPath(alloc, "/tmp/fake-home");
     defer alloc.free(trace);
     try std.testing.expectEqualStrings("/tmp/fx-profile/logs/trace.log", trace);
+    const mods = try modsDir(alloc, "/tmp/fake-home");
+    defer alloc.free(mods);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/mods", mods);
 
     try useFxHome("/fx", null);
     try std.testing.expectEqualStrings("/", rootParent("/tmp/fake-home"));
@@ -380,4 +410,25 @@ test "file index folder follows FX_HOME" {
     const moved_dir = try fileIndexDir(alloc, "/home/u");
     defer alloc.free(moved_dir);
     try std.testing.expectEqualStrings("/tmp/fx-profile/file-index", moved_dir);
+}
+
+test "agent profiles and host records follow FX_HOME" {
+    const alloc = std.testing.allocator;
+    defer resetFxHomeForTest();
+
+    resetFxHomeForTest();
+    const default_agents = try agentsDir(alloc, "/h");
+    defer alloc.free(default_agents);
+    try std.testing.expectEqualStrings("/h/.fx/agents", default_agents);
+    const default_hosts = try hostsDir(alloc, "/h");
+    defer alloc.free(default_hosts);
+    try std.testing.expectEqualStrings("/h/.fx/hosts", default_hosts);
+
+    try useFxHome("/tmp/fx-profile", "/h");
+    const moved_agents = try agentsDir(alloc, "/h");
+    defer alloc.free(moved_agents);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/agents", moved_agents);
+    const moved_hosts = try hostsDir(alloc, "/h");
+    defer alloc.free(moved_hosts);
+    try std.testing.expectEqualStrings("/tmp/fx-profile/hosts", moved_hosts);
 }

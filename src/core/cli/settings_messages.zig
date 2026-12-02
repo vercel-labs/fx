@@ -2,18 +2,11 @@
 //! `fx config`.
 
 const std = @import("std");
-const cli_flags = @import("cli_flags.zig");
+const cli_flags = @import("../slash_commands/cli_flags.zig");
 const settings_keys = @import("../config/settings_keys.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-
-/// The known key closest to `name` within two edits, if any.
-pub fn closest(name: []const u8, known: []const []const u8) ?[]const u8 {
-    var nearest: cli_flags.Nearest = .{ .word = name };
-    for (known) |candidate| nearest.offer(candidate);
-    return nearest.best;
-}
 
 /// `unknown setting status_line.contxt in ~/.fx/settings.json (did you mean
 /// status_line.context?)`, for a key found in a settings file. Caller owns the
@@ -26,7 +19,7 @@ pub fn formatUnknownSetting(alloc: Allocator, key: settings_keys.UnknownKey, dis
     try writeDotted(writer, key.parent, key.name);
     try writer.print(" in {s}", .{display_path});
     try writeWorkspace(writer, key.workspace);
-    try writeSuggestion(writer, key.parent, closest(key.name, key.known));
+    try writeSuggestion(writer, key.parent, cli_flags.closest(key.name, key.known));
     return out.toOwnedSlice();
 }
 
@@ -48,7 +41,7 @@ pub fn formatUnknownPath(alloc: Allocator, part: settings_keys.UnknownPart) ![]u
     errdefer out.deinit();
     try out.writer.writeAll("unknown setting ");
     try writeDotted(&out.writer, part.parent, part.name);
-    try writeSuggestion(&out.writer, part.parent, closest(part.name, part.known));
+    try writeSuggestion(&out.writer, part.parent, cli_flags.closest(part.name, part.known));
     return out.toOwnedSlice();
 }
 

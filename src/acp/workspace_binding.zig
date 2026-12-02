@@ -1,15 +1,17 @@
 //! Binds an ACP session to the workspace its client names in `cwd`.
 //!
-//! The server's workspace starts as the directory `fx acp` was launched in.
-//! `session/new`, `session/load`, and `session/resume` may name a different
-//! absolute directory; that session then uses it for file access, shell
-//! commands, project instructions, project skills, project MCP servers, and
-//! its session record. Connection settings such as model, provider,
-//! credentials, and permission policy stay as resolved at `initialize`.
+//! Each session of `fx acp` keeps its own workspace (ACP v1: a session's cwd
+//! MUST be used for that session). `session/new`, `session/load`, and
+//! `session/resume` name it in `cwd`, or take the directory `fx acp` was
+//! launched in; the session then uses it for file access, shell commands,
+//! project instructions, project skills, project MCP servers, and its session
+//! record. Connection settings such as model, provider, credentials, and
+//! permission policy stay as resolved at `initialize`. The libfx kernel's one
+//! session uses the launch workspace.
 
 const std = @import("std");
 const server = @import("server.zig");
-const app_runtime_setup = @import("../core/app/app_runtime_setup.zig");
+const skill_loading = @import("../core/skills/skill_loading.zig");
 const builtin_skills = @import("../builtins/skills.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
@@ -28,11 +30,11 @@ pub const PrepareError = Allocator.Error || error{
 };
 
 /// A staged workspace for one session. Nothing on the server changes until
-/// `commit`, so a rejected request leaves the active session untouched.
+/// `install`, so a rejected request leaves every open session untouched.
 pub const Binding = struct {
     root: []u8,
     access: workspace_access.WorkspaceAccess,
-    skills: app_runtime_setup.LoadedSkills,
+    skills: skill_loading.LoadedSkills,
 
     pub fn deinit(self: *Binding, alloc: Allocator) void {
         alloc.free(self.root);
@@ -53,10 +55,43 @@ pub fn prepareErrorMessage(err: PrepareError) []const u8 {
     };
 }
 
-/// Stages the workspace named by `cwd`. Returns null when `cwd` is absent,
-/// names the current workspace, or the host pins the workspace root.
+/// Stages the workspace a session opens in: the one `cwd` names, or the
+/// launch workspace when `cwd` is absent or the host pins the workspace root.
+/// Returns null for the libfx kernel, whose one session uses the launch
+/// workspace.
 pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?Binding {
-    if (state.cfg.minimal_kernel or state.cfg.workspace_root_override != null) return null;
+    const root = (try resolveRoot(state, alloc, params_raw)) orelse return null;
+    var root_owned = true;
+    defer if (root_owned) alloc.free(root);
+    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return error.CwdUnavailable;
+    dir.close(io_mod.getIo());
+
+    var access = try loadAccess(state, alloc, root);
+    errdefer access.deinit(alloc);
+    var skills = try skill_loading.loadSkills(alloc, root, builtin_skills.root_policy);
+    errdefer skills.deinit(alloc);
+    skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
+
+    root_owned = false;
+    return .{ .root = root, .access = access, .skills = skills };
+}
+
+/// The workspace root a session request names, as `prepare` stages it,
+/// owned by the caller; null for the libfx kernel.
+pub fn resolveRoot(state: *const server.ServerState, alloc: Allocator, params_raw: ?[]const u8) PrepareError!?[]u8 {
+    if (state.host.cfg.minimalKernel()) return null;
+    const cwd = try requestedCwd(alloc, params_raw);
+    defer if (cwd) |path| alloc.free(path);
+    if (state.host.cfg.workspace_root_override != null or cwd == null) return try alloc.dupe(u8, state.launch.root);
+    return io_mod.realpathAlloc(alloc, cwd.?) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.CwdUnavailable,
+    };
+}
+
+/// The absolute `cwd` a request names, owned by the caller; null when it
+/// names none.
+fn requestedCwd(alloc: Allocator, params_raw: ?[]const u8) PrepareError!?[]u8 {
     const raw = params_raw orelse return null;
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -68,31 +103,13 @@ pub fn prepare(state: *const server.ServerState, alloc: Allocator, params_raw: ?
     if (cwd == .null) return null;
     if (cwd != .string) return error.InvalidCwd;
     if (!std.Io.Dir.path.isAbsolute(cwd.string)) return error.CwdNotAbsolute;
-
-    const root = io_mod.realpathAlloc(alloc, cwd.string) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.CwdUnavailable,
-    };
-    var root_owned = true;
-    defer if (root_owned) alloc.free(root);
-    if (std.mem.eql(u8, root, state.workspace_root)) return null;
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), root, .{}) catch return error.CwdUnavailable;
-    dir.close(io_mod.getIo());
-
-    var access = try loadAccess(state, alloc, root);
-    errdefer access.deinit(alloc);
-    var skills = try app_runtime_setup.loadSkills(alloc, root, builtin_skills.root_policy);
-    errdefer skills.deinit(alloc);
-    skill_runtime.traceDiagnostics("acp_session_workspace", skills.diagnostics);
-
-    root_owned = false;
-    return .{ .root = root, .access = access, .skills = skills };
+    return try alloc.dupe(u8, cwd.string);
 }
 
 /// Saved directories come from the profile entry for the new root; command
 /// line directories and suppression apply to every session.
 fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const u8) PrepareError!workspace_access.WorkspaceAccess {
-    var detailed = (if (state.cfg.home_override) |home|
+    var detailed = (if (state.host.cfg.home_override) |home|
         config_runtime.loadMergedSettingsDetailedFromHome(alloc, home, root)
     else
         config_runtime.loadMergedSettingsDetailed(alloc, root)) catch |err| switch (err) {
@@ -108,8 +125,8 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
         alloc,
         root,
         saved,
-        state.cfg.additional_directories,
-        state.cfg.saved_directories_suppressed,
+        state.host.cfg.additional_directories,
+        state.host.cfg.saved_directories_suppressed,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -119,20 +136,15 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     };
 }
 
-/// Installs a staged workspace and leaves `binding` empty, so its owner may
-/// still call `deinit`. The previous session must already be released
-/// because it borrows the server's workspace root.
-pub fn commit(state: *server.ServerState, binding: *Binding) Allocator.Error!void {
-    std.debug.assert(state.active_session == null);
-    try state.skills.replaceLoaded(state.alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics);
+/// Moves a staged workspace into a session's empty `workspace` and leaves
+/// `binding` empty, so its owner may still call `deinit`.
+pub fn install(alloc: Allocator, workspace: *server.Workspace, binding: *Binding) Allocator.Error!void {
+    std.debug.assert(workspace.root.len == 0);
+    try workspace.skills.replaceLoadedWithMods(alloc, binding.skills.dir, binding.skills.skills, binding.skills.diagnostics, binding.skills.mod_pins);
     binding.skills = .{};
-    debug_trace.logf("acp", "session workspace rebound bytes={d}", .{binding.root.len});
-    if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
-    state.workspace_root = binding.root;
+    debug_trace.logf("acp", "session workspace bound bytes={d}", .{binding.root.len});
+    workspace.root = binding.root;
     binding.root = &.{};
-    state.workspace_access.deinit(state.alloc);
-    state.workspace_access = binding.access;
+    workspace.access = binding.access;
     binding.access = .{};
-    state.context_snapshot.deinit(state.alloc);
-    state.context_snapshot = .{};
 }

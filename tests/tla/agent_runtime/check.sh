@@ -1,9 +1,10 @@
 #!/bin/sh
-# Model-check the empty-reply nudge, the malformed tool call feedback, and the
-# recovery after a reply cut off at its output limit in the agent step loop
-# (src/core/agent/runtime/orchestrator.zig) with TLC and require each config's
-# expected verdict.
+# Model-check the empty-reply nudge, the malformed tool call feedback, the
+# recovery after a reply cut off at its output limit, and the response language
+# guard in the agent step loop (src/core/agent/runtime/orchestrator.zig and
+# response_language.zig) with TLC and require each config's expected verdict.
 #
+# EmptyReply.tla is the empty-reply nudge (src/core/agent/runtime/orchestrator.zig).
 # empty-reply.cfg and empty-reply-deep.cfg are the design and must pass.
 # empty-reply-today.cfg is fx before it, which ended an empty reply that
 # stopped for `other` with "Done." (EverySeparateEmptyNudged). Each
@@ -17,8 +18,46 @@
 #   nudge-text        a reply with text that stops for other is nudged      NudgeOnlyAfterEmptyOther
 #   summarize-first   "Summarize what you just did." sent instead           EverySeparateEmptyNudged
 #
-# EmptyReplyTrace.tla checks turns of the built fx binary against the model;
-# tests/tla/drivers/agent_runtime/driver.ts runs it.
+# ResponseLanguage.tla is the response language guard
+# (src/core/agent/runtime/response_language.zig). response-language.cfg is the
+# design and must pass. response-language-today.cfg is fx before the fix of
+# #809, which rejected the reply to a non-English request that quoted English
+# (RequestedLanguageAccepted). response-language-first-cut.cfg is the first fix
+# of #809, whose letter scan stopped at a cut-short lead byte and ignored
+# combining accents, and whose word list held words that other languages use
+# (RequestedLanguageAccepted). response-language-second-cut.cfg is the second
+# fix, whose contraction rule took "Can'a" for English and whose clause
+# splitter knew only ASCII spaces (RequestedLanguageAccepted). The third fix
+# is the mutation break-hides below: only LF ended a clause.
+# response-language-fourth-cut.cfg is the fourth fix, whose clause and word
+# scans read quotations, brackets, and code spans unlike the script scan,
+# whose word list took "And'a" for "and", and which read a request in another
+# script as Latin when the English it quoted outweighed it
+# (RequestedLanguageAccepted).
+# response-language-limit.cfg adds requests that run into the English with no
+# punctuation, have only clauses of fewer than three words, have a stray
+# backtick, or share only "the", "that", or a capital "I" with it, which the
+# guard still misreads (RequestedLanguageAccepted). Each
+# response-language-mutation-*.cfg plants one defect, and the rule it names
+# must catch it:
+#
+#   accent-only       only an accented letter makes the guard abstain       RequestedLanguageAccepted
+#   cut-hides         the letter scan stops at a cut-short lead byte        RequestedLanguageAccepted
+#   marks-ignored     a combining accent is not an accent                   RequestedLanguageAccepted
+#   shared-hides      the word list has words other languages use           RequestedLanguageAccepted
+#   stem-hides        a contraction stem counts before any ending           RequestedLanguageAccepted
+#   space-hides       only ASCII spaces split words                         RequestedLanguageAccepted
+#   break-hides       a line break other than LF ends no clause             RequestedLanguageAccepted
+#   quote-hides       quotations and code spans count as prose words        RequestedLanguageAccepted
+#   suffix-hides      a function word counts before any ending              RequestedLanguageAccepted
+#   long-hides        quoted English outweighs a request in another script  RequestedLanguageAccepted
+#   abstain-all       the guard never expects a script                      EnglishGuardKept
+#   retry-twice       no cap on corrections                                 OneCorrection
+#   tools-reject      a reply with tool calls is replaced                   CallsKept
+#
+# EmptyReplyTrace.tla and ResponseLanguageTrace.tla check turns of the built fx
+# binary against the models; tests/tla/drivers/agent_runtime/driver.ts and
+# tests/tla/drivers/agent_runtime/response_language.ts run them.
 #
 # malformed-tool-call.cfg and malformed-tool-call-deep.cfg are the design of
 # the feedback after a reply that ends with MALFORMED_FUNCTION_CALL and must
@@ -57,6 +96,22 @@
 # OutputLimitTrace.tla checks turns of the built fx binary against that
 # model; tests/tla/drivers/agent_runtime/output_limit.ts runs it.
 #
+# turn-events*.cfg check what the loop tells a front end through
+# AgentRuntimeDeps.emit: in order, every event, and its lent payload freed
+# once, by the loop. turn-events-today.cfg is fx before it, whose push_event
+# and push_diff_block took the loop's payload (LoopFrees). Each
+# turn-events-mutation-*.cfg plants one defect, checked against the rule it
+# names alone:
+#
+#   keep-lent         the TUI queues the lent payload, not a copy        MemorySafe
+#   free-in-front     a front end frees a lent payload                    MemorySafe
+#   no-free           the loop never frees what it emitted                NoLeak
+#   drop-kind         a front end drops notices                           Complete
+#   bypass-queue      the TUI shows text ahead of its queue               InOrder
+#
+# TurnEventsTrace.tla checks turns of the built fx binary against that model;
+# tests/tla/drivers/agent_runtime/turn_events.ts runs it.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -68,7 +123,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -101,4 +156,31 @@ OutputLimit output-limit-mutation-run-cut CutCallNeverRuns
 OutputLimit output-limit-mutation-ignore-limit StepsBounded
 OutputLimit output-limit-mutation-no-raise RaisedAfterCut
 OutputLimit output-limit-mutation-drop-parts AnswerHasEveryPart
+ResponseLanguage response-language -
+ResponseLanguage response-language-today RequestedLanguageAccepted
+ResponseLanguage response-language-first-cut RequestedLanguageAccepted
+ResponseLanguage response-language-second-cut RequestedLanguageAccepted
+ResponseLanguage response-language-fourth-cut RequestedLanguageAccepted
+ResponseLanguage response-language-limit RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-accent-only RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-cut-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-marks-ignored RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-shared-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-stem-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-space-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-break-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-quote-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-suffix-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-long-hides RequestedLanguageAccepted
+ResponseLanguage response-language-mutation-abstain-all EnglishGuardKept
+ResponseLanguage response-language-mutation-retry-twice OneCorrection
+ResponseLanguage response-language-mutation-tools-reject CallsKept
+MCTurnEvents turn-events -
+MCTurnEvents turn-events-queued -
+MCTurnEvents turn-events-today LoopFrees
+MCTurnEvents turn-events-mutation-keep-lent MemorySafe
+MCTurnEvents turn-events-mutation-free-in-front MemorySafe
+MCTurnEvents turn-events-mutation-no-free NoLeak
+MCTurnEvents turn-events-mutation-drop-kind Complete
+MCTurnEvents turn-events-mutation-bypass-queue InOrder
 VERDICTS

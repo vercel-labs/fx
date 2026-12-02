@@ -32,6 +32,12 @@ const Log = log_mod.Log;
 /// log bytes when the folded state (settings, children) is large.
 pub const default_snapshot_every_bytes: u64 = 64 << 10;
 
+/// Runs right after this process wins a session's lock, with the bytes the
+/// previous holder left in it (empty when none). It runs before this process
+/// writes its own record. The hook gets at most one byte more than the limit its
+/// owner registered, so a longer lock reaches it past that limit and it can refuse it.
+pub const LockWon = *const fn (io: std.Io, old_line: []const u8) void;
+
 /// How long `openResume` sleeps between tries of a held flock.
 const session_lock_retry_ms: u64 = 10;
 
@@ -44,6 +50,16 @@ pub const Options = struct {
     /// The index is rewritten with one line per id past this size, once at
     /// least half its lines are stale.
     index_compact_bytes: u64 = 1 << 20,
+    /// The bytes written into the lock of each session this env makes live
+    /// (opened for writing, published, or forked), so another process can find
+    /// the holder. The owner keeps them alive while the env lives. Null clears
+    /// any record a holder that died left behind.
+    leader_record: ?[]const u8 = null,
+    /// Runs once for each lock this process wins, see `LockWon`. Null when the
+    /// process keeps no leader.
+    lock_won: ?LockWon = null,
+    /// The limit the hook was registered with, in bytes of a lock's line.
+    lock_won_limit_bytes: usize = 0,
 };
 
 /// What every Session of one manager shares. Owned by L4; outlives them.
@@ -54,6 +70,9 @@ pub const Env = struct {
     root: storage.Dir,
     options: Options = .{},
     diagnostics: ?diag.Sink = null,
+    /// The sessions this env leads, kept by the manager that owns the env. Null
+    /// for an env that keeps no listing.
+    leading: ?*Leading = null,
     observer: if (hooks) ?Observer else void = if (hooks) null else {},
     catalog_observer: if (hooks) ?CatalogObserver else void = if (hooks) null else {},
     planted: if (hooks) trace.Planted else void = if (hooks) .none else {},
@@ -74,6 +93,63 @@ pub const Env = struct {
         return if (hooks) env.planted == bug else false;
     }
 };
+
+/// The sessions one env leads: each id whose lock holds the env's leader
+/// record. Only a session that becomes live while `Options.leader_record` is
+/// set is listed. Guarded by `mutex`; the ids are owned by the env's `gpa`.
+pub const Leading = struct {
+    mutex: std.Io.Mutex = .init,
+    ids: std.ArrayList([]u8) = .empty,
+
+    fn add(l: *Leading, gpa: std.mem.Allocator, io: std.Io, id: []const u8) std.mem.Allocator.Error!void {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        const owned = try gpa.dupe(u8, id);
+        errdefer gpa.free(owned);
+        try l.ids.append(gpa, owned);
+    }
+
+    fn remove(l: *Leading, gpa: std.mem.Allocator, io: std.Io, id: []const u8) void {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        for (l.ids.items, 0..) |listed, index| {
+            if (!std.mem.eql(u8, listed, id)) continue;
+            gpa.free(l.ids.swapRemove(index));
+            return;
+        }
+    }
+
+    /// Copies the listed ids under the lock. The caller frees each id and the
+    /// slice.
+    pub fn copyIds(l: *Leading, alloc: std.mem.Allocator, io: std.Io) error{OutOfMemory}![][]u8 {
+        l.mutex.lockUncancelable(io);
+        defer l.mutex.unlock(io);
+        const out = try alloc.alloc([]u8, l.ids.items.len);
+        var copied: usize = 0;
+        errdefer {
+            for (out[0..copied]) |id| alloc.free(id);
+            alloc.free(out);
+        }
+        for (l.ids.items, out) |listed, *slot| {
+            slot.* = try alloc.dupe(u8, listed);
+            copied += 1;
+        }
+        return out;
+    }
+
+    /// Frees the listed ids. Called once every session of the env is released.
+    pub fn deinit(l: *Leading, gpa: std.mem.Allocator) void {
+        for (l.ids.items) |id| gpa.free(id);
+        l.ids.deinit(gpa);
+    }
+};
+
+/// Writes a leader record over the start of a lock and cuts the lock to the
+/// record's length, so no part of an earlier holder's content remains.
+fn writeLeaderRecord(s: storage.Storage, lock: storage.File, bytes: []const u8) storage.Error!void {
+    try s.writeAt(lock, bytes, 0);
+    try s.setLength(lock, @as(u64, bytes.len));
+}
 
 /// Hooks only: what the Session just did, for the spec tracers in tests.
 pub const Observed = union(enum) {
@@ -164,6 +240,9 @@ const Live = struct {
     dir: storage.Dir,
     log: Log,
     lock: storage.File,
+    /// Whether `lock` may hold content this session must empty before it is
+    /// released: a record it wrote, or a failed attempt to empty the lock.
+    leader: bool = false,
 };
 
 const Phase = union(enum) {
@@ -233,6 +312,11 @@ pub const Session = struct {
     /// one: the host using it worked in it. An import's held lines do not
     /// count (D104). Under `mutex`.
     worked: bool = false,
+    /// The log's stamp as the close left it, taken while its file was still
+    /// open. The entry a close writes describes the log after the close's own
+    /// lines, so it carries this and not a stamp read once the file is gone
+    /// (D107). Under `mutex`.
+    closed_log: ?LogStamp = null,
 
     // Scratch and held lines, under `mutex`.
     held: std.ArrayList(u8) = .empty,
@@ -274,6 +358,43 @@ pub const Session = struct {
         };
     }
 
+    /// The one read an index entry is built from: the state, whether this
+    /// host worked in the session, and the stamp of the log that state
+    /// describes, taken together under one lock. Reading them apart lets an
+    /// append land between two of the reads and pair a stale summary with a
+    /// newer stamp, which the cache would then trust for good (D107).
+    pub const IndexSnapshot = struct {
+        state: fold.State,
+        worked: bool,
+        log: LogStamp,
+    };
+
+    /// The state, the host flag, and the log stamp one index entry is built
+    /// from, all read with the session's mutex held, so they cannot come
+    /// from two different moments (D107).
+    pub fn indexSnapshot(session: *Session, gpa: std.mem.Allocator) error{OutOfMemory}!IndexSnapshot {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        var copy = try session.state.clone(gpa);
+        copy.created_ms = session.created_ms orelse 0;
+        copy.updated_ms = session.updated_ms;
+        return .{ .state = copy, .worked = session.worked, .log = session.stampLocked() };
+    }
+
+    /// The stamp of the log as this handle last left it. Under `mutex`.
+    fn stampLocked(session: *Session) LogStamp {
+        const live = switch (session.phase) {
+            .live => |live| live,
+            .failed => |maybe_live| maybe_live orelse return .{},
+            // A close released the file; the stamp it took then is the one
+            // the entry must carry.
+            .closed => return session.closed_log orelse .{},
+            .held => return .{},
+        };
+        return stampOfLog(session.env.s, live.log.file);
+    }
+
     /// Whether appending `events` leaves this session held in memory, so it
     /// needs no disk, not even the root folder (D2). A publishing thread
     /// always opens the root first, so a stale answer is harmless.
@@ -283,10 +404,7 @@ pub const Session = struct {
         defer session.mutex.unlock(io);
         if (session.phase != .held) return false;
         if (session.import) return true;
-        for (events) |event| {
-            if (event == .turn_started) return false;
-        }
-        return true;
+        return !startsTurn(events);
     }
 
     /// A page of this session's own lines through its open log: no open and
@@ -337,17 +455,12 @@ pub const Session = struct {
         session.updated_ms = @max(ts, session.created_ms orelse 0);
     }
 
-    /// Whether the host using this handle worked in the session (`worked`).
-    pub fn workedIn(session: *Session) bool {
-        const io = session.env.s.io;
-        session.mutex.lockUncancelable(io);
-        defer session.mutex.unlock(io);
-        return session.worked;
-    }
-
-    /// `wrote`, when `bodies` hold an activity line.
-    fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64) void {
-        if (hasActivity(bodies)) session.wrote(ts);
+    /// `wrote`, when `bodies` hold an activity line that the host wrote.
+    /// The manager's own lines, such as the close that interrupts an
+    /// imported turn, move the time but are no host's work (D104).
+    fn wroteBodies(session: *Session, bodies: []const schema.Body, ts: u64, cause: Cause) void {
+        if (!hasActivity(bodies)) return;
+        if (cause == .host) session.wrote(ts) else session.moveTime(ts);
     }
 
     /// Appends a batch and returns the seq of its last line. The batch is
@@ -366,6 +479,11 @@ pub const Session = struct {
         listing_changed: bool,
         /// The batch starts a turn in a published session.
         turn_started: bool,
+        /// The batch ended a turn in a published session, so the list's turn
+        /// count and time are final for it. Read from the state's own counts,
+        /// not from the batch's kinds, so a counted interruption and a commit
+        /// read the same (D104).
+        turn_ended: bool,
     };
 
     /// `append`, plus what the catalog needs to know. `ts_ms` stamps the
@@ -378,17 +496,20 @@ pub const Session = struct {
             defer session.mutex.unlock(io);
             session.observe(.mutex_acquired);
             const was_held = session.phase == .held;
+            const turns_before = session.state.committed + session.state.interrupted;
             // An import's batches keep their own times; a host's append
             // after the publish, and the lines after it, take the clock.
             session.import_ts = ts_ms;
             const last = try session.appendLocked(events, &sync_through);
             session.observe(.mutex_releasing);
+            const live = session.phase == .live;
             break :blk Appended{
                 .last_seq = last,
-                .published = was_held and session.phase == .live,
+                .published = was_held and live,
                 // Only a published session is in the index.
-                .listing_changed = session.phase == .live and changesListing(events),
-                .turn_started = session.phase == .live and startsTurn(events),
+                .listing_changed = live and changesListing(events),
+                .turn_started = live and startsTurn(events),
+                .turn_ended = live and session.state.committed + session.state.interrupted != turns_before,
             };
         };
         if (sync_through) |seq| try session.syncThrough(seq);
@@ -510,6 +631,7 @@ pub const Session = struct {
             return err;
         };
         session.phase = .{ .live = live };
+        session.leadLive();
         session.written_seq.store(io, session.state.last_seq);
         session.setSyncFile(live.log.file, session.state.last_seq);
         // At the newest batch's time, so the log's times never go back.
@@ -570,6 +692,7 @@ pub const Session = struct {
             });
         }
         session.phase = .{ .live = live };
+        session.leadLive();
         session.wrote(ts);
         session.held.clearAndFree(gpa);
         session.held_lines = 0;
@@ -785,7 +908,7 @@ pub const Session = struct {
             const offset = base + if (i == 0) 0 else session.bounds.items[i - 1];
             try fold.apply(gpa, &session.state, fork_seq, .{ .seq = first_seq + i, .offset = offset, .body = body });
         }
-        session.wroteBodies(bodies, ts);
+        session.wroteBodies(bodies, ts, cause);
         session.written_seq.store(session.env.s.io, session.state.last_seq);
     }
 
@@ -991,6 +1114,13 @@ pub const Session = struct {
                     .failed => |l| l.?,
                     else => unreachable,
                 };
+                // The entry a close writes describes the log as the close
+                // leaves it, so its stamp is taken now, while the file is
+                // still open (D107). A failed close keeps whatever the last
+                // write left, which is the truth about this log. The arm is
+                // read after the switch, because a failed write moves the
+                // session from `.live` to `.failed`.
+                session.closed_log = stampOfLog(session.env.s, resources.log.file);
                 session.env.s.clearLockPid(resources.lock);
                 session.release(resources);
                 session.phase = .closed;
@@ -999,10 +1129,79 @@ pub const Session = struct {
         }
     }
 
+    /// Puts the lock of a session that just became live in its final state: this
+    /// env's leader record, listed for as long as it is written, or else this
+    /// process's PID alone.
+    /// Whatever a dead holder left is replaced or emptied, so it never outlives
+    /// the new holder. A failure keeps the session open and is reported through
+    /// `diag` once per failure: `leader_record_not_written` when the record is
+    /// missing, `leader_record_not_cleared` when the lock could not be emptied.
+    fn leadLive(session: *Session) void {
+        const env = session.env;
+        const live = switch (session.phase) {
+            .live => |*l| l,
+            else => return,
+        };
+        const io = env.s.io;
+        const listed_id = session.identity.id;
+        const bytes = env.options.leader_record orelse {
+            live.leader = !session.emptyLock(live.lock);
+            // A process that leads no socket records only its PID, which
+            // `fx sessions --live --json` reads. A leader record carries it too.
+            env.s.writeLockPid(live.lock, currentPid());
+            return;
+        };
+        if (env.leading) |leading| {
+            leading.add(env.gpa, io, listed_id) catch {
+                session.reportLeader(.leader_record_not_written);
+                live.leader = !session.emptyLock(live.lock);
+                return;
+            };
+        }
+        // Set before the write, so `release` also empties a partly written lock.
+        live.leader = true;
+        writeLeaderRecord(env.s, live.lock, bytes) catch {
+            session.reportLeader(.leader_record_not_written);
+            if (env.leading) |leading| leading.remove(env.gpa, io, listed_id);
+            live.leader = !session.emptyLock(live.lock);
+        };
+    }
+
+    /// Empties a lock this session holds, and returns whether it is empty now.
+    /// A failed length read or cut is reported as `leader_record_not_cleared`.
+    fn emptyLock(session: *Session, lock: storage.File) bool {
+        const s = session.env.s;
+        const length = s.length(lock) catch {
+            session.reportLeader(.leader_record_not_cleared);
+            return false;
+        };
+        if (length == 0) return true;
+        s.setLength(lock, 0) catch {
+            session.reportLeader(.leader_record_not_cleared);
+            return false;
+        };
+        return true;
+    }
+
+    /// Empties the lock of a live session before it is released, and unlists
+    /// the session. `emptyLock` reports a failure, and the lock then keeps its
+    /// content until the next holder empties or replaces it.
+    fn clearLeaderRecord(session: *Session, lock: storage.File) void {
+        const env = session.env;
+        _ = session.emptyLock(lock);
+        if (env.leading) |leading| leading.remove(env.gpa, env.s.io, session.identity.id);
+    }
+
+    /// Reports a leader-record failure through `diag`, once per failure.
+    fn reportLeader(session: *Session, kind: diag.Kind) void {
+        diag.report(session.env.diagnostics, .{ .kind = kind, .session_id = session.identity.id });
+    }
+
     fn release(session: *Session, live: Live) void {
         const s = session.env.s;
         session.setSyncFile(null, session.synced_seq);
         var log = live.log;
+        if (live.leader) session.clearLeaderRecord(live.lock);
         s.unlock(live.lock);
         session.observe(.unlocked);
         s.closeFile(live.lock);
@@ -1278,6 +1477,7 @@ pub fn openResume(env: *const Env, options: ResumeOptions) OpenError!*Session {
             else => |io_err| storage.ioFault(io_err),
         };
     };
+    session.leadLive();
     return session;
 }
 
@@ -1312,10 +1512,11 @@ fn openParts(env: *const Env, options: ResumeOptions) OpenError!Parts {
     };
     errdefer s.closeFile(lock);
     const locked = !env.isPlanted(.skip_flock);
-    if (locked) {
-        try acquireLock(env, lock, options.lock_wait_ms orelse env.options.lock_wait_ms);
-        s.writeLockPid(lock, currentPid());
-    }
+    if (locked) try acquireLock(env, lock, options.lock_wait_ms orelse env.options.lock_wait_ms);
+    // The hook reads what the previous holder left, so it runs before this
+    // process writes its own PID.
+    notifyLockWon(env, lock, options.id);
+    if (locked) s.writeLockPid(lock, currentPid());
     // Declared after `closeFile`, so it runs first: the PID is cleared before the file closes.
     errdefer if (locked) s.clearLockPid(lock);
 
@@ -1364,6 +1565,23 @@ fn openParts(env: *const Env, options: ResumeOptions) OpenError!Parts {
         if (!std.mem.eql(u8, parent, own)) return error.ChildSession;
     }
     return .{ .dir = dir, .lock = lock, .log = opened.log, .loaded = loaded };
+}
+
+/// Hands the bytes that a previous holder left in the lock to the hook, when
+/// this process has one. A lock that cannot be read is reported and the hook is
+/// not called, so the previous holder's folder stays where it is.
+fn notifyLockWon(env: *const Env, lock: storage.File, id: []const u8) void {
+    const won = env.options.lock_won orelse return;
+    const buffer = env.gpa.alloc(u8, env.options.lock_won_limit_bytes + 1) catch {
+        diag.report(env.diagnostics, .{ .kind = .leader_lock_not_read, .session_id = id });
+        return;
+    };
+    defer env.gpa.free(buffer);
+    const read = env.s.readAt(lock, buffer, 0) catch {
+        diag.report(env.diagnostics, .{ .kind = .leader_lock_not_read, .session_id = id });
+        return;
+    };
+    won(env.s.io, buffer[0..read]);
 }
 
 fn acquireLock(env: *const Env, lock: storage.File, wait_ms: u64) OpenError!void {
@@ -1538,7 +1756,7 @@ fn repair(session: *Session, workspace: []const u8) AppendError!void {
     // Resumed from another workspace: record it.
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    if (!std.mem.eql(u8, try currentWorkspace(session, scratch.allocator()), workspace)) {
+    if (!std.mem.eql(u8, try currentWorkspace(&session.state, session.identity.workspace, scratch.allocator()), workspace)) {
         var value: std.ArrayList(u8) = .empty;
         defer value.deinit(gpa);
         try schema.appendJsonString(gpa, &value, workspace);
@@ -1547,10 +1765,12 @@ fn repair(session: *Session, workspace: []const u8) AppendError!void {
     try session.syncThrough(session.state.last_seq);
 }
 
-/// The workspace in effect: the newest `set workspace`, else line 1's.
-/// The result may point into `arena` or into the session.
-pub fn currentWorkspace(session: *const Session, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
-    const raw = session.state.workspace orelse return session.identity.workspace;
+/// The workspace in effect in `state`: the newest `set workspace`, else
+/// line 1's (`created_in`). Once other threads can append, pass a copy
+/// from `stateCopy`. The result may point into `arena`, `state`, or
+/// `created_in`.
+pub fn currentWorkspace(state: *const fold.State, created_in: []const u8, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
+    const raw = state.workspace orelse return created_in;
     return std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         // Not a JSON string: compare the raw bytes, which never match a path.
@@ -1962,6 +2182,7 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
     defer if (blobs) |b| s.closeDir(b);
     const live = session.stage(blobs) catch |err| return forkError(err);
     session.phase = .{ .live = live };
+    session.leadLive();
     session.wrote(created);
     session.written_seq.store(session.env.s.io, seq);
     session.setSyncFile(live.log.file, seq);
@@ -2041,6 +2262,7 @@ fn openChildCopy(env: *const Env, options: ChildCopyOptions) ForkError!*Session 
     defer if (blobs) |b| s.closeDir(b);
     const live = session.stage(blobs) catch |err| return forkError(err);
     session.phase = .{ .live = live };
+    session.leadLive();
     session.wrote(created);
     session.written_seq.store(session.env.s.io, seq);
     session.setSyncFile(live.log.file, seq);
@@ -2635,12 +2857,37 @@ pub const Summary = struct {
     state: fold.State,
     created_ms: u64,
     updated_ms: u64,
+    /// The log these facts were read from: its length and modification time.
+    /// A reader that cached this summary re-reads the log only when its own
+    /// stamp differs from this one.
+    log: LogStamp = .{},
 
     pub fn deinit(summary: *Summary, gpa: std.mem.Allocator) void {
         summary.identity.deinit(gpa);
         summary.state.deinit(gpa);
     }
 };
+
+/// A log's identity for a cached summary: its length and modification time.
+/// Equal stamps mean the log cannot have changed, because a session log is
+/// only ever appended to, never rewritten or renamed (D2, R3.4).
+pub const LogStamp = struct {
+    len: u64 = 0,
+    /// Milliseconds since the epoch; 0 when the system gave none.
+    mtime_ms: u64 = 0,
+
+    pub fn same(a: LogStamp, b: LogStamp) bool {
+        return a.len == b.len and a.mtime_ms == b.mtime_ms;
+    }
+};
+
+/// The stamp of an open log, read from its own handle. Zero when the system
+/// will not say, which no reader can match, so the entry is repaired instead
+/// of trusted.
+fn stampOfLog(s: storage.Storage, file: storage.File) LogStamp {
+    const st = s.statFile(file) catch return .{};
+    return .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 };
+}
 
 /// Line 1, the newest snapshot and the tail of a session, read-only.
 pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
@@ -2651,13 +2898,21 @@ pub fn readSummary(env: *const Env, id_: []const u8) OpenError!Summary {
     defer s.closeDir(dir);
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return notFoundOr(err);
     defer s.closeFile(file);
-    const len = s.length(file) catch |io_err| return storage.ioFault(io_err);
-    const end = log_mod.lastLineEnd(s, file, len) catch return error.Corrupt;
+    // One stat of the open handle gives both the end and the stamp the
+    // catalog stores with these facts.
+    const st = s.statFile(file) catch |io_err| return storage.ioFault(io_err);
+    const end = log_mod.lastLineEnd(s, file, st.size) catch return error.Corrupt;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     var damaged_at: u64 = 0;
     const loaded = try loadFolded(env, &arena_state, file, end, &damaged_at);
-    return .{ .identity = loaded.identity, .state = loaded.state, .created_ms = loaded.created_ms, .updated_ms = loaded.updated_ms };
+    return .{
+        .identity = loaded.identity,
+        .state = loaded.state,
+        .created_ms = loaded.created_ms,
+        .updated_ms = loaded.updated_ms,
+        .log = .{ .len = st.size, .mtime_ms = std.math.cast(u64, st.mtime_ms) orelse 0 },
+    };
 }
 
 const session_tests = struct {
@@ -2676,6 +2931,7 @@ const session_tests = struct {
         fault: if (hooks) Fault else void,
         recorder: diag.Recorder,
         env: session_mod.Env,
+        leading: Leading = .{},
         /// Set by `crash`: a crash closes written files unsynced by definition.
         crashed: bool = false,
 
@@ -2685,12 +2941,14 @@ const session_tests = struct {
             t.tmp = testing.tmpDir(.{ .iterate = true });
             t.recorder = .{ .gpa = gpa, .io = io };
             if (hooks) t.fault = .init(gpa, io, 1);
+            t.leading = .{};
             t.env = .{
                 .gpa = gpa,
                 .s = if (hooks) .{ .io = io, .fault = &t.fault } else .{ .io = io },
                 .root = .{ .handle = t.tmp.dir },
                 .options = options,
                 .diagnostics = t.recorder.sink(),
+                .leading = &t.leading,
             };
         }
 
@@ -2700,6 +2958,7 @@ const session_tests = struct {
                 if (!t.crashed) testing.expectEqual(@as(usize, 0), t.fault.closed_unsynced) catch @panic("a written file was closed unsynced");
                 t.fault.deinit();
             }
+            t.leading.deinit(gpa);
             t.recorder.deinit();
             t.tmp.cleanup();
         }
@@ -3078,11 +3337,17 @@ const session_tests = struct {
         _ = try s.append(&.{.turn_started});
         var workers: [8]Worker = undefined;
         var threads: [8]std.Thread = undefined;
-        for (&workers, &threads, 0..) |*w, *thread, i| {
-            w.* = .{ .session = s, .count = 50, .durable = i % 2 == 0 };
-            thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+        // Every worker joins once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&workers, &threads, 0..) |*w, *thread, i| {
+                w.* = .{ .session = s, .count = 50, .durable = i % 2 == 0 };
+                thread.* = try std.Thread.spawn(.{}, Worker.run, .{w});
+                started += 1;
+            }
         }
-        for (threads) |thread| thread.join();
         for (workers) |w| try testing.expect(!w.failed);
         _ = try s.append(&.{.turn_committed});
         const id = try gpa.dupe(u8, s.id());
@@ -3219,6 +3484,36 @@ const session_tests = struct {
         try testing.expectError(error.AccessDenied, n.append(&.{ .turn_started, item }));
         try testing.expectError(error.AccessDenied, n.append(&.{.turn_started}));
         try closeAndDestroy(n);
+    }
+
+    test "a failed leader record write is reported once, and the session stays open with an empty lock" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+
+        const s = try newRoot(&t);
+        _ = try s.append(&.{ .turn_started, item, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
+        try closeAndDestroy(s);
+
+        // Set after the close, so the next write is the record's: a clean
+        // resume of the same workspace writes nothing before it becomes live.
+        t.env.options.leader_record = "{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":3}\n";
+        t.fault.next_write = .{ .keep = 0, .then = .fail };
+        const r = try resumeRoot(&t, id);
+        try testing.expectEqual(@as(usize, 1), t.recorder.count(.leader_record_not_written));
+        try testing.expectEqual(@as(usize, 0), t.recorder.count(.leader_record_not_cleared));
+
+        const dir = try t.env.s.openDir(t.env.root, id);
+        defer t.env.s.closeDir(dir);
+        const lock = try t.env.s.openFile(dir, "lock", .read_only);
+        defer t.env.s.closeFile(lock);
+        try testing.expectEqual(@as(u64, 0), try t.env.s.length(lock));
+
+        _ = try r.append(&.{ .turn_started, item });
+        try closeAndDestroy(r);
     }
 
     // ---------------------------------------------------------------------------
@@ -4698,8 +4993,16 @@ const session_model_tests = struct {
             .{ .session = s, .label = "t2", .value = value, .count = 3 },
         };
         var threads: [2]std.Thread = undefined;
-        for (&workers, &threads) |*w, *thread| thread.* = try std.Thread.spawn(.{}, LockWorker.run, .{w});
-        for (threads) |thread| thread.join();
+        // Both workers join once when this block ends, so a failing assertion
+        // below cannot join one twice.
+        {
+            var started: usize = 0;
+            defer for (threads[0..started]) |thread| thread.join();
+            for (&workers, &threads) |*w, *thread| {
+                thread.* = try std.Thread.spawn(.{}, LockWorker.run, .{w});
+                started += 1;
+            }
+        }
         for (workers) |w| try testing.expect(!w.failed);
     }
 

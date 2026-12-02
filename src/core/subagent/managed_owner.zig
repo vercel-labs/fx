@@ -186,7 +186,8 @@ pub const WorkEnd = struct {
     /// not start: its report says the message never ran. A static string.
     start_failure: ?[]const u8 = null,
     /// How many of the parent's messages that work carried, for the report of
-    /// one that failed because its slot could not start.
+    /// one that failed because its slot could not start. 0 for a continuation
+    /// of a turn the upgrade restart stopped, which carries none.
     start_messages: usize = 1,
     /// With `start_failure`: the registry still held an earlier work for the
     /// child when the work could not begin, so another message to it may be
@@ -637,7 +638,7 @@ pub const Owner = struct {
 
     /// A work no slot began, ended. `work_id` is owned by the caller, who
     /// frees it with `deinit`.
-    const UnstartedEnd = struct {
+    pub const UnstartedEnd = struct {
         work_id: []u8,
         report_owed: bool,
         end: child_state.EndFacts,
@@ -898,6 +899,19 @@ pub const Owner = struct {
         }
         for (waiting.items) |child_id| self.stopAndJoin(child_id, .interrupted);
         return waiting.items.len;
+    }
+
+    /// Whether `child_id`'s running turn is being stopped: `stopAndJoin` set
+    /// its cancel and its join has not ended. An approval it waits on ends
+    /// with the turn, so an answer to it would reach no one.
+    pub fn childStopping(self: *Owner, child_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        for (self.slots.items) |slot| {
+            if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+            return slot.completion == .running and slot.cancel.load(.seq_cst);
+        }
+        return false;
     }
 
     /// Ends the running turn of `child_id` and joins its slot: the wait of
@@ -2583,7 +2597,7 @@ const ContinueSlotTest = struct {
             self.contents[index] = if (message.content.len == 0)
                 &.{}
             else
-                self.alloc.dupe(u8, message.content) catch return error.OutOfMemory;
+                try self.alloc.dupe(u8, message.content);
         }
         if (self.cancel_run) {
             self.owner.noteUserStop("child");

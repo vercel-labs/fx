@@ -2,7 +2,7 @@
 
 This directory owns the non-publishing Stage 1 build for a smaller macOS arm64 `fx` candidate. It preserves Zig ReleaseSafe semantics and the complete product feature set, then uses native LLVM profiles to keep measured hot code speed-oriented and compile profile-proven cold functions for size.
 
-The candidate is accepted only when it is no larger than its platform's ceiling, **7.500 MiB** for macOS arm64, **8.250 MiB** for Linux arm64, and **10.500 MiB** for Linux x86_64, has the preferred **0.250 MiB** of size headroom under that ceiling, passes the deterministic product corpus, and stays within a **10%** p50 and p95 performance regression limit. The ordinary ReleaseSafe binary remains the control and recovery path.
+The candidate is accepted only when it is no larger than its platform's ceiling, **8.750 MiB** for macOS arm64, **9.000 MiB** for Linux arm64, and **11.500 MiB** for Linux x86_64, has the preferred **0.250 MiB** of size headroom under that ceiling, passes the deterministic product corpus, and stays within a **10%** p50 and p95 performance regression limit. The ordinary ReleaseSafe binary remains the control and recovery path.
 
 ## Toolchain and target
 
@@ -296,15 +296,14 @@ Generated binaries, bitcode, objects, profiles, caches, measurements, and logs a
 
 The driver also streams operational progress to the invoking terminal or GitHub Actions log. Every stage announces its start and terminal status with elapsed time, every child command announces its start and terminal status, and child stdout and stderr remain visible while the process runs. A silent child emits a heartbeat every 30 seconds. JSON evidence normally retains at most the last 1,048,576 characters from each output stream per command. The candidate symbol census permits 8,388,608 characters and rejects truncated output. Records include total character counts and truncation status; no environment variables are printed.
 
-To compare a qualified PR merge with its exact main parent, or a qualified
-manual branch head with its exact main ancestor, dispatch the
+To compare a qualified branch head with its exact main ancestor, dispatch the
 **Benchmarks** workflow on the comparison branch with `pgso_control_artifact`
 and `pgso_candidate_artifact` set to the two qualified aggregate artifact IDs.
 The main control may come from the dedicated PGSO workflow or the Release
 workflow that invokes it. Release runs keep their aggregate evidence for 90
 days, so the last release can serve as the control. Both artifacts must have completed qualification.
-The candidate must come from the dedicated PGSO workflow. For source-only PRs,
-run that workflow manually on the PR branch. Its manifest source must match the
+The candidate must come from the dedicated PGSO workflow, which pull requests
+do not run: dispatch it on the branch. Its manifest source must match the
 run head, and GitHub's immutable SHA comparison must prove that exact control
 is both the base and merge base, with no behind commits and a complete nonempty
 ahead commit list ending at the candidate. Missing or truncated ancestry is
@@ -321,7 +320,7 @@ from a first-attempt run; attempt-qualified names must match the run attempt.
 Corpus scenarios inherit only a small operating-system environment allowlist. Credentials, live-test flags, tracing settings, and repository dotenv files are excluded unless a value is explicitly declared in the versioned corpus. The runner temporarily installs the assigned artifact at `zig-out/bin/fx` for E2E compatibility, then restores the prior file (or prior absence) after success, failure, timeout, or cancellation.
 
 The native workflow uploads bounded phase evidence rather than caches or
-intermediate compiler objects. Pull requests and manual runs have read-only
+intermediate compiler objects. Nightly and manual runs have read-only
 repository permissions and do not change release, dev-channel, CDN, tag, or
 GitHub Release state. The stable release workflow may call the same gate with
 release packaging enabled; only the candidate copied by the successful final

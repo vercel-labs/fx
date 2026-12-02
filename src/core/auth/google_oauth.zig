@@ -11,13 +11,16 @@ const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const io_mod = @import("../shared/io.zig");
 const jwt_claims = @import("jwt_claims.zig");
+const leased_lock = @import("../shared/leased_lock.zig");
 const login_flow = @import("login_flow.zig");
 const oauth = @import("oauth.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
+const testing_event = @import("../shared/testing_event.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 
 const Allocator = std.mem.Allocator;
 const FormBody = oauth.FormBody;
@@ -592,6 +595,7 @@ pub fn runLoginWithOptions(
     try writeStdout(authorization_url);
     try writeStdout("\n\nWaiting for browser authorization...\n");
     try writeStdout("Paste the full callback URL and press enter if the browser cannot reach 127.0.0.1.\n");
+    if (terminal_hangup.terminalHungUp(std.posix.STDIN_FILENO)) return error.TerminalHungUp;
     if (io_mod.getenv("FX_NO_OPEN_BROWSER") == null) {
         _ = url_opener.open(alloc, authorization_url) catch false;
     }
@@ -622,7 +626,10 @@ pub fn runLoginWithOptions(
         switch (runtime.pollTransition(alloc)) {
             // The callback listener and the pasted URL have no event to wait on
             // together, so the wait polls both; 50 ms is fast enough to feel instant.
-            .none => try io_mod.getIo().sleep(.fromMilliseconds(50), .awake),
+            .none => {
+                try login_flow.failIfTerminalHungUp(if (stdin_url.closed) std.posix.STDIN_FILENO else null, std.posix.STDOUT_FILENO);
+                try io_mod.getIo().sleep(.fromMilliseconds(50), .awake);
+            },
             .succeeded => |completion| {
                 var owned = completion;
                 defer owned.deinit(alloc);
@@ -643,20 +650,29 @@ const StdinManualUrlReader = struct {
     closed: bool = false,
 
     fn poll(self: *StdinManualUrlReader) !?[]const u8 {
+        return self.pollFromFd(std.posix.STDIN_FILENO);
+    }
+
+    fn pollFromFd(self: *StdinManualUrlReader, fd: std.posix.fd_t) !?[]const u8 {
         if (self.closed) return null;
         var fds = [_]std.posix.pollfd{.{
-            .fd = std.posix.STDIN_FILENO,
+            .fd = fd,
             .events = std.posix.POLL.IN,
             .revents = 0,
         }};
         const ready = try std.posix.poll(&fds, 0);
         if (ready == 0 or
-            (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) == 0) return null;
+            (fds[0].revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) == 0) return null;
+        if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
 
         var chunk: [512]u8 = undefined;
-        defer @memset(&chunk, 0);
-        const read_len = try std.posix.read(std.posix.STDIN_FILENO, &chunk);
+        defer std.crypto.secureZero(u8, &chunk);
+        const read_len = std.posix.read(fd, &chunk) catch |err| {
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
         if (read_len == 0) {
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
             self.closed = true;
             return if (self.len == 0) null else self.buffer[0..self.len];
         }
@@ -671,12 +687,12 @@ const StdinManualUrlReader = struct {
     }
 
     fn clear(self: *StdinManualUrlReader) void {
-        @memset(self.buffer[0..self.len], 0);
+        std.crypto.secureZero(u8, self.buffer[0..self.len]);
         self.len = 0;
     }
 
     fn deinit(self: *StdinManualUrlReader) void {
-        @memset(&self.buffer, 0);
+        std.crypto.secureZero(u8, &self.buffer);
         self.* = undefined;
     }
 };
@@ -901,7 +917,8 @@ fn validateIdTokenClaims(
     expected_nonce: []const u8,
     now_s: i64,
 ) !IdTokenClaims {
-    var parsed = jwt_claims.parse(alloc, id_token) catch return error.InvalidGoogleIdToken;
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = jwt_claims.parse(&wiping, id_token) catch return error.InvalidGoogleIdToken;
     defer parsed.deinit();
     const obj = parsed.value.object;
 
@@ -1438,7 +1455,8 @@ fn buildBrowserAuthorizationUrl(
     errdefer out.deinit();
     const sep: []const u8 = if (std.mem.findScalar(u8, auth_base_url, '?') != null) "&" else "?";
     try out.writer.print("{s}{s}", .{ auth_base_url, sep });
-    try appendFormFields(&out.writer, &.{
+    var form: FormBody = .{};
+    const base_fields = [_][2][]const u8{
         .{ "client_id", client_id_arg },
         .{ "redirect_uri", redirect_uri },
         .{ "response_type", "code" },
@@ -1447,11 +1465,14 @@ fn buildBrowserAuthorizationUrl(
         .{ "code_challenge_method", "S256" },
         .{ "state", state },
         .{ "nonce", nonce },
-    });
+    };
+    for (base_fields) |field| {
+        try form.append(&out.writer, field[0], field[1]);
+    }
     if (options.force_consent) {
-        try appendFormFields(&out.writer, &.{.{ "prompt", "consent" }});
+        try form.append(&out.writer, "prompt", "consent");
         if (options.login_hint) |hint| {
-            try appendFormFields(&out.writer, &.{.{ "login_hint", hint }});
+            try form.append(&out.writer, "login_hint", hint);
         }
     }
     return out.toOwnedSlice();
@@ -1582,7 +1603,11 @@ fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const
 }
 
 fn writeStdout(text: []const u8) !void {
-    try std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text);
+    std.Io.File.stdout().writeStreamingAll(io_mod.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (terminal_hangup.terminalGone(std.posix.STDOUT_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
 }
 
 const weekday_names = [_][]const u8{ "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
@@ -1619,30 +1644,6 @@ pub fn parseHttpDate(raw: []const u8) ?i64 {
         @as(i64, second);
 }
 
-pub fn formatHttpDate(buf: *[http_date_len]u8, epoch_s: i64) []const u8 {
-    const clamped = @max(epoch_s, 0);
-    const days = @divFloor(clamped, std.time.s_per_day);
-    const rem = @mod(clamped, std.time.s_per_day);
-    const hour: u8 = @intCast(@divFloor(rem, std.time.s_per_hour));
-    const minute: u8 = @intCast(@divFloor(@mod(rem, std.time.s_per_hour), std.time.s_per_min));
-    const second: u8 = @intCast(@mod(rem, std.time.s_per_min));
-    const civil = civilFromDays(days);
-    const weekday_idx: usize = @intCast(@mod(days + 4, 7));
-    return std.mem.print(
-        buf,
-        "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
-        .{
-            weekday_names[weekday_idx],
-            civil.day,
-            month_names[civil.month - 1],
-            civil.year,
-            hour,
-            minute,
-            second,
-        },
-    ) catch unreachable;
-}
-
 fn validWeekday(day: []const u8) bool {
     for (weekday_names) |name| {
         if (std.mem.eql(u8, day, name)) return true;
@@ -1676,30 +1677,6 @@ fn daysFromCivil(year: u16, month: u8, day: u8) i64 {
     const doy = @divFloor(153 * (m + (if (m > 2) @as(i64, -3) else @as(i64, 9))) + 2, 5) + d - 1;
     const doe = yoe * 365 + @divFloor(yoe, 4) - @divFloor(yoe, 100) + doy;
     return era * 146097 + doe - 719468;
-}
-
-const CivilDate = struct {
-    year: u16,
-    month: u8,
-    day: u8,
-};
-
-fn civilFromDays(days_since_epoch: i64) CivilDate {
-    const z = days_since_epoch + 719468;
-    const era = @divFloor(z, 146097);
-    const doe = z - era * 146097;
-    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
-    const y = yoe + era * 400;
-    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
-    const mp = @divFloor(5 * doy + 2, 153);
-    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
-    const m = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
-    const year: u16 = @intCast(y + (if (m <= 2) @as(i64, 1) else @as(i64, 0)));
-    return .{
-        .year = year,
-        .month = @intCast(m),
-        .day = @intCast(d),
-    };
 }
 
 // ---------------------------------------------------------------------------
@@ -1836,12 +1813,14 @@ const AuthQueryParams = struct {
     }
 };
 
-fn waitSignInTransition(alloc: Allocator, runtime: *login_flow.SignInRuntime) login_flow.SignInTransition {
-    while (true) {
-        const next = runtime.pollTransition(alloc);
-        if (next != .none) return next;
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    }
+fn waitSignInTransition(
+    alloc: Allocator,
+    runtime: *login_flow.SignInRuntime,
+) error{TimedOutWaitingForSignInTransition}!login_flow.SignInTransition {
+    return runtime.waitTransitionForTest(alloc, 5_000) catch {
+        std.debug.print("timed out after 5000 ms waiting for a Google sign-in transition\n", .{});
+        return error.TimedOutWaitingForSignInTransition;
+    };
 }
 
 fn buildTestIdToken(
@@ -1977,7 +1956,40 @@ test "Google authorize URL includes required PKCE, state, and nonce fields and o
         .{ .force_consent = true },
     );
     defer alloc.free(retry_url);
-    try testing.expect(std.mem.find(u8, retry_url, "prompt=consent") != null);
+    const retry_q_idx = std.mem.findScalar(u8, retry_url, '?') orelse return error.MissingQuery;
+    const retry_prompt = try oauth.queryValueAlloc(alloc, retry_url[retry_q_idx + 1 ..], "prompt");
+    defer alloc.free(retry_prompt);
+    try testing.expectEqualStrings("consent", retry_prompt);
+}
+
+test "Google consent retry authorization URL separates prompt=consent, nonce, and login_hint query params" {
+    const alloc = testing.allocator;
+    const retry_url = try buildBrowserAuthorizationUrl(
+        alloc,
+        authorize_url,
+        "client-123",
+        "http://127.0.0.1:53682/oauth2callback",
+        "challenge-abc",
+        "state-xyz",
+        "nonce-999",
+        .{ .force_consent = true, .login_hint = "user@example.com" },
+    );
+    defer alloc.free(retry_url);
+
+    const q_idx = std.mem.findScalar(u8, retry_url, '?') orelse return error.MissingQuery;
+    const query = retry_url[q_idx + 1 ..];
+
+    const nonce = try oauth.queryValueAlloc(alloc, query, "nonce");
+    defer alloc.free(nonce);
+    try testing.expectEqualStrings("nonce-999", nonce);
+
+    const prompt = try oauth.queryValueAlloc(alloc, query, "prompt");
+    defer alloc.free(prompt);
+    try testing.expectEqualStrings("consent", prompt);
+
+    const login_hint = try oauth.queryValueAlloc(alloc, query, "login_hint");
+    defer alloc.free(login_hint);
+    try testing.expectEqualStrings("user@example.com", login_hint);
 }
 
 test "Google callback rejects state mismatch and cancels neutrally on access_denied while keeping saved accounts" {
@@ -2013,7 +2025,7 @@ test "Google callback rejects state mismatch and cancels neutrally on access_den
     defer alloc.free(denied_url);
     try testing.expect(try runtime.submitManualCode(alloc, denied_url));
 
-    try testing.expectEqual(login_flow.SignInTransition.cancelled, waitSignInTransition(alloc, &runtime));
+    try testing.expectEqual(login_flow.SignInTransition.cancelled, try waitSignInTransition(alloc, &runtime));
     try testing.expectEqual(@as(usize, 0), probe.calls);
 
     var saved = (try google_session.loadActiveAccount(alloc)).?;
@@ -2053,7 +2065,8 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
             const payload = request.payload orelse "";
             self.saw_client_secret = std.mem.find(u8, payload, "client_secret=test-client-secret") != null;
             if (request.dpop) |proof| {
-                var claims = try jwt_claims.parse(a, proof);
+                var wiping: secret.Wiping = .init(a);
+                var claims = try jwt_claims.parse(&wiping, proof);
                 defer claims.deinit();
                 const expected_jti = try dpop.codeExchangeJtiAlloc(a, "4/encoded-code");
                 defer a.free(expected_jti);
@@ -2084,7 +2097,7 @@ test "Google sign-in runtime saves account through pasted callback URL and refus
     defer alloc.free(full_url);
     try testing.expect(try runtime.submitManualCode(alloc, full_url));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2115,7 +2128,8 @@ test "Google code exchange uses SHA-256 of decoded code as jti and never retries
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.calls += 1;
             if (request.dpop) |proof| {
-                var claims = try jwt_claims.parse(a, proof);
+                var wiping: secret.Wiping = .init(a);
+                var claims = try jwt_claims.parse(&wiping, proof);
                 defer claims.deinit();
                 const expected_jti = try dpop.codeExchangeJtiAlloc(a, "4/decoded_code");
                 defer a.free(expected_jti);
@@ -2201,6 +2215,28 @@ test "Google token response checks required scope and id_token claims" {
     try testing.expectError(error.GoogleIdTokenInvalidNonce, validateIdTokenClaims(alloc, bad_nonce, "cid", "n1", now_s));
 }
 
+test "checking a Google ID token gives back no block that still holds its claims" {
+    const testing_allocator = @import("../shared/testing_allocator.zig");
+    const now_s: i64 = 1_700_000_000;
+    const id_token = try buildTestIdToken(testing.allocator, accepted_issuer_https, "cid", now_s + 3600, "SECRET_MARK_nonce", "sub1", "a@b.com");
+    defer testing.allocator.free(id_token);
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        const alloc = scan.allocator();
+        {
+            var claims = try validateIdTokenClaims(alloc, id_token, "cid", "SECRET_MARK_nonce", now_s);
+            defer claims.deinit(alloc);
+            try testing.expectEqualStrings("a@b.com", claims.email);
+        }
+        try scan.expectWiped();
+    }
+    {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        try testing.expectError(error.GoogleIdTokenInvalidAudience, validateIdTokenClaims(scan.allocator(), id_token, "other-cid", "SECRET_MARK_nonce", now_s));
+        try scan.expectWiped();
+    }
+}
+
 test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears on invalid_grant, and keeps on 503" {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
@@ -2222,7 +2258,8 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
                     .dpop_nonce = try a.dupe(u8, "nonce-step-1"),
                 };
             }
-            var claims = try jwt_claims.parse(a, request.dpop.?);
+            var wiping: secret.Wiping = .init(a);
+            var claims = try jwt_claims.parse(&wiping, request.dpop.?);
             defer claims.deinit();
             self.saw_nonce_on_second = std.mem.eql(u8, claims.value.object.get("nonce").?.string, "nonce-step-1");
             return .{
@@ -2290,7 +2327,8 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
                     .date_header = try a.dupe(u8, "Tue, 29 Feb 2000 12:34:56 GMT"),
                 };
             }
-            var claims = try jwt_claims.parse(a, request.dpop.?);
+            var wiping: secret.Wiping = .init(a);
+            var claims = try jwt_claims.parse(&wiping, request.dpop.?);
             defer claims.deinit();
             self.saw_server_iat = claims.value.object.get("iat").?.integer == 951827696;
             return .{
@@ -2310,6 +2348,21 @@ test "Google refresh retries once on use_dpop_nonce, saves rotated nonce, clears
 
 test "Google concurrent loadAccess calls refresh only once" {
     if (builtin.single_threaded) return error.SkipZigTest;
+    try concurrentRefreshCase(.{});
+}
+
+// A check that fails after the workers end must still join each worker once
+// and free the tokens they saved; a second join of a thread is undefined and
+// aborts the test run on macOS.
+test "a failed check after the concurrent loadAccess workers end joins each worker once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    try testing.expectError(error.CheckFailedAfterJoins, concurrentRefreshCase(.{ .fail_after_joins = true }));
+}
+
+/// Two loadAccess calls race for one stale token: the second waits on the
+/// refresh lock while the first refreshes. `fail_after_joins` fails the case
+/// right after both workers end, as a failed check there would.
+fn concurrentRefreshCase(opts: struct { fail_after_joins: bool = false }) !void {
     const alloc = testing.allocator;
     var home = try TestHome.initDefaultClient(alloc);
     defer home.deinit();
@@ -2318,17 +2371,14 @@ test "Google concurrent loadAccess calls refresh only once" {
 
     const ConcurrentProbe = struct {
         calls: std.atomic.Value(usize) = .init(0),
-        entered: std.atomic.Value(bool) = .init(false),
-        release: std.atomic.Value(bool) = .init(false),
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
 
         fn execute(raw: ?*anyopaque, a: Allocator, _: oauth_transport.Request) !oauth_transport.Response {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             _ = self.calls.fetchAdd(1, .seq_cst);
-            self.entered.store(true, .seq_cst);
-            while (!self.release.load(.seq_cst)) {
-                // A failed yield only spins once more (FXC-1302).
-                std.Thread.yield() catch {};
-            }
+            self.entered.set(io_mod.getIo());
+            if (!testing_event.setInTime(&self.release)) return error.TimedOut;
             return .{
                 .disposition = .accepted,
                 .status = 200,
@@ -2359,18 +2409,33 @@ test "Google concurrent loadAccess calls refresh only once" {
     const transport: oauth_transport.Provider = .{ .context = &probe, .execute_fn = ConcurrentProbe.execute };
     var w1 = Worker{ .transport = transport };
     var w2 = Worker{ .transport = transport };
-
-    const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
-    // A failed yield only spins once more (FXC-1302).
-    while (!probe.entered.load(.seq_cst)) std.Thread.yield() catch {};
-    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
-    io_mod.sleep(10 * std.time.ns_per_ms);
-    probe.release.store(true, .seq_cst);
-
-    t1.join();
-    t2.join();
+    // Registered before the threads start, so they run after the block
+    // below joins them, and a failed wait or check frees the tokens the
+    // workers saved.
     defer if (w1.token) |t| secret.zeroAndFree(alloc, t);
     defer if (w2.token) |t| secret.zeroAndFree(alloc, t);
+
+    const Release = struct {
+        fn workers(held: *ConcurrentProbe) void {
+            leased_lock.test_busy_event.store(null, .release);
+            held.release.set(io_mod.getIo());
+        }
+    };
+    // Each thread is joined once, by its defer, on every way out of the
+    // block; the workers are let go before each join.
+    {
+        var waiter_busy: std.Io.Event = .unset;
+        const t1 = try std.Thread.spawn(.{}, Worker.run, .{&w1});
+        defer t1.join();
+        defer Release.workers(&probe);
+        try testing.expect(testing_event.setInTime(&probe.entered));
+        leased_lock.test_busy_event.store(&waiter_busy, .release);
+        const t2 = try std.Thread.spawn(.{}, Worker.run, .{&w2});
+        defer t2.join();
+        defer Release.workers(&probe);
+        try testing.expect(testing_event.setInTime(&waiter_busy));
+    }
+    if (opts.fail_after_joins) return error.CheckFailedAfterJoins;
 
     try testing.expect(w1.err == null);
     try testing.expect(w2.err == null);
@@ -2464,12 +2529,74 @@ test "HTTP-date parser handles valid IMF-fixdates and rejects invalid dates" {
     try testing.expect(parseHttpDate("") == null);
 }
 
+const TestCivilDate = struct {
+    year: u16,
+    month: u8,
+    day: u8,
+};
+
+fn civilFromDaysForTest(days_since_epoch: i64) error{YearOutOfRange}!TestCivilDate {
+    const z = std.math.add(i64, days_since_epoch, 719468) catch return error.YearOutOfRange;
+    const era = @divFloor(z, 146097);
+    const doe = z - era * 146097;
+    const yoe = @divFloor(doe - @divFloor(doe, 1460) + @divFloor(doe, 36524) - @divFloor(doe, 146096), 365);
+    const y = yoe + era * 400;
+    const doy = doe - (365 * yoe + @divFloor(yoe, 4) - @divFloor(yoe, 100));
+    const mp = @divFloor(5 * doy + 2, 153);
+    const d = doy - @divFloor(153 * mp + 2, 5) + 1;
+    const m = mp + (if (mp < 10) @as(i64, 3) else @as(i64, -9));
+    const year_i64 = y + (if (m <= 2) @as(i64, 1) else @as(i64, 0));
+    if (year_i64 < 0 or year_i64 > 9999) return error.YearOutOfRange;
+    return .{
+        .year = @intCast(year_i64),
+        .month = @intCast(m),
+        .day = @intCast(d),
+    };
+}
+
+fn formatHttpDateForTest(buf: *[http_date_len]u8, epoch_s: i64) ![]const u8 {
+    const clamped = @max(epoch_s, 0);
+    const days = @divFloor(clamped, std.time.s_per_day);
+    const rem = @mod(clamped, std.time.s_per_day);
+    const hour: u8 = @intCast(@divFloor(rem, std.time.s_per_hour));
+    const minute: u8 = @intCast(@divFloor(@mod(rem, std.time.s_per_hour), std.time.s_per_min));
+    const second: u8 = @intCast(@mod(rem, std.time.s_per_min));
+    const civil = try civilFromDaysForTest(days);
+    const weekday_idx: usize = @intCast(@mod(days + 4, 7));
+    return try std.mem.print(
+        buf,
+        "{s}, {d:0>2} {s} {d:0>4} {d:0>2}:{d:0>2}:{d:0>2} GMT",
+        .{
+            weekday_names[weekday_idx],
+            civil.day,
+            month_names[civil.month - 1],
+            civil.year,
+            hour,
+            minute,
+            second,
+        },
+    );
+}
+
+test "HTTP-date formatter rejects years after 9999 without panicking" {
+    var buf: [http_date_len]u8 = undefined;
+    // 9999-12-31 23:59:59 GMT formats inside 29 bytes.
+    const max_four_digit_s: i64 = 253_402_300_799;
+    const ok = try formatHttpDateForTest(&buf, max_four_digit_s);
+    try testing.expectEqualStrings("Fri, 31 Dec 9999 23:59:59 GMT", ok);
+
+    // 10000-01-01 00:00:00 GMT and larger epochs return YearOutOfRange cleanly.
+    const year_10000_s: i64 = 253_402_300_800;
+    try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, year_10000_s));
+    try testing.expectError(error.YearOutOfRange, formatHttpDateForTest(&buf, std.math.maxInt(i64)));
+}
+
 fn fuzzHttpDate(_: void, smith: *testing.Smith) !void {
     var buffer: [128]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
     const parsed = parseHttpDate(buffer[0..len]) orelse return;
     var formatted_buf: [http_date_len]u8 = undefined;
-    const formatted = formatHttpDate(&formatted_buf, parsed);
+    const formatted = try formatHttpDateForTest(&formatted_buf, parsed);
     try testing.expectEqual(parsed, parseHttpDate(formatted).?);
 }
 
@@ -2484,6 +2611,10 @@ test "HTTP-date parser handles fuzzed bytes and round-trips formatted dates" {
             "not a date",
         }) ++ @import("fuzz_corpus").google_http_date.*),
     });
+}
+
+test "every saved input of the google_http_date fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_http_date);
 }
 
 fn fuzzCallback(_: void, smith: *testing.Smith) !void {
@@ -2516,6 +2647,10 @@ test "Google OAuth callback parsers handle fuzzed URLs and targets cleanly" {
             "",
         }) ++ @import("fuzz_corpus").google_oauth_callback.*),
     });
+}
+
+test "every saved input of the google_oauth_callback fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").google_oauth_callback);
 }
 
 test "Google signOutOnDevice removes local login without revoking, and failed disconnect queues retry" {
@@ -2648,6 +2783,9 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
 
     var second_poll: oauth.PollResult = .pending;
     while (second_poll == .pending) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
         second_poll = try pollBrowserToken(
             browser.context,
             alloc,
@@ -2685,7 +2823,7 @@ test "Google wrong-state paste drops paste, keeps listener open, and allows brow
     defer alloc.free(good_runtime_paste);
     try testing.expect(try runtime.submitManualCode(alloc, good_runtime_paste));
 
-    switch (waitSignInTransition(alloc, &runtime)) {
+    switch (try waitSignInTransition(alloc, &runtime)) {
         .succeeded => |completion| {
             var owned = completion;
             defer owned.deinit(alloc);
@@ -2745,17 +2883,27 @@ test "Google browser callback classifier ignores state mismatch as unrelated" {
 
     var sender = ClientSender{ .port = port };
     const thread = try std.Thread.spawn(.{}, ClientSender.send, .{&sender});
-    defer thread.join();
+    var thread_joined = false;
+    defer if (!thread_joined) thread.join();
 
     var cancel_flag = std.atomic.Value(bool).init(false);
+    const accept_deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromSeconds(5),
+    });
     var accepted: ?browser_callback.Accepted(BrowserCallback) = null;
     while (accepted == null) {
+        if (std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake).durationTo(accept_deadline).raw.nanoseconds <= 0) {
+            return error.TimedOutWaitingForBrowserCallback;
+        }
         accepted = try awaitBrowserCallback(alloc, &listener, "expected-state", &cancel_flag);
     }
     defer {
         accepted.?.callback.deinit(alloc);
         accepted.?.deinit();
     }
+    thread.join();
+    thread_joined = true;
     try testing.expectEqualStrings("good-code", accepted.?.callback.code);
     try testing.expect(std.mem.startsWith(u8, sender.first_status_line[0..sender.first_status_len], "HTTP/1.1 404 "));
 }
@@ -2821,4 +2969,102 @@ test "Google revoke treats HTTP 400 invalid_token as revoked and forgets kept si
     try testing.expectEqual(@as(usize, 1), retry_ok.revoked);
     try testing.expect(!retry_ok.failed);
     try pending_revocation.expectKept(pending_revocation.Place.of(.google), &.{});
+}
+
+test "FXC-2271: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed pty and null on pipe EOF" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[1]);
+    defer _ = std.c.close(pipe[0]);
+    var pipe_reader: StdinManualUrlReader = .{};
+    defer pipe_reader.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try pipe_reader.pollFromFd(pipe[0]));
+    try testing.expect(pipe_reader.closed);
+
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    var pty_reader: StdinManualUrlReader = .{};
+    defer pty_reader.deinit();
+    try testing.expectError(error.TerminalHungUp, pty_reader.pollFromFd(pty.slave));
+}
+
+test "FXC-2465: StdinManualUrlReader.pollFromFd returns TerminalHungUp on a closed descriptor, not the read error" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    _ = std.c.close(pipe[1]);
+    var reader: StdinManualUrlReader = .{};
+    defer reader.deinit();
+    try testing.expectError(error.TerminalHungUp, reader.pollFromFd(pipe[0]));
+}
+
+test "FXC-2465: StdinManualUrlReader.pollFromFd reads end of file from /dev/null without a hang-up" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const null_fd = try std.posix.openatZ(std.posix.AT.FDCWD, "/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    defer _ = std.c.close(null_fd);
+    var reader: StdinManualUrlReader = .{};
+    defer reader.deinit();
+    try testing.expectEqual(@as(?[]const u8, null), try reader.pollFromFd(null_fd));
+    try testing.expect(reader.closed);
+}
+
+/// Points fd 1 at a target for one test, and ignores SIGPIPE, so a write to a
+/// closed pipe returns EPIPE instead of ending the test process. `restore`
+/// puts back the descriptor and the signal disposition.
+const StdoutAt = struct {
+    saved_fd: std.posix.fd_t,
+    saved_pipe: std.posix.Sigaction,
+
+    fn point(target: std.posix.fd_t) !StdoutAt {
+        const saved_fd = std.c.dup(std.posix.STDOUT_FILENO);
+        if (saved_fd < 0) return error.StdoutUnavailable;
+        if (std.c.dup2(target, std.posix.STDOUT_FILENO) < 0) {
+            _ = std.c.close(saved_fd);
+            return error.StdoutUnavailable;
+        }
+        var saved_pipe: std.posix.Sigaction = undefined;
+        const ignore_pipe: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(std.posix.SIG.PIPE, &ignore_pipe, &saved_pipe);
+        return .{ .saved_fd = saved_fd, .saved_pipe = saved_pipe };
+    }
+
+    fn restore(self: StdoutAt) void {
+        std.posix.sigaction(std.posix.SIG.PIPE, &self.saved_pipe, null);
+        _ = std.c.dup2(self.saved_fd, std.posix.STDOUT_FILENO);
+        _ = std.c.close(self.saved_fd);
+    }
+};
+
+test "FXC-2465: writeStdout maps a broken stdout pipe to OutputReaderGone" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    _ = std.c.close(pipe[0]);
+    defer _ = std.c.close(pipe[1]);
+    const stdout_at = try StdoutAt.point(pipe[1]);
+    defer stdout_at.restore();
+    try testing.expectError(error.OutputReaderGone, writeStdout("FXC-2465 hello\n"));
+}
+
+test "FXC-2465: writeStdout reports a stdout terminal that hung up as TerminalHungUp" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return error.SkipZigTest;
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    defer _ = std.c.close(pty.slave);
+    _ = std.c.close(pty.master);
+    const stdout_at = try StdoutAt.point(pty.slave);
+    defer stdout_at.restore();
+    try testing.expectError(error.TerminalHungUp, writeStdout("FXC-2465 hello\n"));
 }

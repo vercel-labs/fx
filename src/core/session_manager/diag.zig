@@ -16,6 +16,10 @@ pub const Kind = enum {
     held_lines_dropped,
     /// The index named a session whose folder is gone; the entry was removed.
     index_healed,
+    /// The index named a session whose folder or log could not be read, so
+    /// its entry could not be checked against the log. The listing goes on
+    /// with the entry as it stands (D107).
+    index_unreadable,
     /// Rebuild removed `count` leftover `.tmp` or `.trash` entries.
     rebuild_swept,
     /// An index write failed after the session change it records had
@@ -24,6 +28,17 @@ pub const Kind = enum {
     /// The folded state did not fit in one line, so no snapshot was written;
     /// resume folds from the previous one. `count`: the encoded state bytes.
     snapshot_skipped,
+    /// A session became live but its lock did not get the env's leader record,
+    /// so other processes can't find its holder; the session stays open and
+    /// unlisted.
+    leader_record_not_written,
+    /// A leader record could not be cleared from a session's lock, before the
+    /// lock was released or when the session became live; the record stays
+    /// until the next holder replaces it.
+    leader_record_not_cleared,
+    /// The lock's line could not be read before the lock hook ran. The hook is
+    /// not called, so the previous holder's folder stays.
+    leader_lock_not_read,
 };
 
 pub const Event = struct {

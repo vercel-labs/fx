@@ -118,7 +118,7 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
 }
 
 // While a read waits, the terminal keeps drawing and reading keys, and Ctrl+C
-// aborts the read without losing the numbers already on screen.
+// closes /usage and aborts the read.
 {
   const t = await startTerminal();
   try {
@@ -136,15 +136,11 @@ const activePeriod = (t) => t.grid().match(/Usage \d+[^\n]*\[(today|7d|month)\]/
     assert.equal(waiting.signal?.aborted, false);
 
     t.runtime.write("\x03");
-    await t.waitFor(() => waiting.signal?.aborted && !t.grid().includes("updating"), "Ctrl+C to abort the waiting read");
-    assert.ok(t.grid().includes("test/usage-model"), "the numbers already fetched stay on screen");
-
-    t.runtime.write("\x1b");
-    await t.waitFor(() => !/Usage \d+/.test(t.grid()), "/usage to close");
+    await t.waitFor(() => waiting.signal?.aborted && !/Usage \d+/.test(t.grid()), "Ctrl+C to close /usage and abort the waiting read");
     t.runtime.write("/exit\r");
     assert.equal(await t.runtime.exited, 0);
     assert.equal(t.stderr(), "");
-    console.log("waiting read passed: Tab redrew while it waited, and Ctrl+C aborted it");
+    console.log("waiting read passed: Tab redrew while it waited, and Ctrl+C closed /usage and aborted it");
   } finally {
     t.release();
     t.runtime.abort();

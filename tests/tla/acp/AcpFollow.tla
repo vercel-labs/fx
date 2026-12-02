@@ -1,10 +1,11 @@
 ---------------------------- MODULE AcpFollow ----------------------------
 (***************************************************************************)
-(* Following a session and catching up, as the sh.fx spec's "Following a  *)
-(* session" section defines them (src/protocol/spec/sh-fx.md), with the   *)
-(* stable message ids. The rules have not landed in src/acp/              *)
-(* yet: `Rules` set to FALSE gives fx today, and the AcpFollowToday-*.cfg  *)
-(* configs show each rule failing there.                                   *)
+(* Following a session and catching up, as the sh.fx spec's "Following a   *)
+(* session" section defines them (src/protocol/spec/sh-fx.md), with the    *)
+(* stable message ids. Joins are built in src/acp/: a load or resume joins *)
+(* a session that another connection has open. Catch-up by log position is *)
+(* not built, so `Rules` set to FALSE gives the older behavior, and the    *)
+(* AcpFollowToday-*.cfg configs show each rule failing there.              *)
 (*                                                                         *)
 (*  - A session can be open on several connections. A client joins with   *)
 (*    session/load, or with session/resume, which a client that holds      *)
@@ -21,7 +22,8 @@
 (*  - A client keeps its messages together with its position. It keeps    *)
 (*    its copy when the answer says "after_position", and drops it when    *)
 (*    the answer says "full", so a wrong answer loses or repeats turns.    *)
-(*  - A replayed message keeps the id it had when it was live.             *)
+(*  - A replayed message gets an id made from its place in the log, so     *)
+(*    every load gives it the same id. IdRules turns it on.                *)
 (*  - session/close closes the session on that connection only. While      *)
 (*    another connection has it open, a running turn goes on.              *)
 (*  - A compaction changes only what fx sends the model. The saved turns,  *)
@@ -33,7 +35,8 @@
 (*                                                                         *)
 (* Today (Rules = FALSE): a session open on one connection is busy for    *)
 (* others; a load ignores the position and replays everything without     *)
-(* saying so, and no position is sent; and replayed messages get new ids. *)
+(* saying so, and no position is sent. Before ids came from the log        *)
+(* (IdRules = FALSE), replayed messages got new ids on every load.         *)
 (*                                                                         *)
 (* A turn is a number. A compaction changes only fx's model context, which *)
 (* this model counts and nothing else.                                     *)
@@ -42,12 +45,13 @@ EXTENDS Integers, Sequences
 
 CONSTANTS
     Rules,      \* TRUE: the sh.fx rules; FALSE: fx today
+    IdRules,    \* TRUE: replayed ids come from the log; FALSE: new ids each load
     Conns,      \* the client connections
     Folders,    \* the folders a client may send as cwd
     MaxTurns,   \* turns the session may run
     MaxCompactions
 
-ASSUME Rules \in BOOLEAN /\ MaxTurns \in Nat /\ MaxCompactions \in Nat
+ASSUME Rules \in BOOLEAN /\ IdRules \in BOOLEAN /\ MaxTurns \in Nat /\ MaxCompactions \in Nat
 
 NoPos == -1
 NoObs == [op |-> "none", conn |-> "none", ok |-> TRUE, replay |-> "none", cwd |-> "none"]
@@ -72,10 +76,11 @@ vars == <<saved, running, turnsRun, compactions, folder, client, last>>
 OpenConns == {c \in Conns : client[c].open}
 OpenElsewhere(c) == OpenConns \ {c} # {}
 
-\* The messages of `turns` as a replay sends them. A replayed message keeps
-\* its live id under the rules; today it gets a new one.
-Replayed(turns) == [k \in 1..Len(turns) |-> [turn |-> turns[k], id |-> IF Rules THEN turns[k] ELSE -1]]
-Live(t) == [turn |-> t, id |-> t]
+\* The messages of `turns` as a replay sends them. With IdRules a replayed
+\* message's id is made from its place in the log, its turn; without it, each
+\* load gives a new one. A live message has fx's own id, which no rule checks.
+Replayed(turns) == [k \in 1..Len(turns) |-> [turn |-> turns[k], id |-> IF IdRules THEN turns[k] ELSE -1, replayed |-> TRUE]]
+Live(t) == [turn |-> t, id |-> -1, replayed |-> FALSE]
 Turns(msgs) == [k \in 1..Len(msgs) |-> msgs[k].turn]
 
 \* The first p messages of a client's copy. A copy shorter than p belongs to a
@@ -203,8 +208,10 @@ TypeOK ==
 \* order: no gap and no repeat.
 InSync == \A c \in OpenConns : Turns(client[c].has) = saved
 
-\* A replayed message has the id it had live.
-StableIds == \A c \in Conns : \A k \in DOMAIN client[c].has : client[c].has[k].id = client[c].has[k].turn
+\* A replayed message's id is made from its place in the log, so every load
+\* gives it the same id. Live messages keep fx's own ids.
+StableIds == \A c \in Conns : \A k \in DOMAIN client[c].has :
+                 client[c].has[k].replayed => client[c].has[k].id = client[c].has[k].turn
 
 \* A client can join a session that another connection has open.
 JoinWorks == [][(last'.op \in {"load", "resume"} /\ OpenElsewhere(last'.conn)) => last'.ok]_vars

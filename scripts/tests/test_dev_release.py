@@ -9,6 +9,8 @@ import tempfile
 import textwrap
 import unittest
 
+from scripts.tests.workflow_text import comment_out, has_line, top_level_block
+
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 DEV_RELEASE_PATH = REPO_ROOT / ".github" / "workflows" / "dev-release.yml"
@@ -25,6 +27,8 @@ OLD_SHA = "2222222222222222222222222222222222222222"
 # checks) still runs on every push to main, but a dev build does not wait.
 DEV_GATE_JOBS = {
     "zig_mode",
+    "checks",
+    "drivers",
     "build",
     "sdk-wasm",
     "sdk-napi",
@@ -36,6 +40,11 @@ DEV_GATE_JOBS = {
     "e2e",
 }
 
+# How the steps that read dev.json must call curl: fail on an HTTP error
+# (-f), print no progress but print errors (-sS), and give up after 30 s.
+REQUIRED_CURL_ARGS = ("-fsS", "--max-time", "30")
+DEV_JSON_URL = "https://releases.fx.sh/dev.json"
+
 # A fake curl for the steps that read dev.json. It answers each call with the
 # next line of $FAKE_DEV_JSON_ANSWERS and repeats the last line after that.
 # "fail" makes the call fail like a network error.
@@ -45,8 +54,12 @@ import os
 import pathlib
 import sys
 
-if not any(arg.endswith("/dev.json") for arg in sys.argv[1:]):
-    raise SystemExit(f"unexpected curl arguments: {sys.argv[1:]}")
+# curl keeps the last of a repeated option and has --no-<name> and short
+# forms, so only the exact call counts.
+expected = [*json.loads(os.environ["FAKE_CURL_REQUIRED_ARGS"]), os.environ["FAKE_CURL_URL"]]
+if sys.argv[1:] != expected:
+    print(f"fake curl refuses {sys.argv[1:]}: the step must call curl {' '.join(expected)}", file=sys.stderr)
+    raise SystemExit(2)
 answers = pathlib.Path(os.environ["FAKE_DEV_JSON_ANSWERS"]).read_text().split()
 calls_path = pathlib.Path(os.environ["FAKE_CURL_CALLS"])
 calls = int(calls_path.read_text()) if calls_path.exists() else 0
@@ -100,16 +113,9 @@ for page in pages if paginate else pages[:1]:
 '''
 
 
-def top_level_block(workflow: str, key: str) -> str:
-    match = re.search(rf"^{re.escape(key)}:\n((?:[ \n].*\n?)*)", workflow, re.MULTILINE)
-    if match is None:
-        raise AssertionError(f"the workflow has no top-level '{key}'")
-    return match.group(1)
-
-
 def jobs(workflow: str) -> dict[str, str]:
     body = top_level_block(workflow, "jobs")
-    parts = re.split(r"^  ([A-Za-z0-9_-]+):\n", body, flags=re.MULTILINE)
+    parts = re.split(r"^  ([A-Za-z0-9_-]+):(?: .*)?$\n?", body, flags=re.MULTILINE)
     return dict(zip(parts[1::2], parts[2::2]))
 
 
@@ -140,6 +146,42 @@ def artifact_names(workflow: str, action: str) -> list[str]:
     )
 
 
+class WorkflowJobsTests(unittest.TestCase):
+    def test_jobs_reads_headers_with_a_trailing_space_or_a_comment(self) -> None:
+        workflow = (
+            "jobs:\n"
+            "  plain:\n"
+            "    runs-on: a\n"
+            "  spaced: \n"
+            "    runs-on: b\n"
+            "  commented:  # the last job\n"
+            "    runs-on: c\n"
+        )
+        self.assertEqual(
+            {"plain": "    runs-on: a\n", "spaced": "    runs-on: b\n", "commented": "    runs-on: c\n"},
+            jobs(workflow),
+        )
+
+    def test_jobs_reads_a_commented_jobs_line_and_an_empty_last_job(self) -> None:
+        workflow = (
+            "jobs:  # every job\n"
+            "  first:\n"
+            "    runs-on: a\n"
+            "# a comment at column 0 does not end the jobs block\n"
+            "  last:"
+        )
+        self.assertEqual(
+            {"first": "    runs-on: a\n# a comment at column 0 does not end the jobs block\n", "last": ""},
+            jobs(workflow),
+        )
+
+    def test_top_level_block_reads_a_header_with_a_trailing_space_or_a_comment(self) -> None:
+        for name, header in (("a trailing space", "concurrency: \n"), ("a comment", "concurrency:  # one at a time\n")):
+            with self.subTest(header=name):
+                workflow = header + "  group: g\njobs:\n  publish:\n    runs-on: a\n"
+                self.assertEqual("  group: g\n", top_level_block(workflow, "concurrency"))
+
+
 class DevReleaseScheduleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.workflow = DEV_RELEASE_PATH.read_text(encoding="utf-8")
@@ -156,17 +198,29 @@ class DevReleaseScheduleTests(unittest.TestCase):
         minutes = [int(value) for value in minute.split(",")]
         self.assertEqual(len(minutes), 2)
         self.assertEqual(minutes[1] - minutes[0], 30)
-        self.assertIn("workflow_dispatch:", triggers)
+        self.assertTrue(has_line(triggers, "workflow_dispatch:"))
 
     def test_runs_for_different_commits_overlap(self) -> None:
         concurrency = top_level_block(self.workflow, "concurrency")
         self.assertIn("github.sha", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
+
+    def test_the_top_level_block_ends_at_the_next_top_level_key(self) -> None:
+        workflow = "concurrency:\n  group: g\n\njobs:\n  publish:\n    cancel-in-progress: false\n"
+        self.assertEqual(top_level_block(workflow, "concurrency"), "  group: g\n\n")
+
+    def test_a_commented_out_top_level_cancel_is_caught(self) -> None:
+        # The publish job has its own copy of this line, which must not stand
+        # in for the top-level one.
+        broken = comment_out(self.workflow, "cancel-in-progress: false")
+        self.assertNotEqual(broken, self.workflow)
+        self.assertIn("\n  # cancel-in-progress: false", top_level_block(broken, "concurrency"))
+        self.assertFalse(has_line(top_level_block(broken, "concurrency"), "cancel-in-progress: false"))
 
     def test_the_gate_is_ci_in_dev_gate_mode(self) -> None:
         gate = self.jobs["gate"]
         self.assertEqual(job_key(gate, "uses"), "./.github/workflows/ci.yml")
-        self.assertRegex(job_key(gate, "with"), r"dev_gate: true")
+        self.assertTrue(has_line(job_key(gate, "with"), "dev_gate: true"))
         self.assertEqual(needs(gate), {"plan"})
 
     def test_publish_waits_for_the_gate_and_runs_only_from_the_schedule_on_main(self) -> None:
@@ -180,16 +234,16 @@ class DevReleaseScheduleTests(unittest.TestCase):
     def test_publishes_go_one_at_a_time(self) -> None:
         publish = self.jobs["publish"]
         concurrency = job_key(publish, "concurrency")
-        self.assertIn("group: dev-release-publish", concurrency)
-        self.assertIn("cancel-in-progress: false", concurrency)
+        self.assertTrue(has_line(concurrency, "group: dev-release-publish"))
+        self.assertTrue(has_line(concurrency, "cancel-in-progress: false"))
         # Gates can end out of order, so a newer commit's waiting publish must
         # not be replaced by an older one's.
-        self.assertIn("queue: max", concurrency)
+        self.assertTrue(has_line(concurrency, "queue: max"))
         self.assertNotIn("github.sha", concurrency)
 
     def test_publish_builds_and_names_the_commit_the_gate_tested(self) -> None:
         publish = self.jobs["publish"]
-        self.assertIn("RELEASE_SHA: ${{ github.sha }}", publish)
+        self.assertTrue(has_line(publish, "RELEASE_SHA: ${{ github.sha }}"))
         for name in ("build", "web", "publish"):
             self.assertNotRegex(self.jobs[name], r"ref: \$\{\{ (?!github\.sha)", name)
 
@@ -198,13 +252,21 @@ class DevReleaseScheduleTests(unittest.TestCase):
         # forward-only rule must not take the channel's commit from the CDN.
         publish = self.jobs["publish"]
         permissions = job_key(publish, "permissions")
-        self.assertIn("actions: read", permissions)
-        self.assertIn("contents: read", permissions)
+        self.assertTrue(has_line(permissions, "actions: read"))
+        self.assertTrue(has_line(permissions, "contents: read"))
         decide = step_script(publish, "Decide whether the dev channel moves")
         self.assertIn('"$CHANNEL_SHA"', decide)
         self.assertNotIn("releases.fx.sh", decide)
-        self.assertIn("CHANNEL_SHA: ${{ steps.channel.outputs.sha }}", publish)
+        self.assertTrue(has_line(publish, "CHANNEL_SHA: ${{ steps.channel.outputs.sha }}"))
         self.assertLess(publish.index(CHANNEL_STEP), publish.index("Decide whether the dev channel moves"))
+
+    def test_a_commented_out_permission_is_not_granted(self) -> None:
+        publish = jobs(DEV_RELEASE_PATH.read_text(encoding="utf-8"))["publish"]
+        for scope in ("actions: read", "contents: read"):
+            with self.subTest(scope):
+                # Comment out the publish job's own line, not an earlier one.
+                broken = comment_out(publish, scope)
+                self.assertFalse(has_line(job_key(broken, "permissions"), scope))
 
     def test_publish_downloads_only_its_own_artifacts(self) -> None:
         own = artifact_names(self.workflow, "actions/upload-artifact@v4")
@@ -215,7 +277,7 @@ class DevReleaseScheduleTests(unittest.TestCase):
             self.assertFalse(name.startswith("dev-"), f"ci.yml artifact {name} would reach the dev publish")
         download = re.search(r"uses: actions/download-artifact@v4\n\s+with:\n((?:\s{10}.*\n)+)", self.jobs["publish"])
         self.assertIsNotNone(download)
-        self.assertIn("pattern: dev-*", download.group(1))
+        self.assertTrue(has_line(download.group(1), "pattern: dev-*"))
 
     def test_build_and_web_skip_when_the_plan_says_no(self) -> None:
         for name in ("gate", "build", "web"):
@@ -280,13 +342,17 @@ class DevReleaseStepTests(unittest.TestCase):
             "GITHUB_OUTPUT": str(self.output),
             "FAKE_DEV_JSON_ANSWERS": str(self.root / "answers"),
             "FAKE_CURL_CALLS": str(self.root / "curl_calls"),
+            "FAKE_CURL_REQUIRED_ARGS": json.dumps(REQUIRED_CURL_ARGS),
+            "FAKE_CURL_URL": DEV_JSON_URL,
             "FAKE_GH_DIR": str(self.root),
         }
 
-    def run_step(self, job: str, step: str, answers: list[str], **env: str) -> subprocess.CompletedProcess[str]:
+    def run_step(
+        self, job: str, step: str, answers: list[str], script: str | None = None, **env: str,
+    ) -> subprocess.CompletedProcess[str]:
         (self.root / "answers").write_text("\n".join(answers), encoding="utf-8")
         return subprocess.run(
-            ["bash", "-c", step_script(self.jobs[job], step)],
+            ["bash", "-c", step_script(self.jobs[job], step) if script is None else script],
             env={**self.env, **env},
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -430,6 +496,35 @@ class DevReleaseStepTests(unittest.TestCase):
         result = self.channel([BUILD_SHA])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f"sha={OLD_SHA}", self.outputs())
+
+    def test_each_dev_json_read_fails_without_the_required_curl_flags(self) -> None:
+        call = " ".join(("curl", *REQUIRED_CURL_ARGS, DEV_JSON_URL))
+        edits = {
+            "no -f": call.replace("-fsS", "-sS"),
+            "no -S": call.replace("-fsS", "-fs"),
+            "no deadline": call.replace(" --max-time 30", ""),
+            "longer deadline": call.replace("--max-time 30", "--max-time 300"),
+            "later deadline": call.replace(DEV_JSON_URL, f"--max-time 600 {DEV_JSON_URL}"),
+            "short deadline option": call.replace(DEV_JSON_URL, f"-m 600 {DEV_JSON_URL}"),
+            "no-fail": call.replace(DEV_JSON_URL, f"--no-fail {DEV_JSON_URL}"),
+        }
+        for job, step in (("plan", PLAN_STEP), ("publish", CHANNEL_STEP)):
+            script = step_script(self.jobs[job], step)
+            self.assertIn(call, script, f"{step} must call {call}")
+            for edit, wrong in edits.items():
+                with self.subTest(step=step, edit=edit):
+                    self.write_answers({RUNS_PATH: {"workflow_runs": []}})
+                    (self.root / "curl_calls").unlink(missing_ok=True)
+                    result = self.run_step(
+                        job, step, [OLD_SHA], script=script.replace(call, wrong),
+                        EVENT_NAME="schedule", BUILD_SHA=BUILD_SHA, REPO="vercel-labs/fx",
+                    )
+                    self.assertIn("fake curl refuses", result.stderr, result.stdout + result.stderr)
+                    # The step catches curl's failure, so it goes on, but with
+                    # no commit read: the refused call never answered.
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual(self.calls("curl"), 0)
+                    self.assertIn("no readable commit", result.stdout)
 
     def test_channel_falls_back_to_dev_json_without_scheduled_runs(self) -> None:
         self.write_answers({RUNS_PATH: {"workflow_runs": []}})

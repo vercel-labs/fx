@@ -73,9 +73,9 @@ const MUTANTS: Mutant[] = [
   },
   {
     id: "list-busy",
-    note: "session/list is refused while a turn runs on the connection, as today",
-    from: `    /\\ IF ~Rules /\\ Busy(c)`,
-    to: `    /\\ IF Busy(c)`,
+    note: "session/list is refused while a turn runs on the connection, as before many sessions",
+    from: `RefusesList(c) == FALSE`,
+    to: `RefusesList(c) == Busy(c)`,
     expect: "ListAnswered",
     base: "folders",
   },

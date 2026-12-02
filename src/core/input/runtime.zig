@@ -72,6 +72,9 @@ pub const Runtime = struct {
     /// borrows the composer as its query box and gives the draft back when
     /// it closes, as the model picker shortcut does.
     effort_menu_draft: ?composer_stash.State = null,
+    /// Set while the help menu opens over a draft (e.g. via a personal
+    /// shortcut) and borrows the composer as its query box.
+    help_menu_draft: ?composer_stash.State = null,
 
     pub fn initInto(self: *Runtime) void {
         const runtime_info = @typeInfo(Runtime).@"struct";
@@ -98,6 +101,39 @@ pub const Runtime = struct {
         if (self.card_model_picker_draft) |*draft| draft.deinit(alloc);
         if (self.usage_draft) |*draft| draft.deinit(alloc);
         if (self.effort_menu_draft) |*draft| draft.deinit(alloc);
+        if (self.help_menu_draft) |*draft| draft.deinit(alloc);
+    }
+
+    /// Opens the help menu and sets a draft aside, so the menu's query starts
+    /// empty and the draft comes back when it closes. A typed `/help` opens
+    /// over an empty composer and sets nothing aside.
+    pub fn openHelpMenu(self: *Runtime) void {
+        if (!self.help_menu.active and self.help_menu_draft == null and self.composerHoldsInput()) {
+            self.help_menu_draft = composer_stash.State.capture(self.composerStashView());
+        }
+        self.help_menu.open();
+    }
+
+    /// Closes the help menu and clears its query, so the query is never kept
+    /// as the draft, and gives back a draft the menu set aside. False when
+    /// the menu was not open.
+    pub fn closeHelpMenu(self: *Runtime, alloc: Allocator, reason: []const u8) bool {
+        if (!self.help_menu.active) return false;
+        self.help_menu.close();
+        debug_trace.logf("input", "menu closed and its query cleared reason={s} menu=help query_bytes={d} pasted_blocks={d} image_tokens={d} draft_restored={}", .{
+            reason,
+            self.edit_state.input.items.len,
+            self.entities.pasted_blocks.items.len,
+            self.entities.image_tokens.items.len,
+            self.help_menu_draft != null,
+        });
+        self.inputResetState().clearCurrent(alloc);
+        pasted_blocks.clearBlocks(alloc, &self.entities.pasted_blocks);
+        if (self.help_menu_draft) |*draft| {
+            draft.restore(alloc, self.composerStashView());
+            self.help_menu_draft = null;
+        }
+        return true;
     }
 
     /// Opens the `/effort` menu and sets the composer's draft aside, so the
@@ -139,6 +175,18 @@ pub const Runtime = struct {
         return true;
     }
 
+    /// Gives back the draft a Ctrl+P model picker flow set aside, dropping
+    /// the flow's query and stage. False when no flow holds a draft.
+    pub fn restoreShortcutModelPickerDraft(self: *Runtime, alloc: Allocator) bool {
+        if (self.model_picker_draft) |*draft| {
+            self.inputResetState().clearCurrent(alloc);
+            draft.restore(alloc, self.composerStashView());
+            self.model_picker_draft = null;
+            return true;
+        }
+        return false;
+    }
+
     /// Sets the person's draft aside so the model picker a card's "Change
     /// model" opens can use the composer as its query box.
     pub fn stashModelPickerDraft(self: *Runtime) void {
@@ -158,9 +206,7 @@ pub const Runtime = struct {
 
     pub fn stashUsageDraft(self: *Runtime) void {
         if (self.usage_draft != null) return;
-        if (self.edit_state.input.items.len == 0 and
-            self.entities.pasted_blocks.items.len == 0 and
-            self.entities.image_tokens.items.len == 0) return;
+        if (!self.composerHoldsInput()) return;
         self.usage_draft = composer_stash.State.capture(self.composerStashView());
     }
 
@@ -202,18 +248,27 @@ pub const Runtime = struct {
 
     pub fn hasStashedDraft(self: *const Runtime) bool {
         if (self.model_picker_draft) |*draft| {
-            if (draft.hasDraft()) return true;
+            if (draft.holdsInput()) return true;
         }
         if (self.card_model_picker_draft) |*draft| {
-            if (draft.hasDraft()) return true;
+            if (draft.holdsInput()) return true;
         }
         if (self.usage_draft) |*draft| {
-            if (draft.hasDraft()) return true;
+            if (draft.holdsInput()) return true;
         }
         if (self.effort_menu_draft) |*draft| {
-            if (draft.hasDraft()) return true;
+            if (draft.holdsInput()) return true;
+        }
+        if (self.help_menu_draft) |*draft| {
+            if (draft.holdsInput()) return true;
         }
         return false;
+    }
+
+    /// True when the composer holds something the person typed or attached,
+    /// including a draft that history browsing set aside behind it.
+    pub fn composerHoldsInput(self: *const Runtime) bool {
+        return composer_stash.State.composerHoldsInput(&self.edit_state, &self.entities, &self.composer_history);
     }
 
     pub fn composerStashView(self: *Runtime) composer_stash.State.ComposerView {
@@ -351,6 +406,27 @@ test "runtime owns product input state without terminal mechanics" {
     try std.testing.expectEqualStrings("draft", runtime.edit_state.input.items);
     try std.testing.expect(!@hasField(Runtime, "terminal_action_decoder"));
     try std.testing.expect(!@hasField(Runtime, "terminal_cursor_probe"));
+}
+
+test "closing /usage gives back a draft that history browsing set aside behind the empty composer" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    // Up recalled an entry over a typed draft, and the entry was cleared.
+    try runtime.composer_history.installTextEntries(alloc, &.{"history entry"});
+    runtime.composer_history.index = 0;
+    runtime.composer_history.draft = .{};
+    try runtime.composer_history.draft.?.text.appendSlice(alloc, "kept draft");
+
+    runtime.stashUsageDraft();
+    runtime.usage_menu.active = true;
+    try std.testing.expect(runtime.closeUsageMenuClearingQuery(alloc, "escape"));
+
+    try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(?usize, 0), runtime.composer_history.index);
+    const browsed = runtime.composer_history.draftView();
+    try std.testing.expect(browsed != null);
+    try std.testing.expectEqualStrings("kept draft", browsed.?.text);
 }
 
 test "runtime initInto preserves defaults without copying file picker scratch buffers" {

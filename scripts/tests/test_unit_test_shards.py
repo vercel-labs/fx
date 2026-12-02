@@ -1,0 +1,734 @@
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+from scripts import unit_test_shards as shards
+from scripts.tests.workflow_text import workflow_files
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+
+def fake_src(root: pathlib.Path, files: dict[str, int]) -> pathlib.Path:
+    """Writes `files`, each a path from src/ without `.zig` and its number of
+    named tests, under root/src."""
+    src = root / "src"
+    for namespace, count in files.items():
+        path = src / f"{namespace}.zig"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tests = "".join(f'test "case {i}" {{}}\n' for i in range(count))
+        path.write_text("const std = @import(\"std\");\ntest {}\n" + tests, encoding="utf-8")
+    return src
+
+
+def unit_cache_keys(workflow: str) -> list[str]:
+    """Every literal ci-unit-* Zig cache key in `workflow`, quoted or not, with
+    or without a trailing comment; keys built from an expression are left out."""
+    keys = []
+    for value in re.findall(r"(?m)^\s+cache-key:[ \t]*(.+?)[ \t]*$", workflow):
+        value = re.sub(r"[ \t]+#.*$", "", value).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if value.startswith("ci-unit-") and "${{" not in value:
+            keys.append(value)
+    return keys
+
+
+def unsaved_unit_cache_keys(folder: pathlib.Path, saved: set[str]) -> list[tuple[str, str]]:
+    """Each workflow in `folder`, `*.yml` or `*.yaml`, with a literal unit cache
+    key that main does not save, as (file name, key)."""
+    return [
+        (workflow.name, key)
+        for workflow in workflow_files(folder)
+        for key in unit_cache_keys(workflow.read_text(encoding="utf-8"))
+        if key not in saved
+    ]
+
+
+def selecting_shards(filters_by_shard: list[list[str]], namespace: str) -> list[int]:
+    name = shards.test_name_prefix(namespace) + "a description"
+    return [i for i, filters in enumerate(filters_by_shard) if any(f in name for f in filters)]
+
+
+NON_HOOK_BUILD = "zig build test-session-manager"
+HOOK_BUILD = "zig build test-session-manager (hooks)"
+CI_MESSAGE = ".github/workflows/ci.yml does not run `zig build test` on shard 0"
+CI_SHARD_ZERO = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'
+SESSION_BUILD_ZIG = "\n".join(
+    (
+        'root_source_file = b.path("src/core/session_manager/api.zig")',
+        "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+        "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
+        "test_step.dependOn(&run_session_manager_tests.step);",
+    )
+)
+HOOK_BUILD_ZIG = "\n".join(
+    (
+        'root_source_file = b.path("src/core/session_manager/api.zig")',
+        "const session_manager_hook_tests = b.addTest(.{",
+        "    .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),",
+        "});",
+        "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
+        "test_step.dependOn(&run_session_manager_hook_tests.step);",
+    )
+)
+
+
+def write_zig(src: pathlib.Path, rel: str, text: str) -> None:
+    path = src / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def session_manager_src(root: pathlib.Path) -> pathlib.Path:
+    """A src/ whose session manager API imports its storage, fault, and trace
+    files, each with one test, as the hook build compiles them."""
+    src = root / "src"
+    write_zig(
+        src,
+        "core/session_manager/api.zig",
+        'const storage = @import("storage.zig");\nconst faults = @import("storage_fault.zig");\n'
+        'const trace = @import("trace.zig");\ntest "api" {}\n',
+    )
+    for name in ("storage", "storage_fault", "trace"):
+        write_zig(src, f"core/session_manager/{name}.zig", f'test "{name}" {{}}\n')
+    return src
+
+
+IMPORTS_WRITE = "python3 -m scripts.unit_test_shards imports > src/unit_test_files.zig"
+SHARD_BUILD = 'zig build "$step"'
+SHARD_CHECK = "python3 -m scripts.unit_test_shards check"
+
+
+def with_line_commented(ci: str, needle: str) -> str:
+    """`ci` with the one line that holds `needle` commented out."""
+    lines = [line for line in ci.splitlines(keepends=True) if needle in line]
+    if len(lines) != 1:
+        raise AssertionError(f"expected one line with {needle!r}, found {len(lines)}")
+    return ci.replace(lines[0], "# " + lines[0])
+
+
+def without_yaml_comments(ci: str) -> str:
+    """`ci` with `#` comments removed, and the spaces they leave at a line's end too."""
+    return re.sub(r"[ \t]+$", "", shards._without_comments(ci, shards._YAML_COMMENT), flags=re.M)
+
+
+def live_section(ci: str) -> str:
+    """The e2e_acp_live job's text, with `#` comments removed, up to its first `zig build`."""
+    live = without_yaml_comments(ci)
+    live = live[live.index("\n  e2e_acp_live:\n") :]
+    return live[: live.index("zig build")]
+
+
+def write_and_build_offsets(ci: str) -> tuple[int, int]:
+    """The offsets of the imports write and the shard build in the Test step, with
+    `#` comments removed; -1 for one that is missing."""
+    ci = without_yaml_comments(ci)
+    test_step = ci[ci.index("  zig_mode:\n") :]
+    test_step = test_step[test_step.index("      - name: Test\n") :]
+    build = re.search(r"(?<![A-Za-z0-9_])" + re.escape(SHARD_BUILD), test_step)
+    return test_step.find(IMPORTS_WRITE), (build.start() if build else -1)
+
+
+def shard_run_problems(ci: str) -> list[str]:
+    """What the CI workflow lacks to run every unit shard and the check, with `#`
+    comments removed. An empty list means it has all of them."""
+    ci = without_yaml_comments(ci)
+    found = []
+    if "scripts.tests.test_unit_test_shards" not in ci:
+        found.append("does not run scripts.tests.test_unit_test_shards")
+    if SHARD_CHECK not in ci:
+        found.append(f"does not run {SHARD_CHECK!r}")
+    count = re.search(r"UNIT_SHARD_COUNT: (\d+)", ci)
+    if count is None:
+        found.append("does not set UNIT_SHARD_COUNT")
+    else:
+        indexes = re.findall(r"^          - shard: (\d+)$", ci, re.MULTILINE)
+        if indexes != [str(i) for i in range(int(count.group(1)))]:
+            found.append(f"runs shards {indexes}, not every one of {count.group(1)}")
+    return found
+
+
+class UnitTestShardTests(unittest.TestCase):
+    def test_the_real_tree_puts_every_test_file_in_one_shard(self) -> None:
+        files = shards.test_files()
+        self.assertGreater(len(files), 100)
+        for count in (2, 3, 4):
+            with self.subTest(count=count):
+                self.assertEqual([], shards.problems(files, count))
+
+    def test_the_real_shards_are_balanced(self) -> None:
+        files = shards.test_files()
+        sizes: dict[str, int] = {}
+        for namespace, count in files.items():
+            group = shards.group_of(namespace)
+            sizes[group] = sizes.get(group, 0) + count
+        totals = [sum(sizes[g] for g in shard) for shard in shards.plan(files, 3)]
+        self.assertLess(max(totals) - min(totals), sum(totals) // 10)
+
+    def test_named_tests_are_counted_and_unnamed_ones_are_not(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            src.mkdir()
+            (src / "a.zig").write_text('test {}\ntest "x" {}\n    test "y" {}\ntest decl_name {}\n', encoding="utf-8")
+            (src / "b.zig").write_text("test {}\nconst t = \"test\";\n", encoding="utf-8")
+            self.assertEqual({"a": 3}, shards.test_files(src))
+
+    def test_overlapping_filters_share_a_shard(self) -> None:
+        # "core.runner." is a substring of "core.runner.vercel.stream.test.",
+        # and "main." of "core.runner.runner_main.test.", so they must share
+        # a shard.
+        files = {
+            "core/runner/journal": 50,
+            "core/runner/vercel/stream": 50,
+            "main": 40,
+            "core/runner/runner_main": 40,
+            "ui/footer/composer": 45,
+            "core/app/app": 45,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            found = shards.test_files(fake_src(pathlib.Path(tmp), files))
+        plan = shards.plan(found, 3)
+        shard_of = {group: i for i, shard in enumerate(plan) for group in shard}
+
+        def shard(namespace: str) -> int:
+            return shard_of[shards.group_of(namespace)]
+
+        self.assertEqual(shard("core/runner/journal"), shard("core/runner/vercel/stream"))
+        self.assertEqual(shard("main"), shard("core/runner/runner_main"))
+        filters_by_shard = [[shards.filter_of(g) for g in shard] for shard in plan]
+        for namespace in files:
+            with self.subTest(namespace):
+                self.assertEqual(1, len(selecting_shards(filters_by_shard, namespace)))
+
+    def test_a_new_folder_lands_in_one_shard_without_a_list_entry(self) -> None:
+        files = {f"core/area{i}/file": 10 + i for i in range(9)} | {"tools/new_tool/run": 7}
+        with tempfile.TemporaryDirectory() as tmp:
+            found = shards.test_files(fake_src(pathlib.Path(tmp), files))
+        self.assertEqual([], shards.problems(found, 3))
+        filters_by_shard = [shards.filters(found, i, 3) for i in range(3)]
+        self.assertEqual(1, len(selecting_shards(filters_by_shard, "tools/new_tool/run")))
+
+    def test_the_plan_is_the_same_every_time(self) -> None:
+        files = shards.test_files()
+        self.assertEqual(shards.plan(files, 3), shards.plan(dict(reversed(list(files.items()))), 3))
+
+    def test_a_shard_with_no_tests_is_a_problem(self) -> None:
+        self.assertIn("shard 1 has no tests", shards.problems({"core/one/file": 5}, 2))
+
+    def test_bad_counts_and_indexes_are_refused(self) -> None:
+        files = {"core/one/file": 5, "core/two/file": 5}
+        with self.assertRaises(ValueError):
+            shards.plan(files, 0)
+        with self.assertRaises(ValueError):
+            shards.filters(files, 2, 2)
+        with self.assertRaises(ValueError):
+            shards.filters(files, -1, 2)
+
+    def test_a_zero_shard_count_is_refused_with_a_clear_message(self) -> None:
+        with self.assertRaisesRegex(ValueError, "at least 1"):
+            shards.filters({"core/one/file": 5}, 0, 0)
+
+    def test_a_description_that_another_shard_selects_is_a_problem(self) -> None:
+        files = {"core/one/file": 5, "core/two/file": 5}
+        plan = shards.plan(files, 2)
+        own = 0 if shards.group_of("core/one/file") in plan[0] else 1
+        other_filter = shards.filter_of(plan[1 - own][0])
+        names = {"core/one/file": [f"calls {other_filter}run"], "core/two/file": ["plain"]}
+        found = shards.problems(files, 2, names)
+        self.assertEqual(1, len(found), found)
+        self.assertIn("core/one/file.zig", found[0])
+        self.assertEqual([], shards.problems(files, 2, {"core/one/file": ["plain"], "core/two/file": ["plain"]}))
+
+    def test_the_imports_file_may_lag_new_files_but_not_name_gone_ones(self) -> None:
+        files = {"core/one/file": 5, "tools/two/run": 3}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), files)
+            found = shards.test_files(src)
+            self.assertIn("is missing", shards.imports_problems(src)[0])
+            (src / shards.IMPORTS_FILE).write_text(shards.imports_text(found), encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            # CI writes the list before each shard builds, so a new test
+            # file needs no list update in the pull request that adds it.
+            (src / "core/three").mkdir()
+            (src / "core/three/new.zig").write_text('test "new" {}\n', encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            # A listed file that is gone breaks every test build.
+            (src / "tools/two/run.zig").unlink()
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("tools/two/run.zig", found[0])
+        self.assertIn('    _ = @import("core/one/file.zig");\n', shards.imports_text({"core/one/file": 1}))
+
+    def test_the_imports_file_may_only_import_test_files(self) -> None:
+        # The module boundary checks skip this file, so it must not import a
+        # module's inner file unless that file has tests of its own.
+        files = {"core/one/file": 5, "core/two/inner": 0}
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), files)
+            path = src / shards.IMPORTS_FILE
+            listed = shards.imports_text(shards.test_files(src))
+            path.write_text(listed, encoding="utf-8")
+            self.assertEqual([], shards.imports_problems(src))
+            path.write_text(listed.replace("}\n", '    _ = @import("core/two/inner.zig");\n}\n'), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn("core/two/inner.zig, which has no named tests", found[0])
+            # The list ends on line 7, so an extra line at the end is line 8.
+            helper_first = listed.replace("test {\n", "pub fn helper() void {}\ntest {\n")
+            for text, where in (
+                (listed + 'const inner = @import("core/two/inner.zig");\n', " (line 8)"),
+                (listed + 'const inner = @import ("core/two/inner.zig");\n', " (line 8)"),
+                (listed + 'const inner = @import\n    ("core/two/inner.zig");\n', " (line 8)"),
+                # zig fmt keeps a line comment between @import and its bracket.
+                (listed + 'pub const inner = @import // comment\n    ("core/two/inner.zig");\n', " (line 8)"),
+                (listed + "pub fn helper() void {}\n", " (line 8)"),
+                # Of several bad lines, the first one is named.
+                (helper_first + 'const inner = @import("core/two/inner.zig");\n', " (line 5)"),
+                # A header line may hold any text, so only the count of
+                # @import tokens catches this one, and no line is named.
+                (listed + '//! @import("core/two/inner.zig")\n', ""),
+            ):
+                with self.subTest(text):
+                    path.write_text(text, encoding="utf-8")
+                    found = shards.imports_problems(src)
+                    self.assertEqual(1, len(found), found)
+                    self.assertIn(f"outside its list{where}: ", found[0])
+
+    def test_each_unit_shard_writes_the_imports_file_before_it_builds(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        write, build = write_and_build_offsets(ci)
+        self.assertNotEqual(-1, write)
+        self.assertNotEqual(-1, build)
+        self.assertLess(write, build)
+
+    def test_a_commented_out_write_or_build_line_does_not_count(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for line in (IMPORTS_WRITE, SHARD_BUILD):
+            with self.subTest(line=line):
+                write, build = write_and_build_offsets(with_line_commented(ci, line))
+                self.assertEqual(-1, write if line == IMPORTS_WRITE else build)
+
+    def test_a_longer_name_before_the_shard_build_does_not_count(self) -> None:
+        ci = f"  zig_mode:\n      - name: Test\n        run: {IMPORTS_WRITE}\n        run: my{SHARD_BUILD}\n"
+        write, build = write_and_build_offsets(ci)
+        self.assertNotEqual(-1, write)
+        self.assertEqual(-1, build)
+
+    def test_a_trailing_comment_after_a_test_step_anchor_still_counts(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for anchor in ("  zig_mode:\n", "      - name: Test\n"):
+            with self.subTest(anchor=anchor):
+                write, build = write_and_build_offsets(ci.replace(anchor, anchor[:-1] + "  # note\n", 1))
+                self.assertNotEqual(-1, write)
+                self.assertLess(write, build)
+
+    def test_the_real_imports_file_names_no_gone_file_and_skips_other_builds(self) -> None:
+        self.assertEqual([], shards.imports_problems())
+        text = (REPO_ROOT / "src" / shards.IMPORTS_FILE).read_text(encoding="utf-8")
+        for namespace in shards.OUTSIDE_FX_TESTS:
+            with self.subTest(namespace):
+                # A stale entry would hide a file's tests from every shard.
+                path = REPO_ROOT / "src" / f"{namespace}.zig"
+                self.assertTrue(path.is_file())
+                self.assertTrue(shards._named_tests(path))
+                self.assertNotIn(f'@import("{namespace}.zig")', text)
+        main = (REPO_ROOT / "src" / "main.zig").read_text(encoding="utf-8")
+        self.assertRegex(main, r'(?m)^test \{\n(?:    .*\n)*?    _ = @import\("unit_test_files\.zig"\);')
+
+    def test_the_command_prints_build_options_and_checks_the_tree(self) -> None:
+        printed = subprocess.run(
+            [sys.executable, "-m", "scripts.unit_test_shards", "filters", "0", "3"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.splitlines()
+        self.assertTrue(printed)
+        for line in printed:
+            self.assertRegex(line, r"^-Dtest-filter=[A-Za-z0-9_.]+\.$")
+        check = subprocess.run(
+            [sys.executable, "-m", "scripts.unit_test_shards", "check", "3"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(0, check.returncode, check.stderr)
+
+    def test_every_unit_cache_key_names_a_shard_main_saves(self) -> None:
+        # On main, setup-zig restores only its exact key, and main saves only
+        # the shard keys, so a bare ci-unit-ReleaseSafe key always misses there.
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        count = int(re.search(r"UNIT_SHARD_COUNT: (\d+)", without_yaml_comments(ci)).group(1))
+        saved = {f"ci-unit-ReleaseSafe-{i}" for i in range(count)}
+        self.assertEqual([], unsaved_unit_cache_keys(REPO_ROOT / ".github" / "workflows", saved))
+        # Quotes or a trailing comment must not hide a key.
+        for written in ('"ci-unit-ReleaseSafe"', "'ci-unit-ReleaseSafe'", "ci-unit-ReleaseSafe  # old"):
+            with self.subTest(written=written):
+                self.assertEqual(["ci-unit-ReleaseSafe"], unit_cache_keys(f"        with:\n          cache-key: {written}\n"))
+        self.assertEqual([], unit_cache_keys("          cache-key: ci-unit-ReleaseSafe-${{ matrix.shard }}\n"))
+        self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
+
+    def test_a_yaml_workflow_is_checked_for_unit_cache_keys_too(self) -> None:
+        # GitHub runs .yaml workflows as well, so the key check reads them.
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            (root / "old.yaml").write_text("        with:\n          cache-key: ci-unit-ReleaseSafe\n", encoding="utf-8")
+            (root / "good.yml").write_text("        with:\n          cache-key: ci-unit-ReleaseSafe-0\n", encoding="utf-8")
+            self.assertEqual(
+                [("old.yaml", "ci-unit-ReleaseSafe")],
+                unsaved_unit_cache_keys(root, {"ci-unit-ReleaseSafe-0"}),
+            )
+
+    def test_bad_arguments_are_a_usage_error(self) -> None:
+        for args in (["filters", "0", "0"], ["filters", "abc", "3"], ["filters", "3", "3"], ["filters", "-1", "3"], ["check", "0"], ["check", "x"]):
+            with self.subTest(args):
+                result = subprocess.run(
+                    [sys.executable, "-m", "scripts.unit_test_shards", *args],
+                    cwd=REPO_ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(2, result.returncode, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertIn("error:", result.stderr)
+                self.assertEqual("", result.stdout)
+
+    def test_the_imports_file_may_not_import_a_file_built_elsewhere(self) -> None:
+        namespace = "core/session_manager/api"
+        self.assertIn(namespace, shards.OUTSIDE_FX_TESTS)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = fake_src(pathlib.Path(tmp), {"core/one/file": 5, namespace: 3})
+            listed = shards.imports_text(shards.test_files(src))
+            self.assertNotIn(namespace, listed)
+            path = src / shards.IMPORTS_FILE
+            path.write_text(listed.replace("}\n", f'    _ = @import("{namespace}.zig");\n}}\n'), encoding="utf-8")
+            found = shards.imports_problems(src)
+            self.assertEqual(1, len(found), found)
+            self.assertIn(f"{namespace}.zig, which has no named tests", found[0])
+
+    def test_ci_runs_each_shard_and_the_check(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual([], shard_run_problems(ci))
+
+    def test_a_commented_out_ci_line_does_not_run_the_shards_or_the_check(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        for needle in ("scripts.tests.test_unit_test_shards", SHARD_CHECK, "- shard: 1"):
+            with self.subTest(needle=needle):
+                self.assertNotEqual([], shard_run_problems(with_line_commented(ci, needle)))
+
+    def test_a_trailing_comment_on_a_shard_line_still_counts(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertEqual([], shard_run_problems(ci.replace("          - shard: 0\n", "          - shard: 0 # first\n", 1)))
+
+    def test_a_commented_out_live_cache_key_does_not_count(self) -> None:
+        ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        start = ci.index("\n  e2e_acp_live:\n")
+        commented = ci[:start] + ci[start:].replace(
+            "          cache-key: ci-build-ReleaseSafe\n", "          # cache-key: ci-build-ReleaseSafe\n", 1
+        )
+        self.assertIn("cache-key: ci-build-ReleaseSafe\n", live_section(ci))
+        self.assertNotIn("cache-key: ci-build-ReleaseSafe\n", live_section(commented))
+
+    def test_valid_outside_entry_passes_build_proof(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "src"
+            (src / "core/session_manager").mkdir(parents=True)
+            (src / "core/session_manager/api.zig").write_text(
+                'const storage = @import("storage.zig");\ntest "api" {}\n',
+                encoding="utf-8",
+            )
+            (src / "core/session_manager/storage.zig").write_text(
+                'test "storage" {}\n',
+                encoding="utf-8",
+            )
+            build_zig = "\n".join(
+                [
+                    'root_source_file = b.path("src/core/session_manager/api.zig")',
+                    "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+                    "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
+                    "test_step.dependOn(&run_session_manager_tests.step);",
+                ]
+            )
+            ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n'
+            self.assertEqual(
+                [],
+                shards.outside_problems(
+                    {"core/session_manager/storage": "zig build test-session-manager"},
+                    src=src,
+                    build_zig_text=build_zig,
+                    ci_yml_text=ci_yml,
+                ),
+            )
+
+    def test_outside_entry_without_real_test_step_build_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = fake_src(root, {"core/mcp/mcp_json": 3})
+            build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+            ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+            found = shards.outside_problems(
+                {"core/mcp/mcp_json": "nothing: no file imports it"},
+                src=src,
+                build_zig_text=build_zig,
+                ci_yml_text=ci_yml,
+            )
+            self.assertEqual(1, len(found), found)
+            self.assertIn("core/mcp/mcp_json", found[0])
+            self.assertIn("nothing: no file imports it", found[0])
+
+    def test_main_outside_list_with_unreached_entries_fails(self) -> None:
+        main_outside = {
+            "core/mcp/mcp_json": "nothing: no file imports it",
+            "core/flight_recorder/gaps_fuzz": "the fuzz targets in src/fuzz_targets.zig",
+            "core/flight_recorder/reader_fuzz": "the fuzz targets in src/fuzz_targets.zig",
+            "core/flight_recorder/lab": "the flight-recorder-lab program",
+            "core/flight_recorder/lab_script": "the flight-recorder-lab program",
+        }
+        found = shards.outside_problems(main_outside)
+        self.assertEqual(5, len(found), found)
+
+    def test_the_real_tree_passes_the_outside_proof(self) -> None:
+        self.assertEqual([], shards.outside_problems())
+
+    def test_ci_must_run_zig_build_test_on_shard_zero(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            found = shards.outside_problems(
+                {"core/session_manager/storage": NON_HOOK_BUILD},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG,
+                ci_yml_text='step="test"\nzig build "$step"\n',
+            )
+        self.assertEqual([CI_MESSAGE], found)
+
+    def test_commented_out_ci_lines_do_not_count(self) -> None:
+        commented = (
+            '# if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
+            'if [ "$UNIT_SHARD" = 0 ]; then\n  # step="test"\nfi\nzig build "$step"\n',
+            'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\n# zig build "$step"\n',
+        )
+        for ci_yml in commented:
+            with self.subTest(ci_yml=ci_yml):
+                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                self.assertEqual([CI_MESSAGE], found)
+
+    def test_a_hash_inside_a_quoted_string_does_not_hide_the_check(self) -> None:
+        ci_yml = 'echo "# not a comment"; if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nzig build "$step"\n'
+        found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+        self.assertEqual([], found)
+
+    def test_a_hash_inside_a_single_quoted_string_does_not_hide_the_check(self) -> None:
+        ci_yml = 'if [ "$UNIT_SHARD" = 0 ]; then\n  echo \'a # b\'; step="test"\nfi\nzig build "$step"\n'
+        found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+        self.assertEqual([], found)
+
+    def test_a_longer_name_does_not_satisfy_the_shard_zero_check(self) -> None:
+        for ci_yml in (
+            'if [ "$UNIT_SHARD" = 0 ]; then\n  mystep="test"\nfi\nzig build "$step"\n',
+            'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nmyzig build "$step"\n',
+        ):
+            with self.subTest(ci_yml=ci_yml):
+                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                self.assertEqual([CI_MESSAGE], found)
+
+    def test_an_if_with_a_longer_prefix_does_not_satisfy_the_shard_zero_check(self) -> None:
+        for ci_yml in (
+            'myif [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
+            'elif [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$step"\n',
+        ):
+            with self.subTest(ci_yml=ci_yml):
+                found = shards.outside_problems({}, build_zig_text=SESSION_BUILD_ZIG, ci_yml_text=ci_yml)
+                self.assertEqual([CI_MESSAGE], found)
+
+    def test_a_missing_build_zig_snippet_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            build_zig = SESSION_BUILD_ZIG.replace("const session_manager_tests = ", "const other = ")
+            found = shards.outside_problems(
+                {"core/session_manager/storage": NON_HOOK_BUILD},
+                src=src,
+                build_zig_text=build_zig,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual(1, len(found), found)
+        self.assertIn("does not wire 'zig build test-session-manager' into test_step (missing 'const session_manager_tests", found[0])
+
+    def test_a_commented_out_build_zig_snippet_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            for line in SESSION_BUILD_ZIG.splitlines():
+                with self.subTest(line=line):
+                    build_zig = SESSION_BUILD_ZIG.replace(line, "// " + line)
+                    found = shards.outside_problems(
+                        {"core/session_manager/storage": NON_HOOK_BUILD},
+                        src=src,
+                        build_zig_text=build_zig,
+                        ci_yml_text=CI_SHARD_ZERO,
+                    )
+                    self.assertEqual(1, len(found), found)
+                    self.assertIn("does not wire 'zig build test-session-manager'", found[0])
+
+    def test_a_missing_outside_file_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            found = shards.outside_problems(
+                {"core/session_manager/gone": NON_HOOK_BUILD},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual(["OUTSIDE_FX_TESTS names src/core/session_manager/gone.zig, which is missing"], found)
+
+    def test_an_outside_file_without_named_tests_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            write_zig(src, "core/session_manager/storage.zig", "const x = 1;\n")
+            found = shards.outside_problems(
+                {"core/session_manager/storage": NON_HOOK_BUILD},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual(["OUTSIDE_FX_TESTS names src/core/session_manager/storage.zig, which has no named tests"], found)
+
+    def test_an_unreachable_outside_file_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            write_zig(src, "core/session_manager/api.zig", 'test "api" {}\n')
+            found = shards.outside_problems(
+                {"core/session_manager/storage": NON_HOOK_BUILD},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual(
+            [
+                "OUTSIDE_FX_TESTS[src/core/session_manager/storage.zig] is not reachable from "
+                "core/session_manager/api.zig in 'zig build test-session-manager'"
+            ],
+            found,
+        )
+
+    def test_an_outside_entry_naming_an_unknown_build_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            found = shards.outside_problems(
+                {"core/session_manager/storage": "zig build nothing"},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual(
+            ["OUTSIDE_FX_TESTS[src/core/session_manager/storage.zig] names 'zig build nothing', which is not a CI shard-0 test_step build"],
+            found,
+        )
+
+    def test_a_file_only_the_hook_build_reaches_passes_with_the_hook_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            found = shards.outside_problems(
+                {"core/session_manager/storage_fault": HOOK_BUILD, "core/session_manager/trace": HOOK_BUILD},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG + "\n" + HOOK_BUILD_ZIG,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual([], found)
+
+    def test_a_file_only_the_hook_build_reaches_fails_without_the_hook_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = session_manager_src(pathlib.Path(tmp))
+            found = shards.outside_problems(
+                {"core/session_manager/storage_fault": HOOK_BUILD},
+                src=src,
+                build_zig_text=SESSION_BUILD_ZIG,
+                ci_yml_text=CI_SHARD_ZERO,
+            )
+        self.assertEqual(1, len(found), found)
+        self.assertIn("does not wire 'zig build test-session-manager (hooks)' into test_step", found[0])
+
+    def test_removing_the_real_hook_test_step_line_fails_for_hook_only_files(self) -> None:
+        # The non-hook line `session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);`
+        # contains the hook snippet, so a removed `test_step` line must still fail.
+        build_zig = (REPO_ROOT / "build.zig").read_text(encoding="utf-8")
+        hook_step = "    test_step.dependOn(&run_session_manager_hook_tests.step);\n"
+        self.assertEqual(1, build_zig.count(hook_step))
+        changed = {
+            "removed": build_zig.replace(hook_step, ""),
+            "commented out": build_zig.replace(hook_step, "    // test_step.dependOn(&run_session_manager_hook_tests.step);\n"),
+        }
+        for label, text in changed.items():
+            with self.subTest(label):
+                found = shards.outside_problems(build_zig_text=text)
+                self.assertEqual(2, len(found), found)
+                for message in found:
+                    self.assertIn(f"does not wire '{HOOK_BUILD}' into test_step", message)
+
+    def test_reachable_files_follow_an_import_cycle_once(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'const a = @import("a.zig");\ntest "b" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_a_commented_out_import_is_not_reachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", '// const b = @import("b.zig");\n//  @import("c.zig")\nconst d = 1; // @import("d.zig")\ntest "a" {}\n')
+            for name in ("b", "c", "d"):
+                write_zig(src, f"core/{name}.zig", f'test "{name}" {{}}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig"}, reachable)
+
+    def test_an_import_that_leaves_src_is_not_reachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "src"
+            write_zig(root, "outside.zig", 'test "outside" {}\n')
+            write_zig(src, "b.zig", 'test "b" {}\n')
+            write_zig(src, "core/a.zig", 'const o = @import("../../outside.zig");\nconst b = @import("../b.zig");\ntest "a" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "b.zig"}, reachable)
+
+    def test_a_double_slash_inside_a_string_does_not_hide_an_import(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const url = "http://example.test/x"; const b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_a_char_literal_quote_does_not_hide_a_comment_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const q = \'"\'; // @import("dead.zig")\ntest "a" {}\n')
+            write_zig(src, "core/dead.zig", 'test "dead" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig"}, reachable)
+
+    def test_comment_stripping_is_linear_on_unclosed_quotes(self) -> None:
+        # Each input is one line of 50,000 unclosed quote pairs. A pattern that
+        # retries from every quote in the line takes seconds, so one generous
+        # bound catches that without flaking on a busy CI runner.
+        cases = {
+            "unclosed double quotes": '"\\' * 50_000 + "\n",
+            "a single quote before each double quote": "'\"\\" * 50_000 + "\n",
+        }
+        for label, text in cases.items():
+            for name, pattern in (("zig", shards._ZIG_COMMENT), ("yaml", shards._YAML_COMMENT)):
+                with self.subTest(label=label, pattern=name):
+                    start = time.perf_counter()
+                    shards._without_comments(text, pattern)
+                    elapsed = time.perf_counter() - start
+                    self.assertLess(elapsed, 2.0, f"{name} on {label} took {elapsed:.2f} s")
+
+
+if __name__ == "__main__":
+    unittest.main()

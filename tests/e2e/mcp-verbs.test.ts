@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { type AddressInfo, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
@@ -346,6 +347,16 @@ describe("fx mcp", () => {
     const flat = '{"name":"flat","inputSchema":{}}';
     const noSchema = '{"name":"noSchema"}';
     const listSchema = '{"name":"listSchema","inputSchema":[]}';
+    // fx leaves out a name written with an escape and does not decode it: a tool's name is a slice of the server's own
+    // bytes. It says so, which is not "a name or schema is missing": the name is there. An empty or missing name, or a
+    // schema that is no object, keeps those words.
+    const escapedLetter = '{"name":"ec\\u0068o","inputSchema":{"type":"object"}}';
+    const escapedAccent = '{"name":"\\u00e9","inputSchema":{"type":"object"}}';
+    const escapedQuote = '{"name":"a\\"b","inputSchema":{"type":"object"}}';
+    const escapedGood = '{"name":"go\\u006fd","description":"the escaped one","inputSchema":{"type":"object"}}';
+    const emptyName = '{"name":"","inputSchema":{"type":"object"}}';
+    const noName = '{"inputSchema":{"type":"object"}}';
+    const escapedNoSchema = '{"name":"ec\\u0068o","inputSchema":null}';
     const cases: { tools: string[]; listed: number; text: string | null; json: { count: number; reason: string } | null }[] = [
       { tools: [good], listed: 1, text: null, json: null },
       { tools: [good, twice], listed: 1, text: "1 tool: a field is written twice", json: { count: 1, reason: "a field is written twice" } },
@@ -356,6 +367,14 @@ describe("fx mcp", () => {
       { tools: [good, noSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
       { tools: [good, listSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
       { tools: [good, twice, sameName, tooDeep, odd], listed: 1, text: "4 tools: more than one reason", json: { count: 4, reason: "more than one reason" } },
+      { tools: [good, escapedLetter], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, escapedAccent, escapedQuote], listed: 1, text: "2 tools: a name is written with an escape", json: { count: 2, reason: "a name is written with an escape" } },
+      { tools: [escapedGood, good], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, escapedGood], listed: 1, text: "1 tool: a name is written with an escape", json: { count: 1, reason: "a name is written with an escape" } },
+      { tools: [good, emptyName], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, noName], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, escapedNoSchema], listed: 1, text: "1 tool: a name or schema is missing", json: { count: 1, reason: "a name or schema is missing" } },
+      { tools: [good, escapedLetter, noSchema], listed: 1, text: "2 tools: more than one reason", json: { count: 2, reason: "more than one reason" } },
     ];
     for (const one of cases) {
       const reply = `"result":{"resultType":"complete","tools":[${one.tools.join(",")}]}`;
@@ -412,6 +431,52 @@ describe("fx mcp", () => {
       expect(told).toContain("mcp_fixture_a");
       expect(told).toContain("the good one");
       expect(told).toContain("MODERN_MCP_TOOL_RESULT");
+      expect(told).not.toContain("No tool named mcp_fixture_a");
+    }, 90_000);
+  }
+
+  // A tool whose name is written with an escape is left out and takes no name, so a good tool whose name is the decoded
+  // one is the one that is listed, counted, and given to the model, whatever the order.
+  const escapedFirstTools = [
+    { form: "before the good tool", order: (escaped: string, good: string) => `${escaped},${good}` },
+    { form: "after the good tool", order: (escaped: string, good: string) => `${good},${escaped}` },
+  ];
+  for (const { form, order } of escapedFirstTools) {
+    test(`a tool named a with an escape, ${form}, does not hide the good tool named a: show lists it, and the model gets it`, async () => {
+      const escapedA = '{"name":"\\u0061","description":"the escaped one","inputSchema":{"type":"object"}}';
+      const goodA = '{"name":"a","description":"the good one","inputSchema":{"type":"object"}}';
+      const reply = `"result":{"resultType":"complete","tools":[${order(escapedA, goodA)}]}`;
+      const root = createRoot({ mcpServers: { fixture: fixtureServer({ env: { FX_MCP_LIST_REPLY: reply } }) } });
+      const text = await mcp(root, "show", "fixture");
+      expect(text.stderr).toBe("");
+      expect(text.code).toBe(0);
+      expect(text.stdout).toContain("  status     ready, 1 tool\n");
+      expect(text.stdout).toContain("  left out   1 tool: a name is written with an escape\n");
+      const shown = JSON.parse((await mcp(root, "show", "fixture", "--json")).stdout);
+      expect(shown).toMatchObject({ status: "ready", tools_left_out: { count: 1, reason: "a name is written with an escape" } });
+      expect(shown.tools).toEqual([{ name: "a", description: "the good one" }]);
+
+      const activeGateway = startFakeGateway([
+        fakeGatewayToolCall("list_fixture", "shell", { action: "run", command: `"${FX_BIN}" mcp call list fixture` }),
+        fakeGatewayToolCall("search_a", "toolbox", { search: "good", server: "fixture" }),
+        fakeGatewayToolCall("run_a", "toolbox", { run: "mcp_fixture_a", arguments: {} }),
+        fakeGatewayFinalText("TOOL_A_GIVEN"),
+      ], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
+      gateway = activeGateway;
+      const asked = await runFx(["ask", "--json", "--full-access", "--no-save", "Use tool a."], {
+        cwd: root.workspace,
+        env: { ...root.env, FX_GATEWAY_BASE_URL: activeGateway.baseUrl, FX_GATEWAY_CHAT_URL: activeGateway.chatUrl, FX_MODEL: "openai/gpt-5" },
+        timeoutMs: 60_000,
+      });
+      expect(asked.code).toBe(0);
+      // The search found the good tool, and only it.
+      const searched = activeGateway.requests[2]?.body ?? "";
+      expect(searched).toContain("mcp_fixture_a");
+      expect(searched).toContain("the good one");
+      expect(searched).not.toContain("the escaped one");
+      const told = activeGateway.requests[3]?.body ?? "";
+      expect(told).toContain("MODERN_MCP_TOOL_RESULT");
+      expect(told).not.toContain("the escaped one");
       expect(told).not.toContain("No tool named mcp_fixture_a");
     }, 90_000);
   }
@@ -949,7 +1014,8 @@ describe("/mcp in the shell", () => {
     const pids = new Set<number>();
     const killServers = () => {
       for (const path of [pidPath, projPid]) if (existsSync(path)) pids.add(Number(readFileSync(path, "utf8")));
-      for (const pid of pids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      // pid 0 would name the test runner's own process group, so only a real pid is killed.
+      for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     };
     const pidIn = (path: string) => (existsSync(path) ? Number(readFileSync(path, "utf8").trim() || "0") : 0);
     try {
@@ -1026,6 +1092,8 @@ describe("/mcp in the shell", () => {
       const startBy = Date.now() + 10_000;
       while (!existsSync(pidPath) && Date.now() < startBy) await Bun.sleep(5);
       const oldPid = Number(readFileSync(pidPath, "utf8"));
+      // pid 0 would name the test runner's own process group.
+      expect(Number.isSafeInteger(oldPid) && oldPid > 0).toBe(true);
       pids.add(oldPid);
 
       await tui.sendText("/mcp show s");
@@ -1042,7 +1110,7 @@ describe("/mcp in the shell", () => {
     } finally {
       await tui?.kill();
       tui = null;
-      for (const pid of pids) if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      for (const pid of pids) if (Number.isSafeInteger(pid) && pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
 
@@ -1174,7 +1242,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("a prompt sent while a turn runs keeps the current servers, and the next prompt after the turn loads the change", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.$$.tmp && mv slow.pid.$$.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     const held = heldFakeGatewayFinalText();
     gateway = startFakeGateway([held.response, fakeGatewayFinalText("second done"), fakeGatewayFinalText("third done")], {
@@ -1191,6 +1259,8 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
+    // pid 0 would name the test runner's own process group.
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendText("first prompt");
@@ -1214,7 +1284,7 @@ describe("/mcp in the shell", () => {
       expect(isRunning(pid)).toBe(false);
     } finally {
       held.dispose();
-      if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 90_000);
 
@@ -1278,7 +1348,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("quitting waits for no server: each gets SIGTERM", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.$$.tmp && mv slow.pid.$$.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({
@@ -1293,6 +1363,8 @@ describe("/mcp in the shell", () => {
     const pidPath = join(root.home, "slow.pid");
     for (let i = 0; i < 200 && !existsSync(pidPath); i++) await Bun.sleep(25);
     const pid = Number(readFileSync(pidPath, "utf8").trim());
+    // pid 0 would name the test runner's own process group.
+    expect(Number.isSafeInteger(pid) && pid > 0).toBe(true);
     try {
       expect(isRunning(pid)).toBe(true);
       await tui.sendKeys("C-c");
@@ -1308,7 +1380,7 @@ describe("/mcp in the shell", () => {
       for (let i = 0; i < 250 && isRunning(pid); i++) await Bun.sleep(20);
       expect(isRunning(pid)).toBe(false);
     } finally {
-      if (isRunning(pid)) process.kill(pid, "SIGKILL");
+      if (pid > 0 && isRunning(pid)) process.kill(pid, "SIGKILL");
     }
   }, 60_000);
 
@@ -1701,7 +1773,6 @@ describe("fx ask", () => {
 // A test named "guard: ..." holds on the code before the change.
 describe("fx mcp add and remove refuse what fx would skip", () => {
   const PLAIN_HTTP = "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https";
-  const NEEDS_PORT = "a plain http address needs a port, such as http://localhost:8080/mcp";
   const AUTHORIZATION = 'fx won\'t send its Authorization header; put the token in "bearer_token_env", or sign in with login';
   const fixFor = (key: string, real: string) =>
     `the key "${key}" looks like a misspelling of "${real}", so fx doesn't read it. Move its servers into "${real}", then delete "${key}", and run the command again`;
@@ -1752,11 +1823,69 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     expect(await loaded(root)).toEqual(["old"]);
   }, 120_000);
 
-  test("add refuses plain http to localhost without a port, and says a port is needed", async () => {
+  const NOT_VALID_URL = 'its "url" isn\'t valid';
+
+  test("add refuses a bracketed host that is no IPv6 literal and a port, says the address isn't valid, and leaves the file as it was", async () => {
     const root = fresh({ mcpServers: { old: { command: "true" } } });
-    await refused(root, ["--no-login", "web", "http://localhost/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://127.0.0.1/mcp"], NEEDS_PORT);
-    await refused(root, ["--no-login", "web", "http://[::1]/mcp"], NEEDS_PORT);
+    for (const url of ["https://[::1]evil.test/mcp", "https://[]/mcp", "https://[::1]:foo]/mcp", "https://[::1]::1]/mcp"]) {
+      await refused(root, ["--no-login", "web", url], NOT_VALID_URL);
+    }
+    expect(await loaded(root)).toEqual(["old"]);
+    const added = await mcp(root, "add", "--no-login", "web", "https://[::1]:8443/mcp");
+    expect(added.stderr).toBe("");
+    expect(added.code).toBe(0);
+  }, 120_000);
+
+  test("the skip note for an OAuth resource or client metadata URL with a broken bracketed host says its \"oauth\" isn't valid", async () => {
+    const server = (oauth: object) => ({ type: "http", url: "https://x.example/mcp", oauth });
+    const root = fresh({
+      mcpServers: {
+        res: server({ resource: "https://[::1]evil.test/mcp" }),
+        meta: server({ client_metadata_url: "https://[::1]evil.test/client.json" }),
+        fine: server({ resource: "https://[::1]:8443/mcp", client_metadata_url: "https://[::1]:8443/client.json" }),
+      },
+    });
+    const list = await mcp(root, "list");
+    expect(list.stderr).toBe(
+      "note: ~/.fx/mcp.json server 'res' was skipped: its \"oauth\" isn't valid.\n" +
+        "note: ~/.fx/mcp.json server 'meta' was skipped: its \"oauth\" isn't valid.\n",
+    );
+    expect(list.stdout).toContain("fine");
+    expect(list.stdout).not.toContain("res ");
+  }, 120_000);
+
+  // Each holds one kind of byte the URL rules refuse. The first is the config the review of #3079 ran: a CR and an LF,
+  // then a header of the URL's own.
+  const refusedMetadataUrls: [string, string][] = [
+    ["a CR and an LF", "https://fx.example.com/client.json\r\nX-Injected:1"],
+    ["a space", "https://fx.example.com/my client.json"],
+    ["a CR", "https://fx.example.com/client.json\rX-Injected:1"],
+    ["an LF", "https://fx.example.com/client.json\nX-Injected:1"],
+    ["a DEL", "https://fx.example.com/client\x7f.json"],
+  ];
+
+  test.each(refusedMetadataUrls)("the reader skips a server whose client metadata URL has %s, says its \"oauth\" isn't valid, and loads the one beside it", async (_kind, url) => {
+    const server = (client_metadata_url: string) => ({ type: "http", url: "https://api.example.com/mcp", oauth: { client_metadata_url } });
+    const root = fresh({ mcpServers: { web: server(url), fine: server("https://fx.example.com/client.json") } });
+    const list = await mcp(root, "list");
+    expect(list.stderr).toBe("note: ~/.fx/mcp.json server 'web' was skipped: its \"oauth\" isn't valid.\n");
+    expect(list.code).toBe(0);
+    expect(await loaded(root)).toEqual(["fine"]);
+  }, 60_000);
+
+  test("add takes plain http to localhost, 127.0.0.1 and [::1] without a port, as port 80, and lists each", async () => {
+    const root = fresh({ mcpServers: { old: { command: "true" } } });
+    const adds: [string, string][] = [
+      ["local1", "http://localhost/mcp"],
+      ["local2", "http://127.0.0.1/mcp"],
+      ["local3", "http://[::1]/mcp"],
+    ];
+    for (const [name, url] of adds) {
+      const added = await mcp(root, "add", "--no-login", name, url);
+      expect(added.stderr).toBe("");
+      expect(added.code).toBe(0);
+    }
+    expect((await loaded(root)).sort()).toEqual(["local1", "local2", "local3", "old"]);
   }, 120_000);
 
   test("add refuses an address with a user name or password, a #fragment, or no host, each for its own reason", async () => {
@@ -1767,6 +1896,65 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     // The same entries in .mcp.json get the same reasons.
     const project = fresh(undefined, { mcpServers: { old: { command: "true" } } });
     await refused(project, ["--no-login", "--project", "web", "http://example.com/mcp"], PLAIN_HTTP, ".mcp.json", "add", "web", project.projectPath);
+  }, 120_000);
+
+  /**
+   * A TCP listener on `host` that keeps the bytes each connection sent and answers 400 once their headers end, so fx
+   * never waits on it. Null when the host has no such address, such as `::1` without IPv6.
+   */
+  async function rawListener(host: string) {
+    const received: string[] = [];
+    const server = createServer((socket) => {
+      const index = received.push("") - 1;
+      socket.on("data", (chunk) => {
+        received[index] += chunk.toString("latin1");
+        if (received[index].includes("\r\n\r\n")) socket.end("HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+      });
+      socket.on("error", () => {});
+    });
+    const listening = await new Promise<boolean>((resolve) => {
+      server.once("error", () => resolve(false));
+      server.listen(0, host, () => resolve(true));
+    });
+    if (!listening) return null;
+    return { received, port: (server.address() as AddressInfo).port, close: () => server.close() };
+  }
+
+  // Each case holds one kind of byte the rule refuses and none of the other, so each fails on its own when fx lets
+  // that kind through: a CR and an LF with no space (the header the review of the IPv6 loopback change put in the
+  // request line), and a space with no control character.
+  const refusedUrlBytes: [string, string, number[], number[]][] = [
+    ["a CR and an LF and no space", "/mcp\r\nX-Injected:1", [0x0d, 0x0a], [0x20]],
+    ["a space and no control character", "/my mcp", [0x20], [0x0d, 0x0a]],
+  ];
+
+  test.each(refusedUrlBytes)("add refuses a URL with %s, the reader skips one, and its server gets no request", async (_kind, path, held, absent) => {
+    const why = 'its "url" has a space or control character in it; remove it, or write a space as %20';
+    for (const [bind, written] of [["127.0.0.1", "127.0.0.1"], ["::1", "[::1]"]]) {
+      const listener = await rawListener(bind);
+      // A host with no IPv6 loopback skips that one.
+      if (!listener) continue;
+      try {
+        const url = `http://${written}:${listener.port}${path}`;
+        // The bytes reach fx as bytes, never as escapes such as a backslash and an "r".
+        const bytes = [...Buffer.from(url, "latin1")];
+        for (const byte of held) expect(bytes).toContain(byte);
+        for (const byte of absent) expect(bytes).not.toContain(byte);
+        expect(bytes).not.toContain(0x5c);
+        // show connects to a server it loaded.
+        const saved = fresh({ mcpServers: { web: { type: "http", url, startup_timeout_ms: 5_000 } } });
+        const shown = await mcp(saved, "show", "web");
+        expect(listener.received).toEqual([]);
+        expect(shown.stderr).toContain(`note: ~/.fx/mcp.json server 'web' was skipped: ${why}.\n`);
+        expect(shown.code).toBe(1);
+        // Without --no-login, add connects to a server it took, to see whether it needs a login.
+        const root = fresh({ mcpServers: { old: { command: "true" } } });
+        await refused(root, ["web", url], why);
+        expect(listener.received).toEqual([]);
+      } finally {
+        listener.close();
+      }
+    }
   }, 120_000);
 
   test("add refuses an Authorization header for the profile, in any spelling, with the reader's words", async () => {
@@ -2037,11 +2225,13 @@ describe("fx mcp add and remove refuse what fx would skip", () => {
     const cases: [string, string][] = [
       ["http://example.com/mcp", PLAIN_HTTP],
       ["http://localhost.:8080/mcp", PLAIN_HTTP],
-      ["http://localhost/mcp", NEEDS_PORT],
       ["https://user:secret@x.example/mcp", 'its "url" has a user name or password in it; remove it'],
       ["https://x.example/mcp#part", 'its "url" has a #fragment; remove it'],
       ["https:///mcp", 'its "url" has no host name'],
       ["ftp://x.example/mcp", 'its "url" must start with https:// (or http:// for localhost)'],
+      ["https://[::1]evil.test/mcp", NOT_VALID_URL],
+      ["https://[]/mcp", NOT_VALID_URL],
+      ["https://[::1]:foo]/mcp", NOT_VALID_URL],
     ];
     for (const [url, why] of cases) {
       const root = fresh({ mcpServers: { web: entry(url), ok: entry("https://x.example/mcp") } });

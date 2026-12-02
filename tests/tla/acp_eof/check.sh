@@ -8,7 +8,7 @@
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
@@ -20,6 +20,7 @@ AcpEof mutant-no-check NoWaitAfterEof
 AcpEof mutant-unlocked NoWaitAfterEof
 AcpEof mutant-cancel-latch ClientStillServed
 AcpEof mutant-b-no-loop NoWaitAfterEof
+AcpEof mutant-drop-answered AnsweredNeverEndsCancelled
 AcpEof simulate-ideal simulate $sim
 AcpEof simulate-nonideal simulate $sim
 EOF

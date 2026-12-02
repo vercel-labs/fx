@@ -20,8 +20,6 @@ const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
-const workspace_trust = @import("../../core/workspace_trust/workspace_trust.zig");
-const host_target = @import("../../core/hosts/target.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const workspace_menu = @import("../../core/workspace/workspace_menu.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
@@ -530,8 +528,12 @@ pub const RenderContext = struct {
     waiting_note: []const u8 = "",
     /// What MCP has to say, after the notes above on the right.
     mcp_status: []const u8 = "",
+    /// The `/hook` command that runs, such as "Running /hook test… Esc twice stops it", shown with the other statuses.
+    hook_status: []const u8 = "",
+    /// A setting change that waits for its hooks, such as "Checking hooks for the permission mode… Esc twice stops it".
+    gate_status: []const u8 = "",
     /// Hidden subagents working, such as "1 subagent working", shown on the
-    /// right only when nothing else is.
+    /// right after the status above it; it gives way first when the row is short.
     working_note: []const u8 = "",
     /// The activity row while the agent on screen is idle and its own
     /// subagents still work, such as "• waiting on 3 subagents · ↓ to view".
@@ -543,8 +545,6 @@ pub const RenderContext = struct {
     danger_status_compact: []const u8 = "",
     esc_clear_armed: bool = false,
     esc_interrupt_armed: bool = false,
-    /// Shown while the startup folder-access gate asks for trust.
-    trust_prompt: ?*const workspace_trust.prompt.Prompt = null,
     question: ?question_prompt.Projection = null,
     /// The wait a view shows as a card for a subagent's item that only the
     /// person can continue. It takes the block the question panel takes, and
@@ -555,13 +555,6 @@ pub const RenderContext = struct {
     transcript_depth: transcript_presentation.Depth = .inline_mode,
     input: *const InputRuntime,
 };
-
-/// The Folder access prompt to draw. libfx's wasm terminal never shows it, so
-/// its drawing code stays out of that build.
-pub inline fn shownTrustPrompt(ctx: anytype) ?*const workspace_trust.prompt.Prompt {
-    if (comptime host_target.is_wasm) return null;
-    return ctx.trust_prompt;
-}
 
 pub fn activeCompactCommandMenu(ctx: RenderContext) ?CompactCommandMenuProjection {
     if (ctx.statusline_menu.active) return .{ .statusline = ctx.statusline_menu };
@@ -905,7 +898,16 @@ fn turnActivityProjection(
 ) ActivityProjection {
     _ = shell;
     if (!ctx.stream.active) {
-        if (!ctx.writing_response and !ctx.completed_assistant_presentation_tail) return .none;
+        if (ctx.completed_assistant_presentation_tail) {
+            var deferred_stream = ctx.stream;
+            deferred_stream.phase = .generating;
+            deferred_stream.last_activity_kind = null;
+            if (activity_status.buildTurnLabel(buf, deferred_stream, ctx.now_ms)) |label| {
+                return .{ .turn_thinking = .{ .label = label } };
+            }
+            return .{ .turn_thinking = .{ .label = "• Generating" } };
+        }
+        if (!ctx.writing_response) return .none;
         return .{ .turn_thinking = .{
             .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream),
             .tone = .neutral,
@@ -1366,7 +1368,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
         .has_api_key = true,
         .model = "gpt-5.1",
         .activity = .{ .turn_thinking = .{
-            .label = "• Gateway error · retrying · attempt 4 · 1m 20s",
+            .label = "• Gateway error · retrying (try 4) · 1m 20s",
             .tone = .live,
         } },
         .input = &input,
@@ -1376,7 +1378,7 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
         .turn_thinking => |thinking| {
             try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying · attempt 4 · 1m 20s", thinking.label);
+            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
@@ -1484,11 +1486,17 @@ test "frame-owned activity shows live streaming token progress" {
     var tail_buf: [256]u8 = undefined;
     switch (frameOwnedActivityProjection(&tail_buf, &shell, tail_ctx, null)) {
         .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("  (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.neutral, thinking.tone);
+            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
+            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
         },
         .none, .tool_slot => return error.TestUnexpectedResult,
     }
+
+    var done_ctx = tail_ctx;
+    done_ctx.writing_response = false;
+    done_ctx.completed_assistant_presentation_tail = false;
+    var done_buf: [256]u8 = undefined;
+    try std.testing.expect(frameOwnedActivityProjection(&done_buf, &shell, done_ctx, null) == .none);
 }
 
 test "static turn status reserves wrapped activity rows" {

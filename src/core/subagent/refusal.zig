@@ -97,7 +97,7 @@ pub const Refusal = union(enum) {
             },
             .child_not_persistent => try writer.writeAll("That subagent comes from an older session and takes no messages. Message a new name to start another."),
             .child_cancelled => try writer.writeAll("The subagent's turn was cancelled before it took the message, so it was not sent. Call status, then send it again."),
-            .child_restarting => try writer.writeAll("This subagent is pausing for an upgrade restart. Send again after the restart."),
+            .child_restarting => try writer.writeAll("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later."),
             .state_unavailable => try writer.writeAll("fx could not reach the subagent's turn, so the message was not sent. Call status, then send it again."),
             .operation_conflict => try writer.writeAll("This call reuses the id of an earlier call that carried different content, so nothing was sent. Send the message again."),
             .queue_full => |fault| try writer.writeAll(switch (fault) {
@@ -107,7 +107,7 @@ pub const Refusal = union(enum) {
             .no_parent => |fault| try writer.writeAll(switch (fault) {
                 .none => "You have no parent agent, because you are the main agent. Say it in your reply to the user.",
                 .unreachable_now => "Your parent cannot take a message now. Put it in your final reply instead.",
-                .restarting => "Your parent is restarting for an upgrade and cannot take a message now. Put it in your final reply instead.",
+                .restarting => "fx asked your parent to stop for an upgrade restart, so it cannot take a message now. Put it in your final reply instead.",
             }),
             .host_failure => |fault| try writer.writeAll(switch (fault) {
                 .subagent_limit => subagent_limit,
@@ -123,11 +123,11 @@ pub const Refusal = union(enum) {
         defer text.deinit();
         // An allocating writer fails only when it cannot grow.
         self.sentence(&text.writer) catch return error.OutOfMemory;
-        return model_contract.encodeResultAlloc(alloc, .{
+        return try model_contract.encodeResultAlloc(alloc, .{
             .ok = false,
             .result = text.written(),
             .error_code = self.code(),
-        }) catch return error.OutOfMemory;
+        });
     }
 };
 
@@ -406,7 +406,19 @@ test "a refusal says what to do next for the case it names" {
     const restarting: Refusal = .child_restarting;
     out.clearRetainingCapacity();
     try restarting.sentence(&out.writer);
-    try std.testing.expectEqualStrings("This subagent is pausing for an upgrade restart. Send again after the restart.", out.written());
+    try std.testing.expectEqualStrings("fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later.", out.written());
+
+    // While the restart waits, a prompt or a second Ctrl+G can put it off,
+    // so neither refusal says the restart is under way.
+    for ([_]Refusal{ .child_restarting, .{ .no_parent = .restarting } }) |refusal| {
+        out.clearRetainingCapacity();
+        try refusal.sentence(&out.writer);
+        const text = out.written();
+        for ([_][]const u8{ "is restarting", "is pausing", "after the restart" }) |claim| {
+            try std.testing.expect(std.mem.find(u8, text, claim) == null);
+        }
+        try std.testing.expect(std.mem.find(u8, text, "asked") != null);
+    }
 
     const busy: Refusal = .child_busy;
     out.clearRetainingCapacity();

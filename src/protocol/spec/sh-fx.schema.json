@@ -36,7 +36,21 @@
         "sh.fx/sessionState": { "$ref": "#/$defs/Capability" },
         "sh.fx/listChanges": { "$ref": "#/$defs/Capability" },
         "sh.fx/sessionClients": { "$ref": "#/$defs/Capability" },
-        "sh.fx/subagentPrompts": { "$ref": "#/$defs/Capability" }
+        "sh.fx/subagentPrompts": { "$ref": "#/$defs/Capability" },
+        "sh.fx/fork": { "$ref": "#/$defs/Capability" },
+        "sh.fx/rewind": { "$ref": "#/$defs/Capability" },
+        "sh.fx/turnDiff": { "$ref": "#/$defs/Capability" },
+        "sh.fx/journal": { "$ref": "#/$defs/Capability" },
+        "sh.fx/hooks": { "$ref": "#/$defs/Capability" },
+        "sh.fx/hostTools": { "$ref": "#/$defs/Capability" },
+        "sh.fx/toolCall": { "$ref": "#/$defs/Capability" },
+        "sh.fx/permissionMode": { "$ref": "#/$defs/Capability" },
+        "sh.fx/modelResponseRecovery": { "$ref": "#/$defs/Capability" },
+        "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
+        "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
+        "sh.fx/usage": { "$ref": "#/$defs/Capability" },
+        "sh.fx/commandResult": { "$ref": "#/$defs/Capability" },
+        "sh.fx/keepTurnOnDisconnect": { "$ref": "#/$defs/Capability" }
       },
       "patternProperties": {
         "^sh\\.fx/": { "$ref": "#/$defs/Capability" }
@@ -55,10 +69,32 @@
         "sh.fx/sessionState": { "$ref": "#/$defs/Capability" },
         "sh.fx/listChanges": { "$ref": "#/$defs/Capability" },
         "sh.fx/sessionClients": { "$ref": "#/$defs/Capability" },
-        "sh.fx/subagentPrompts": { "$ref": "#/$defs/Capability" }
+        "sh.fx/subagentPrompts": { "$ref": "#/$defs/Capability" },
+        "sh.fx/fork": { "$ref": "#/$defs/Capability" },
+        "sh.fx/rewind": { "$ref": "#/$defs/Capability" },
+        "sh.fx/turnDiff": { "$ref": "#/$defs/Capability" },
+        "sh.fx/hostSteering": { "$ref": "#/$defs/Capability" },
+        "sh.fx/journal": { "$ref": "#/$defs/Capability" },
+        "sh.fx/hooks": { "$ref": "#/$defs/Capability" },
+        "sh.fx/hostTools": { "$ref": "#/$defs/HostToolsCapability" },
+        "sh.fx/toolCall": { "$ref": "#/$defs/Capability" },
+        "sh.fx/permissionMode": { "$ref": "#/$defs/Capability" },
+        "sh.fx/modelResponseRecovery": { "$ref": "#/$defs/Capability" },
+        "sh.fx/turnProgress": { "$ref": "#/$defs/Capability" },
+        "sh.fx/modelCalls": { "$ref": "#/$defs/Capability" },
+        "sh.fx/usage": { "$ref": "#/$defs/Capability" },
+        "sh.fx/commandResult": { "$ref": "#/$defs/Capability" },
+        "sh.fx/keepTurnOnDisconnect": { "$ref": "#/$defs/Capability" }
       },
       "patternProperties": {
         "^sh\\.fx/": { "$ref": "#/$defs/Capability" }
+      }
+    },
+    "HostToolsCapability": {
+      "description": "The value of the sh.fx/hostTools capability that a client lists: the tools it runs for fx when fx sends `_sh.fx/tools/call`.",
+      "type": "object",
+      "properties": {
+        "tools": { "type": "array", "items": { "type": "object" } }
       }
     },
     "PromptDeliveryCapability": {
@@ -117,6 +153,15 @@
       "type": "string",
       "minLength": 1
     },
+    "Leader": {
+      "description": "The value of sh.fx/leader in the `_meta` of the `initialize` response that a leader socket answers: the pid of the fx acp process, and the ids of the sessions it leads.",
+      "type": "object",
+      "properties": {
+        "pid": { "type": "integer" },
+        "sessions": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["pid", "sessions"]
+    },
     "SessionClient": {
       "description": "One client that has the session open: its id, and the `clientInfo` it sent at `initialize`, which follows ACP's `Implementation`.",
       "type": "object",
@@ -129,9 +174,10 @@
             "title": { "type": "string" },
             "version": { "type": "string" }
           }
-        }
+        },
+        "main": { "type": "boolean" }
       },
-      "required": ["clientId"]
+      "required": ["clientId", "main"]
     },
     "ClientsUpdateParams": {
       "description": "The params of the `_sh.fx/session/clients_update` notification: every client that has the session open.",
@@ -149,6 +195,79 @@
         "steer": { "$ref": "#/$defs/Capability" },
         "queue": { "$ref": "#/$defs/Capability" }
       }
+    },
+    "PromptRef": {
+      "description": "A prompt of a session, by the `messageId` of its user message, which stays the same on every load: the value of sh.fx/forkBefore in the `_meta` of `session/fork`, and the `before` of `_sh.fx/session/rewind`.",
+      "type": "object",
+      "properties": {
+        "messageId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["messageId"]
+    },
+    "RewindParams": {
+      "description": "The params of `_sh.fx/session/rewind`: remove the turn of the prompt `before` names, and every turn after it.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "before": { "$ref": "#/$defs/PromptRef" }
+      },
+      "required": ["sessionId", "before"]
+    },
+    "HistoryReplacedParams": {
+      "description": "The params of the `_sh.fx/session/history_replaced` notification: a rewind changed the session's history, and the client loads it again.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 }
+      },
+      "required": ["sessionId"]
+    },
+    "TurnDiffParams": {
+      "description": "The params of `_sh.fx/session/turn_diff`: the turn, by its prompt, and whether to add each file's full review.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "turn": { "$ref": "#/$defs/PromptRef" },
+        "full": { "type": "boolean" }
+      },
+      "required": ["sessionId", "turn"]
+    },
+    "TurnDiffResult": {
+      "description": "The result of `_sh.fx/session/turn_diff`: the changes fx's own tools made in the turn, file by file.",
+      "type": "object",
+      "properties": {
+        "running": { "description": "The turn still runs, and the changes are those so far.", "type": "boolean" },
+        "untracked": { "description": "The turn ran a shell command, whose changes to files fx doesn't track.", "type": "boolean" },
+        "files": { "type": "array", "items": { "$ref": "#/$defs/FileChange" } }
+      },
+      "required": ["running", "untracked", "files"]
+    },
+    "FileChange": {
+      "description": "The combined changes of one file in a turn: as it was before the turn's first change to it, and after the last. The preview follows fx's terminal: up to 6 changed lines, each up to 4 KiB, 24 KiB in all.",
+      "type": "object",
+      "properties": {
+        "path": { "description": "The file's absolute path.", "type": "string", "minLength": 1 },
+        "additions": { "type": "integer", "minimum": 0 },
+        "deletions": { "type": "integer", "minimum": 0 },
+        "truncated": { "description": "fx cut the preview to its limits.", "type": "boolean" },
+        "preview": { "type": "array", "items": { "$ref": "#/$defs/DiffLine" } },
+        "review": {
+          "description": "With `full` in the request: the changed lines with 5 lines of context, as fx's full transcript shows.",
+          "type": "array",
+          "items": { "$ref": "#/$defs/DiffLine" }
+        }
+      },
+      "required": ["path", "additions", "deletions", "truncated", "preview"]
+    },
+    "DiffLine": {
+      "description": "One line of a file change's preview or review.",
+      "type": "object",
+      "properties": {
+        "op": { "type": "string", "enum": ["context", "add", "remove"] },
+        "oldLine": { "type": "integer", "minimum": 1 },
+        "newLine": { "type": "integer", "minimum": 1 },
+        "text": { "type": "string" }
+      },
+      "required": ["op", "text"]
     },
     "SessionState": {
       "description": "The value of sh.fx/state in the `_meta` of a `session/status` response and of a `session/list` row, and the `state` of a session state update: what the session is doing.",
@@ -187,6 +306,78 @@
         }
       },
       "required": ["cwd"]
+    },
+    "TurnPhase": {
+      "description": "The `phase` of a turn's progress: what the turn is doing.",
+      "type": "string",
+      "enum": ["thinking", "generating", "running", "waiting_for_subagent"]
+    },
+    "TurnProgressParams": {
+      "description": "The params of the `_sh.fx/session/turn_progress` notification: the running turn's whole progress, not a change.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "phase": { "$ref": "#/$defs/TurnPhase" },
+        "inputTokens": { "description": "The turn's input tokens so far.", "type": "integer", "minimum": 0 },
+        "outputTokens": { "description": "The turn's output tokens so far.", "type": "integer", "minimum": 0 },
+        "inputExact": { "description": "False while `inputTokens` is fx's estimate.", "type": "boolean" },
+        "outputExact": { "description": "False while `outputTokens` is fx's estimate.", "type": "boolean" },
+        "provider": { "description": "The provider that served the turn's latest request, when the gateway names it.", "type": "string", "minLength": 1 }
+      },
+      "required": ["sessionId", "inputTokens", "outputTokens", "inputExact", "outputExact"]
+    },
+    "ModelCallParams": {
+      "description": "The params of the `_sh.fx/session/model_call` notification: one model call that ended.",
+      "type": "object",
+      "properties": {
+        "sessionId": { "type": "string", "minLength": 1 },
+        "purpose": { "type": "string", "enum": ["turn", "compaction"] },
+        "outcome": { "type": "string", "enum": ["completed", "failed", "cancelled"] },
+        "provider": { "description": "The provider fx asked.", "type": "string", "minLength": 1 },
+        "model": { "description": "The model fx asked.", "type": "string", "minLength": 1 },
+        "servedBy": { "description": "The provider that served the call, when the gateway names it.", "type": "string" },
+        "generationId": { "description": "The provider's id for the call.", "type": "string" },
+        "finish": { "description": "The provider's finish reason.", "type": "string" },
+        "failure": { "description": "Why the call failed.", "type": "string" },
+        "retryAfterSeconds": { "description": "How long the provider asked fx to wait before a retry.", "type": "integer", "minimum": 0 },
+        "inputTokens": { "type": "integer", "minimum": 0 },
+        "outputTokens": { "type": "integer", "minimum": 0 },
+        "endedAt": { "description": "When the call ended, as an ISO 8601 time.", "type": "string" },
+        "durationMs": { "description": "How long the call ran.", "type": "integer", "minimum": 0 }
+      },
+      "required": ["sessionId", "purpose", "outcome", "provider", "model", "endedAt", "durationMs"]
+    },
+    "TurnUsage": {
+      "description": "The value of `sh.fx/usage` in the `_meta` of a `session/prompt` response: what ACP's `usage` field lacks.",
+      "type": "object",
+      "properties": {
+        "durationMs": { "description": "From the prompt to the end of the turn.", "type": "integer", "minimum": 0 },
+        "thinkingMs": { "description": "The time the model spent reasoning.", "type": "integer", "minimum": 0 },
+        "inputExact": { "description": "False when `usage.inputTokens` is fx's estimate.", "type": "boolean" },
+        "outputExact": { "description": "False when `usage.outputTokens` is fx's estimate.", "type": "boolean" }
+      },
+      "required": ["durationMs", "thinkingMs", "inputExact", "outputExact"]
+    },
+    "CommandResult": {
+      "description": "The value of `sh.fx/commandResult` in the `_meta` of the `tool_call_update` that ends a shell call. Values fx doesn't know are left out, and so are `terminationIndeterminate` and `outputIncomplete` when they are false.",
+      "type": "object",
+      "properties": {
+        "command": { "description": "The command as fx ran it.", "type": "string" },
+        "cwd": { "description": "The folder it ran in.", "type": "string" },
+        "exitCode": { "description": "Its exit code.", "type": "integer" },
+        "signal": { "description": "The signal that stopped it.", "type": "integer", "minimum": 0 },
+        "timedOut": { "description": "It ran past its time limit.", "type": "boolean" },
+        "terminationIndeterminate": { "description": "fx couldn't confirm how the command ended, so its effects may exist. Always true when present.", "const": true },
+        "outputIncomplete": { "description": "fx couldn't read all of its output. Always true when present.", "const": true },
+        "durationMs": { "description": "How long it ran.", "type": "integer", "minimum": 0 },
+        "stdoutBytes": { "description": "Bytes it wrote to standard output.", "type": "integer", "minimum": 0 },
+        "stderrBytes": { "description": "Bytes it wrote to standard error.", "type": "integer", "minimum": 0 },
+        "truncated": { "description": "The output was larger than fx keeps in the call's text; the saved output holds all of it.", "type": "boolean" },
+        "outputFile": { "description": "The name under which fx saved the whole output, in the session's own store. A name, not a path.", "type": "string" },
+        "stdoutFile": { "description": "The name under which fx saved the whole standard output, in the session's own store.", "type": "string" },
+        "stderrFile": { "description": "The name under which fx saved the whole standard error, in the session's own store.", "type": "string" }
+      },
+      "required": ["command", "cwd", "timedOut", "stdoutBytes", "stderrBytes", "truncated"]
     }
   }
 }
