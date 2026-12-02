@@ -494,6 +494,9 @@ fn makeFileBlocking(file: *std.Io.File) !void {
 /// `std.c.E` does not name: both reached `unexpectedErrno` and came back as
 /// `error.Unexpected`, so this maps the errno itself (see `openErrno`). A path
 /// with a NUL byte is `error.BadPathName`, where `toPosixPath` would trap.
+/// Errno 102 is EOPNOTSUPP on macOS, which `open` also returns for `O_SHLOCK`
+/// or `O_EXLOCK` on a file system without locks; no caller passes those flags,
+/// and one that does must read `NoDevice` as that too.
 pub fn openat(dir_fd: std.posix.fd_t, path: []const u8, flags: std.posix.O, mode: std.posix.mode_t) std.posix.OpenError!std.posix.fd_t {
     if (std.mem.findScalar(u8, path, 0) != null) return error.BadPathName;
     const path_z = try std.posix.toPosixPath(path);
