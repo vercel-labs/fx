@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
-import { onlySessionId } from "./saved-sessions";
+import { onlySessionId, parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
@@ -400,6 +400,56 @@ describe.skipIf(TMUX_SKIP)("tui: loop", () => {
     expect(readFileSync(first.stderrPath, "utf8")).toBe("");
     expect(readFileSync(resumed.stderrPath, "utf8")).toBe("");
   }, TIMEOUT);
+
+  for (const window of ["before queue admission", "during an open turn"] as const) {
+    test(`loop skips the reserved occurrence after a crash ${window}`, async () => {
+      const held = heldFakeGatewayFinalText();
+      let requests = 0;
+      gateway = startDynamicFakeGateway(() => {
+        if (++requests === 1) return held.response;
+        return fakeGatewayFinalText("AFTER_LOOP_CRASH");
+      });
+      try {
+        const env = { FX_TEST_LOOP_INTERVAL_MS: "5000" };
+        const first = await launchLoopTerminal("crash", env);
+        await session!.sendText("/loop 1m say LOOP_CRASH_TEST");
+        held.send("PARTIAL_LOOP_REPLY");
+        await session!.waitForText("PARTIAL_LOOP_REPLY", 10_000);
+        const home = join(first.root, "home");
+        const id = onlySessionId(home);
+        const path = join(sessionDir(home, id), "log.jsonl");
+        const snapshot = JSON.parse(readFileSync(join(sessionDir(home, id), "loops.json"), "utf8"));
+        expect(snapshot.loops[0]).toMatchObject({ id: 1, runs: 1, state: "running" });
+        process.kill(session!.processPid(), "SIGKILL");
+        expect(await session!.waitForSessionEnd(5_000)).toBe(true);
+        await session!.kill();
+        const log = readFileSync(path, "utf8");
+        const lines = parseCompleteJsonlLines<{ kind: string }>(log);
+        const turn = lines.findIndex((line) => line.kind === "turn_started");
+        expect(turn).toBeGreaterThan(0);
+        expect(lines.some((line) => line.kind === "turn_committed" || line.kind === "input_accepted")).toBe(false);
+        if (window === "before queue admission") {
+          // Recreate the earlier durable boundary: same reserved slot, but
+          // no turn lines. Keep the original framed header and settings.
+          writeFileSync(path, log.split("\n").slice(0, turn).join("\n") + "\n");
+        }
+
+        const resumed = await launchLoopTerminal("crash", env, { root: first.root, id });
+        await session!.waitForText("Loop 1 may have started before fx exited.", 5_000);
+        await session!.sendText("/loop");
+        await session!.waitForText(/1 +every 1m +next in .*runs 1/, 5_000);
+        if (window === "before queue admission") expect(requests).toBe(1);
+        await waitForCount("loop 1 · every 1m · say LOOP_CRASH_TEST", 1, 10_000);
+        await session!.waitForReplyAndTurnEnd("AFTER_LOOP_CRASH", 5_000);
+        await session!.sendText("/loop remove 1");
+        await session!.waitForText("Removed loop 1.", 5_000);
+        expect(parseCompleteJsonlLines<{ kind: string }>(readFileSync(path, "utf8")).some((line) => line.kind === "input_accepted")).toBe(false);
+        expect(readFileSync(resumed.stderrPath, "utf8")).toBe("");
+      } finally {
+        held.dispose();
+      }
+    }, TIMEOUT);
+  }
 
   test("loop waits for explicit resume in a different workspace", async () => {
     let requests = 0;

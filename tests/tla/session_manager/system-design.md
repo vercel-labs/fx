@@ -111,9 +111,10 @@ lifecycle.
 `sessionStore` SDK API, and the agent loop's existing callbacks.
 
 **Changed:**
-- **One log holds everything:** preferences, title, permissions, usage,
-  workspace, conversation language, fx recovery details and children. v1 spread these over five
-  files plus a child registry.
+- **One log holds session history and settings:** preferences, title,
+  permissions, usage, workspace, conversation language, fx recovery details,
+  and children. v1 spread these over five files plus a child registry. Native
+  loop schedules live separately in `loops.json` (D2).
 - **Streamed turns (D10).** Each completed piece of a turn is appended as it
   happens, through one new agent-loop callback, `append_turn_piece` (D12).
   The recovery checkpoint shrinks to fx's small recovery details.
@@ -122,8 +123,9 @@ lifecycle.
   `owner.live` go away; flock is the only liveness signal.
 - **Sync at durability points only (D3).** A plain `fsync` on every platform,
   and no fsync per line.
-- **Lazy creation (D2).** A session folder is created at the first turn. There
-  is no startup I/O and no delete-if-empty logic. Reads create nothing: with
+- **Lazy creation (D2).** A new session stays in memory until its first turn
+  or its first saved `/loop` arm in the native interactive app. There is no
+  startup write or delete-if-empty logic. Reads create nothing: with
   no root, `open(.resume)`, `read`, `get_blob` and `verify` return NotFound
   and `list` returns an empty page.
 - **Checksums (D4).** Every line ends with a CRC32C field.
@@ -209,13 +211,13 @@ One event is one JSON object followed by `\n`. The last field is always
 
 | Kind | Fields | Written by | Rule |
 |---|---|---|---|
-| `session_created` | `workspace`, `role` (`root` or `child`), `host`, `parent` (child), `forked_from` (fork: `id`, `seq`) | manager | Always line 1; written with the first turn |
+| `session_created` | `workspace`, `role` (`root` or `child`), `host`, `parent` (child), `forked_from` (fork: `id`, `seq`) | manager | Always line 1; written at publication |
 | `turn_started` | `turn` | host call; the manager assigns the number | Only when no turn is open |
 | `item` | `turn`, `type`, `data`, `blobs` (optional hashes) | host, through `append_turn_piece` | Only inside an open turn; one line per completed piece, never per token; `type` is required, 1 to 32 of `a-z`, `0-9` and `_`, named by fx (D17); every blob named in `blobs` must already exist in the session |
 | `compacted` | `turn` (inside a turn), `data` | host | Allowed at any time; a snapshot follows |
 | `turn_committed` | `turn` | host | Ends the open turn |
 | `turn_interrupted` | `turn`, `reason`: `cancel` or `failed` (host), `closed` or `crash` (manager) | host, or the manager on close or reopen | Ends the open turn (D21) |
-| `set` | `key` (`prefs`, `title`, `permissions`, `usage`, `workspace`, `language`), `value` | host | Allowed at any time; the newest per key wins; before the first turn it is held in memory |
+| `set` | `key` (`prefs`, `title`, `permissions`, `usage`, `workspace`, `language`), `value` | host | Allowed at any time; the newest per key wins; before publication it is held in memory |
 | `child_spawned` | `child`, `work_id`, `data` (optional, at most 4 KiB) | host (parent) | A new spawn, or a new work id for a persistent child; refused while that child has unfinished work (D22) |
 | `child_finished` | `child`, `work_id`, `outcome` (`ok`, `failed`, `cancelled`, `interrupted`, `lost`), `data` (optional, at most 4 KiB) | host, or the manager on parent reopen (`interrupted`, `lost`) | That work item is the child's unfinished one; hosts never write `lost` (D22) |
 | `snapshot` | `covers_seq`, `state`, `compaction_offset` | manager, after each `compacted` and whenever ~64 KB of log was written since the previous snapshot | Derived cache, never needed for correctness; skipped, with a diagnostic, when the state does not fit in one line |
@@ -258,7 +260,7 @@ optional callback (D14). It receives a typed event, with a kind, a session id
 and numbers such as the bytes cut or the seq, for every repair or drop:
 - a torn or bad-checksum final line cut;
 - a session opened read-only after a damaged middle line;
-- held settings discarded at a close before the first turn;
+- held settings discarded at a close before publication;
 - an index self-heal;
 - a rebuild sweep;
 - a snapshot skipped because the state does not fit in one line;
@@ -269,7 +271,7 @@ With no callback, the cost is one null check.
 Thirteen operations:
 
 ```text
-open(.new{workspace, role, parent, host, id})   -> Session   no disk I/O until the first turn; `id` for a child only (D34)
+open(.new{workspace, role, parent, host, id})   -> Session   held in memory until publication (D2); `id` for a child only (D34)
 open(.resume{target, workspace, parent, host, lock_wait_ms})
                                                 -> Session   Busy, NotFound, ChildSession, Corrupt, UnsupportedVersion
      target: id | .last (newest updated, any host) | .last_opened{host} (newest activity while that host had it open, D104)
@@ -278,10 +280,10 @@ open(.fork{source, at_turn, workspace, host})   -> Session   new id at a turn bo
 open(.import{id, workspace, role, parent, created_ts})
                                                 -> Session   one-time v1 conversion only; Exists if the id is taken
 append(session, events)                         -> last seq  InvalidTransition, SessionClosed, TooLarge, Io
-put_blob(session, bytes)                        -> hash      returns once the blob is durable; InvalidTransition before the first turn, TooLarge, Io
+put_blob(session, bytes)                        -> hash      returns once the blob is durable; InvalidTransition before publication (except imports), TooLarge, Io
 state(session)                                  -> State     owned copy taken under the mutex, no I/O
 read(id, from, direction, limit)                -> lines     lock-free; forward from a seq, or backward from the end
-session.read(from, direction, limit)            -> lines     the open session's own log: no open; empty before the first turn; SessionClosed
+session.read(from, direction, limit)            -> lines     the open session's own log: no open; empty before publication; SessionClosed
 get_blob(id, hash)                              -> bytes     NotFound
 peek(id)                                        -> State     lock-free: line 1, the newest snapshot and the tail, as the catalog reads it (D37)
 list(workspace or all, cursor, limit)           -> summaries reads the index only
@@ -449,11 +451,16 @@ reused as ideas; no v1 code is shared.
 - **Acknowledged seq:** a `seq` is stable only after a durability point. After
   a machine crash, a line that was never synced can vanish and its `seq`
   number is handed out again (`SessionLog.tla`).
-- **Publish (D2):** the first batch that contains `turn_started`, together
-  with any held `set` lines, is written to `.tmp/{id}/log.jsonl` and synced.
-  Then it's renamed to `{id}` and the parent directory is synced.
-  - A visible session always has a durable first line (`Lifecycle.tla`).
-  - A session that never starts a turn never touches the disk.
+- **Publish (D2):** the manager stages `log.jsonl` in `.tmp/{id}` with its
+  header, held records, and the first turn batch, if any. If a native
+  `/loop` arm triggers publication instead, the manager stages `loops.json`
+  with the log and writes no turn. It syncs the staged files, renames the
+  directory to `{id}`, and syncs the parent directory.
+  - A visible session has a durable first line and, for a loop-triggered
+    publish, a durable loop snapshot (`Lifecycle.tla` `VisibleHasLine1`
+    and `VisibleLoopHasSnapshot`).
+  - The manager lists the session before the app acknowledges a saved first
+    arm.
 - **Restart:**
   - `open(.resume)` cuts a torn or bad-checksum final line.
   - It appends `turn_interrupted{reason: crash}` for an open turn, and
@@ -676,11 +683,13 @@ Settled in the 2026-09-27 scope lock:
   on reopen and is never cut. **Why:** keeps the log append-only and removes
   `recovery.json` and `recovery.asked`. **Alternative:** truncate as v1 does,
   losing the partial turn.
-- **D2 Decision:** a session folder is created at the first turn; earlier
-  `set` lines are held in memory and written with it. **Why:** there are no
-  empty sessions, no startup I/O and no delete-if-empty logic.
-  **Alternative:** create at the first save of any kind, or at startup as v1
-  does.
+- **D2 Decision:** the first turn or the first saved `/loop` arm in the
+  native interactive app publishes a new session. The manager writes held
+  `set` lines at publication. A loop-triggered publish writes no turn.
+  **Why:** a saved schedule needs a resumable session, even without a
+  conversation. A session with only held settings needs no startup write
+  or delete-if-empty logic. **Alternative:** create at the first save of
+  any kind, or at startup as v1 does.
 - **D3 Decision:** a plain `fsync` at durability points only, on every
   platform. There is no fsync per line, no `F_FULLFSYNC` and no background
   sync. Revised on 2026-09-27.
@@ -852,9 +861,13 @@ Settled after the first fault-injection runs (2026-09-27):
   failed, and later calls on it report that same cause (D40). **Why:** a
   full disk or a read-only folder shows its cause. **Alternative:** `Io`
   alone.
-- **D30 Decision:** a new session that was renamed but never prompted is
-  not kept (D2). **Why:** it holds no conversation. **Alternative:** save it
-  on rename, as v1 keeps it.
+- **D30 Decision:** leaving an unpublished session discards its held
+  settings, including a title set with `/rename` (D2). A session published
+  by `/loop` stays listed and resumable when the user removes its last loop,
+  even with zero turns. The manager replaces the loop snapshot with an empty
+  schedule that retains the next loop ID. **Why:** renaming alone does not
+  publish a session, and removing a schedule does not delete one.
+  **Alternative:** publish on `/rename`, as v1 does.
 - **D31 Decision:** while dogfooding, v2 does not store v1's paused-response
   checkpoint behind `--continue-recovery`; an interrupted turn comes back
   with the pieces saved so far. Revisit before the flip. **Alternative:**
@@ -1589,10 +1602,11 @@ only by quitting):
   could be created, shows `none · this shell can't save sessions`. While
   the panel is open, it follows a turn that saves the session or ends. The
   manager answers whether the log is on disk
-  (`Session.onDisk`): from the publish of the first turn, or from the open
-  of a resumed or forked session. A failed session keeps the log it had.
-  One whose first publish failed counts as not on disk, though the publish
-  may have landed before the failure, so `/status` errs toward unsaved.
+  (`Session.onDisk`): from publication by the first turn or `/loop`, or
+  from the open of a resumed or forked session. A failed session keeps
+  the log it had. One whose first publish failed counts as not on disk,
+  though the publish may have landed before the failure. `/status` errs
+  toward unsaved.
   - The adapter's `saved` asks the manager instead of counting turns. A
     fork before the first prompt holds no turn, but its log is on disk
     from the fork, and resume opens it. Counting turns hid it: the exit
@@ -1601,10 +1615,11 @@ only by quitting):
     session.
   - `fx status` runs outside any session and shows none.
   - `tests/tla/session/ShellSession.tla` models the open session across
-    launches, prompts, `/new`, `/clear`, `/resume`, `/fork`, quitting and
-    crashes, with what `/status` and the exit line say. Its planted bugs
-    include counting turns. `tests/tla/drivers/session/` runs the real
-    binary along it and has TLC check every run.
+    launches, prompts, first `/loop` publication, `/new`, `/clear`,
+    `/resume`, `/fork`, quitting, and crashes. It checks what `/status` and
+    the exit line say. Its planted bugs include counting turns.
+    `tests/tla/drivers/session/` runs the real binary along the model and
+    has TLC check every run.
 
   **Why:** a user who wants to come back to a session needs its id while
   it is open, and an id is useful only when fx says truthfully whether it
@@ -2558,8 +2573,8 @@ not drop the cached prompt):
   (D13). A missed delete leaves an orphan terminal folder, which doctor
   removes.
 - **Behavior changes.**
-  - Creation at the first turn means a session-level `/model` or `/rename`
-    before any prompt is not kept in the session.
+  - A session-level `/model` or `/rename` stays in memory until the session
+    publishes. Leaving an unpublished session discards these settings.
   - An unused ACP session is not kept, and loading its id after a restart
     returns NotFound (D24).
   - Handles become hashes.
