@@ -161,13 +161,13 @@ Init ==
          askOpen |-> FALSE, askTo |-> "none", askEnd |-> "none",
          procAlive |-> TRUE, crashed |-> FALSE, modeSetBy |-> "none",
          joinsLeft |-> 2, promptsLeft |-> 3, asksLeft |-> 2,
-         saw |-> [c \in Clients |-> "none"], pend |-> FALSE]
+         saw |-> [c \in Clients |-> "none"], pend |-> FALSE, held |-> {}]
 
 \* A client joins the open session. A join never changes the queue. The mutant
 \* joinWithdraws empties the queue, and the left work in it, when a client joins a
 \* session with no member.
 Join(c) ==
-  /\ s.procAlive /\ s.sess /\ c \notin Mem(s) /\ s.conn[c] /\ s.joinsLeft > 0
+  /\ s.procAlive /\ s.sess /\ c \notin Mem(s) /\ c \notin s.held /\ s.conn[c] /\ s.joinsLeft > 0
   /\ s' = [s EXCEPT !.members = Append(s.members, c),
                     !.owner = IF Design = "A" /\ s.members = <<>> THEN c ELSE s.owner,
                     !.queue = IF Mutant = "joinWithdraws" /\ s.members = <<>> THEN <<>> ELSE s.queue,
@@ -249,12 +249,18 @@ LeaveOwn(c, kind) ==
                             !.askEnd = IF x3.askOpen THEN "denied" ELSE x3.askEnd]
             ELSE IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
             ELSE IF Mutant = "staleClose" /\ s.saw[c] = "alone" THEN [x3 EXCEPT !.sess = FALSE]
+            ELSE IF Mutant = "staleHolders" /\ rest = <<>> /\ s.held # {} THEN x3
             ELSE CloseIfLast(x3)
   \* The mutant waitNoRecheck is fx's last holder before it looked at the members again after
   \* its wait: it decides to close as it leaves, and closes once the kept work ends, even when a
   \* client joined during the wait (pend; releaseMembershipAt in src/acp/server.zig).
+  \* The mutant staleHolders is fx before keepIfLastHolder: a leaver that leaves a member behind
+  \* decides that it does not hold the session last, and lowers the holder count in a later step
+  \* (held, LetGo). A last member that looks at the count before that sees a hold besides its
+  \* own, so it only lets go too, and nobody closes the session.
   IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"],
-                !.pend = (Mutant = "waitNoRecheck" /\ x4.sess /\ rest = <<>>)]
+                !.pend = (Mutant = "waitNoRecheck" /\ x4.sess /\ rest = <<>>),
+                !.held = IF Mutant = "staleHolders" /\ rest # <<>> THEN s.held \cup {c} ELSE s.held]
 
 \* A member leaves, by session/close or by its input ending.
 Leave(c, kind) ==
@@ -267,6 +273,12 @@ Leave(c, kind) ==
 ReadStanding(c) ==
   /\ StaleMutant /\ s.procAlive /\ c \in Mem(s) /\ s.saw[c] = "none"
   /\ s' = [s EXCEPT !.saw = [s.saw EXCEPT ![c] = IF Len(s.members) > 1 THEN "others" ELSE "alone"]]
+
+\* The mutant staleHolders: a leaver that decided it was not the last holder lowers the holder
+\* count. It does not look again, so it never closes the session.
+LetGo(c) ==
+  /\ Mutant = "staleHolders" /\ s.procAlive /\ c \in s.held
+  /\ s' = [s EXCEPT !.held = s.held \ {c}]
 
 \* A client's input ends. A client that is not a member only loses its connection.
 InputEnd(c) ==
@@ -324,7 +336,7 @@ Crash ==
   /\ s' = [s EXCEPT !.procAlive = FALSE, !.crashed = TRUE, !.members = <<>>,
                     !.sess = FALSE, !.owner = "none", !.conn = [c \in Clients |-> FALSE],
                     !.turn = "idle", !.turnSender = "none", !.queue = <<>>, !.lastLeft = {},
-                    !.askOpen = FALSE, !.askTo = "none"]
+                    !.askOpen = FALSE, !.askTo = "none", !.held = {}]
 
 \* Stdin has ended, no member, no turn, no session: the process exits.
 ProcExit ==
@@ -346,6 +358,7 @@ Next ==
   \/ TurnFinish
   \/ \E c \in Clients : CancelTurn(c)
   \/ \E c \in Clients : ReadStanding(c)
+  \/ \E c \in Clients : LetGo(c)
   \/ \E c \in Clients : SetMode(c)
   \/ Crash
   \/ ProcExit

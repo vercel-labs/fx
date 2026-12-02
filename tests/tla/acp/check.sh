@@ -104,7 +104,10 @@
 # keep for the next sender's turn (LastLeaveStopsUnkeptTurn; its -others config
 # also leaves out LastLeaverRule, the same rule for a last leaver that sent the
 # turn), and mutant-b-keep-carries-unkept carries an unkept turn's keep
-# (LastInputEndKeepsKeptTurn).
+# (LastInputEndKeepsKeptTurn). mutant-b-stale-holders is fx before a holder
+# looked at the holder count and lowered it in one step: a last member that sees
+# the hold of a leaver that has not let go yet only lets go too, and nobody
+# closes the session (LastHolderCloses).
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -360,6 +363,7 @@ AcpSessionStaysOpen mutant-b-keep-carries-kept LastLeaveStopsUnkeptTurn
 AcpSessionStaysOpen mutant-b-keep-carries-kept-others -
 AcpSessionStaysOpen mutant-b-keep-carries-unkept LastInputEndKeepsKeptTurn
 AcpSessionStaysOpen mutant-b-keep-carries-unkept-others -
+AcpSessionStaysOpen mutant-b-stale-holders LastHolderCloses
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

@@ -53,6 +53,7 @@ const ROWS: Row[] = [
   { config: "mutant-b-keep-carries-kept-others", expect: "-" },
   { config: "mutant-b-keep-carries-unkept", expect: "LastInputEndKeepsKeptTurn" },
   { config: "mutant-b-keep-carries-unkept-others", expect: "-" },
+  { config: "mutant-b-stale-holders", expect: "LastHolderCloses" },
   { config: "simulate-ideal-a", expect: "simulate" },
   { config: "simulate-nonideal-a", expect: "simulate" },
   { config: "simulate-ideal-b", expect: "simulate" },
