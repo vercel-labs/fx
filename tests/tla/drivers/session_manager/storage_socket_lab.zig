@@ -441,7 +441,7 @@ pub fn main(init: std.process.Init) !void {
     // A run a defect stops leaves its sessions open; the process ends soon.
     const gpa = std.heap.smp_allocator;
     const args = try init.minimal.args.toSlice(init.arena.allocator());
-    if (builtin.os.tag != .linux) {
+    if (builtin.target.os.tag != .linux) {
         try std.Io.File.stderr().writeStreamingAll(io, "storage-socket-lab: Linux only (it opens /proc/self/fd)\n");
         std.process.exit(2);
     }
