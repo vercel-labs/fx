@@ -5,6 +5,7 @@
 const std = @import("std");
 const observation = @import("../core/agent/runtime/observation.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
+const transport = @import("transport.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const journal = @import("../core/agent/runtime/journal.zig");
 const session_runtime = @import("../core/session/session.zig");
@@ -48,7 +49,7 @@ pub const TurnId = struct {
 /// session's write mutex, so events reach the host in `seq` order.
 pub const Journal = struct {
     /// The connection's writer, which outlives every session on it.
-    writer: *jsonrpc.Writer,
+    writer: *transport.Writer,
     cursor: journal.Cursor = .{},
     /// Whether the last progress event still stands, as the fold sees it.
     progress_open: bool = false,
@@ -692,7 +693,7 @@ fn countOpenedToolImages(
 pub fn open(
     alloc: Allocator,
     session_alloc: Allocator,
-    writer: *jsonrpc.Writer,
+    writer: *transport.Writer,
     runtime: *session_runtime.SessionRuntime,
     events_json: []const u8,
     snapshot: ?[]const u8,
@@ -950,7 +951,7 @@ test "inputs taken for a request that never went out are not placed by the next 
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
@@ -967,7 +968,7 @@ test "a progress places the follow-up its turn runs" {
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer, .follow_ups_waiting = 1, .cursor = .{ .next_seq = 3, .turn = 2 } };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
@@ -987,7 +988,7 @@ test "a host's stop request yields the turn at the request save after its first"
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer };
     defer session.deinit(alloc);
 
@@ -1005,7 +1006,7 @@ test "a follow-up whose turn ended before its request is withdrawn, so it never 
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer, .follow_ups_waiting = 1, .cursor = .{ .next_seq = 3, .turn = 2 } };
     defer session.deinit(alloc);
 
@@ -1021,7 +1022,7 @@ test "a turn's id reaches its first progress only, and is the last turn's once t
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
@@ -1104,7 +1105,7 @@ test "a progress after its turn's first carries only what is new, and the next t
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
@@ -1139,7 +1140,7 @@ test "a progress after a snapshot that holds its turn carries all of it" {
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer };
     defer session.deinit(alloc);
     var progress = try testProgress(alloc);
@@ -1281,7 +1282,7 @@ test "the image window drops the oldest history images, and not for an open turn
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer, .image_store = true, .image_window = .{ .max_images = 2 } };
     defer session.deinit(alloc);
     var images: [3]types.ImageAttachment = undefined;
@@ -1341,7 +1342,7 @@ test "the image window counts a turn's tool images after its prompt's, inline on
     const alloc = std.testing.allocator;
     var capture: TestCapture = .{};
     defer capture.frames.deinit(alloc);
-    var writer = jsonrpc.Writer.initCallback(&capture, TestCapture.write);
+    var writer = transport.Writer.initCallback(&capture, TestCapture.write);
     var session: Journal = .{ .writer = &writer, .image_store = true, .image_window = .{ .max_images = 2 } };
     defer session.deinit(alloc);
     var prompts: [2]types.ImageAttachment = undefined;

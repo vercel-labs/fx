@@ -10,9 +10,11 @@ const turn_continuation = @import("../core/continuation/continuation.zig");
 const mem_utils = @import("../core/shared/mem_utils.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const jsonrpc = @import("../protocol/jsonrpc.zig");
+const transport = @import("transport.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const acp_types = @import("../protocol/acp/types.zig");
+const fx_messages = @import("fx_messages.zig");
 const mcp_servers = @import("mcp_servers.zig");
 const client_instructions = @import("client_instructions.zig");
 const tool_call_identities = @import("../core/mcp/tool_call_identities.zig");
@@ -117,7 +119,7 @@ test "hook configuration OOM is not converted to an ACP parameter error" {
             fixture.alloc_index = 0;
         }
         var state: server.ServerState = undefined;
-        state.writer = jsonrpc.Writer.initCallback(&fixture, Fixture.write);
+        state.writer = transport.Writer.initCallback(&fixture, Fixture.write);
         var message: jsonrpc.Message = .{ .params_raw = "{}" };
         try std.testing.expectError(error.OutOfMemory, handler(&state, alloc, &message));
         try std.testing.expectEqual(@as(usize, 0), fixture.writes);
@@ -352,7 +354,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     var state = server.ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = jsonrpc.Writer.init(),
+        .writer = transport.Writer.init(),
         .configured_model = @constCast("openai/test"),
         .configured_ultrafast_mode = true,
     };
@@ -375,7 +377,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .cancel_flag = .init(false),
         .pending_prompt_id = null,
     };
-    active.client_writer = jsonrpc.Writer.initCallback(&active, server.forwardToMain);
+    active.client_writer = transport.Writer.initCallback(&active, server.forwardToMain);
     defer active.session_rt.deinit(alloc);
     defer active.wasm_state.?.deinit(alloc);
     defer if (active.wasm_revision) |revision| alloc.free(revision);
@@ -2040,7 +2042,7 @@ const ReplayIds = struct {
     fn take(self: *ReplayIds) []const u8 {
         defer self.next += 1;
         if (self.turn) |turn| return acp_types.writeReplayMessageId(&self.buffer, turn, self.next);
-        return acp_types.generateMessageId(&self.random);
+        return fx_messages.generateMessageId(&self.random);
     }
 };
 
@@ -2433,7 +2435,7 @@ fn sendHistoryToolCall(
     try writeJsonStr(session_id, &out.writer);
     try out.writer.writeAll(",\"update\":");
     const meta: ?acp_types.ToolCallMeta = if (state.extensions.contains(.tool_call)) call.meta else null;
-    try acp_types.writeToolCall(&out.writer, call.id, call.name, call.title, call.kind, .pending, call.raw_input, meta);
+    try fx_messages.writeToolCall(&out.writer, call.id, call.name, call.title, call.kind, .pending, call.raw_input, meta);
     try out.writer.writeAll("}");
     try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
     if (call.status == .pending) return;
@@ -2686,7 +2688,7 @@ fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []
     try audience.deliver(alloc, "session/update", .none, json, null);
 }
 
-const formatIso8601 = acp_types.formatIso8601;
+const formatIso8601 = fx_messages.formatIso8601;
 
 pub fn writeModelConfigOption(
     w: *std.Io.Writer,
@@ -3557,7 +3559,7 @@ test "execution replay plan interleaves assistant text and orphan results" {
 /// A session to replay history for in tests that open none.
 fn testReplaySession(state: *server.ServerState, session: *server.ActiveSessionState, session_id: []const u8) void {
     session.* = undefined;
-    session.client_writer = jsonrpc.Writer.initCallback(session, server.forwardToMain);
+    session.client_writer = transport.Writer.initCallback(session, server.forwardToMain);
     session.waiting_prompts = .{};
     server.attachOpenerForTest(session, state) catch unreachable;
     session.session_id = @constCast(session_id);
@@ -4685,7 +4687,7 @@ fn joinTestState(alloc: Allocator, proc: *server.Host, frames: *JoinFrames, root
     return .{
         .alloc = alloc,
         .host = proc,
-        .writer = jsonrpc.Writer.initCallback(frames, JoinFrames.write),
+        .writer = transport.Writer.initCallback(frames, JoinFrames.write),
         .launch = .{ .root = try alloc.dupe(u8, root) },
     };
 }
@@ -4926,7 +4928,7 @@ test "a follower connection that ends detaches from the session it followed" {
 }
 
 /// A connection whose writer the test chooses, for the tests that need more than a capture.
-fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: jsonrpc.Writer, root: []const u8) !server.ServerState {
+fn joinTestStateOn(alloc: Allocator, proc: *server.Host, writer: transport.Writer, root: []const u8) !server.ServerState {
     proc.cfg = acpSessionTestConfig();
     return .{
         .alloc = alloc,
@@ -5036,7 +5038,7 @@ test "a joiner's answer comes before an owner update sent right after the join" 
     try commitJoinTestTurn(alloc, session, "question one", "answer one");
 
     var send = SendOnAnswer{ .alloc = alloc, .frames = &joiner_frames, .session = session };
-    var joiner = try joinTestStateOn(alloc, &test_host, jsonrpc.Writer.initCallback(&send, SendOnAnswer.write), "/tmp/elsewhere");
+    var joiner = try joinTestStateOn(alloc, &test_host, transport.Writer.initCallback(&send, SendOnAnswer.write), "/tmp/elsewhere");
     joiner.connection_id = 2;
     defer joiner.deinit();
     // Declared after the joiner, so the thread finishes before the joiner is freed.
@@ -5242,7 +5244,7 @@ test "the owner's load with a new system prompt during a turn is answered, and t
     state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var frames = JoinFrames{ .alloc = alloc };
     defer frames.deinit();
-    state.writer = jsonrpc.Writer.initCallback(&frames, JoinFrames.write);
+    state.writer = transport.Writer.initCallback(&frames, JoinFrames.write);
 
     const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
     defer alloc.free(created_params);
@@ -5300,7 +5302,7 @@ test "a joined client's load with a new system prompt during the owner's turn is
     state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var owner_frames = JoinFrames{ .alloc = alloc };
     defer owner_frames.deinit();
-    state.writer = jsonrpc.Writer.initCallback(&owner_frames, JoinFrames.write);
+    state.writer = transport.Writer.initCallback(&owner_frames, JoinFrames.write);
 
     const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
     defer alloc.free(created_params);
@@ -5356,7 +5358,7 @@ test "a changed client system prompt is saved with its session, and a restore re
     state.host.store = try session_adapter.Store.open(state.host.alloc, home_path);
     var frames = JoinFrames{ .alloc = alloc };
     defer frames.deinit();
-    state.writer = jsonrpc.Writer.initCallback(&frames, JoinFrames.write);
+    state.writer = transport.Writer.initCallback(&frames, JoinFrames.write);
 
     const created_params = try newParamsWithPrompt(alloc, "OLD_CLIENT_PROMPT");
     defer alloc.free(created_params);
@@ -5568,7 +5570,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
         }
     };
     var sink: u8 = 0;
-    state.writer = jsonrpc.Writer.initCallback(&sink, FailingWriter.write);
+    state.writer = transport.Writer.initCallback(&sink, FailingWriter.write);
     const reopened = try session_adapter.Session.resumeSession(alloc, &state.host.store.?, .{ .id = sid }, workspace_path, .acp);
     var reopened_session: server.ActiveSessionState = .{
         .session_id = try alloc.dupe(u8, sid),
@@ -5610,7 +5612,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
             count.* += 1;
         }
     };
-    state.writer = jsonrpc.Writer.initCallback(&second_calls, CountWriter.write);
+    state.writer = transport.Writer.initCallback(&second_calls, CountWriter.write);
     try notifyPendingAcceptedInputs(member, &reopened_session, alloc);
     try std.testing.expectEqual(@as(usize, 0), second_calls);
 }
@@ -5714,7 +5716,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
 
     var ctx = SyncWriter{ .mutex = &reopened_session.session_write_mutex };
     defer ctx.frames.deinit(alloc);
-    state.writer = jsonrpc.Writer.initCallback(&ctx, SyncWriter.write);
+    state.writer = transport.Writer.initCallback(&ctx, SyncWriter.write);
 
     const holder = try std.Thread.spawn(.{}, SyncWriter.holdLock, .{&ctx});
     ctx.locked_ready.waitUncancelable(io_mod.getIo());

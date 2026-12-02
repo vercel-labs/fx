@@ -1,7 +1,7 @@
 const std = @import("std");
 const build_options = @import("build_options");
 const acp_server = @import("acp/server.zig");
-const jsonrpc = @import("protocol/jsonrpc.zig");
+const transport = @import("acp/transport.zig");
 const libfx = @import("libfx/lib.zig");
 const gateway_provider = libfx.gateway_provider;
 const provider_set = libfx.provider_set;
@@ -794,8 +794,8 @@ const Runtime = struct {
                 .workspace_root_override = self.workspace_root,
                 .host_attachments = self.attachments.store(),
             },
-            jsonrpc.Reader.initCallback(self, Runtime.readInput),
-            jsonrpc.Writer.initCallback(self, Runtime.writeOutput),
+            transport.Reader.initCallback(self, Runtime.readInput),
+            transport.Writer.initCallback(self, Runtime.writeOutput),
         ) catch {
             self.exit_code.store(1, .seq_cst);
         };

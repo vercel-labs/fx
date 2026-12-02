@@ -4,7 +4,7 @@
 
 test {
     _ = @import("acp/client_instructions.zig");
-    _ = @import("protocol/jsonrpc.zig");
+    _ = @import("acp/fx_messages.zig");
     _ = @import("acp/libfx_hooks.zig");
     _ = @import("acp/libfx_journal.zig");
     _ = @import("acp/libfx_steering.zig");
@@ -14,7 +14,7 @@ test {
     _ = @import("acp/server.zig");
     _ = @import("acp/sessions.zig");
     _ = @import("acp/tool_call_presentation.zig");
-    _ = @import("protocol/acp/types.zig");
+    _ = @import("acp/transport.zig");
     _ = @import("builtins/browser_workspace_tools.zig");
     _ = @import("builtins/commands.zig");
     _ = @import("builtins/context.zig");
@@ -699,6 +699,9 @@ test {
     _ = @import("mcp/protocol/wire.zig");
     _ = @import("mcp/server.zig");
     _ = @import("napi_fetch_state.zig");
+    _ = @import("protocol/acp/types.zig");
+    _ = @import("protocol/fx/sh_fx.zig");
+    _ = @import("protocol/jsonrpc.zig");
     _ = @import("protocol/spec/schemas.zig");
     _ = @import("tools/agent/ask_user_question.zig");
     _ = @import("tools/agent/subagent.zig");
