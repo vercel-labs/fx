@@ -14944,18 +14944,22 @@ test "a hook-held pick for main applies only while main is on screen, and its en
     }
 }
 
-/// A subagent's wait that the person answers from its card with a model pick,
-/// held by a trusted ConfigChange hook that answers with `outcome`. While the
-/// hook decides, the request is being answered and does not wait for the
-/// person: no card is lent for it and the footer does not ask for it. A
-/// refused or stopped pick leaves the request waiting, so its card comes back.
+/// Two subagent waits, `payer`'s older than `other`'s. The person answers
+/// `payer`'s card with a model pick, held by a trusted ConfigChange hook that
+/// answers with `outcome`. While the hook decides, `payer`'s request is being
+/// answered, not waiting for the person, and the held pick stands where its
+/// picker stood: the view lends nothing beside it, so Esc twice reaches the
+/// check, and the footer names `other` instead. A refused or stopped pick
+/// leaves `payer` waiting, and its card, the oldest, comes back.
 fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     var fixture: HookHeldFixture = undefined;
     try fixture.init(alloc, hookHeldConfigChange(outcome));
     defer fixture.deinit();
     const app = &fixture.app;
     const payer = fixture.payer;
+    const other = fixture.other;
     testLiveWait(app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    testLiveWait(app, other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(app);
     try std.testing.expect(app.wait_card_lender == payer);
 
@@ -14970,8 +14974,8 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     var buf: [128]u8 = undefined;
     try std.testing.expect(app.wait_card_lender == null);
     try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("", app.hiddenAgentWaitingNote(&buf));
     try std.testing.expect(!app.requestWaitsForUser(&payer.agent));
+    try std.testing.expectEqualStrings("other needs you", app.hiddenAgentWaitingNote(&buf));
     // The keys stay with the composer and its draft.
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 
@@ -14985,12 +14989,36 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     }
 }
 
-test "a subagent whose card pick a hook holds gets no card until the hook decides" {
+test "while a hook holds a subagent's card pick, its view lends no card until the hook decides" {
     for (std.enums.values(HookHeldOutcome)) |outcome| {
         runHookHeldWait(std.testing.allocator, outcome) catch |err| {
             std.debug.print("outcome={t}\n", .{outcome});
             return err;
         };
+    }
+}
+
+test "a card lent when main's own pick starts its hook check goes back until the hook decides" {
+    for (std.enums.values(HookHeldOutcome)) |outcome| {
+        var fixture: HookHeldFixture = undefined;
+        try fixture.init(std.testing.allocator, hookHeldConfigChange(outcome));
+        defer fixture.deinit();
+        const app = &fixture.app;
+        errdefer std.debug.print("outcome={t}\n", .{outcome});
+        testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+        App.AgentsAppRuntime.lendPrompt(app);
+        try std.testing.expect(app.wait_card_lender == fixture.other);
+
+        try fixture.submitPick();
+        try std.testing.expect(app.hook_gate.pending != null);
+        // The pass after the key: the held pick is the view's, so the card goes back.
+        App.AgentsAppRuntime.settleLentWaitCard(app);
+        App.AgentsAppRuntime.lendPrompt(app);
+        try std.testing.expect(app.wait_card_lender == null);
+
+        try fixture.answer(outcome);
+        App.AgentsAppRuntime.lendPrompt(app);
+        try std.testing.expect(app.wait_card_lender == fixture.other);
     }
 }
 

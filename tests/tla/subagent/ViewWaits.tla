@@ -48,6 +48,8 @@
 (*                                                        LatestChoiceWins *)
 (*   lend-under-hook  a card is lent while a hook checks the pick for it     *)
 (*                                                    CardYieldsToHeldPick *)
+(*   lend-beside-hook  another child's card is lent while a hook checks a    *)
+(*                    pick made in the view       NothingLentBesideHeldPick *)
 (*                                                                         *)
 (* A view's `/model` picker for a subagent's wait is not an item of its own: *)
 (* it stands where the card would (src/core/app/app_agents_runtime.zig       *)
@@ -75,8 +77,11 @@
 (* refused or stopped one changes nothing. While the check holds it, the    *)
 (* child's request is being answered, not waiting for the person            *)
 (* (`Waiting`; `holdsPickFor` in `requestWaitsForUser`): no card is lent    *)
-(* for it and the footer does not ask for it (`CardYieldsToHeldPick`), so   *)
-(* the keys reach the check and the composer.                               *)
+(* for it and the footer does not ask for it (`CardYieldsToHeldPick`). The  *)
+(* held pick stands where its picker stood, so it is the view's one modal   *)
+(* until the hooks decide (`HeldIn`, `NothingLentBesideHeldPick`): nothing  *)
+(* else is lent beside it, and the keys reach the check and the composer    *)
+(* (`viewHookHoldsPick` in `lendPrompt` and `viewKeepsWaitCard`).           *)
 (*                                                                         *)
 (* A pick is the model the person chose for one wait (`setContinueSelection`,*)
 (* src/core/agent/worker_runtime.zig:2984-2999). One continue takes it, under *)
@@ -145,12 +150,12 @@ CONSTANTS
   ChildScreens, \* children the person may be looking at
   Design,     \* "a" | "b" | "current"
   Mutant,     \* "none" or one defect from the list above
-  Hazards     \* "none" keeps only raise, act and tell; "all" adds the rest
+  Hazards,    \* "none" keeps only raise, act and tell; "all" adds the rest
+  MaxClock    \* passes and ticks a behaviour may take
 
 Views == {"main", "inst"}
 Kids == MainKids \cup InstKids
 Screen == Views \cup ChildScreens
-MaxClock == 6
 MaxLive == 2
 
 Tree(k) == IF k \in MainKids THEN "main" ELSE "inst"
@@ -160,7 +165,9 @@ ASSUME Design \in {"a", "b", "current"}
 ASSUME Mutant \in {"none", "no-wait-card", "footer-blind", "picker-to-screen",
                    "own-model-keeps-pick", "no-settle", "lend-under-alt", "two-shown", "cross-tree",
                    "note-content", "main-answers", "view-only", "row-as-wait",
-                   "lend-under-picker", "stale-pick", "lend-under-hook"}
+                   "lend-under-picker", "stale-pick", "lend-under-hook",
+                   "lend-beside-hook"}
+ASSUME MaxClock \in Nat
 ASSUME Hazards \in {"none", "all"}
 
 VARIABLES
@@ -208,6 +215,9 @@ LiveCount == Cardinality({k \in Kids : Live(k)})
 \* defect that forgets it.
 HeldByHook(k) == held[k] /\ Mutant # "lend-under-hook"
 Waiting(k) == Live(k) /\ ~HeldByHook(k)
+\* Whether a hook check holds a pick made in view `v`, which then lends
+\* nothing beside it. `lend-beside-hook` is the defect that lends anyway.
+HeldIn(v) == Mutant # "lend-beside-hook" /\ \E k \in KidsOf(v) : HeldByHook(k)
 
 \* Whether the current design can show a wait with no prompt. Today it cannot.
 HiddenWait(k) == Design = "current" /\ Mutant = "no-wait-card" /\ kind[k] = "wait"
@@ -235,7 +245,7 @@ LendTarget(v) == IF Mutant = "cross-tree" THEN OldestLendable("main") ELSE Oldes
 \* it from the live state, so no settle is needed there.
 Projection(v) ==
   IF v = screen /\ alt = "none" /\ ~own_prompt[v] /\ picker[v] = "none"
-     /\ LendTarget(v) # "none"
+     /\ ~HeldIn(v) /\ LendTarget(v) # "none"
   THEN {LendTarget(v)} ELSE {}
 Shown(v) == IF Design = "b" THEN Projection(v) ELSE shown[v]
 
@@ -250,7 +260,7 @@ Second(v) ==
 CanLend(v) ==
   (alt = "none" \/ Mutant = "lend-under-alt") /\ ~own_prompt[v] /\
   (picker[v] = "none" \/ Mutant = "lend-under-picker") /\
-  LendTarget(v) # "none"
+  ~HeldIn(v) /\ LendTarget(v) # "none"
 LentAfter(v) ==
   IF Design = "b" THEN shown[v]
   ELSE IF v # screen THEN {}
@@ -712,7 +722,7 @@ TypeOK ==
 \* that copies is allowed exactly the state in which the item changed.
 ShownWhenFree ==
   IF screen \in Views /\ alt = "none" /\ ~OwnHere /\ picker[screen] = "none"
-     /\ Oldest(screen) # "none"
+     /\ ~HeldIn(screen) /\ Oldest(screen) # "none"
   THEN Oldest(screen) \in Shown(screen)
        \/ (Design # "b" /\ clock = last_change)
   ELSE TRUE
@@ -731,6 +741,12 @@ CardYieldsToPicker ==
 \* view shows its card and the footer and the list do not ask for it.
 CardYieldsToHeldPick ==
   \A k \in Kids : held[k] => ((\A v \in Views : k \notin Shown(v)) /\ ~FooterSays(k))
+
+\* A pick held in a view stands where its picker stood: the view lends no
+\* other child's item beside it until the hooks decide. The view's own
+\* prompt is its own agent's, not a lend, so it may still show.
+NothingLentBesideHeldPick ==
+  \A v \in Views : (\E k \in KidsOf(v) : held[k]) => Shown(v) = {}
 
 \* A view shows its tree's oldest waiting item.
 OldestFirst ==

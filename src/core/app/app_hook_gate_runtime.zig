@@ -214,11 +214,16 @@ pub const State = struct {
         return self.pending != null;
     }
 
+    /// The agent, by address, whose submitted pick the waiting change is, or null when the waiting change is no pick.
+    pub fn heldPickAgent(self: *const State) ?usize {
+        const pending = self.pending orelse return null;
+        return if (pending.change.owner() == .pick) pending.agent_key else null;
+    }
+
     /// Whether the waiting change is a pick the person submitted for the agent at `agent_key`. Until its hooks decide,
     /// that agent's request is being answered, not waiting for the person.
     pub fn holdsPickFor(self: *const State, agent_key: usize) bool {
-        const pending = self.pending orelse return false;
-        return pending.change.owner() == .pick and pending.agent_key == agent_key;
+        return self.heldPickAgent() == agent_key;
     }
 
     /// Whether Esc and Ctrl-C can still stop the waiting change's hooks: they run. A check that has finished is

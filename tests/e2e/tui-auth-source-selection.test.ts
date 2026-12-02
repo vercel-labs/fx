@@ -4947,18 +4947,24 @@ tmuxTest(
 );
 
 /**
- * fx with `hooks` as the workspace's trusted hooks, where main asks subagent
- * `refuser` for a task whose request the gateway refuses, so its wait card
- * shows on main's screen over the draft "keep my draft". Returns the card's
- * pane and the trace path.
+ * fx with `hooks` as the workspace's trusted hooks, where main asks each of
+ * `children` for a task whose request the gateway refuses, one after the
+ * other, so the first one's wait card shows on main's screen over the draft
+ * "keep my draft" and the footer names the others. `hooks` may be built from
+ * the workspace path. Returns the card's pane, the workspace, and the trace
+ * path.
  */
-async function startRefuserCard(hooks: Record<string, unknown>, ids: string[]): Promise<{ card: string; tracePath: string }> {
+async function startRefusedCards(
+  hooks: Record<string, unknown> | ((workspace: string) => Record<string, unknown>),
+  ids: string[],
+  children: string[] = ["refuser"],
+): Promise<{ card: string; workspace: string; tracePath: string }> {
   home = mkdtempSync(join(tmpdir(), "fx-tui-held-card-"));
   const workspace = join(home, "ws");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(join(workspace, ".fx"), { recursive: true });
   writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
-  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks }));
+  writeFileSync(join(workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: typeof hooks === "function" ? hooks(workspace) : hooks }));
   for (const id of ids) {
     const trusted = await runFx(["hook", "trust", id], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
     expect(trusted.code).toBe(0);
@@ -4966,25 +4972,25 @@ async function startRefuserCard(hooks: Record<string, unknown>, ids: string[]): 
   stderrPath = join(home, "stderr.log");
   writeFileSync(stderrPath, "");
   const tracePath = join(home, "trace.log");
-  let releaseRefusal!: () => void;
-  const refusalHeld = new Promise<void>((resolve) => {
-    releaseRefusal = resolve;
-  });
+  // Each child's refusal waits until the test releases it, in order.
+  const releases: Array<() => void> = [];
+  const refusals = children.map(() => new Promise<void>((resolve) => releases.push(resolve)));
   gateway = startDynamicFakeGateway(
     async (body) => {
       if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
       if (!body.includes("HELD_CARD_MAIN_TASK")) {
-        await refusalHeld;
+        const index = children.findIndex((name) => body.includes(`HELD_CARD_TASK_FOR_${name}`));
+        await refusals[Math.max(index, 0)];
         return Response.json({ error: { message: "bad request from test", type: "invalid_request_error" } }, { status: 400 });
       }
-      if (!body.includes('"main_call_1"')) {
+      if (!body.includes('"main_call_0"')) {
         return fakeGatewaySse([
-          {
+          ...children.map((name, index) => ({
             type: "tool-call",
-            toolCallId: "main_call_1",
+            toolCallId: `main_call_${index}`,
             toolName: "subagent",
-            input: { request: { action: "message", agent: "refuser", message: "HELD_CARD_CHILD_TASK" } },
-          },
+            input: { request: { action: "message", agent: name, message: `HELD_CARD_TASK_FOR_${name}` } },
+          })),
           { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
         ]);
       }
@@ -5006,15 +5012,25 @@ async function startRefuserCard(hooks: Record<string, unknown>, ids: string[]): 
   await session.waitForText("HELD_CARD_MAIN_DONE", TIMEOUT);
   await session.sendLiteral("keep my draft");
   await session.waitForText("keep my draft", TIMEOUT);
-  releaseRefusal();
+  releases[0]!();
   const card = await session.waitForPane(
-    (pane) => pane.includes(REFUSER_CARD) && pane.includes("Change model"),
+    (pane) => pane.includes(cardOf(children[0]!)) && pane.includes("Change model"),
     TIMEOUT,
   );
-  return { card, tracePath };
+  for (const [index, name] of children.entries()) {
+    if (index === 0) continue;
+    releases[index]!();
+    await session.waitForText(`${name} needs you`, TIMEOUT);
+  }
+  return { card, workspace, tracePath };
 }
 
-const REFUSER_CARD = "refuser: The provider rejected this request";
+/** The first line of `name`'s wait card for a refused request. */
+function cardOf(name: string): string {
+  return `${name}: The provider rejected this request`;
+}
+
+const REFUSER_CARD = cardOf("refuser");
 
 /** Picks `openai/gpt-5-mini` in the model picker the card's "Change model" opens, and submits it. */
 async function pickModelFromCard(card: string): Promise<void> {
@@ -5030,7 +5046,7 @@ async function pickModelFromCard(card: string): Promise<void> {
 tmuxTest(
   "a hook that checks a card's model pick keeps the card away until it decides, so Esc twice stops the check and not the subagent",
   async () => {
-    const { card, tracePath } = await startRefuserCard(
+    const { card, tracePath } = await startRefusedCards(
       { PreModelSwitch: [{ hooks: [{ type: "command", id: "model-holder", command: "sleep 30" }] }] },
       ["model-holder"],
     );
@@ -5059,9 +5075,50 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a hook that checks one subagent's card pick lends no other subagent's card beside it, so Esc twice stops the check",
+  async () => {
+    const { card, workspace, tracePath } = await startRefusedCards(
+      (ws) => ({
+        PreModelSwitch: [{ hooks: [{ type: "command", id: "model-holder", command: `touch '${join(ws, "hook-started")}'; sleep 30` }] }],
+      }),
+      ["model-holder"],
+      ["alpha", "beta"],
+    );
+    await pickModelFromCard(card);
+    // Main's working line names the subagents it waits on, so the hook's own
+    // file shows that the check runs.
+    const deadline = Date.now() + TIMEOUT;
+    while (!existsSync(join(workspace, "hook-started"))) {
+      if (Date.now() > deadline) throw new Error("the PreModelSwitch hook never started");
+      await Bun.sleep(25);
+    }
+
+    // The held pick stands where alpha's picker stood: beta's card is not lent
+    // beside it, the footer names beta, and the keys reach the composer.
+    await session!.sendLiteral("x");
+    const held = await session!.waitForPane((pane) => pane.includes("keep my draftx"), TIMEOUT);
+    expect(held).not.toContain(cardOf("alpha"));
+    expect(held).not.toContain(cardOf("beta"));
+    expect(held).toContain("beta needs you");
+
+    await session!.sendKeys("Escape");
+    await session!.sendKeys("Escape");
+    await session!.waitForText("The model change was cancelled", TIMEOUT);
+    // Alpha still waits, and its card is the oldest, so it comes back first.
+    await session!.waitForText(cardOf("alpha"), TIMEOUT);
+    const scrollback = await session!.captureFullScrollback();
+    expect(scrollback).not.toContain("beta was cancelled");
+    expect(scrollback).not.toContain("alpha was cancelled");
+    expect(readFileSync(tracePath, "utf8")).not.toContain("choice=cancel");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a PostModelSwitch hook's notice shows on main's screen when a card's pick switches the subagent",
   async () => {
-    const { card, tracePath } = await startRefuserCard(
+    const { card, tracePath } = await startRefusedCards(
       {
         PostModelSwitch: [{
           hooks: [{ type: "command", id: "switch-noter", command: `sleep 0.3; printf '%s' '{"systemMessage":"switch noted"}'` }],

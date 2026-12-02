@@ -360,16 +360,22 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                    CardYieldsToPicker
 #     lend-under-hook   a view lends the card while a hook checks its pick
 #                                                    CardYieldsToHeldPick
+#     lend-beside-hook  a view lends another card beside a held pick
+#                                            NothingLentBesideHeldPick
 #     stale-pick        a continue keeps its pick       OnceForTheWait
 #     own-model-keeps-pick  the own-screen model does not beat an older pick
 #                                                    LatestChoiceWins
 #   The simulate pair runs under ideal and non-ideal conditions.
+#
+#   view-waits-held-deep is design A three passes deeper with two children,
+#   deep enough for a held pick beside another child's wait.
 #
 #   view-waits-chart is the same design with one child in each tree, small enough
 #   to draw every state as a chart.
 ViewWaits view-waits-chart -
 ViewWaits view-waits-design-a -
 ViewWaits view-waits-design-b -
+ViewWaits view-waits-held-deep -
 ViewWaits view-waits-current-e ShownWhenFree
 ViewWaits view-waits-current-b FooterQuietForShown
 ViewWaits view-waits-current-model ActionReachesOwner
@@ -385,6 +391,7 @@ ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
 ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
+ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
 ViewWaits view-waits-mutant-stale-pick OnceForTheWait
 ViewWaits view-waits-mutant-own-model-keeps-pick LatestChoiceWins
 ViewWaits view-waits-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
