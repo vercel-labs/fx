@@ -2,7 +2,9 @@
 // bugs. The design (Rules TRUE) must find no error. fx today (Rules FALSE) must
 // violate AtMostOneWorker or NoDoubleJoin. Each planted bug is checked alone:
 // it must violate the invariant it names. A bug that TLC does not catch is
-// reported as SURVIVED, and the run exits non-zero.
+// reported as SURVIVED, and the run exits non-zero. A bug with an `others` list
+// is also checked against those rules alone (its `-others` run), which must all
+// hold, so that it breaks only the rule it names.
 //
 // The model covers two readers of one session (the owner and a follower), each
 // with a start, a reap, a withdrawal, or a cancel, and the owner's close. Each
@@ -15,7 +17,7 @@ import { join } from "node:path";
 import { SPEC_DIR, outDir, runTlc, sha256File, tlcToolchain, writeJson } from "./tlc";
 
 type Replacement = { from: string; to: string };
-type Mutant = { id: string; note: string; replacements: Replacement[]; expect: string[] };
+type Mutant = { id: string; note: string; replacements: Replacement[]; expect: string[]; others?: { invariants: string[]; properties: string[] } };
 
 const SPEC_FILES = [
   "AcpSessionReaders.tla",
@@ -143,6 +145,21 @@ const MUTANTS: Mutant[] = [
     expect: ["AtMostOneWorker"],
   },
   {
+    id: "close-takes-running-turn",
+    note: "(7) the close takes the turn out of the slot while it still runs, then waits for it: a cancel or a close of another client finds no turn",
+    replacements: [
+      {
+        from: String.raw`    /\ IF Rules THEN SlotStatus = "done" ELSE SlotStatus # "none"`,
+        to: String.raw`    /\ SlotStatus # "none"`,
+      },
+    ],
+    expect: ["RunningTurnStaysInSlot"],
+    others: {
+      invariants: ["TypeOK", "AtMostOneWorker", "NoDoubleJoin", "NoUseAfterFree", "NoLeakedWorker", "NoClaimAfterClose"],
+      properties: ["CloseFinishes"],
+    },
+  },
+  {
     id: "extra-start-after-closing-without-wait",
     note: "extra: (3) and (4) together. Without the wait, the closing guard is the only guard left",
     replacements: [
@@ -172,6 +189,21 @@ const MC_CONSTANTS = ["    MaxTurns = 2", "    MaxReq = 2", "    Rules = TRUE"];
 /// The config that checks one planted bug alone: the invariants it names.
 function targetCfg(names: string[]): string {
   return ["CONSTANTS", ...MC_CONSTANTS, "INIT Init", "NEXT Next", "INVARIANTS", ...names.map((name) => `    ${name}`), "CHECK_DEADLOCK FALSE", ""].join("\n");
+}
+
+/// The config of a planted bug's `-others` run: every other rule, with the fair spec
+/// for the properties.
+function othersCfg(others: { invariants: string[]; properties: string[] }): string {
+  return [
+    "SPECIFICATION Spec",
+    "CONSTANTS",
+    ...MC_CONSTANTS,
+    "INVARIANTS",
+    ...others.invariants.map((name) => `    ${name}`),
+    ...(others.properties.length > 0 ? ["PROPERTY", ...others.properties.map((name) => `    ${name}`)] : []),
+    "CHECK_DEADLOCK FALSE",
+    "",
+  ].join("\n");
 }
 
 async function main() {
@@ -205,11 +237,21 @@ async function main() {
     writeFileSync(join(dir, "AcpSessionReaders.tla"), text);
     writeFileSync(join(dir, "Target.cfg"), targetCfg(mutant.expect));
     const run = await runTlc(dir, "MCAcpSessionReaders.tla", "Target.cfg", ["MCAcpSessionReaders.tla"]);
-    const killed = run.exitCode !== 0 && run.violated !== null && mutant.expect.includes(run.violated);
+    const caught = run.exitCode !== 0 && run.violated !== null && mutant.expect.includes(run.violated);
     console.log(
-      `mutant ${mutant.id}: ${killed ? "KILLED" : "SURVIVED"} (exit ${run.exitCode}, violated ${run.violated ?? "none"}, expected ${mutant.expect.join(" or ")}, ${run.distinctStates} distinct states)`,
+      `mutant ${mutant.id}: ${caught ? "KILLED" : "SURVIVED"} (exit ${run.exitCode}, violated ${run.violated ?? "none"}, expected ${mutant.expect.join(" or ")}, ${run.distinctStates} distinct states)`,
     );
-    mutants.push({ id: mutant.id, note: mutant.note, expect: mutant.expect, exitCode: run.exitCode, violated: run.violated, distinctStates: run.distinctStates, killed });
+    let othersHold = true;
+    if (mutant.others) {
+      writeFileSync(join(dir, "Others.cfg"), othersCfg(mutant.others));
+      const others = await runTlc(dir, "MCAcpSessionReaders.tla", "Others.cfg", ["MCAcpSessionReaders.tla"]);
+      othersHold = others.exitCode === 0 && /No error has been found/.test(others.output);
+      console.log(
+        `mutant ${mutant.id}-others: ${othersHold ? "PASS, every other rule holds" : "FAIL"} (exit ${others.exitCode}, violated ${others.violated ?? "none"}, ${others.distinctStates} distinct states)`,
+      );
+    }
+    const killed = caught && othersHold;
+    mutants.push({ id: mutant.id, note: mutant.note, expect: mutant.expect, exitCode: run.exitCode, violated: run.violated, distinctStates: run.distinctStates, othersHold, killed });
   }
 
   const allKilled = mutants.every((mutant) => mutant.killed);
