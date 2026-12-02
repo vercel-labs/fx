@@ -6,6 +6,7 @@ const session = @import("session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const captured_command = @import("../tooling/captured_command.zig");
 const model_provider = @import("../config/model_provider.zig");
 const context_limits = @import("../config/context_limits.zig");
@@ -4197,7 +4198,7 @@ fn validateWorkspaceRoot(value: []const u8) !void {
 }
 
 fn validateModel(value: []const u8) !void {
-    if (value.len == 0 or value.len > 1024 or !std.unicode.utf8ValidateSlice(value)) {
+    if (value.len == 0 or value.len > durable_model.max_bytes or !std.unicode.utf8ValidateSlice(value)) {
         return error.InvalidDurableField;
     }
     if (std.ascii.isWhitespace(value[0]) or std.ascii.isWhitespace(value[value.len - 1])) {

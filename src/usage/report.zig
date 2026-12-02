@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const sort_utils = @import("../core/shared/sort_utils.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -10,7 +11,7 @@ const Allocator = std.mem.Allocator;
 pub const max_body_bytes: usize = 1024 * 1024;
 /// Most model rows kept from one response.
 pub const max_models: usize = 256;
-const max_model_name_bytes: usize = 256;
+const max_model_name_bytes: usize = durable_model.max_bytes;
 
 /// Whose spend a report covers, chosen by how fx is signed in.
 pub const Scope = enum {

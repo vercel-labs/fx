@@ -11,6 +11,7 @@ const report = @import("report.zig");
 const codex = @import("codex.zig");
 const grok = @import("grok.zig");
 const json_decode = @import("../core/shared/json_decode.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -217,7 +218,7 @@ pub fn decode(gpa: Allocator, identity: Identity, bytes: []const u8) ?Owned {
 fn validRows(rows: []const report.ModelRow) bool {
     if (rows.len > report.max_models) return false;
     for (rows) |row| {
-        if (row.model.len == 0 or row.model.len > 256) return false;
+        if (row.model.len == 0 or row.model.len > durable_model.max_bytes) return false;
         if (!row.totals.valid()) return false;
     }
     return true;

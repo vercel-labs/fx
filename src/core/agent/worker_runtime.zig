@@ -5,6 +5,7 @@ const secret = @import("../auth/secret.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_event = @import("../shared/testing_event.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -640,7 +641,7 @@ pub const HeadSegmentScan = union(enum) {
 
 /// The longest model id a wait's pick keeps; a longer one is dropped with a
 /// trace, because a cut model id would name another model.
-pub const continue_model_max_bytes: usize = 256;
+pub const continue_model_max_bytes: usize = durable_model.max_bytes;
 
 /// The provider and model a waiting request continues with, owned by the
 /// worker that received it.
@@ -4710,6 +4711,42 @@ test "wait card: a continue selection left untaken does not survive into the nex
     const job = (try runtime.tryTakeNextPrompt(alloc)) orelse return error.TestExpectedPrompt;
     freeQueuedPrompt(alloc, job);
     try std.testing.expect(runtime.takeContinueSelection() == null);
+}
+
+test "wait card: a continue model up to the durable model bound is kept and a longer one is dropped" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, path);
+
+    var runtime = WorkerRuntime{};
+    defer runtime.deinit(alloc);
+    const model_300: [300]u8 = @splat('m');
+    runtime.setContinueSelection(.gateway, &model_300);
+    const kept_300 = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualSlices(u8, &model_300, kept_300.modelText());
+
+    const model_bound: [durable_model.max_bytes]u8 = @splat('m');
+    runtime.setContinueSelection(.gateway, &model_bound);
+    const kept_bound = runtime.takeContinueSelection() orelse return error.TestExpectedSelection;
+    try std.testing.expectEqualSlices(u8, &model_bound, kept_bound.modelText());
+
+    const model_over: [durable_model.max_bytes + 1]u8 = @splat('m');
+    runtime.setContinueSelection(.gateway, &model_over);
+    try std.testing.expect(runtime.takeContinueSelection() == null);
+
+    const zio = io_mod.getIo();
+    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    defer file.close(zio);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 8192);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "[worker] continue selection dropped reason=model_too_long bytes=1025") != null);
 }
 
 test "a reader never sees the summary's count fall while the worker writes it" {
