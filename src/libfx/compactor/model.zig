@@ -10,10 +10,10 @@ const std = @import("std");
 const summarize = @import("summarize.zig");
 const progress = @import("progress.zig");
 const trace = @import("trace.zig");
-const model_capabilities = @import("../config/model_capabilities.zig");
-const model_provider = @import("../config/model_provider.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const types = @import("../shared/types.zig");
+const model_capabilities = @import("../../core/config/model_capabilities.zig");
+const model_provider = @import("../../core/config/model_provider.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 

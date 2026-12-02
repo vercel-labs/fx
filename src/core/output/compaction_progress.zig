@@ -1,7 +1,7 @@
 //! The number on the compaction row, such as the 23 in
 //! `• Compacting 23% (53s)`.
 //!
-//! The notes' own count (`src/core/compactor/progress.zig`) can move only
+//! The notes' own count (`src/libfx/compactor/progress.zig`) can move only
 //! while the model writes them, and a model reads and reasons first: a large
 //! conversation can take minutes before its first line. So each summary
 //! request first earns a share of the room left on the row for the time it

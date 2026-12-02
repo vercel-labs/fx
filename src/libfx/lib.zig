@@ -104,7 +104,7 @@ pub const mode_registry = @import("../core/modes/mode_registry.zig");
 
 // The engine areas the host (src/main.zig, src/core/app/, src/core/cli/) reaches through
 // these names (plan row L16); scripts/check_libfx_boundary.py closes each area as it lands.
-pub const compactor = @import("../core/compactor/compactor.zig");
+pub const compactor = @import("compactor/compactor.zig");
 pub const skill_runtime = @import("../core/skills/skill_runtime.zig");
 pub const skill_contract = @import("../core/skills/skill_contract.zig");
 pub const skill_loading = @import("../core/skills/skill_loading.zig");

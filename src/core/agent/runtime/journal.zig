@@ -52,7 +52,7 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const session_codec = @import("../../session/session_codec.zig");
 const image_data = @import("../../images/image_data.zig");
 const checkpoint_codec = @import("checkpoint.zig");
-const compactor = @import("../../compactor/compactor.zig");
+const compactor = @import("../../../libfx/compactor/compactor.zig");
 
 const Allocator = std.mem.Allocator;
 

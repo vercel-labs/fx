@@ -7,7 +7,7 @@ const types = @import("../shared/types.zig");
 const artifact_digest = @import("artifact_digest.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
-const compactor = @import("../compactor/compactor.zig");
+const compactor = @import("../../libfx/compactor/compactor.zig");
 const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;

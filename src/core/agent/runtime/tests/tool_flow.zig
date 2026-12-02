@@ -48,7 +48,7 @@ const auto_classifier_context = @import("../../../permissions/auto_classifier_co
 
 const test_support = @import("support.zig");
 const text_utils = @import("../../../shared/text_utils.zig");
-const compactor = @import("../../../compactor/compactor.zig");
+const compactor = @import("../../../../libfx/compactor/compactor.zig");
 
 const ChatMessage = types.ChatMessage;
 const PermissionGrant = types.PermissionGrant;

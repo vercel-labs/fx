@@ -40,7 +40,7 @@ test {
     _ = @import("core/upgrade/update_target.zig");
     _ = @import("core/upgrade/upgrade_helpers.zig");
     _ = @import("core/app/trace_report.zig");
-    _ = @import("core/compactor/compactor.zig");
+    _ = @import("libfx/compactor/compactor.zig");
     _ = @import("core/app/host_record.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");

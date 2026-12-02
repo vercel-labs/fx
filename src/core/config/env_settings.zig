@@ -4,7 +4,7 @@
 
 const std = @import("std");
 const agent_steps = @import("agent_steps.zig");
-const compactor = @import("../compactor/compactor.zig");
+const compactor = @import("../../libfx/compactor/compactor.zig");
 const config_runtime = @import("config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const model_provider = @import("model_provider.zig");

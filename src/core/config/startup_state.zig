@@ -22,7 +22,7 @@ const workspace_access = @import("../workspace/workspace_access.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const notification_sound = @import("../notifications/sound.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
-const compactor = @import("../compactor/compactor.zig");
+const compactor = @import("../../libfx/compactor/compactor.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
