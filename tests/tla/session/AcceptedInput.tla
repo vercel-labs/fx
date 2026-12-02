@@ -11,6 +11,14 @@
 (*     `src/core/agent/worker_runtime.zig` `accepted_input_hooks`;         *)
 (*     `src/core/app/app_session_runtime.zig`                              *)
 (*     `restorePendingAcceptedInputs`).                                    *)
+(*     fx acp follows a2 too, with two steps of its own: `HandBack`, where *)
+(*     a turn ends with steers it never took, which keep their accepted    *)
+(*     records and run next (`src/acp/server.zig` `promptWorkerMain`), and *)
+(*     `MergeGroup`, where several of them run together as one prompt      *)
+(*     under one new record that replaces theirs in one log write          *)
+(*     (`session_adapter.zig` `replaceAcceptedInputs`). The write puts     *)
+(*     `input_accepted` before the `input_withdrawn` lines, so a crash     *)
+(*     that cuts it after a whole line keeps an accepted record.           *)
 (*   - "current" (fx before the fix): queued prompts live only in          *)
 (*     `WorkerRuntime.queued_prompts` in RAM; `Boundary` and `TurnStarts`  *)
 (*     pop RAM before writing the log; `Restart` restores nothing;         *)
@@ -31,7 +39,7 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer"
+    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first"
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
@@ -44,7 +52,9 @@ ASSUME Mutant \in {
     "b_no_dedupe",
     "a_withdraw_after_drop",
     "a2_marker_later",
-    "a2_withdraw_before_composer"
+    "a2_withdraw_before_composer",
+    "a2_handback_withdraws",
+    "a2_merge_withdraw_first"
 }
 
 Prompts == 1..MaxPrompts
@@ -54,7 +64,7 @@ LogKinds == {"start", "commit", "interrupt", "accepted", "withdrawn", "delivered
 ItemTypes == {"none", "steering", "user", "carrier", "carrier_id"}
 LogRecs == [kind: LogKinds, type: ItemTypes, id: Prompts \cup {None}]
 
-InFlightKinds == {"none", "cur_boundary", "cur_turn", "a_pop", "a_line2", "a2_marker_later", "b_rewrite"}
+InFlightKinds == {"none", "cur_boundary", "cur_turn", "a_pop", "a_line2", "a2_marker_later", "b_rewrite", "merge_split"}
 InFlightRecs == [kind: InFlightKinds, id: Prompts \cup {None}]
 NoInFlight == [kind |-> "none", id |-> None]
 
@@ -85,14 +95,15 @@ VARIABLES
     inFlightAccept,         \* SUBSET Prompts: Mutant a_show_before_write pending write
     inFlightWithdraw,       \* SUBSET Prompts: Mutant a_withdraw_after_drop pending write
     pendingRestoreWithdraw, \* Seq(Prompts): Design A2 restored ids awaiting withdrawn batch
-    pendingRestoreComposer  \* Seq(Prompts): Mutant a2_withdraw_before_composer awaiting composer fill
+    pendingRestoreComposer, \* Seq(Prompts): Mutant a2_withdraw_before_composer awaiting composer fill
+    mergedInto              \* [Prompts -> Prompts \cup {None}]: the record MergeGroup moved each id into
 
 vars == <<
     memQueue, composer, log, pendingFile, delivered, screen, everShown,
     withdrawn, restoredToComposer, failedAccept, notices, turnOpen, crashed,
     inSession, afterRestart, submitted, acceptedOrder, crashes, switches,
     ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
-    pendingRestoreWithdraw, pendingRestoreComposer
+    pendingRestoreWithdraw, pendingRestoreComposer, mergedInto
 >>
 
 -----------------------------------------------------------------------------
@@ -172,6 +183,7 @@ TypeOK ==
     /\ Len(pendingRestoreWithdraw) <= MaxPrompts
     /\ pendingRestoreComposer \in Seq(Prompts)
     /\ Len(pendingRestoreComposer) <= MaxPrompts
+    /\ mergedInto \in [Prompts -> Prompts \cup {None}]
 
 Init ==
     /\ memQueue = <<>>
@@ -199,6 +211,7 @@ Init ==
     /\ inFlightWithdraw = {}
     /\ pendingRestoreWithdraw = <<>>
     /\ pendingRestoreComposer = <<>>
+    /\ mergedInto = [id \in Prompts |-> None]
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -235,6 +248,65 @@ CloseTurn ==
                    inSession, afterRestart, submitted, acceptedOrder, crashes,
                    switches, ambientTurns, inFlight, inFlightAccept,
                    inFlightWithdraw, pendingRestoreWithdraw,
+                   pendingRestoreComposer>>
+
+(* fx acp's turn ends with steers it never took. They keep their accepted   *)
+(* records and run next, where the turn's save delivers them. Mutant        *)
+(* a2_handback_withdraws marks them withdrawn as the turn ends, as fx acp   *)
+(* did, while they still wait in memory for the next turn.                  *)
+HandBack ==
+    /\ Design = "a2"
+    /\ ~crashed
+    /\ inSession
+    /\ turnOpen
+    /\ inFlight.kind = "none"
+    /\ RestoreIdle
+    /\ memQueue # <<>>
+    /\ LET handed == SelectSeq(memQueue, LAMBDA pid : HasAccepted(log, pid))
+           marks == IF Mutant = "a2_handback_withdraws"
+                      THEN [i \in 1..Len(handed) |-> LogRec("withdrawn", "none", handed[i])]
+                      ELSE <<>>
+       IN log' = log \o (<<LogRec("commit", "none", None)>> \o marks)
+    /\ turnOpen' = FALSE
+    /\ UNCHANGED <<memQueue, composer, pendingFile, delivered, screen, everShown,
+                   withdrawn, restoredToComposer, failedAccept, notices, crashed,
+                   inSession, afterRestart, submitted, acceptedOrder, crashes,
+                   switches, ambientTurns, inFlight, inFlightAccept,
+                   inFlightWithdraw, pendingRestoreWithdraw,
+                   pendingRestoreComposer>>
+
+(* Several prompts that wait run together as the next turn's one prompt:    *)
+(* fx acp gives it a new record, `new`, that replaces theirs, in one write  *)
+(* (`accepted` first, then `withdrawn` for the old ids). Mutant             *)
+(* a2_merge_withdraw_first writes the withdrawals first and the new record  *)
+(* in a second write (FinishDelivery "merge_split"), so a crash between     *)
+(* them leaves no record for the steers.                                    *)
+MergeGroup(new) ==
+    /\ Design = "a2"
+    /\ ~crashed
+    /\ inSession
+    /\ ~turnOpen
+    /\ inFlight.kind = "none"
+    /\ RestoreIdle
+    /\ Len(memQueue) >= 2
+    /\ new \in Prompts \ submitted
+    /\ LET old == memQueue
+           accepted == SelectSeq(old, LAMBDA pid : HasAccepted(log, pid))
+           marks == [i \in 1..Len(accepted) |-> LogRec("withdrawn", "none", accepted[i])]
+       IN /\ IF Mutant = "a2_merge_withdraw_first"
+               THEN /\ log' = log \o marks
+                    /\ inFlight' = [kind |-> "merge_split", id |-> new]
+               ELSE /\ log' = log \o (<<LogRec("accepted", "none", new)>> \o marks)
+                    /\ UNCHANGED inFlight
+          /\ mergedInto' = [pid \in Prompts |-> IF InSeq(old, pid) THEN new ELSE mergedInto[pid]]
+          /\ screen' = screen \ Range(old)
+    /\ memQueue' = <<new>>
+    /\ submitted' = submitted \cup {new}
+    /\ acceptedOrder' = Append(acceptedOrder, new)
+    /\ UNCHANGED <<composer, pendingFile, delivered, everShown, withdrawn,
+                   restoredToComposer, failedAccept, notices, turnOpen, crashed,
+                   inSession, afterRestart, crashes, switches, ambientTurns,
+                   inFlightAccept, inFlightWithdraw, pendingRestoreWithdraw,
                    pendingRestoreComposer>>
 
 (* User submits prompt id (allowed whether turnOpen is TRUE or FALSE).      *)
@@ -486,6 +558,10 @@ FinishDelivery ==
             /\ screen' = screen \ {id}
             /\ inFlight' = NoInFlight
             /\ UNCHANGED <<pendingFile, delivered, turnOpen>>
+         [] inFlight.kind = "merge_split" ->
+            /\ log' = Append(log, LogRec("accepted", "none", id))
+            /\ inFlight' = NoInFlight
+            /\ UNCHANGED <<memQueue, pendingFile, delivered, screen, turnOpen>>
          [] inFlight.kind = "b_rewrite" ->
             /\ pendingFile' = RemoveFromSeq(pendingFile, id)
             /\ memQueue' = Tail(memQueue)
@@ -677,9 +753,10 @@ FinishRestoreComposer ==
                    ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
                    pendingRestoreWithdraw>>
 
-Next ==
+InputNext ==
     \/ OpenAmbientTurn
     \/ CloseTurn
+    \/ HandBack
     \/ \E id \in Prompts : Submit(id)
     \/ \E id \in Prompts : SubmitFailAcceptWrite(id)
     \/ \E id \in Prompts : SubmitFromComposer(id)
@@ -697,6 +774,10 @@ Next ==
     \/ FinishRestoreWithdraw
     \/ FinishRestoreComposer
 
+Next ==
+    \/ InputNext /\ UNCHANGED mergedInto
+    \/ \E new \in Prompts : MergeGroup(new)
+
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
@@ -706,16 +787,22 @@ Pending(id) == id \in MemIds \/ id \in Range(composer)
 Delivered(id) == delivered[id] > 0
 Withdrawn(id) == id \in withdrawn
 
+\* An id MergeGroup replaced lives on in the record it moved into.
+RECURSIVE Covered(_)
+Covered(id) ==
+    \/ Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in restoredToComposer)
+    \/ (mergedInto[id] # None /\ Covered(mergedInto[id]))
+
 \* Every id ever shown as accepted is, at every state after a Restart,
 \* delivered, withdrawn, pending (queued or in the composer), or already
-\* restored to the composer and withdrawn from the log.
+\* restored to the composer and withdrawn from the log, or merged into a
+\* record that is.
 \* Prompts in failedAccept (fail open, plan E8) were admitted in memory with
 \* input_id = null after record_accepted failed and therefore have no durable
 \* log record; they are excluded here because they cannot survive a crash.
 AcceptedSurvives ==
     afterRestart =>
-        \A id \in everShown \ failedAccept :
-            Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in restoredToComposer)
+        \A id \in everShown \ failedAccept : Covered(id)
 
 \* No prompt id is ever delivered more than once.
 NeverDeliveredTwice ==
@@ -756,7 +843,7 @@ RestoredInOrder ==
 NoSilentDrop ==
     ~crashed =>
         \A id \in everShown \ failedAccept :
-            Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in notices) \/ (id \in restoredToComposer)
+            Covered(id) \/ (id \in notices) \/ (mergedInto[id] # None /\ mergedInto[id] \in notices)
 
 \* No item line appears outside an open turn; accepted, withdrawn, and
 \* delivered marker records are not items.
