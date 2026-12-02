@@ -22,7 +22,7 @@
 \*     entry or the other file's (`InspectShown`, `InspectNoted`). A profile that is not JSON fails the whole inspection,
 \*     as it stops the runtime. The inspection only reads, so it adds no state: its invariants hold in every state.
 \*   - src/builtins/mcp.zig composeHostConfigs, and src/acp/sessions.zig appendMcpConfigs: the terminal app's host and an
-\*     ACP session that sets `_meta.fx.profileMcpServers` read the files with that reader and compose them with this
+\*     ACP session that sets `sh.fx/profileMcpServers` read the files with that reader and compose them with this
 \*     one function, so an entry the reader skips never hides a good one from either (`AcpKeepsGood`,
 \*     `AcpRunsWhatTheTerminalRuns`). A profile that is not JSON stops the terminal app's host, and costs an ACP
 \*     session only the profile's servers. `${VAR}` and names a terminal can't print are not classes here: they are
@@ -111,7 +111,7 @@ InspectShown(f) == IF InspectFailed THEN {} ELSE LoadedNames(f)
 InspectNoted(f) == IF InspectFailed THEN {} ELSE SkippedNames(f)
 
 \* The servers a host loads from file f: the reader's, which the terminal app's host (`loadHost`) and an ACP session that
-\* asks for the profile's servers (`_meta.fx.profileMcpServers`, sessions.zig appendMcpConfigs) both read the files with,
+\* asks for the profile's servers (`sh.fx/profileMcpServers`, sessions.zig appendMcpConfigs) both read the files with,
 \* and both compose with the same `composeHostConfigs`. So one operator says what each runs. A profile that is not JSON
 \* stops the terminal app's host load, whole; an ACP session goes on without the profile's servers.
 HostLoads(f) == LoadedNames(f)

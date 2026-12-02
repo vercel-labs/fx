@@ -137,8 +137,8 @@ A `session/set_config_option` that arrives while a turn runs is answered at once
 
 - A steer that joins a running turn holds only text content blocks. fx joins their text, which must be 1 byte to 64 KiB long. A steer that joins a running turn with any other block fails with `-32602`, and the client can send the same prompt with `"queue"`.
 - A session holds at most 64 steers and 1 MiB of steer text that no turn has taken yet. A steer past either limit fails with `-32600`, "Steering queue is full".
-- If the model is writing a reply when a steer arrives, fx stops the reply. The turn takes the steer at its next safe point, before its next model request.
-- A steer that arrives between two model requests waits for the turn's next one: after the running tool, or, when the model's reply has ended, the turn goes on with the steer instead of ending.
+- Once fx has sent the turn's model request and no tool call has started in its reply, a steer stops that request, even before the model's first byte. The turn takes the steer at its next safe point, before its next model request.
+- A steer waits only while a tool call runs, from the call's first streamed argument until the call ends, or between two model requests. It waits for the turn's next request: after the running tool, or, when the model's reply has ended, the turn goes on with the steer instead of ending.
 - When a turn takes a steer, fx sends a `user_message_chunk` update with the steer's text. Its `_meta` holds `sh.fx/steerInput`, whose `requestId` is the steer's request id.
 
 A steer that arrives while the turn finishes, after its last check for steers, and one that arrives after the turn has stopped taking input, run as the next turn. So does every steer still waiting when the client stops the turn. They run together, before any queued prompt.

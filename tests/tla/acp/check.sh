@@ -117,7 +117,7 @@
 #   bun ../drivers/acp/system_prompt/driver.ts
 #   bun ../drivers/acp/conformance/driver.ts
 #   bun ../drivers/acp/prompt_delivery/check-spec.ts
-#   bun ../drivers/acp/prompt_delivery/driver.ts   # the sh.fx rules; --model today is fx acp before them
+#   bun ../drivers/acp/prompt_delivery/driver.ts   # the sh.fx rules; --model today is fx acp before them; --self-check plants admission-not-reply
 #   bun ../drivers/acp/follow/check-spec.ts
 #   bun ../drivers/acp/follow/driver.ts   # one connection: replayed message ids
 #   bun ../drivers/acp/config_turn/check-spec.ts
