@@ -234,6 +234,9 @@ const tail_lines = 3;
 /// delays the exit by this much and no more.
 const stderr_drain_ms = 250;
 
+/// How long one drain poll of a helper's stderr waits.
+const stderr_poll_ms = 1;
+
 fn exitOf(status: u32) ?Exit {
     if (std.c.W.IFEXITED(status)) return .{ .code = std.c.W.EXITSTATUS(status) };
     if (std.c.W.IFSIGNALED(status)) return .{ .signal = @truncate(@backingInt(std.c.W.TERMSIG(status))) };
@@ -775,7 +778,7 @@ pub const Process = struct {
         while (p.stderr_done.load(.acquire) < generation and
             std.Io.Clock.awake.now(p.io).toMilliseconds() < deadline)
         {
-            try p.io.sleep(.fromMilliseconds(1), .awake);
+            try p.io.sleep(.fromMilliseconds(stderr_poll_ms), .awake);
         }
     }
 
@@ -1342,8 +1345,7 @@ fn stubbornGroup() !std.process.Child {
     return child;
 }
 
-/// Whether child `pid` has ended within `ms`, reaping it if so.
-/// The cap on a wait for a helper that is expected to be gone.
+/// The cap on a wait for a process group that the helper kills.
 const gone_wait_ms = 1_000;
 /// The cap on a wait for a helper that the test starts a round of kills for.
 const reap_wait_ms = 6_000;
@@ -1354,8 +1356,9 @@ const poll_step_ms = 10;
 /// The pause that lets a helper reach the state a test just asked for.
 const settle_ms = 40;
 
+/// Whether child `pid` has ended within `ms`, reaping it if so.
 fn endsWithin(pid: std.posix.pid_t, ms: u32) bool {
-    for (0..ms / 10) |_| {
+    for (0..ms / poll_step_ms) |_| {
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == pid) return true;
         testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake) catch {};
     }
