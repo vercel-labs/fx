@@ -1763,6 +1763,12 @@ describe("provider compaction", () => {
       await terminal.sendText("/compact");
       const scheduled = await terminal.waitForPane((text) => text.includes("Context will be compacted before your next message."), 15_000);
       expect(noteCount(scheduled, claude)).toBe(1);
+      // A second /compact only repeats the one that waits, so it notes nothing new.
+      await terminal.waitForStableComposer(10_000);
+      await terminal.sendText("/compact");
+      await terminal.waitForText("Context will be compacted before your next message.", 15_000);
+      await terminal.waitForStableComposer(10_000);
+      expect(noteCount(await terminal.captureFullScrollback(), claude)).toBe(1);
       await terminal.sendKeys("Escape");
       await terminal.waitForText("Compaction cancelled. Try /compact again when ready.", 10_000);
       await terminal.waitForStableComposer(10_000);

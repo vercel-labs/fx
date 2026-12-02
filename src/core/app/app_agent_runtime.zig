@@ -1540,15 +1540,17 @@ pub fn Runtime(comptime App: type) type {
                 deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
                 break :blk bundle.capabilities;
             } else .{};
-            showManualCompactionNote(arena, &deps, job.model);
             // A model whose provider writes the compaction block compacts
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
             if (job.provider == .gateway and deps.agent_stream_provider.providerCompaction(job.model) != null) {
+                // A /compact that repeats the one already waiting adds no compaction, so no second note.
+                if (!agent.session.agent.compaction_requested) showManualCompactionNote(arena, &deps, job.model);
                 agent.session.agent.compaction_requested = true;
                 agent.worker.settleCompactionActivity(operation_id, .{ .outcome = .no_op, .scheduled = true });
                 return;
             }
+            showManualCompactionNote(arena, &deps, job.model);
             const capabilities = deps.available_model_capabilities(deps.ctx, job.model);
             const settings = agent.worker.effectiveAgentTurnSettings();
             var provider_options = model_capabilities.resolveProviderOptionsForCapabilities(capabilities, settings.effort, settings.fast_mode);
