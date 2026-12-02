@@ -1363,14 +1363,16 @@ describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
     async () => {
       const home = createIsolatedTestHome();
       const stderrPath = join(home, "stderr.log");
-      const requests: Array<{ model: string; body: string }> = [];
-      const gateway = startDynamicFakeGateway((body) => {
-        let model = "";
-        try { model = String(JSON.parse(body).model ?? ""); } catch {}
-        requests.push({ model, body });
-        return fakeGatewayFinalText("plain reply");
-      });
+      const after = "prompt after the switch";
+      const gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(body.includes(after) ? "switched reply" : "plain reply"),
+      );
       const upper = "/MODEL anthropic/claude-opus-4.7 auto";
+      // fx names the model in the ai-language-model-id header, not in the body.
+      const modelsFor = (text: string) =>
+        gateway.requests
+          .filter((request) => request.body.includes(text))
+          .map((request) => request.headers.get("ai-language-model-id"));
       try {
         session = await TmuxSession.create({
           stderrPath,
@@ -1391,14 +1393,18 @@ describe.skipIf(!tmuxAvailable())("tui: model command case", () => {
         await session.pasteText(upper);
         await session.sendKeys("Enter");
         await session.waitForReplyAndTurnEnd("plain reply", 10_000);
-        const prompted = requests.filter((request) => request.body.includes(upper));
-        expect(prompted.length).toBeGreaterThan(0);
-        for (const request of prompted) expect(request.model).not.toContain("claude-opus-4.7");
+        expect(modelsFor(upper)).toEqual([FAKE_GATEWAY_MODEL]);
         expect(await session.capturePane()).not.toContain("Switched to anthropic/claude-opus-4.7");
 
+        await session.waitForComposer(10_000);
         await session.pasteText("/model anthropic/claude-opus-4.7 auto");
         await session.sendKeys("Enter");
         await session.waitForText("* Switched to anthropic/claude-opus-4.7", 10_000);
+        await session.waitForComposer(10_000);
+        await session.pasteText(after);
+        await session.sendKeys("Enter");
+        await session.waitForReplyAndTurnEnd("switched reply", 10_000);
+        expect(modelsFor(after)).toEqual(["anthropic/claude-opus-4.7"]);
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
