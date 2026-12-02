@@ -5018,6 +5018,50 @@ test "trace cell piece length reaches the narrowest table column" {
     try std.testing.expect(text_utils.min_secret_cell_piece_bytes <= transcript_blocks.table_min_column_width);
 }
 
+// A table's layout (boxed grid, borderless grid, or cards) depends on the
+// screen width, so the rows are checked at every width up to 120 columns.
+test "trace masks every piece of a secret that a table wraps, in every layout and width" {
+    const alloc = std.testing.allocator;
+    const random = "K3M8Q2W7Z5V1R6T4Y9U0P8L3J5H2G7F4D1S6";
+    const token = "ghp_" ++ random;
+    const sources = [_][]const u8{
+        "| Service | Token | Region |\n|---|---|---|\n| staging-api-v1-alpha-beta | " ++ token ++ " | us-east-1-prod-az1-blue |\n",
+        "| Token | Region |\n|---|---|\n| " ++ token ++ " | us-east-1-prod-alpha-beta |\n",
+        "| Region | Token |\n|---|---|\n| us-east-1-prod-alpha-beta | " ++ token ++ " |\n",
+        "| Token |\n|---|\n| " ++ token ++ " |\n",
+        "| Rank | Sev | Service | Token | Notes |\n|---|---|---|---|---|\n| 1 | P0 | staging-api | " ++ token ++ " | rotate after the incident review |\n",
+    };
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // Each masked row that still shows four bytes of the token, with its width.
+    var shown: std.ArrayList(u8) = .empty;
+    for (sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        var secrets: text_utils.SecretValues = .{};
+        try secrets.collect(arena, source);
+        try std.testing.expectEqual(@as(usize, 1), secrets.values.items.len);
+        for (3..121) |width| {
+            const out = try transcript_blocks.renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            var rows = std.mem.splitScalar(u8, try stripAnsiEscapes(arena, out), '\n');
+            while (rows.next()) |row| {
+                const trimmed = std.mem.trimEnd(u8, row, " \t\r");
+                var budget: usize = text_utils.max_piece_compare_bytes;
+                const pieces = try text_utils.maskSecretPieces(arena, trimmed, secrets.values.items, &budget);
+                const masked = try text_utils.maskSecretsCutShort(arena, pieces);
+                for (0..random.len - 3) |at| {
+                    if (std.mem.find(u8, masked, random[at..][0..4]) == null) continue;
+                    try shown.print(arena, "{d}: {s}\n", .{ width, masked });
+                    break;
+                }
+            }
+        }
+    }
+    try std.testing.expectEqualStrings("", shown.items);
+}
+
 test "trace compaction records events without file tracing" {
     const compactor = @import("../compactor/compactor.zig");
     diagnostics.resetForTest();

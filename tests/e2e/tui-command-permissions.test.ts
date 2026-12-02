@@ -2636,6 +2636,106 @@ describe("effect-aware command permissions", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TUI trace keeps no part of a secret that a borderless table wraps",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
+      // On a 40-column screen each table fits only without its box, so its
+      // columns sit two spaces apart and each secret wraps between other
+      // columns' words: in the middle of three columns, then in the first and
+      // the second of two. Each secret has its own letter.
+      const middleToken = "ghp_" + "F".repeat(60);
+      const firstToken = "sk-" + "G".repeat(60);
+      const secondToken = "github_pat_" + "H".repeat(60);
+      const runs = ["FFFFFF", "GGGGGG", "HHHHHH"];
+      const rootPrompt = "Show the borderless secret tables.";
+      const answer = [
+        "| service | token | region |",
+        "| --- | --- | --- |",
+        `| staging-api-v1-alpha-beta | ${middleToken} | us-east-1-prod-az1-blue |`,
+        "",
+        "| token | host |",
+        "| --- | --- |",
+        `| ${firstToken} | db-primary.internal.example |`,
+        "",
+        "| host | token |",
+        "| --- | --- |",
+        `| db-replica.internal.example | ${secondToken} |`,
+        "",
+        "borderless secrets done",
+      ].join("\n");
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (!body.includes(rootPrompt)) return finalText("unexpected request");
+        return finalText(answer);
+      });
+
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway, {
+          PATH: hostilePath(root),
+          TMPDIR: root.root,
+          FX_PERMISSION_MODE: "yolo",
+          FX_TRACE: "0",
+          FX_TRACE_LOG: undefined,
+          FX_TRACE_STDERR: "0",
+        }),
+        stderrPath,
+        width: 40,
+        height: 60,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText(rootPrompt);
+      await activeSession.waitForReplyAndTurnEnd("borderless secrets done", 120_000);
+      const screen = await activeSession.capturePane();
+      expect(screen).not.toContain("┌");
+      for (const run of runs) expect(screen).toContain(run);
+      for (const secret of [middleToken, firstToken, secondToken]) {
+        expect(screen).not.toContain(secret);
+      }
+
+      await activeSession.sendText("/trace");
+      await activeSession.waitForText(
+        process.platform === "darwin" ? "Clipboard copy failed" : "Trace saved at",
+        TIMEOUT,
+      );
+      const records = readFileSync(latestTraceReportPath(root.root), "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; [field: string]: unknown });
+
+      const renderer = records.find((record) => record.type === "renderer_state") as
+        | { shadow_grid?: { visible_rows?: Array<{ row: number; text: string }> } }
+        | undefined;
+      const rows = renderer?.shadow_grid?.visible_rows ?? [];
+      expect(rows.length).toBeGreaterThan(0);
+      for (const run of runs) {
+        const leaks = rows.filter((row) => row.text.includes(run)).map((row) => row.text);
+        expect(leaks).toEqual([]);
+      }
+      for (const record of records) {
+        for (const run of runs) {
+          expect(JSON.stringify(record)).not.toContain(run);
+        }
+      }
+      // The other columns' words stay.
+      const shown = rows.map((row) => row.text).join("\n");
+      expect(shown).toContain("borderless secrets done");
+      expect(shown).toContain("service");
+      expect(shown).toContain("region");
+      expect(shown).toContain("host");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    180_000,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TUI trace writes every screen row as redacted past 1024 secrets",
     async () => {
       const root = createIsolatedRoot();
