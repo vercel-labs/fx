@@ -5777,6 +5777,15 @@ describe("fx mcp call", () => {
     existsSync(root.wireLogPath)
       ? readWire(root.wireLogPath).filter((entry) => entry.message.method === "tools/call")
       : [];
+  // How many tools/call requests the server has seen, once `count` of them
+  // came or `timeoutMs` passed. The TUI shows a call's row when fx sends the
+  // call, and the server logs it only when the call arrives, so a test that
+  // sees the row waits here before it counts.
+  const waitForToolCalls = async (root: FixtureRoot, count: number, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (toolCalls(root).length < count && Date.now() < deadline) await Bun.sleep(50);
+    return toolCalls(root).length;
+  };
 
   // The trace line a call writes once it waits at the bridge for a shell call
   // to follow its command. A build without that wait never writes it.
@@ -6802,7 +6811,7 @@ describe("fx mcp call", () => {
       await tui.waitForComposer(15_000);
       await tui.sendText("Save the list to a file.");
       await tui.waitForText(`Using ${TOOL_ROW}`, 20_000);
-      expect(toolCalls(root)).toHaveLength(1);
+      expect(await waitForToolCalls(root, 1, 10_000)).toBe(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
       await tui.waitForStableComposer(10_000);
@@ -6869,14 +6878,6 @@ describe("fx mcp call", () => {
     },
     90_000,
   );
-
-  // How many tools/call requests the server has seen, once `count` of them
-  // came or `timeoutMs` passed.
-  const waitForToolCalls = async (root: FixtureRoot, count: number, timeoutMs: number) => {
-    const deadline = Date.now() + timeoutMs;
-    while (toolCalls(root).length < count && Date.now() < deadline) await Bun.sleep(50);
-    return toolCalls(root).length;
-  };
 
   // A command waits for the file go, then makes one call. Its run returns at
   // once. The test writes go after that, and answers with an interact, which
@@ -7069,7 +7070,7 @@ describe("fx mcp call", () => {
         60_000,
       );
       expect(running).toContain(`Using ${TOOL_ROW}`);
-      expect(toolCalls(root)).toHaveLength(1);
+      expect(await waitForToolCalls(root, 1, 10_000)).toBe(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
       expect(await waitForFileText(afterCancelPath, "after_cancel", 20_000)).toBe(true);
