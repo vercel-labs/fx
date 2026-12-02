@@ -11,6 +11,7 @@ const upgrade_helpers = @import("../upgrade/upgrade_helpers.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
+const shell_runtime = @import("../../ui/shell_runtime.zig");
 
 pub const ApplyOutcome = enum {
     not_ready,
@@ -225,7 +226,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime")) {
                 if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
             }
-            const state = app.terminal.pollInput(0) catch |err| {
+            const state = app.terminal.peekInput() catch |err| {
                 debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
                 return false;
             };
@@ -949,7 +950,7 @@ const TestTerminal = struct {
         return self.full_transcript_active;
     }
 
-    fn pollInput(self: TestTerminal, _: i32) !PollResult {
+    fn peekInput(self: TestTerminal) !PollResult {
         return .{ .readable = self.readable, .hung_up = self.hung_up };
     }
 };
@@ -1172,6 +1173,30 @@ fn currentExecutablePathForTest(
     if (executable_path.len > executable_buf.len) return error.PathTooLong;
     @memcpy(executable_buf[0..executable_path.len], executable_path);
     return executable_buf[0..executable_path.len];
+}
+
+const WakeKeepingUpgradeTestApp = struct {
+    terminal: shell_runtime.TerminalState = .{},
+};
+
+test "app_upgrade_runtime's typed-input check leaves a resize wake for the event loop" {
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (wake_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const wake = [_]u8{1};
+    try std.testing.expectEqual(@as(isize, 1), std.c.write(wake_pipe[1], &wake, 1));
+    var app = WakeKeepingUpgradeTestApp{ .terminal = .{ .stdin_fd = stdin_pipe[0], .resize_wake_pipe = wake_pipe } };
+
+    try std.testing.expect(!Runtime(WakeKeepingUpgradeTestApp).terminalInputWaiting(&app));
+
+    var fds = [_]std.posix.pollfd{.{ .fd = wake_pipe[0], .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 0));
 }
 
 test "app_upgrade_runtime waits for idle while another agent needs the user, and never refuses" {

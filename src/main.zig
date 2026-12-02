@@ -3852,11 +3852,7 @@ const App = struct {
         }
         const input_now_ms = io_mod.milliTimestamp();
         try InputAppRuntime.expireTerminalInputGestures(self, self.screenAgent(), input_now_ms);
-        const terminal_input = self.terminal_input_runtime.flushTerminalAction(
-            input_now_ms,
-            input_escape_timeout_ms,
-            InputAppRuntime.terminalPasteActive(self),
-        );
+        const terminal_input = InputAppRuntime.flushQuietTerminalAction(self, input_now_ms, input_escape_timeout_ms);
         try self.routeTerminalInputIngress(terminal_input);
         // Posts go first, before any agent's events, the shown one's too. A
         // message carries who started the turn that sent it
