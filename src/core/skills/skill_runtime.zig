@@ -3763,7 +3763,7 @@ fn catalogDescriptionCut(text: []const u8, max_characters: usize) DescriptionCut
             if (space >= room / 2) end = space;
         }
     }
-    return .{ .end = std.mem.trimEnd(u8, text[0..end], " ,;:").len, .shortened = true };
+    return .{ .end = std.mem.trimEnd(u8, text[0..end], ",;:" ++ std.ascii.whitespace).len, .shortened = true };
 }
 
 fn skillDescriptionPrefix(text: []const u8, max_characters: usize) usize {
@@ -5167,6 +5167,21 @@ test "catalog descriptions end at a whole word and mark the cut" {
     const accented_cut = catalogDescriptionCut(accented, limit);
     try std.testing.expect(std.unicode.utf8ValidateSlice(accented[0..accented_cut.end]));
     try std.testing.expect(std.mem.endsWith(u8, accented[0..accented_cut.end], "café"));
+}
+
+test "catalog descriptions drop a line break and the punctuation before it at a cut" {
+    const limit = context_limits.catalog_skill_description_characters;
+    const room = limit - description_cut_marker.len;
+    // A block description keeps its line breaks. Each cut below lands right
+    // after the break, so the break and the punctuation before it go too.
+    const after_newline = text_utils.repeat("n", room - 1) ++ "\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 1, .shortened = true }, catalogDescriptionCut(after_newline, limit));
+    const after_comma = text_utils.repeat("c", room - 2) ++ ",\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_comma, limit));
+    const after_semicolon = text_utils.repeat("s", room - 2) ++ ";\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_semicolon, limit));
+    const after_colon = text_utils.repeat("o", room - 2) ++ ":\n" ++ text_utils.repeat("m", 300);
+    try std.testing.expectEqual(DescriptionCut{ .end = room - 2, .shortened = true }, catalogDescriptionCut(after_colon, limit));
 }
 
 test "skill catalog marks a description it shortened" {
