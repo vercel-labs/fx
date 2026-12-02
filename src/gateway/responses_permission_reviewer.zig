@@ -118,7 +118,7 @@ pub fn buildPayloadForTest(
     build_fn: BuildFn,
 ) ![]u8 {
     var runtime = Runtime{
-        .input = .{},
+        .input = .{ .route = .public },
         .adapter = .{
             .source = .ai_gateway_api_key,
             .model = model,
@@ -146,6 +146,7 @@ fn validateUnavailable(_: Allocator, _: permission_auto_classifier.ProviderInput
 test "host-managed permission review accepts absent local credential metadata" {
     try std.testing.expect(reviewInputFailure(.{
         .credential_source = .host_managed,
+        .route = .public,
     }, true) == null);
 }
 
@@ -243,6 +244,7 @@ fn sendReview(
             .{ .direct = .{
                 .secret_bytes = runtime.input.credential,
                 .source = runtime.adapter.source,
+                .route = runtime.input.route,
                 .account_id = runtime.input.account_id,
                 .tenant_context = runtime.input.tenant,
             } },
@@ -419,7 +421,7 @@ test "direct review maps every post-admission outcome" {
 
     for (cases) |case| {
         var runtime = Runtime{
-            .input = .{},
+            .input = .{ .route = .public },
             .adapter = .{
                 .source = .chatgpt_subscription,
                 .model = "gpt-review",

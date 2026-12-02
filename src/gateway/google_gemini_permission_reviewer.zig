@@ -109,6 +109,7 @@ fn testRequest() permission_auto_classifier.ReviewRequest {
 
 fn testInput(reviewer_model: []const u8) permission_auto_classifier.ProviderInput {
     return .{
+        .route = .public,
         .credential = "test-key",
         .credential_source = .gemini_api_key,
         .reviewer_model = reviewer_model,

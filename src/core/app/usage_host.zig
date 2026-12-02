@@ -99,7 +99,7 @@ pub fn credential(auth: *const auth_runtime.Runtime, label_buf: *LabelBuffer) ?u
         });
         return null;
     };
-    const mapped = fromParts(current.source, current.api_key, current.gateway_team, current.team_slug, current.account, label_buf);
+    const mapped = fromParts(current.source, current.route, current.api_key, current.gateway_team, current.team_slug, current.account, label_buf);
     if (mapped == null) debug_trace.logf("usage", "gateway credential not usable: source={s}", .{@tagName(current.source)});
     return mapped;
 }
@@ -119,11 +119,12 @@ pub fn missingReason(auth: *const auth_runtime.Runtime) usage.Unavailable {
 /// The same mapping for a credential loaded without the auth runtime, as
 /// `fx usage` does. Borrows from `c` and `label_buf`.
 pub fn fromCredential(c: credentials.Credential, label_buf: *LabelBuffer) ?usage.Credential {
-    return fromParts(c.source, c.token, c.gatewayTeam(), c.team_slug, c.account_id, label_buf);
+    return fromParts(c.source, c.gatewayRoute(), c.token, c.gatewayTeam(), c.team_slug, c.account_id, label_buf);
 }
 
 fn fromParts(
     source: credentials.Source,
+    route: types.GatewayRoute,
     token: ?[]const u8,
     team: ?[]const u8,
     team_slug: ?[]const u8,
@@ -131,6 +132,12 @@ fn fromParts(
     label_buf: *LabelBuffer,
 ) ?usage.Credential {
     const bearer = token orelse return null;
+    const gateway: usage.Gateway = switch (route) {
+        .public => .public,
+        .endpoint => |endpoint| .{ .endpoint = endpoint.base },
+        // A selected gateway with no usable address reads no usage at all.
+        .unavailable => return null,
+    };
     return switch (source) {
         .fx_login => .{
             .scope = .member,
@@ -138,6 +145,7 @@ fn fromParts(
             .team = team,
             .subject = account orelse team orelse "",
             .label = std.mem.print(label_buf, "{s} (fx login)", .{types.displayGatewayTeam(team_slug, team) orelse "no team"}) catch "fx login",
+            .gateway = gateway,
         },
         .stored_key, .ai_gateway_api_key => .{
             .scope = .api_key,
@@ -145,6 +153,7 @@ fn fromParts(
             .team = null,
             .subject = bearer,
             .label = if (source == .ai_gateway_api_key) "API key (AI_GATEWAY_API_KEY)" else "API key (stored)",
+            .gateway = gateway,
         },
         .chatgpt_subscription => .{
             .scope = .codex,
@@ -153,6 +162,7 @@ fn fromParts(
             .subject = account orelse bearer,
             .account_id = account,
             .label = "codex (ChatGPT)",
+            .gateway = .public,
         },
         .grok_subscription => .{
             .scope = .grok,
@@ -161,6 +171,7 @@ fn fromParts(
             .subject = account orelse bearer,
             .account_id = account,
             .label = "grok (xAI)",
+            .gateway = .public,
         },
         else => null,
     };
@@ -204,8 +215,12 @@ fn send(
     cancel: *std.atomic.Value(bool),
     pulse: ?stream_provider.CooperativePulse,
 ) usage.FetchError!usage.Response {
+    var gateway_base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
     const origin = switch (request.service) {
-        .gateway => client.gatewayBaseUrl(),
+        .gateway => |*gateway| switch (gateway.*) {
+            .public => client.gatewayBaseUrl(),
+            .endpoint => |*base| base.copyTo(&gateway_base_buf),
+        },
         .vercel_api => vercelApiOrigin(),
         .chatgpt => chatgptOrigin(),
         .grok => grokOrigin(),
@@ -278,13 +293,13 @@ test "a refused /usage sign-in renews only to a newer stored token for the same 
 
 test "the usage label names a login's team only by a valid team name" {
     var bad_buf: LabelBuffer = undefined;
-    const bad = fromParts(.fx_login, "token", "team_123", "\x1b]2;title\x07", null, &bad_buf).?;
+    const bad = fromParts(.fx_login, .public, "token", "team_123", "\x1b]2;title\x07", null, &bad_buf).?;
     try std.testing.expectEqualStrings("team_123 (fx login)", bad.label);
     var good_buf: LabelBuffer = undefined;
-    const good = fromParts(.fx_login, "token", "team_123", "vercel-labs", null, &good_buf).?;
+    const good = fromParts(.fx_login, .public, "token", "team_123", "vercel-labs", null, &good_buf).?;
     try std.testing.expectEqualStrings("vercel-labs (fx login)", good.label);
     var neither_buf: LabelBuffer = undefined;
-    const neither = fromParts(.fx_login, "token", "team 123", "\xe2\x80\xaeslug", null, &neither_buf).?;
+    const neither = fromParts(.fx_login, .public, "token", "team 123", "\xe2\x80\xaeslug", null, &neither_buf).?;
     try std.testing.expectEqualStrings("no team (fx login)", neither.label);
 }
 
@@ -304,7 +319,7 @@ fn sendUsageAnswer(answer: []const u8) !usage.Response {
     const env = try raw_answer_testing.Env.install(alloc, &[_][2][]const u8{.{ "FX_GATEWAY_BASE_URL", base }});
     defer env.deinit();
     var cancel = std.atomic.Value(bool).init(false);
-    const result = send(alloc, .{ .service = .gateway, .path = "/v1/report", .bearer = "usage-key", .team = null }, &cancel, null);
+    const result = send(alloc, .{ .service = .{ .gateway = .public }, .path = "/v1/report", .bearer = "usage-key", .team = null }, &cancel, null);
     try server.finish();
     return result;
 }
@@ -331,4 +346,47 @@ test "a usage answer larger than the size cap reads as a bad response" {
     @memcpy(answer[0..head.len], head);
     @memset(answer[head.len..], 'x');
     try std.testing.expectError(error.BadResponse, sendUsageAnswer(answer));
+}
+
+test "usage goes to the gateway its request names" {
+    const alloc = std.testing.allocator;
+    var fixture = try client.TestModelCatalogFixture.init();
+    defer fixture.deinit();
+    try fixture.start();
+    try std.testing.expect(fixture.waitForAcceptStart(5000));
+    var map = std.process.Environ.Map.init(alloc);
+    defer map.deinit();
+    try map.put("FX_GATEWAY_BASE_URL", "http://127.0.0.1:9");
+    io_mod.setEnvironMap(&map);
+    defer io_mod.resetEnvironForTest();
+    var cancel = std.atomic.Value(bool).init(false);
+
+    // The same key on the public route follows today's rules: the override.
+    try std.testing.expectError(error.Unavailable, send(alloc, .{
+        .service = .{ .gateway = .public },
+        .path = "/v1/report",
+        .bearer = "endpoint-key",
+        .team = null,
+    }, &cancel, null));
+    try std.testing.expect(fixture.requestLine() == null);
+
+    var base_buf: [64]u8 = undefined;
+    const response = try send(alloc, .{
+        .service = .{ .gateway = .{ .endpoint = try types.gateway_route.Url.init(try fixture.baseUrl(&base_buf)) } },
+        .path = "/v1/report",
+        .bearer = "endpoint-key",
+        .team = null,
+    }, &cancel, null);
+    defer alloc.free(response.body);
+    try std.testing.expect(std.mem.startsWith(u8, fixture.requestLine().?, "GET /v1/report "));
+    try std.testing.expectEqualStrings("Bearer endpoint-key", fixture.capturedHeaderValue("authorization").?);
+}
+
+test "a selected gateway with no usable address reads no usage" {
+    var buf: LabelBuffer = undefined;
+    try std.testing.expect(fromParts(.ai_gateway_api_key, .unavailable, "key", null, null, null, &buf) == null);
+    const endpoint: types.GatewayRoute = .{ .endpoint = try types.gateway_route.resolve("http://127.0.0.1:8787", .{}) };
+    const mapped = fromParts(.ai_gateway_api_key, endpoint, "key", null, null, null, &buf).?;
+    var base_buf: [types.gateway_route.max_url_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("http://127.0.0.1:8787", mapped.gateway.endpoint.copyTo(&base_buf));
 }

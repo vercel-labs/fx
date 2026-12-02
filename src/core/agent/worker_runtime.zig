@@ -362,6 +362,7 @@ pub const QueuedPrompt = struct {
     /// slug; fx then names the team by `gateway_team`.
     gateway_team_label: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     account_id: ?[]u8 = null,
     permission_mode: types.PermissionMode,
     history: []types.HistoryTurn,
@@ -403,6 +404,7 @@ pub const ContextCompactionTask = struct {
     api_key: []u8,
     gateway_team: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     account_id: ?[]u8 = null,
     history: []types.HistoryTurn,
     unversioned_history_count: usize = std.math.maxInt(usize),
@@ -5026,6 +5028,7 @@ test "manual compaction is a typed worker item and not a prompt" {
     defer runtime.deinit(alloc);
 
     const task = ContextCompactionTask{
+        .route = .public,
         .model = try alloc.dupe(u8, "provider/model"),
         .api_key = try alloc.dupe(u8, "key"),
         .history = try alloc.alloc(types.HistoryTurn, 0),
@@ -5051,6 +5054,7 @@ test "session transition queue clearing settles only the dropped compaction iden
             var runtime: WorkerRuntime = .{};
             defer runtime.deinit(alloc);
             try runtime.enqueueContextCompaction(.{
+                .route = .public,
                 .turn_id = 41,
                 .model = try alloc.dupe(u8, "provider/model"),
                 .api_key = try alloc.dupe(u8, "key"),
@@ -5090,6 +5094,7 @@ test "queued manual compaction can be cancelled before worker execution" {
     defer runtime.deinit(alloc);
 
     const task = ContextCompactionTask{
+        .route = .public,
         .model = try alloc.dupe(u8, "provider/model"),
         .api_key = try alloc.dupe(u8, "key"),
         .history = try alloc.alloc(types.HistoryTurn, 0),
@@ -5110,6 +5115,7 @@ test "running manual compaction cancellation uses the worker cancel flag" {
     defer runtime.deinit(alloc);
 
     const task = ContextCompactionTask{
+        .route = .public,
         .model = try alloc.dupe(u8, "provider/model"),
         .api_key = try alloc.dupe(u8, "key"),
         .history = try alloc.alloc(types.HistoryTurn, 0),
@@ -6442,6 +6448,7 @@ fn freeToolResultMemory(
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {
     return .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, model),
@@ -6746,6 +6753,7 @@ test "interactive prompt during running manual compaction waits without cancelli
     defer runtime.deinit(alloc);
 
     try runtime.enqueueContextCompaction(.{
+        .route = .public,
         .turn_id = 41,
         .model = try alloc.dupe(u8, "provider/model"),
         .api_key = try alloc.dupe(u8, "key"),
@@ -7262,6 +7270,7 @@ test "failed steering admission does not cancel the active turn" {
     );
     const prompt = QueuedPrompt{
         .author = .user,
+        .route = .public,
         .prompt = @constCast("retain me"),
         .images = &.{},
         .model = @constCast("model"),
@@ -7854,6 +7863,7 @@ test "snapshotSteeringPresentation hides a queued continued turn's prompt" {
 
 test "previewsAsSteering and pendingFeedbackText cover all exclusion and skill-binding branches" {
     const base: QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .prompt = @constCast("hello"),
         .images = &.{},
@@ -9675,7 +9685,7 @@ test "adoptTurnSettings frees the old lists and points queued prompts at the new
     var worker = WorkerRuntime{};
     defer worker.deinit(alloc);
     worker.adoptTurnSettings(alloc, try (AgentTurnSettings{ .provider_order = &.{"old"}, .review_model = "old/model" }).clone(alloc));
-    var queued: QueuedPrompt = .{ .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} };
+    var queued: QueuedPrompt = .{ .route = .public, .author = .user, .prompt = &.{}, .images = &.{}, .model = &.{}, .api_key = &.{}, .permission_mode = .auto, .history = &.{}, .grants = &.{} };
     queued.agent_settings = worker.agent_turn_settings;
     try worker.queued_prompts.append(alloc, queued);
     // The prompt borrows everything it names; the worker frees only the list.
@@ -11739,7 +11749,7 @@ test "the commit gate holds a prompt a user typed until the commit, and neither 
     try finishedTurnWithMissedMail(alloc, &compacting);
     var no_bytes: [0]u8 = .{};
     var no_history: [0]types.HistoryTurn = .{};
-    compacting.queued_context_compaction = .{ .turn_id = 4, .model = &no_bytes, .api_key = &no_bytes, .history = &no_history };
+    compacting.queued_context_compaction = .{ .route = .public, .turn_id = 4, .model = &no_bytes, .api_key = &no_bytes, .history = &no_history };
     try std.testing.expect(compacting.commitGateRemainingMsLocked() == null);
     compacting.queued_context_compaction = null;
 
@@ -11787,7 +11797,7 @@ test "the worker says its gate waits for a commit only while it holds mail or a 
     try finishedTurnWithMissedMail(alloc, &compacting);
     var no_bytes: [0]u8 = .{};
     var no_history: [0]types.HistoryTurn = .{};
-    compacting.queued_context_compaction = .{ .turn_id = 4, .model = &no_bytes, .api_key = &no_bytes, .history = &no_history };
+    compacting.queued_context_compaction = .{ .route = .public, .turn_id = 4, .model = &no_bytes, .api_key = &no_bytes, .history = &no_history };
     try std.testing.expect(!compacting.commitGateWaitsForCommit());
     compacting.queued_context_compaction = null;
 

@@ -171,6 +171,7 @@ pub fn handleNewLibfxSession(
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
         .credential_source = state.credential_source,
+        .gateway_route = state.gateway_route,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
         .max_tool_result_bytes = state.max_tool_result_bytes,
@@ -228,6 +229,7 @@ pub fn handleNewWasmSession(state: *server.ServerState, alloc: Allocator, msg: *
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
         .credential_source = state.credential_source,
+        .gateway_route = state.gateway_route,
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
@@ -336,6 +338,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
     Host.expected_revision_matched = false;
     const alloc = std.testing.allocator;
     var state = server.ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = acpSessionTestConfig(),
         .writer = jsonrpc.Writer.init(),
@@ -343,6 +346,7 @@ test "ACP ultrafast WASM saves preserve baselines and failed preference writes r
         .configured_ultrafast_mode = true,
     };
     var active = server.ActiveSessionState{
+        .gateway_route = .public,
         .session_id = @constCast("wasm-test"),
         .wasm_state = try freshAcpState(&state, alloc, "/workspace"),
         .model = @constCast("openai/test"),
@@ -691,6 +695,7 @@ pub fn handleLoadWasmSession(state: *server.ServerState, alloc: Allocator, msg: 
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
         .credential_source = state.credential_source,
+        .gateway_route = state.gateway_route,
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
@@ -1397,6 +1402,7 @@ fn activateSession(state: *server.ServerState, activation: SessionActivation) !v
         .workspace_root = state.workspace_root,
         .api_key = state.api_key,
         .credential_source = state.credential_source,
+        .gateway_route = state.gateway_route,
         .credential_refresh_after_ms = state.credential_refresh_after_ms,
         .account_id = state.account_id,
         .agent_step_limit = state.agent_step_limit,
@@ -3461,6 +3467,7 @@ fn initAcpSessionTestState(
     errdefer alloc.free(configured_model);
 
     return .{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = acpSessionTestConfig(),
         .writer = .{ .stdout = capture },
@@ -4376,6 +4383,7 @@ test "eb03: failed ACP restore notice still withdraws accepted inputs" {
     state.writer = jsonrpc.Writer.initCallback(&sink, FailingWriter.write);
     const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, sid),
         .v2 = reopened,
         .model = try alloc.dupe(u8, "m"),
@@ -4488,6 +4496,7 @@ test "eb03: notifyPendingAcceptedInputs scans without holding session_write_mute
     };
 
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, sid),
         .v2 = reopened,
         .model = try alloc.dupe(u8, "m"),
@@ -4575,6 +4584,7 @@ test "eb03: failed ACP pending input scan sends error chunk and leaves records p
 
     const reopened = try session_adapter.Session.resumeSession(alloc, &state.sessions_v2.?, .{ .id = sid }, workspace_path, .acp);
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, sid),
         .v2 = reopened,
         .model = try alloc.dupe(u8, "m"),
@@ -4671,6 +4681,7 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
     try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
 
     var state: server.ServerState = .{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = .{
             .default_model = "m",
@@ -4713,6 +4724,7 @@ test "ACP profileMcpServers loads mod MCP servers and clash notes through shared
 test "ACP writeAvailableCommandsArray advertises native commands only outside minimal kernel" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     var state: server.ServerState = .{
+        .gateway_route = .public,
         .alloc = std.testing.allocator,
         .cfg = .{
             .default_model = "m",

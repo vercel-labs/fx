@@ -2374,7 +2374,7 @@ pub fn Runtime(comptime App: type) type {
             var credential = task.credential;
             task.credential = null;
             defer if (credential) |*value| value.deinit(app.alloc);
-            const access: credentials.CatalogAccess = if (hostManagesAuth(app)) .host_managed else credentials.catalogAccessForCredentialAndAccount(credential.?.source, credential.?.token, credential.?.gatewayTeam(), credential.?.accountId());
+            const access: credentials.CatalogAccess = if (hostManagesAuth(app)) .host_managed else credentials.catalogAccessForCredentialAndAccount(credential.?.source, credential.?.token, credential.?.gatewayTeam(), credential.?.accountId(), credential.?.gatewayRoute());
             const owned_model = try app.alloc.dupe(u8, selected_model);
             defer app.alloc.free(owned_model);
 
@@ -4067,7 +4067,7 @@ const TestAuth = struct {
 
     fn modelCatalogAccess(self: *const TestAuth) credentials.CatalogAccess {
         return if (self.catalog_ready)
-            credentials.catalogAccessForCredential(.fx_login, "refreshed-key", "team_123")
+            credentials.catalogAccessForCredential(.fx_login, "refreshed-key", "team_123", .public)
         else
             .{ .public_only = .fx_login_team_required };
     }

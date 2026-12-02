@@ -562,7 +562,7 @@ test "token pass check: a run that saves nothing starts from the saved answer an
 
         var credits: HeldCredits = .{ .has_pass = true };
         var check: Check = .{ .named = named, .home = home, .use = use };
-        check.begin(alloc, credits.provider(), .{ .credential = "credential", .tenant = "tenant" });
+        check.begin(alloc, credits.provider(), .{ .route = .public, .credential = "credential", .tenant = "tenant" });
         // A failed check below must not leave the lookup reading `credits`
         // after this scope; a second `finish` does nothing.
         errdefer {

@@ -752,6 +752,7 @@ const TestRequestState = struct {
     ) stream_provider.ModelRequest {
         return .{
             .credential = .{ .direct = .{
+                .route = .public,
                 .secret_bytes = secret_value,
                 .source = source,
             } },

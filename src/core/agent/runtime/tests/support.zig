@@ -110,6 +110,7 @@ pub const VisionAgentToolRuntime = struct {
 
     fn context(self: *VisionAgentToolRuntime) tool_runtime.Context {
         return .{
+            .route = .public,
             .workspace_root = self.workspace_root,
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
@@ -2290,6 +2291,7 @@ pub const PromptFixture = struct {
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
             .author = .user,
+            .route = .public,
             .prompt = @constCast("user prompt"),
             .images = self.images[0..],
             .model = @constCast("anthropic/claude-opus-4.6"),

@@ -269,6 +269,7 @@ pub const ActiveSessionState = struct {
     workspace_root: []const u8,
     api_key: []const u8,
     credential_source: ?types.CredentialSource = null,
+    gateway_route: types.GatewayRoute,
     credential_refresh_after_ms: ?i64 = null,
     account_id: ?[]const u8 = null,
     agent_step_limit: usize,
@@ -386,6 +387,7 @@ pub const ServerState = struct {
     workspace_access: workspace_access.WorkspaceAccess = .{},
     api_key: []u8 = &.{},
     credential_source: ?types.CredentialSource = null,
+    gateway_route: types.GatewayRoute,
     gateway_source_preference: ?types.CredentialSource = null,
     credential_refresh_after_ms: ?i64 = null,
     account_id: ?[]u8 = null,
@@ -459,7 +461,7 @@ pub const ServerState = struct {
     capability_resolver: gateway_provider.CapabilityResolver = .{},
     terminate_connection: bool = false,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
-    web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{}),
+    web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{ .route = .public }),
     lifecycle_runtime: hooks.Runtime = hooks.Runtime.init(std.heap.c_allocator),
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     /// The user's hooks runtime for this connection, or null when hooks are off or on Wasm.
@@ -615,6 +617,7 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
     state.api_key = credential.token;
     credential.token = &.{};
     state.credential_source = credential.source;
+    state.gateway_route = credential.gatewayRoute();
     state.credential_refresh_after_ms = credential.refresh_after_ms;
     state.account_id = credential.account_id;
     credential.account_id = null;
@@ -629,6 +632,7 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
     if (state.active_session) |*active| {
         active.api_key = state.api_key;
         active.credential_source = state.credential_source;
+        active.gateway_route = state.gateway_route;
         active.credential_refresh_after_ms = state.credential_refresh_after_ms;
         active.account_id = state.account_id;
     }
@@ -648,6 +652,7 @@ fn pointWebSearchAtSession(state: *ServerState) void {
     state.web_search_runtime.configure(.{
         .api_key = session.api_key,
         .credential_source = session.credential_source,
+        .route = session.gateway_route,
         .gateway_team = state.gateway_team,
         .worker_model = session.model,
         .gateway_retry_count = state.cfg.gateway_retry_count,
@@ -665,11 +670,13 @@ pub fn selectCredentialForProvider(
         state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
         defer state.subagent_authority_mutex.unlock(io_mod.getIo());
         state.credential_source = .host_managed;
+        state.gateway_route = .public;
         state.credential_refresh_after_ms = null;
         state.account_id = null;
         state.gateway_team = null;
         if (state.active_session) |*active| {
             active.credential_source = .host_managed;
+            active.gateway_route = .public;
             active.credential_refresh_after_ms = null;
             active.api_key = &.{};
             active.account_id = null;
@@ -1146,6 +1153,7 @@ fn postAcpReport(
         .images = &.{},
         .model = &.{},
         .api_key = &.{},
+        .route = .public,
         .permission_mode = .ask,
         .history = &.{},
         .grants = &.{},
@@ -1308,7 +1316,9 @@ fn serve(
         .cfg = cfg,
         .writer = writer_value,
         .owns_process = owns_process,
+        .gateway_route = .public,
         .web_search_runtime = web_search_runtime.Runtime.init(.{
+            .route = .public,
             .provider = cfg.provider_set.gateway.fx_search,
         }),
         .terminal_client = terminal_client_runtime.Runtime.init(
@@ -3448,7 +3458,7 @@ fn startTokenPassCheck(state: *ServerState, alloc: Allocator, model_source: conf
     state.token_pass_run.?.begin(
         alloc,
         state.cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
-        .{ .credential = api_key, .credential_source = source, .tenant = state.gateway_team },
+        .{ .credential = api_key, .credential_source = source, .route = state.gateway_route, .tenant = state.gateway_team },
     );
     if (model_source != .compiled_default or state.process_model_override) return;
     state.token_pass_start = .{ .fast_mode = state.fast_mode, .ultrafast_mode = state.ultrafast_mode };
@@ -3540,6 +3550,7 @@ const TokenPassFixture = struct {
         self.api_key = "vck_example".*;
         self.credits = .{ .has_pass = true };
         self.state = .{
+            .gateway_route = .public,
             .alloc = alloc,
             .cfg = undefined,
             .writer = jsonrpc.Writer.init(),
@@ -4054,6 +4065,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (state.gateway_team) |team| state.alloc.free(team);
         state.api_key = &.{};
         state.credential_source = .host_managed;
+        state.gateway_route = .public;
         state.credential_refresh_after_ms = null;
         state.account_id = null;
         state.gateway_team = null;
@@ -4270,6 +4282,7 @@ fn serverCatalogInput(state: *const ServerState, cancel_flag: ?*std.atomic.Value
                 state.api_key,
                 state.gateway_team,
                 state.account_id,
+                state.gateway_route,
             ),
         .endpoint = state.cfg.gateway_models_path,
         .cancel_flag = cancel_flag,
@@ -4572,6 +4585,7 @@ test "ACP answers an ultrafast override without waiting out a model catalog that
     var capture = Capture{};
     var model = "openai/gpt-5.5".*;
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = std.testing.allocator,
         .cfg = undefined,
         .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
@@ -4630,6 +4644,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
     var catalog = RefreshingCatalog{};
     var model = "openai/gpt-5.5".*;
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = std.testing.allocator,
         .cfg = undefined,
         .writer = jsonrpc.Writer.init(),
@@ -4946,6 +4961,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     staged_credential.?.token,
                     staged_credential.?.gatewayTeam(),
                     staged_credential.?.accountId(),
+                    staged_credential.?.gatewayRoute(),
                 );
             // Provider selection is independent of earlier prompt cancellation.
             var catalog_cancel_flag = std.atomic.Value(bool).init(false);
@@ -5015,7 +5031,9 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                 adoptServerCredential(state, credential);
             } else {
                 state.credential_source = .host_managed;
+                state.gateway_route = .public;
                 session.credential_source = .host_managed;
+                session.gateway_route = .public;
                 session.api_key = &.{};
                 session.account_id = null;
             }
@@ -5169,6 +5187,7 @@ pub fn refreshModelCatalogForOptions(state: *ServerState) !void {
                 active.api_key,
                 state.gateway_team,
                 active.account_id,
+                active.gateway_route,
             ),
         .endpoint = state.cfg.gateway_models_path,
         .cancel_flag = &watch.cancelled,
@@ -5484,6 +5503,7 @@ fn dropUnsupportedSpeeds(
 
 test "ACP ultrafast disable applies to volatile SDK sessions without a durable store" {
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = std.testing.allocator,
         .cfg = undefined,
         .writer = jsonrpc.Writer.init(),
@@ -5885,6 +5905,7 @@ test "applySessionMode uses registered mode policy and ignores unknown modes" {
         .modes = mode_specs[0..],
     };
     var session = ActiveSessionState{
+        .gateway_route = .public,
         .session_id = @constCast("session"),
         .model = @constCast("model"),
         .mode = registry.default_mode_id,
@@ -6088,6 +6109,7 @@ test "initialize sent again after a cancel in its catalog wait frees what the fi
     cfg.fast_override = true;
     cfg.provider_set.gateway.model_catalog = .{ .context = &catalog, .fetch_fn = HeldCatalog.fetch, .reports_connection = true };
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = cfg,
         .writer = jsonrpc.Writer.initCallback(null, Discard.write),
@@ -6184,6 +6206,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
         fn write(_: ?*anyopaque, _: []const u8) !void {}
     };
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.initCallback(null, Discard.write),
@@ -6191,6 +6214,7 @@ test "an ACP steer that cuts the reply short is no turn cancel, and the client's
     state.cfg.minimal_kernel = true;
     defer state.pending_outbound.deinit(alloc);
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = @constCast("session"),
         .model = @constCast("model"),
         .mode = "default",
@@ -6235,6 +6259,7 @@ test "ACP outbound waiters resolve to deny on cancellation" {
     };
     var capture = Capture{};
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = std.testing.allocator,
         .cfg = undefined,
         .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
@@ -6259,6 +6284,7 @@ test "ACP outbound waiters resolve to deny on cancellation" {
 test "ACP outbound responses correlate out of order and ignore unknown ids" {
     const alloc = std.testing.allocator;
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.init(),
@@ -6292,6 +6318,7 @@ test "ACP outbound responses correlate out of order and ignore unknown ids" {
 test "ACP outbound requests return ids across kinds and cancel existing waiters on handleCancel" {
     const alloc = std.testing.allocator;
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.init(),
@@ -6320,6 +6347,7 @@ test "ACP outbound requests return ids across kinds and cancel existing waiters 
 test "ACP closeOutboundOnEof blocks new outbound requests while cancelling waiting ones" {
     const alloc = std.testing.allocator;
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.init(),
@@ -6356,12 +6384,14 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     const alloc = std.testing.allocator;
     var capture = Capture{};
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
     };
     defer state.pending_outbound.deinit(alloc);
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = @constCast("session"),
         .model = @constCast("model"),
         .mode = "ask",
@@ -6404,6 +6434,7 @@ test "ACP legacy URL publication owns partial allocations" {
     const Case = struct {
         fn run(alloc: Allocator) !void {
             var state = ServerState{
+                .gateway_route = .public,
                 .alloc = alloc,
                 .cfg = undefined,
                 .writer = jsonrpc.Writer.init(),
@@ -6439,6 +6470,7 @@ test "ACP legacy URL publication owns partial allocations" {
 test "ACP legacy URL state requires consent and completion" {
     const alloc = std.testing.allocator;
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.init(),
@@ -6694,7 +6726,7 @@ test "ACP publishes an account-bound refreshed Codex token for later prompts" {
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.web_search_runtime = web_search_runtime.Runtime.init(.{});
+    state.web_search_runtime = web_search_runtime.Runtime.init(.{ .route = .public });
     state.cfg.gateway_retry_count = 0;
     state.cfg.gateway_chat_url = "";
     state.api_key = try alloc.dupe(u8, "stale-token");
@@ -6747,7 +6779,7 @@ test "ACP rejects a refreshed Gateway login for another team and takes one for t
     var state: ServerState = undefined;
     state.alloc = alloc;
     state.subagent_authority_mutex = .init;
-    state.web_search_runtime = web_search_runtime.Runtime.init(.{});
+    state.web_search_runtime = web_search_runtime.Runtime.init(.{ .route = .public });
     state.cfg.gateway_retry_count = 0;
     state.cfg.gateway_chat_url = "";
     state.api_key = try alloc.dupe(u8, "stale-token");
@@ -6876,12 +6908,14 @@ test "eb03: ACP steering records input_accepted unless session journal declares 
     defer capture.close(io_mod.getIo());
 
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = .{ .stdout = capture },
     };
     state.cfg.minimal_kernel = false;
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, v2.id()),
         .v2 = v2,
         .model = try alloc.dupe(u8, "m"),
@@ -6972,12 +7006,14 @@ test "eb03: handleKernelWithdraw writes input_withdrawn before modifying memory"
     const writer = jsonrpc.Writer.initCallback(&capture, FailingWriter.write);
 
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = writer,
     };
     state.cfg.minimal_kernel = true;
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, "s-withdraw"),
         .model = try alloc.dupe(u8, "m"),
         .mode = "default",
@@ -7039,12 +7075,14 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     defer capture.close(io_mod.getIo());
 
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = .{ .stdout = capture },
     };
     state.cfg.minimal_kernel = false;
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, v2.id()),
         .v2 = v2,
         .model = try alloc.dupe(u8, "m"),
@@ -7109,6 +7147,7 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks even when active
     defer capture.close(io_mod.getIo());
 
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = .{ .stdout = capture },
@@ -7116,6 +7155,7 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks even when active
     state.cfg.minimal_kernel = false;
     state.cfg.auth_mode = .host_managed;
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, v2.id()),
         .v2 = v2,
         .model = try alloc.dupe(u8, "m"),
@@ -7179,12 +7219,14 @@ test "eb03: $/cancel_request traces unqueued steering cancellation" {
     var capture = try tmp.dir.createFile(io_mod.getIo(), "cancel-unqueued.jsonl", .{ .read = true });
     defer capture.close(io_mod.getIo());
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = .{ .stdout = capture },
     };
     state.cfg.minimal_kernel = false;
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, "s-trace"),
         .model = try alloc.dupe(u8, "m"),
         .mode = "default",
@@ -7241,6 +7283,7 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     defer capture.buf.deinit(alloc);
 
     var state = ServerState{
+        .gateway_route = .public,
         .alloc = alloc,
         .cfg = undefined,
         .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
@@ -7262,6 +7305,7 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     };
     state.cfg.secret_store = @import("../core/hosts/native_secret_store.zig").provider;
     state.active_session = .{
+        .gateway_route = .public,
         .session_id = try alloc.dupe(u8, "s-google-missing"),
         .model = try alloc.dupe(u8, "openai/gpt-5"),
         .mode = "default",

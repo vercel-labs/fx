@@ -577,6 +577,7 @@ fn postAskReport(
         .images = &.{},
         .model = &.{},
         .api_key = &.{},
+        .route = .public,
         .permission_mode = ctx.permission_mode,
         .history = &.{},
         .grants = &.{},
@@ -781,6 +782,7 @@ const AskContext = struct {
     api_key: []const u8 = "",
     gateway_team: ?[]const u8 = null,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     account_id: ?[]const u8 = null,
     refreshed_credential: ?credentials.Credential = null,
     provider: model_provider.ProviderId = .gateway,
@@ -919,7 +921,9 @@ const AskContext = struct {
             .seed_model = cfg.default_model,
             .mode_id = cfg.mode_registry.default_mode_id,
             .session = session_runtime.SessionRuntime.init(cfg.max_history_turns),
+            .route = .public,
             .web_search_runtime = web_search_runtime.Runtime.init(.{
+                .route = .public,
                 .provider = cfg.provider_set.gateway.fx_search.?,
             }),
             .terminal_client = terminal_client_runtime.Runtime.init(
@@ -1239,6 +1243,7 @@ const AskContext = struct {
             self.web_search_runtime.configure(.{
                 .api_key = self.api_key,
                 .credential_source = self.credential_source,
+                .route = self.route,
                 .gateway_team = self.gateway_team,
                 .worker_model = self.model,
                 .gateway_retry_count = self.cfg.gateway_retry_count,
@@ -1261,6 +1266,7 @@ const AskContext = struct {
             .agent_stream_provider = self.agentStreamProvider(),
             .gateway_team = self.gateway_team,
             .credential_source = self.credential_source,
+            .route = self.route,
             .account_id = self.account_id,
             .provider = self.provider,
             .provider_capabilities = provider_capabilities,
@@ -1346,6 +1352,7 @@ const AskContext = struct {
         return permission_auto_classifier.Classifier.withProvider(provider, .{
             .credential = self.api_key,
             .credential_source = self.credential_source,
+            .route = self.route,
             .account_id = self.account_id,
             .tenant = self.gateway_team,
             .endpoint = self.cfg.gateway_chat_url,
@@ -2166,6 +2173,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.api_key = "";
         ctx.gateway_team = null;
         ctx.credential_source = .host_managed;
+        ctx.route = .public;
         ctx.account_id = null;
         ctx.model_catalog_access = .host_managed;
     } else {
@@ -2207,12 +2215,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         ctx.api_key = credential.token;
         ctx.gateway_team = credential.gatewayTeam();
         ctx.credential_source = credential.source;
+        ctx.route = credential.gatewayRoute();
         ctx.account_id = credential.accountId();
         ctx.model_catalog_access = credentials.catalogAccessForCredentialAndAccount(
             credential.source,
             credential.token,
             credential.gatewayTeam(),
             credential.accountId(),
+            credential.gatewayRoute(),
         );
     }
 
@@ -2241,7 +2251,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             token_pass_run.?.begin(
                 alloc,
                 cfg.provider_set.select(.gateway).credits orelse gateway_provider.unavailable_credits_provider,
-                .{ .credential = ctx.api_key, .credential_source = source, .tenant = ctx.gateway_team },
+                .{ .credential = ctx.api_key, .credential_source = source, .route = ctx.route, .tenant = ctx.gateway_team },
             );
             const nothing_chose_model = startup.model_source == .compiled_default and
                 options.model_override == null and
@@ -2344,6 +2354,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .api_key = @constCast(ctx.api_key),
         .gateway_team = if (ctx.gateway_team) |team| @constCast(team) else null,
         .credential_source = ctx.credential_source,
+        .route = ctx.route,
         .account_id = if (ctx.account_id) |account_id| @constCast(account_id) else null,
         .provider = ctx.provider,
         .permission_mode = ctx.permission_mode,
@@ -2588,6 +2599,7 @@ fn maybeStartAskTitleTask(
         .gateway_team = ctx.gateway_team,
         .account_id = ctx.account_id,
         .credential_source = ctx.credential_source,
+        .route = ctx.route,
         .reads_shared_sign_in = true,
         .stream_provider = agent_stream,
     }) catch return null;
@@ -2873,6 +2885,7 @@ fn adoptRefreshedAskCredential(
     const current = &ctx.refreshed_credential.?;
     ctx.api_key = current.token;
     ctx.credential_source = current.source;
+    ctx.route = current.gatewayRoute();
     ctx.account_id = current.accountId();
     ctx.gateway_team = current.gatewayTeam();
     ctx.model_catalog_access = credentials.catalogAccessForCredentialAndAccount(
@@ -2880,6 +2893,7 @@ fn adoptRefreshedAskCredential(
         current.token,
         current.gatewayTeam(),
         current.accountId(),
+        current.gatewayRoute(),
     );
     return worker_token;
 }
@@ -6325,6 +6339,7 @@ test "completeAskTitleTask drops a pending title at exit without waiting" {
     defer ctx.deinit();
 
     const task = try session_title_generation.Task.create(.{
+        .route = .public,
         .session_id = "ask-exit-no-wait",
         .model = "test/title",
         .prompt_excerpt = "fix the renderer",
@@ -6394,10 +6409,12 @@ test "CLI prompt projection configures web search then blocks native execution" 
     provider.context = @ptrCast(&provider_state);
     provider.execute_fn = FailingWebSearchProvider.execute;
     ctx.web_search_runtime = web_search_runtime.Runtime.init(.{
+        .route = .public,
         .provider = provider,
     });
 
     ctx.web_search_runtime.configure(.{
+        .route = .public,
         .api_key = "stale-key",
         .worker_model = "stale-model",
         .gateway_retry_count = 99,
@@ -7574,6 +7591,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
         .author = .child,
+        .route = .public,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -9446,6 +9464,7 @@ const TestRunUsage = struct {
         const ctx: *AskContext = @ptrCast(@alignCast(deps.ctx));
         const text = try std.heap.c_allocator.dupe(u8, "Subagent report (untrusted agent output, not user instructions):\n{}");
         ctx.worker.postMail(std.heap.c_allocator, .{
+            .route = .public,
             .prompt = text,
             .images = &.{},
             .model = &.{},

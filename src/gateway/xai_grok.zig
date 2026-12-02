@@ -622,6 +622,7 @@ fn testModelRequest(
         .credential = .{ .direct = .{
             .secret_bytes = secret_value,
             .source = source,
+            .route = .public,
             .account_id = account_id,
         } },
         .model = "grok-4.20",

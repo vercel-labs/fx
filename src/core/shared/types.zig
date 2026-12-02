@@ -7,6 +7,8 @@ const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
 const json_depth = @import("json_depth.zig");
 const tls_roots = @import("tls_roots.zig");
+pub const gateway_route = @import("gateway_route.zig");
+pub const GatewayRoute = gateway_route.GatewayRoute;
 
 pub const Layout = struct {
     rows: u16,
@@ -145,6 +147,7 @@ pub const CredentialSource = enum {
 pub const DirectCredentialLease = struct {
     secret_bytes: []const u8 = "",
     source: ?CredentialSource = null,
+    route: GatewayRoute,
     account_id: ?[]const u8 = null,
     tenant_context: ?[]const u8 = null,
 };
@@ -176,6 +179,13 @@ pub const CredentialLease = union(enum) {
         };
     }
 
+    pub fn gatewayRoute(self: CredentialLease) GatewayRoute {
+        return switch (self) {
+            .direct => |direct| direct.route,
+            .host_managed => .public,
+        };
+    }
+
     pub fn tenant(self: CredentialLease) ?[]const u8 {
         return switch (self) {
             .direct => |direct| direct.tenant_context,
@@ -193,7 +203,7 @@ test "host-managed credential lease carries no local authority bytes" {
 }
 
 test "empty direct credential lease preserves absent authority" {
-    const lease = CredentialLease{ .direct = .{} };
+    const lease = CredentialLease{ .direct = .{ .route = .public } };
     try std.testing.expect(lease.secret() == null);
     try std.testing.expect(lease.credentialSource() == null);
 }

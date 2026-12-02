@@ -2173,6 +2173,7 @@ test "a follow-up sent during a capture leaves it running, and the user's cancel
             const grants = alloc.alloc(types.PermissionGrant, 0) catch return;
             worker.admitInteractivePrompt(alloc, .{
                 .author = .user,
+                .route = .public,
                 .prompt = alloc.dupe(u8, "follow-up") catch return,
                 .images = &.{},
                 .model = alloc.dupe(u8, "model") catch return,

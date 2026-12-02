@@ -354,7 +354,7 @@ pub const ReviewTurnContext = struct {
     /// Where the review shows that it waits to try again, or null when no
     /// one sees it.
     wait_status: ?WaitStatus = null,
-    credential: types.CredentialLease = .{ .direct = .{} },
+    credential: types.CredentialLease = .{ .direct = .{ .route = .public } },
     /// Canonical root-user context for contextual security review. Assistant,
     /// tool, repository, attachment, and permission-feedback text never become
     /// authority.
@@ -665,6 +665,7 @@ pub const OverrideFn = *const fn (
 pub const ProviderInput = struct {
     credential: []const u8 = "",
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     account_id: ?[]const u8 = null,
     tenant: ?[]const u8 = null,
     endpoint: []const u8 = "",
@@ -1818,7 +1819,7 @@ fn normalizedEvidenceAlloc(
 /// borrowed and used synchronously by `review`.
 pub const Classifier = struct {
     provider: ?Provider = null,
-    provider_input: ProviderInput = .{},
+    provider_input: ProviderInput = .{ .route = .public },
     override_ctx: ?*anyopaque = null,
     override_fn: ?OverrideFn = null,
 
@@ -3028,6 +3029,7 @@ test "automatic reviewer classifier routes through the registered provider" {
         .context = @ptrCast(&state),
         .review_fn = State.review,
     }, .{
+        .route = .public,
         .credential = "test-key",
         .tenant = "team_1",
         .endpoint = "https://example.test/chat",

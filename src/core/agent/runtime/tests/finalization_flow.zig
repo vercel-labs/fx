@@ -2356,6 +2356,7 @@ test "common Stop handler errors fail open" {
 fn ownedWorkerPrompt(alloc: std.mem.Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "provider/model"),

@@ -180,7 +180,7 @@ test "host Codex stream refuses a Gateway credential without sending" {
     var fake = FakeTransport{ .responses = &.{.{ .status = 200, .body = reply_sse }} };
     defer fake.deinit();
     var context = Context{ .transport = fake.transport() };
-    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key } };
+    const lease: stream_provider.CredentialLease = .{ .direct = .{ .secret_bytes = "gateway-key", .source = .ai_gateway_api_key, .route = .public } };
     try std.testing.expectError(
         error.CodexSubscriptionCredentialRequired,
         provider(&context).stream(std.testing.allocator, fake.request(lease)),

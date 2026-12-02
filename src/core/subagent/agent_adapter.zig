@@ -188,6 +188,7 @@ pub fn run(
         routed_config.tool_context.api_key = credential.token;
         routed_config.tool_context.gateway_team = credential.gatewayTeam();
         routed_config.tool_context.credential_source = credential.source;
+        routed_config.tool_context.route = credential.gatewayRoute();
         routed_config.tool_context.account_id = credential.accountId();
     }
     const ultrafast_mode = childUltrafastMode(config.tool_context.ultrafast_mode, admission.ultrafast_mode);
@@ -255,6 +256,7 @@ pub fn run(
         else
             null,
         .credential_source = routed_config.tool_context.credential_source,
+        .route = routed_config.tool_context.route,
         .account_id = if (routed_config.tool_context.account_id) |account_id|
             try arena.dupe(u8, account_id)
         else
@@ -638,6 +640,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
         .config = .{
             .host = host,
             .tool_context = .{
+                .route = .public,
                 .workspace_root = root,
                 .ignored_list_entries = &.{},
                 .max_list_entries = 100,
@@ -763,6 +766,7 @@ fn refreshGatewayCredential(
     const current = &context.refreshed_credential.?;
     context.config.tool_context.api_key = current.token;
     context.config.tool_context.credential_source = current.source;
+    context.config.tool_context.route = current.gatewayRoute();
     context.config.tool_context.account_id = current.accountId();
     context.config.tool_context.gateway_team = current.gatewayTeam();
     // A team change is refused above, so the request keeps its team.
@@ -1347,6 +1351,7 @@ test "a yielded command that prints after its subagent's run returns never reach
     const config = Config{
         .host = host,
         .tool_context = .{
+            .route = .public,
             .workspace_root = dir,
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
@@ -1462,6 +1467,7 @@ test "a cancel during a child's expired Codex login refresh ends the run as a ca
     const config = Config{
         .host = host,
         .tool_context = .{
+            .route = .public,
             .workspace_root = "/tmp/workspace",
             .ignored_list_entries = &.{},
             .max_list_entries = 100,
@@ -1561,6 +1567,7 @@ test "a cancel during a mid-turn Codex login refresh ends the refresh as a cance
     const config = Config{
         .host = host,
         .tool_context = .{
+            .route = .public,
             .workspace_root = "/tmp/workspace",
             .ignored_list_entries = &.{},
             .max_list_entries = 100,

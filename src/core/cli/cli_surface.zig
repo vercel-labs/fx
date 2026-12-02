@@ -1444,6 +1444,7 @@ const CliTeamCreditsTask = struct {
     provider: gateway_provider.CreditsProvider,
     credential: ?[]const u8,
     credential_source: credentials.Source,
+    route: types.GatewayRoute,
     tenant: ?[]const u8,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
@@ -1453,6 +1454,7 @@ const CliTeamCreditsTask = struct {
         self.snapshot = self.provider.fetch(self.alloc, .{
             .credential = self.credential,
             .credential_source = self.credential_source,
+            .route = self.route,
             .tenant = self.tenant,
             .cancel_flag = &self.cancel,
         });
@@ -1694,6 +1696,7 @@ fn activateProviderSelectionFallible(
                     .provider = credits_provider,
                     .credential = credential.?.token,
                     .credential_source = credential.?.source,
+                    .route = credential.?.gatewayRoute(),
                     .tenant = credential.?.gatewayTeam(),
                 };
                 credits_future = io_mod.getIo().concurrent(CliTeamCreditsTask.run, .{&credits_task}) catch null;
@@ -2697,6 +2700,12 @@ fn runNonInteractiveWithDeps(
                     credential.source
                 else
                     null,
+                .route = if (startup.auth_mode == .host_managed)
+                    .public
+                else if (startup.credential) |credential|
+                    credential.gatewayRoute()
+                else
+                    .public,
                 .tenant = startup.gatewayTeam(),
             });
             defer snapshot.deinit(alloc);

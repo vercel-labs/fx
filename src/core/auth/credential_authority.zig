@@ -12,11 +12,15 @@ pub const Identity = struct {
 };
 
 /// Derives a persistable, non-secret identity. Gateway sources use the selected
-/// credential slot; provider subscriptions require a stable account ID.
+/// credential slot; provider subscriptions require a stable account ID. The
+/// sources here are not bound to an address, so `route` does not change their
+/// identity.
 pub fn derive(
     source: types.CredentialSource,
     account_id: ?[]const u8,
+    route: types.GatewayRoute,
 ) ?Identity {
+    _ = route;
     var hash = Sha256.init(.{});
     hash.update("fx-credential-authority-v1\x00");
     hash.update(@tagName(source));
@@ -45,34 +49,34 @@ pub fn derive(
 }
 
 test "credential authority uses account identity for provider subscriptions" {
-    const first = derive(.chatgpt_subscription, "acct_1").?;
-    const refreshed = derive(.chatgpt_subscription, "acct_1").?;
-    const other = derive(.chatgpt_subscription, "acct_2").?;
+    const first = derive(.chatgpt_subscription, "acct_1", .public).?;
+    const refreshed = derive(.chatgpt_subscription, "acct_1", .public).?;
+    const other = derive(.chatgpt_subscription, "acct_2", .public).?;
     try std.testing.expect(first.eql(refreshed));
     try std.testing.expect(!first.eql(other));
-    try std.testing.expect(derive(.chatgpt_subscription, null) == null);
-    try std.testing.expect(derive(.grok_subscription, "") == null);
-    const google_sub_1 = derive(.google_subscription, "1076915035").?;
-    const google_sub_2 = derive(.google_subscription, "1076915036").?;
+    try std.testing.expect(derive(.chatgpt_subscription, null, .public) == null);
+    try std.testing.expect(derive(.grok_subscription, "", .public) == null);
+    const google_sub_1 = derive(.google_subscription, "1076915035", .public).?;
+    const google_sub_2 = derive(.google_subscription, "1076915036", .public).?;
     try std.testing.expect(!google_sub_1.eql(google_sub_2));
-    try std.testing.expect(derive(.google_subscription, null) == null);
-    try std.testing.expect(derive(.google_subscription, "") == null);
+    try std.testing.expect(derive(.google_subscription, null, .public) == null);
+    try std.testing.expect(derive(.google_subscription, "", .public) == null);
     try std.testing.expect(@sizeOf(Identity) == 32);
     _ = types.CredentialSource;
 }
 
 test "credential authority uses non-secret Gateway credential slots" {
-    const api_key = derive(.ai_gateway_api_key, null).?;
-    const same_slot = derive(.ai_gateway_api_key, "ignored-account").?;
-    const stored_key = derive(.stored_key, null).?;
-    const gemini_key = derive(.gemini_api_key, null).?;
-    const gemini_same_slot = derive(.gemini_api_key, "ignored-account").?;
+    const api_key = derive(.ai_gateway_api_key, null, .public).?;
+    const same_slot = derive(.ai_gateway_api_key, "ignored-account", .public).?;
+    const stored_key = derive(.stored_key, null, .public).?;
+    const gemini_key = derive(.gemini_api_key, null, .public).?;
+    const gemini_same_slot = derive(.gemini_api_key, "ignored-account", .public).?;
     try std.testing.expect(api_key.eql(same_slot));
     try std.testing.expect(!api_key.eql(stored_key));
     try std.testing.expect(gemini_key.eql(gemini_same_slot));
     try std.testing.expect(!gemini_key.eql(api_key));
     try std.testing.expect(!gemini_key.eql(stored_key));
-    try std.testing.expect(derive(.vercel_oidc_token, null) != null);
-    try std.testing.expect(derive(.fx_login, null) != null);
-    try std.testing.expect(derive(.host_managed, null) != null);
+    try std.testing.expect(derive(.vercel_oidc_token, null, .public) != null);
+    try std.testing.expect(derive(.fx_login, null, .public) != null);
+    try std.testing.expect(derive(.host_managed, null, .public) != null);
 }

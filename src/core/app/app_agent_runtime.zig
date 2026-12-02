@@ -385,6 +385,7 @@ pub fn Runtime(comptime App: type) type {
                 ctx.api_key = credential.token;
                 ctx.gateway_team = credential.gatewayTeam();
                 ctx.credential_source = credential.source;
+                ctx.route = credential.gatewayRoute();
                 ctx.account_id = credential.accountId();
             }
             if (!ctx.provider_capabilities.fx_search) {
@@ -530,6 +531,7 @@ pub fn Runtime(comptime App: type) type {
                     agent_stream_provider.unavailable_provider,
                 .gateway_team = null,
                 .credential_source = app.auth.credentialSource(),
+                .route = app.auth.gatewayRoute(),
                 .account_id = null,
                 .provider = selected_provider,
                 .provider_capabilities = provider_capabilities,
@@ -1192,6 +1194,7 @@ pub fn Runtime(comptime App: type) type {
             const credential_source = credential.credentialSource();
             ctx.api_key = credential_secret;
             ctx.credential_source = credential_source;
+            ctx.route = credential.gatewayRoute();
             ctx.account_id = credential.accountId();
             ctx.gateway_team = credential.tenant();
             if (comptime @hasField(App, "web_search_runtime") and agents.hasAgentField(App, "session")) {
@@ -1199,6 +1202,7 @@ pub fn Runtime(comptime App: type) type {
                     app.web_search_runtime.configure(.{
                         .api_key = credential_secret,
                         .credential_source = credential_source,
+                        .route = credential.gatewayRoute(),
                         .gateway_team = credential.tenant(),
                         .worker_model = provider_runtime.modelOf(app, agent),
                         .gateway_retry_count = gateway_retry_count,
@@ -1577,6 +1581,7 @@ pub fn Runtime(comptime App: type) type {
                 .model = job.model,
                 .api_key = job.api_key,
                 .credential_source = job.credential_source,
+                .route = job.route,
                 .account_id = job.account_id,
                 .gateway_team = job.gateway_team,
                 .session_id = app_session_runtime.Runtime(App).activeSessionId(agent),
@@ -2467,6 +2472,7 @@ const FakeApp = struct {
     diff_blocks: usize = 0,
     web_fetch_runtime: web_fetch_runtime.Runtime = web_fetch_runtime.Runtime.init(.{}),
     web_search_runtime: web_search_runtime.Runtime = web_search_runtime.Runtime.init(.{
+        .route = .public,
         .provider = test_builtin_gateway.default_web_search_provider,
     }),
     web_search_models_path: []const u8 = "/models",
@@ -3044,10 +3050,12 @@ test "app prompt projection configures web search then blocks native execution" 
     provider.context = @ptrCast(&provider_state);
     provider.execute_fn = FailingWebSearchProvider.execute;
     app.web_search_runtime = web_search_runtime.Runtime.init(.{
+        .route = .public,
         .provider = provider,
     });
 
     app.web_search_runtime.configure(.{
+        .route = .public,
         .api_key = "stale-key",
         .worker_model = "stale-model",
         .gateway_retry_count = 99,
@@ -3103,7 +3111,7 @@ test "app prompt projection configures web search then blocks native execution" 
         .session_grants = &.{},
         .advertised_dynamic_tool_names = &.{},
         .max_tool_result_bytes = 2048,
-        .credential = .{ .direct = .{ .secret_bytes = turn_key, .source = .ai_gateway_api_key } },
+        .credential = .{ .direct = .{ .route = .public, .secret_bytes = turn_key, .source = .ai_gateway_api_key } },
     });
     {
         var live = try app.web_search_runtime.inputsSnapshot(alloc);
@@ -3180,6 +3188,7 @@ test "a tool call keeps the sign-in a refresh replaces, and web search follows t
     const turn_token = try alloc.dupe(u8, "first-token");
     defer alloc.free(turn_token);
     Runtime(FakeApp).applyCredentialLease(&app, (&app).agent(), &ctx, .{ .direct = .{
+        .route = .public,
         .secret_bytes = turn_token,
         .source = .ai_gateway_api_key,
     } }, 2, test_gateway_chat_url);
@@ -3721,6 +3730,7 @@ test "app agent runtime prefers active queued project context snapshot" {
 fn makeQueuedPrompt(alloc: Allocator) !worker_runtime.QueuedPrompt {
     return .{
         .author = .user,
+        .route = .public,
         .prompt = try alloc.dupe(u8, "draft an issue"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -3773,6 +3783,7 @@ test "manual compaction worker call commits a checkpoint without a continuation"
         .model = try alloc.dupe(u8, "test-model"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
+        .route = .public,
         .history = try alloc.alloc(types.HistoryTurn, 2),
     };
     defer worker_runtime.freeContextCompactionTask(alloc, job);
@@ -3918,6 +3929,7 @@ test "a manual compaction summarizes the one turn fx's summary kept with reasoni
     // oldest, so with one turn it finds nothing to compact: only the repair
     // compacts it.
     var job = worker_runtime.ContextCompactionTask{
+        .route = .public,
         .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,
@@ -4021,6 +4033,7 @@ test "a manual compaction that finds nothing to compact settles an earlier pendi
     // One short turn: a compaction keeps the newest turns, so it finds
     // nothing to compact.
     var job = worker_runtime.ContextCompactionTask{
+        .route = .public,
         .model = try alloc.dupe(u8, "google/gemini-3-flash"),
         .api_key = try alloc.dupe(u8, "api-key"),
         .credential_source = .ai_gateway_api_key,

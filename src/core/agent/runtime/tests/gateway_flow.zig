@@ -409,6 +409,7 @@ fn makeOwnedProviderPrompt(alloc: Allocator, text: []const u8, model: []const u8
 
     return .{
         .author = .user,
+        .route = .public,
         .prompt = prompt,
         .images = &.{},
         .model = model_copy,
@@ -695,6 +696,7 @@ fn runScriptedVision(
     provider.context = script;
     provider.stream_fn = VisionProviderScript.stream;
     return vision_executor.execute(alloc, args_json, catalog, .{
+        .route = .public,
         .stream_provider = provider,
         .api_key = "key",
         .gateway_team = null,
@@ -11059,6 +11061,7 @@ test "processQueuedPrompt preserves the fallback route until selection changes a
             .credential_identity = @import("../../../auth/credential_authority.zig").derive(
                 .fx_login,
                 "acct_1",
+                .public,
             ),
         },
         .requested_fast_mode = true,

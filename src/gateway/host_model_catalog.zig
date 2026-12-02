@@ -163,8 +163,8 @@ test "catalog sends an fx login team as teamId and other teams in the team heade
         url: []const u8,
         team_header: ?[]const u8,
     }{
-        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123"), .url = catalog_url ++ "?teamId=team_123", .team_header = null },
-        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", "team_123"), .url = catalog_url, .team_header = "team_123" },
+        .{ .access = credentials.catalogAccessForCredential(.fx_login, "login-token", "team_123", .public), .url = catalog_url ++ "?teamId=team_123", .team_header = null },
+        .{ .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "api-key", "team_123", .public), .url = catalog_url, .team_header = "team_123" },
     };
 
     for (cases) |case| {

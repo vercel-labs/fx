@@ -5032,6 +5032,7 @@ fn recoveryCredentialAuthorityMatches(
     checkpoint: session_codec.RecoveryCheckpoint,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
+    route: types.GatewayRoute,
 ) bool {
     const expected_source = checkpoint.authority.credential_source orelse return false;
     const expected_identity = checkpoint.authority.credential_identity orelse return false;
@@ -5040,6 +5041,7 @@ fn recoveryCredentialAuthorityMatches(
     const current_identity = credential_authority.derive(
         current_source,
         account_id,
+        route,
     ) orelse return false;
     return expected_identity.eql(current_identity);
 }
@@ -5048,6 +5050,7 @@ fn shouldRejectRecoveryAuthority(
     checkpoint: session_codec.RecoveryCheckpoint,
     source: ?types.CredentialSource,
     account_id: ?[]const u8,
+    route: types.GatewayRoute,
 ) bool {
     if (checkpoint.disposition == .history_only) return true;
     const provider_may_have_received_request = checkpoint.outstanding_reservation or
@@ -5056,6 +5059,7 @@ fn shouldRejectRecoveryAuthority(
         checkpoint,
         source,
         account_id,
+        route,
     );
 }
 
@@ -5063,6 +5067,7 @@ test "potentially sent recovery rejects missing or changed credential authority"
     const identity = credential_authority.derive(
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ).?;
     const checkpoint = session_codec.RecoveryCheckpoint{
         .turn_id = 1,
@@ -5085,11 +5090,13 @@ test "potentially sent recovery rejects missing or changed credential authority"
         checkpoint,
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ));
     try std.testing.expect(shouldRejectRecoveryAuthority(
         checkpoint,
         .chatgpt_subscription,
         "acct_2",
+        .public,
     ));
 
     var legacy = checkpoint;
@@ -5099,21 +5106,25 @@ test "potentially sent recovery rejects missing or changed credential authority"
         legacy,
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ));
     legacy.authority.credential_source = .ai_gateway_api_key;
     legacy.authority.credential_identity = credential_authority.derive(
         .ai_gateway_api_key,
         null,
+        .public,
     );
     try std.testing.expect(!shouldRejectRecoveryAuthority(
         legacy,
         .ai_gateway_api_key,
         null,
+        .public,
     ));
     try std.testing.expect(shouldRejectRecoveryAuthority(
         legacy,
         .stored_key,
         null,
+        .public,
     ));
     legacy.authority.credential_source = null;
     legacy.authority.credential_identity = null;
@@ -5122,10 +5133,11 @@ test "potentially sent recovery rejects missing or changed credential authority"
         legacy,
         .chatgpt_subscription,
         "acct_1",
+        .public,
     ));
     legacy.disposition = .history_only;
-    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, .chatgpt_subscription, "acct_1"));
-    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, null, null));
+    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, .chatgpt_subscription, "acct_1", .public));
+    try std.testing.expect(shouldRejectRecoveryAuthority(legacy, null, null, .public));
 }
 
 /// Saved as `max_provider_attempts` in the recovery checkpoint. Attempts no
@@ -5263,6 +5275,7 @@ const CacheWarmingRequest = struct {
     agent_trace: agent_stream_provider.AgentTrace,
     api_key: []const u8,
     credential_source: ?types.CredentialSource,
+    route: types.GatewayRoute,
     account_id: ?[]const u8,
     gateway_team: ?[]const u8,
     started_ms: i64,
@@ -5287,6 +5300,7 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
         .body = body,
         .api_key = request.api_key,
         .credential_source = request.credential_source,
+        .route = request.route,
         .account_id = request.account_id,
         .gateway_team = request.gateway_team,
         .started_ms = request.started_ms,
@@ -5437,6 +5451,7 @@ fn persistRecoveryCheckpointWithAction(
                 credential_authority.derive(
                     source,
                     job.account_id,
+                    job.route,
                 )
             else
                 null,
@@ -5620,7 +5635,7 @@ const CompactionSource = struct {
                 .provider = job.provider,
                 .model = @constCast(self.route_model),
                 .credential_source = job.credential_source,
-                .credential_identity = if (job.credential_source) |source| credential_authority.derive(source, job.account_id) else null,
+                .credential_identity = if (job.credential_source) |source| credential_authority.derive(source, job.account_id, job.route) else null,
             },
             .requested_fast_mode = self.requested_fast_mode,
             .fast_mode = self.fast_mode,
@@ -8874,6 +8889,7 @@ fn activeCredentialLease(
     return .{ .direct = .{
         .secret_bytes = secret_value,
         .source = job.credential_source,
+        .route = job.route,
         .account_id = job.account_id,
         .tenant_context = job.gateway_team,
     } };
@@ -9764,6 +9780,7 @@ test "compaction activity transaction settles only after publication and preserv
             .model = "fixture/model",
             .api_key = "fixture-key",
             .credential_source = .ai_gateway_api_key,
+            .route = .public,
             .retry_count = 1,
             .capabilities_context = deps.ctx,
             .capabilities_fn = deps.available_model_capabilities,
@@ -9933,6 +9950,7 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
         .assistant = @constCast("started a helper"),
     } }};
     var job: QueuedPrompt = .{
+        .route = .public,
         .author = .child,
         .prompt = @constCast(report),
         .images = &.{},
@@ -10259,6 +10277,7 @@ fn processQueuedPromptLoop(
             checkpoint,
             job.credential_source,
             job.account_id,
+            job.route,
         )) {
             return error.RecoveryCredentialAuthorityChanged;
         }
@@ -11069,6 +11088,7 @@ fn processQueuedPromptLoop(
                         .model = gateway_model,
                         .api_key = active_api_key,
                         .credential_source = job.credential_source,
+                        .route = job.route,
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
                         .session_id = lifecycle.scope.session_id,
@@ -11413,6 +11433,7 @@ fn processQueuedPromptLoop(
                     .{ .direct = .{
                         .secret_bytes = active_api_key,
                         .source = job.credential_source orelse .ai_gateway_api_key,
+                        .route = job.route,
                         .account_id = job.account_id,
                         .tenant_context = job.gateway_team,
                     } },
@@ -11729,6 +11750,7 @@ fn processQueuedPromptLoop(
                     .agent_trace = lifecycle.agentTrace(),
                     .api_key = active_api_key,
                     .credential_source = job.credential_source,
+                    .route = job.route,
                     .account_id = job.account_id,
                     .gateway_team = job.gateway_team,
                     .started_ms = request_started_ms,
@@ -16633,6 +16655,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     defer guard.deinit();
 
     const job: QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .turn_id = 10,
         .input_id = 64,

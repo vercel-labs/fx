@@ -103,6 +103,7 @@ pub const CatalogAccess = union(enum) {
         team_context: ?[]const u8,
         account_id: ?[]const u8 = null,
         authority: CatalogAuthority = .automatic,
+        route: types.GatewayRoute,
     },
     host_managed,
 
@@ -111,6 +112,15 @@ pub const CatalogAccess = union(enum) {
             .public_only => |access| access.credentialSource(),
             .authenticated => |access| access.source.credentialSource(),
             .host_managed => .host_managed,
+        };
+    }
+
+    /// Where this catalog request goes. Only an authenticated access carries
+    /// a credential's route; the others follow today's rules.
+    pub fn gatewayRoute(self: CatalogAccess) types.GatewayRoute {
+        return switch (self) {
+            .authenticated => |access| access.route,
+            .public_only, .host_managed => .public,
         };
     }
 
@@ -161,13 +171,11 @@ pub const CatalogAccess = union(enum) {
     pub fn withExplicitAuthority(self: CatalogAccess) CatalogAccess {
         return switch (self) {
             .public_only => |access| .{ .public_only = access },
-            .authenticated => |access| .{ .authenticated = .{
-                .source = access.source,
-                .credential = access.credential,
-                .team_context = access.team_context,
-                .account_id = access.account_id,
-                .authority = .explicit,
-            } },
+            .authenticated => |access| blk: {
+                var explicit = access;
+                explicit.authority = .explicit;
+                break :blk .{ .authenticated = explicit };
+            },
             .host_managed => .host_managed,
         };
     }
@@ -212,6 +220,7 @@ pub fn catalogAccessAt(credential: ?Credential, now_ms: i64) CatalogAccess {
         selected.token,
         selected.gatewayTeam(),
         selected.accountId(),
+        selected.gatewayRoute(),
     );
 }
 
@@ -227,8 +236,9 @@ pub fn catalogAccessForCredential(
     source: ?Source,
     credential: []const u8,
     team_context: ?[]const u8,
+    route: types.GatewayRoute,
 ) CatalogAccess {
-    return catalogAccessForCredentialAndAccount(source, credential, team_context, null);
+    return catalogAccessForCredentialAndAccount(source, credential, team_context, null, route);
 }
 
 pub fn catalogAccessForCredentialAndAccount(
@@ -236,6 +246,7 @@ pub fn catalogAccessForCredentialAndAccount(
     credential: []const u8,
     team_context: ?[]const u8,
     account_id: ?[]const u8,
+    route: types.GatewayRoute,
 ) CatalogAccess {
     const selected_source = source orelse return .{ .public_only = .no_credential };
     if (selected_source == .host_managed) return .host_managed;
@@ -270,6 +281,7 @@ pub fn catalogAccessForCredentialAndAccount(
                 team_context,
             .account_id = if (authenticated_source == .grok_subscription or
                 authenticated_source == .google_subscription) account_id else null,
+            .route = route,
         },
     };
 }
@@ -337,6 +349,9 @@ pub const Credential = struct {
     team_id: ?[]u8 = null,
     team_slug: ?[]u8 = null,
     refresh_after_ms: ?i64 = null,
+    /// The resolved address of a gateway on this machine. Held by value, so
+    /// `clone` copies it with the rest.
+    gateway_endpoint: ?types.gateway_route.Endpoint = null,
 
     pub fn clone(self: Credential, alloc: std.mem.Allocator) !Credential {
         const token = try alloc.dupe(u8, self.token);
@@ -354,6 +369,7 @@ pub const Credential = struct {
             .team_id = team_id,
             .team_slug = team_slug,
             .refresh_after_ms = self.refresh_after_ms,
+            .gateway_endpoint = self.gateway_endpoint,
         };
     }
 
@@ -372,6 +388,13 @@ pub const Credential = struct {
 
     pub fn accountId(self: Credential) ?[]const u8 {
         return self.account_id;
+    }
+
+    /// Where this credential's gateway requests go. The only place a route
+    /// is derived from a credential.
+    pub fn gatewayRoute(self: Credential) types.GatewayRoute {
+        _ = self;
+        return .public;
     }
 
     pub fn needsRefreshAt(self: Credential, now_ms: i64) bool {
@@ -1325,6 +1348,7 @@ test "catalog access isolates public and authenticated provider credentials" {
         .chatgpt_subscription,
         "chatgpt-secret",
         "chatgpt-account",
+        .public,
     );
     try std.testing.expectEqual(Source.chatgpt_subscription, chatgpt.credentialSource().?);
     try std.testing.expectEqualStrings("chatgpt-secret", chatgpt.authorizationCredential().?);
@@ -2553,7 +2577,7 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
         try std.testing.expectEqual(Source.gemini_api_key, resolved_env.credential.?.source);
         try std.testing.expectEqualStrings("env-gemini-key", resolved_env.credential.?.token);
 
-        const access = catalogAccessForCredential(.gemini_api_key, "env-gemini-key", "team_123");
+        const access = catalogAccessForCredential(.gemini_api_key, "env-gemini-key", "team_123", .public);
         try std.testing.expectEqual(Source.gemini_api_key, access.credentialSource().?);
         try std.testing.expectEqualStrings("env-gemini-key", access.authorizationCredential().?);
         try std.testing.expect(access.teamContext() == null);

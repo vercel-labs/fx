@@ -459,6 +459,7 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
     const deps = fake.deps();
 
     const job: QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .turn_id = 1,
         .input_id = 91,
@@ -520,6 +521,7 @@ test "traceInterruptedPersistence skips formatting when off or filtered and gate
     defer alloc.free(interrupt_path);
 
     const job: QueuedPrompt = .{
+        .route = .public,
         .author = .user,
         .turn_id = 4,
         .input_id = 12,

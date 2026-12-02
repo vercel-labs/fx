@@ -37,6 +37,7 @@ pub const Config = struct {
     policy: ?web_search_policy.WebSearchPolicy = null,
     api_key: []const u8 = "",
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     gateway_team: ?[]const u8 = null,
     worker_model: []const u8 = "",
     gateway_retry_count: usize = 3,
@@ -117,6 +118,7 @@ fn OwnedText(comptime capacity: usize) type {
 pub const OwnedInputs = struct {
     api_key: []u8,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     gateway_team: ?[]u8 = null,
     worker_model: []u8,
     gateway_retry_count: usize,
@@ -135,6 +137,7 @@ pub const OwnedInputs = struct {
         return .{
             .api_key = self.api_key,
             .credential_source = self.credential_source,
+            .route = self.route,
             .gateway_team = self.gateway_team,
             .worker_model = self.worker_model,
             .gateway_retry_count = self.gateway_retry_count,
@@ -150,6 +153,7 @@ pub const Runtime = struct {
     clock: Clock,
     policy: web_search_policy.WebSearchPolicy,
     credential_source: ?types.CredentialSource = null,
+    route: types.GatewayRoute,
     gateway_retry_count: usize,
     config_mutex: std.Io.Mutex = .init,
     fallback_cancel_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -167,6 +171,7 @@ pub const Runtime = struct {
             .clock = config.clock,
             .policy = config.policy orelse if (config.provider) |provider| provider.policy else .{},
             .credential_source = config.credential_source,
+            .route = config.route,
             .gateway_retry_count = config.gateway_retry_count,
         };
         // No lock: nothing else can see the runtime before `init` returns.
@@ -197,6 +202,7 @@ pub const Runtime = struct {
         var rejected: ?Rejected = null;
         if (self.api_key_text.set(inputs.api_key, .api_key)) |which| rejected = which;
         self.credential_source = inputs.credential_source;
+        self.route = inputs.route;
         if (inputs.gateway_team) |team| {
             if (self.gateway_team_text.set(team, .gateway_team)) |which| rejected = which;
         } else self.gateway_team_text.clear();
@@ -320,6 +326,7 @@ pub const Runtime = struct {
         return .{
             .api_key = api_key,
             .credential_source = self.credential_source,
+            .route = self.route,
             .gateway_team = gateway_team,
             .worker_model = worker_model,
             .gateway_retry_count = self.gateway_retry_count,
@@ -591,6 +598,7 @@ const test_policy = web_search_policy.WebSearchPolicy{
 
 fn fakeRuntime(fake: *FakeProvider) Runtime {
     return Runtime.init(.{
+        .route = .public,
         .provider = fake.provider(),
         .worker_model = "provider/private-worker",
     });
@@ -601,6 +609,7 @@ test "runtime routes configured inputs and backend selection through provider" {
     const secondary_only = [_]web_search_contract.SearchBackendId{test_secondary_backend};
     var fake = FakeProvider{ .preferred_backends = &secondary_only };
     var runtime = Runtime.init(.{
+        .route = .public,
         .provider = fake.provider(),
         .api_key = "provider-key",
         .worker_model = "provider/private-worker",
@@ -630,6 +639,7 @@ test "a refused configured value fails the search before the provider runs" {
     defer alloc.free(too_long);
     @memset(too_long, 'k');
     runtime.configure(.{
+        .route = .public,
         .api_key = too_long,
         .worker_model = "provider/private-worker",
         .gateway_retry_count = 3,
@@ -640,6 +650,7 @@ test "a refused configured value fails the search before the provider runs" {
 
     // A valid value of the refused one clears the mark.
     runtime.configure(.{
+        .route = .public,
         .api_key = "provider-key",
         .worker_model = "provider/private-worker",
         .gateway_retry_count = 3,
@@ -750,7 +761,7 @@ test "missing provider records no network request" {
     const alloc = std.testing.allocator;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
-    var runtime = Runtime.init(.{ .policy = test_policy });
+    var runtime = Runtime.init(.{ .policy = test_policy, .route = .public });
     var cancel_flag = std.atomic.Value(bool).init(false);
     const input = web_search_contract.Request{ .query = "latest Zig release" };
 
@@ -950,8 +961,9 @@ const SearchConfigStress = struct {
 };
 
 test "web_search runtime updates its worker model during configuration" {
-    var runtime = Runtime.init(.{});
+    var runtime = Runtime.init(.{ .route = .public });
     runtime.configure(.{
+        .route = .public,
         .api_key = "key",
         .worker_model = "provider/model",
         .gateway_retry_count = 2,
@@ -967,14 +979,18 @@ test "web_search runtime updates its worker model during configuration" {
 }
 
 test "web_search input snapshots stay coherent during parallel reconfiguration" {
-    var runtime = Runtime.init(.{});
+    var runtime = Runtime.init(.{
+        .route = .public,
+    });
     const inputs_a = Inputs{
+        .route = .public,
         .api_key = "key-a",
         .worker_model = "model-a",
         .gateway_retry_count = 1,
         .gateway_chat_url = "https://a.invalid/chat",
     };
     const inputs_b = Inputs{
+        .route = .public,
         .api_key = "key-b",
         .worker_model = "model-b",
         .gateway_retry_count = 2,
@@ -1005,6 +1021,7 @@ test "web_search input snapshots stay coherent during parallel reconfiguration" 
 test "web search keeps its own copy of what it is configured with" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(.{
+        .route = .public,
         .api_key = "first-key",
         .gateway_team = "team-a",
         .worker_model = "m",
@@ -1014,6 +1031,7 @@ test "web search keeps its own copy of what it is configured with" {
 
     const caller_key = try alloc.dupe(u8, "caller-key");
     runtime.configure(.{
+        .route = .public,
         .api_key = caller_key,
         .gateway_team = "team-b",
         .worker_model = "m",
@@ -1041,6 +1059,7 @@ test "a value too long for the runtime clears it instead of keeping the old one"
     try debug_trace.configureForTestWithScopes(alloc, trace_path, "web_search");
     defer debug_trace.resetForTest();
     var runtime = Runtime.init(.{
+        .route = .public,
         .api_key = "first-key",
         .worker_model = "first-model",
         .gateway_chat_url = "https://gateway.test/chat",
@@ -1051,6 +1070,7 @@ test "a value too long for the runtime clears it instead of keeping the old one"
     @memset(too_long, 'a');
 
     runtime.configure(.{
+        .route = .public,
         .api_key = too_long,
         .worker_model = too_long,
         .gateway_retry_count = 3,
@@ -1077,7 +1097,7 @@ fn readTraceFileForTest(alloc: Allocator, trace_path: []const u8) ![]u8 {
 
 test "a value exactly at the cap is kept, for the key and the model" {
     const alloc = std.testing.allocator;
-    var runtime = Runtime.init(.{});
+    var runtime = Runtime.init(.{ .route = .public });
     defer runtime.deinit();
     const key_at_cap = try alloc.alloc(u8, max_api_key_bytes);
     defer alloc.free(key_at_cap);
@@ -1087,6 +1107,7 @@ test "a value exactly at the cap is kept, for the key and the model" {
     @memset(model_at_cap, 'm');
 
     runtime.configure(.{
+        .route = .public,
         .api_key = key_at_cap,
         .worker_model = model_at_cap,
         .gateway_retry_count = 3,
@@ -1104,12 +1125,13 @@ test "a value exactly at the cap is kept, for the key and the model" {
 test "web search keeps a worker model of 300 and 1024 bytes" {
     const alloc = std.testing.allocator;
     inline for (.{ 300, 1024 }) |len| {
-        var runtime = Runtime.init(.{});
+        var runtime = Runtime.init(.{ .route = .public });
         defer runtime.deinit();
         const model = try alloc.alloc(u8, len);
         defer alloc.free(model);
         @memset(model, 'm');
         runtime.configure(.{
+            .route = .public,
             .api_key = "key",
             .worker_model = model,
             .gateway_retry_count = 3,
@@ -1123,12 +1145,13 @@ test "web search keeps a worker model of 300 and 1024 bytes" {
 
 test "web search refuses a worker model of 1025 bytes" {
     const alloc = std.testing.allocator;
-    var runtime = Runtime.init(.{});
+    var runtime = Runtime.init(.{ .route = .public });
     defer runtime.deinit();
     const model = try alloc.alloc(u8, 1025);
     defer alloc.free(model);
     @memset(model, 'm');
     runtime.configure(.{
+        .route = .public,
         .api_key = "key",
         .worker_model = model,
         .gateway_retry_count = 3,
@@ -1139,7 +1162,7 @@ test "web search refuses a worker model of 1025 bytes" {
 
 test "a team and a chat URL exactly at their caps are kept" {
     const alloc = std.testing.allocator;
-    var runtime = Runtime.init(.{});
+    var runtime = Runtime.init(.{ .route = .public });
     defer runtime.deinit();
     const team_at_cap = try alloc.alloc(u8, max_gateway_team_bytes);
     defer alloc.free(team_at_cap);
@@ -1149,6 +1172,7 @@ test "a team and a chat URL exactly at their caps are kept" {
     @memset(url_at_cap, 'u');
 
     runtime.configure(.{
+        .route = .public,
         .api_key = "key",
         .gateway_team = team_at_cap,
         .worker_model = "m",
@@ -1165,6 +1189,7 @@ test "a team and a chat URL exactly at their caps are kept" {
 test "a team and a chat URL one byte over their caps are cleared and named" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(.{
+        .route = .public,
         .api_key = "key",
         .gateway_team = "team-a",
         .worker_model = "m",
@@ -1176,6 +1201,7 @@ test "a team and a chat URL one byte over their caps are cleared and named" {
     @memset(team_too_long, 't');
 
     runtime.configure(.{
+        .route = .public,
         .api_key = "key",
         .gateway_team = team_too_long,
         .worker_model = "m",
@@ -1188,6 +1214,7 @@ test "a team and a chat URL one byte over their caps are cleared and named" {
     defer alloc.free(url_too_long);
     @memset(url_too_long, 'u');
     runtime.configure(.{
+        .route = .public,
         .api_key = "key",
         .worker_model = "m",
         .gateway_retry_count = 3,
@@ -1199,6 +1226,7 @@ test "a team and a chat URL one byte over their caps are cleared and named" {
 test "a configure with a null team leaves the runtime holding no team" {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(.{
+        .route = .public,
         .api_key = "key",
         .gateway_team = "team-a",
         .worker_model = "m",
@@ -1207,6 +1235,7 @@ test "a configure with a null team leaves the runtime holding no team" {
     defer runtime.deinit();
 
     runtime.configure(.{
+        .route = .public,
         .api_key = "key",
         .gateway_team = null,
         .worker_model = "m",
@@ -1237,6 +1266,7 @@ test "a configure and a snapshot share the runtime's own copy" {
                 // the snapshotter may still be reading the previous one.
                 const key = a.dupe(u8, api_key) catch return;
                 rt.configure(.{
+                    .route = .public,
                     .api_key = key,
                     .gateway_team = gateway_team,
                     .worker_model = worker_model,
@@ -1283,6 +1313,7 @@ test "a configure and a snapshot share the runtime's own copy" {
     };
 
     var runtime = Runtime.init(.{
+        .route = .public,
         .api_key = Threads.api_key,
         .gateway_team = Threads.gateway_team,
         .worker_model = Threads.worker_model,
