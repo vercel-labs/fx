@@ -27,9 +27,10 @@ import unicodedata
 # to the end of its line, so the import below can't end one early and match
 # text inside it. Two gaps never sit side by side, as in `{GAP},?{GAP}`: a run
 # of space could then be split between them in every way, which is quadratic.
-# Only a space, a tab, or a line break: Zig rejects any other white space,
-# such as a form feed, a no-break space, or a carriage return alone.
-GAP = r"(?:[ \t\n]|\r\n|//[^\n]*(?![^\n]))*"
+# Only a space, a tab, a carriage return, or a line feed, as Zig's tokenizer
+# reads white space: Zig rejects any other, such as a form feed or a no-break
+# space.
+GAP = r"(?:[ \t\r\n]|//[^\n]*(?![^\n]))*"
 STRING = r'"(?:[^"\\\n]|\\.)*"'
 # A string, char literal, or quoted name that is not closed on its line runs
 # to the line's end, where Zig reports it, so the next line is read as code. A

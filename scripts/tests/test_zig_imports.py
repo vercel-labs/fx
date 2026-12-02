@@ -187,6 +187,21 @@ class ZigImportsTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assertIn("src/core/agents/sub:x/a.zig imports src/helper.zig, which imports src/ui or main.zig", result.stderr)
 
+    def test_the_agents_check_reads_a_target_that_holds_the_text_an_import_line_has(self) -> None:
+        # The target holds ":1:@import(", which the line's own split is made
+        # of; only the line's own has a quote after it, so the file name and
+        # the target stay whole.
+        shutil.copy(ROOT / "scripts" / "check-agents-boundary.sh", self.repo / "scripts" / "check-agents-boundary.sh")
+        self.write("src/core/agents/agents.zig", "pub const Agent = struct {};\n")
+        self.write("src/core/agents/a.zig", 'const helper = @import("../../x:1:@import(/../helper.zig");\n')
+        self.write("src/x:1:@import(/keep.zig", "")
+        self.write("src/helper.zig", 'const screen = @import("ui/screen.zig");\n')
+        self.write("src/ui/screen.zig", "")
+        git(self.repo, "add", "-A")
+        result = subprocess.run(["bash", "scripts/check-agents-boundary.sh"], cwd=self.repo, capture_output=True, text=True)
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assertIn("src/core/agents/a.zig imports src/helper.zig, which imports src/ui or main.zig", result.stderr)
+
     def test_a_boundary_check_fails_when_git_grep_cannot_read_a_file(self) -> None:
         self.write("src/locked.zig", 'const a = @import("a.zig");\n')
         self.add_compactor_check()
@@ -286,10 +301,12 @@ class ReaderTests(unittest.TestCase):
                 self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
 
     def test_only_the_white_space_zig_accepts_sits_between_the_tokens(self) -> None:
-        for gap in ("\f", "\v", "\u00a0", "\r"):
+        for gap in ("\f", "\v", "\u00a0"):
             with self.subTest(gap=repr(gap)):
                 self.assertEqual([], zig_imports.import_paths("@import" + gap + '("a.zig");\n'))
+        # Zig's tokenizer reads a carriage return as white space, alone too.
         self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r\n\t ("a.zig" ,\r\n);\n'))
+        self.assertEqual([(1, "a.zig")], zig_imports.import_paths('@import\r("a.zig"\r);\n'))
 
     def test_a_control_character_in_a_path_is_listed_as_its_zig_escape(self) -> None:
         self.assertEqual("a\\x07b", zig_imports.listed("a\x07b"))

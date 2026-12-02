@@ -33,14 +33,16 @@ fi
 
 # One step out: a file the folder imports may not import src/ui or main.zig
 # itself, so the folder never holds a type through an app runtime that owns
-# the screen. Each import line is path:line:@import("target"), and a path
-# may hold a colon, so the path is what comes before its last :line:.
+# the screen. Each import line is path:line:@import("target"). A path may
+# hold a colon, and a target never holds a quote (the reader escapes it), so
+# the path is what comes before the line's last :line:@import(" and the
+# target what comes after it.
 sources=()
 targets=()
 while IFS= read -r match; do
   [[ -z "$match" ]] && continue
-  source_file="${match%:[0-9]*:@import(*}"
-  relative="${match#*@import(\"}"
+  source_file="${match%:[0-9]*:@import(\"*}"
+  relative="${match##*@import(\"}"
   relative="${relative%%\")*}"
   [[ "$relative" == *.zig ]] || continue
   target_dir="$(cd "$(dirname "$source_file")/$(dirname "$relative")" 2>/dev/null && pwd -P)" || continue
@@ -62,7 +64,7 @@ if ((${#targets[@]} > 0)); then
   for index in "${!targets[@]}"; do
     target="${targets[$index]}"
     while IFS= read -r line; do
-      [[ -n "$line" && "${line%:[0-9]*:@import(*}" == "$target" ]] || continue
+      [[ -n "$line" && "${line%:[0-9]*:@import(\"*}" == "$target" ]] || continue
       one_step+="${sources[$index]} imports ${target#"$repo_root"/}, which imports src/ui or main.zig"$'\n'
       break
     done <<< "$reaching"
