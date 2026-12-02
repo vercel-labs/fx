@@ -11134,6 +11134,106 @@ test "a follower that leaves after the owner left while it read its standing clo
     try std.testing.expectEqual(@as(usize, 0), follower.memberships.items.len);
 }
 
+/// Stands in for a turn's worker in the last-leave tests. It waits until the turn is stopped
+/// (`wait_for_cancel`) or the test lets it go (`release`), then does what `promptWorkerMain` does as
+/// its turn ends: unless the line is closing, it takes what the line runs next, and keeps that
+/// prompt's request id. A wait past `lock_cycle_timeout_ms` ends too, so a test fails instead of hanging.
+const LastLeaveWorker = struct {
+    session: *ActiveSessionState,
+    wait_for_cancel: bool,
+    release: std.atomic.Value(bool) = .init(false),
+    took_any: bool = false,
+    took: ?i64 = null,
+
+    fn run(self: *LastLeaveWorker) void {
+        var waited: u64 = 0;
+        while (waited < lock_cycle_timeout_ms) : (waited += 1) {
+            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) break;
+            if (self.release.load(.acquire)) break;
+            io_mod.sleep(std.time.ns_per_ms);
+        }
+        const line = &self.session.waiting_prompts;
+        line.lock();
+        defer line.unlock();
+        if (!line.closing) if (line.takeNextLocked()) |next| {
+            var taken = next;
+            defer taken.deinit(std.testing.allocator);
+            self.took_any = true;
+            switch (taken) {
+                .prompt => |queued| self.took = if (queued.msg.id) |id| switch (id) {
+                    .integer => |number| number,
+                    else => null,
+                } else null,
+                .steers => {},
+            }
+        };
+        line.worker_running = false;
+    }
+};
+
+// X103. Both clients' input ends at once. The follower reads its standing while the owner is still
+// its main (`closeAllSessions` reads it once), the owner leaves first and lets go, and the follower
+// then leaves as a follower, though no member is left. The last member's input end keeps its queued
+// prompts: the running turn, which nobody kept, stops, and they run after it
+// (src/protocol/spec/sh-fx.md "Keeping turns after a disconnect"; `tests/tla/acp/AcpSessionStaysOpen.tla`
+// LastInputEndKeepsQueue, mutant-b-stale-follows).
+test "a last member that leaves as a follower after a stale read still runs its queued prompt" {
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var follower_wire = AnswerWire{ .alloc = alloc };
+    defer follower_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openAnswerSession(alloc, &state, &follower);
+
+    // A turn runs, and the follower's prompt waits behind it.
+    try claimTurnForTest(&state, alloc, session);
+    var worker = LastLeaveWorker{ .session = session, .wait_for_cancel = true };
+    session.prompt.?.thread = try std.Thread.spawn(.{}, LastLeaveWorker.run, .{&worker});
+    {
+        session.waiting_prompts.lock();
+        defer session.waiting_prompts.unlock();
+        var queued: ?jsonrpc.Message = .{
+            .method = try follower.alloc.dupe(u8, "session/prompt"),
+            .id = .{ .integer = 7 },
+            .params_raw = try follower.alloc.dupe(u8, "{\"prompt\":[{\"type\":\"text\",\"text\":\"FOLLOWER_QUEUED\"}]}"),
+        };
+        defer if (queued) |*msg| jsonrpc.freeMessage(follower.alloc, msg);
+        try std.testing.expect(try deliverQueueLocked(&follower, session, &queued, "FOLLOWER_QUEUED") == .queued);
+    }
+
+    // The owner's input ends while the follower is still a member, so the owner only lets go.
+    try std.testing.expect(leaveMember(&state, session, .left));
+    releaseMembershipForSession(&state, session, .left);
+    // The follower read its standing before that, so its end detaches it as a follower.
+    detachFollower(&follower, "session_answers", .left);
+
+    // The turn was stopped, and the follower's prompt ran after it, before the session closed.
+    try std.testing.expect(worker.took_any);
+    try std.testing.expectEqual(@as(?i64, 7), worker.took);
+    test_host.shared.mutex.lockUncancelable(io_mod.getIo());
+    defer test_host.shared.mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
+}
+
 test "a queued prompt's answer is written on the connection that sent it, not on the owner's" {
     const alloc = std.testing.allocator;
     var test_host = testHost(alloc);
