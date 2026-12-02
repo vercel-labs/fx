@@ -7,10 +7,10 @@
 (*                                                                         *)
 (* One profile outlives many processes. A launch opens a new session,      *)
 (* resumes a saved one, or finds no usable store and opens none. In a      *)
-(* process, a prompt's turn begins and ends, `/new` and `/clear` open a    *)
-(* new session, `/resume` opens a saved one, and `/fork` opens a new       *)
-(* session holding the turns before a chosen prompt. A process ends when   *)
-(* the user quits or it crashes.                                           *)
+(* process, a prompt's turn begins and ends. `/loop` can save a session    *)
+(* before its first turn. `/new` and `/clear` open a new session, `/resume` *)
+(* opens a saved one, and `/fork` opens a new session holding the turns    *)
+(* before a chosen prompt. A process ends when the user quits or it crashes.*)
 (*                                                                         *)
 (* `last` is what the latest action showed the user. ShellSessionTrace     *)
 (* matches it, the saved ids, and their turns against what the real binary *)
@@ -58,7 +58,7 @@ VARIABLES
 vars == <<running, durable, cur, turnOpen, onDisk, turns, used, discarded, first, ended, last>>
 
 Ops == {"start", "launch", "launch_resume", "launch_no_store", "begin", "end",
-        "status", "new", "clear", "resume", "fork", "quit", "crash"}
+        "loop_publish", "status", "new", "clear", "resume", "fork", "quit", "crash"}
 
 Obs(op, id, point, saved, handoff) ==
   [op |-> op, id |-> id, point |-> point, saved |-> saved, handoff |-> handoff]
@@ -85,8 +85,8 @@ Handoff ==
 (* An id for a session that starts now.                                    *)
 FreshIds == IF Mutant = "reuse_id" THEN Ids \ {cur} ELSE Ids \ used
 
-(* Leaving the open session by a switch or a quit: a saved one stays, one  *)
-(* never prompted is gone for good (D2, D30). A crash writes nothing.      *)
+(* Leaving a session by a switch or a quit keeps a saved session and       *)
+(* discards an unpublished one (D2, D30). A crash writes nothing.         *)
 OnDiskAfterLeave ==
   CASE cur # None /\ Mutant = "keep_pristine"  -> onDisk \cup {cur}
     [] cur # None /\ Mutant = "drop_on_switch" -> onDisk \ {cur}
@@ -112,7 +112,7 @@ Init ==
 
 (* ------------------------------ launches -------------------------------- *)
 
-(* `fx`: a new session, held in memory until its first turn (D2).          *)
+(* `fx`: a new session, held in memory until its first publication (D2).   *)
 Launch(i) ==
   /\ ~running
   /\ i \in FreshIds
@@ -147,7 +147,7 @@ LaunchNoStore ==
 
 (* ------------------------------- turns ---------------------------------- *)
 
-(* A prompt starts a turn. The first turn publishes the session (D2).      *)
+(* A prompt starts a turn and publishes the session if still held (D2).    *)
 Begin ==
   /\ running
   /\ ~turnOpen
@@ -166,6 +166,16 @@ End ==
   /\ turnOpen' = FALSE
   /\ last' = Quiet("end")
   /\ UNCHANGED <<running, durable, cur, onDisk, turns, used, discarded, first, ended>>
+
+(* A successful first `/loop` arm publishes the held session without a turn. *)
+PublishLoop ==
+  /\ running
+  /\ durable
+  /\ cur # None
+  /\ cur \notin onDisk
+  /\ onDisk' = onDisk \cup {cur}
+  /\ last' = Obs("loop_publish", cur, 0, FALSE, None)
+  /\ UNCHANGED <<running, durable, cur, turnOpen, turns, used, discarded, first, ended>>
 
 (* `/status`, between turns or while one runs.                             *)
 Status ==
@@ -251,6 +261,7 @@ Next ==
   \/ LaunchNoStore
   \/ Begin
   \/ End
+  \/ PublishLoop
   \/ Status
   \/ \E i \in Ids \cup {None} : NewSession("new", i) \/ NewSession("clear", i)
   \/ \E i \in Ids : Resume(i)
@@ -318,7 +329,7 @@ SavedStaysSaved == [][onDisk \subseteq onDisk']_vars
 (* properties above are not vacuous there.                                 *)
 
 (* `/status` on a saved session that holds no turn: a fork before the      *)
-(* first prompt.                                                           *)
+(* first prompt or a `/loop` arm in a new session.                          *)
 NoSavedEmptyStatus == ~(last.op = "status" /\ last.saved /\ turns[cur] = 0)
 
 (* `/status` on a session not saved yet.                                   *)

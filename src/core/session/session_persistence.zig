@@ -11,6 +11,7 @@ const host_target = @import("../hosts/target.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const loops = @import("../loops/loops.zig");
 const list_window = @import("../shared/list_window.zig");
 const session_catalog = @import("session_catalog.zig");
 const session_codec = @import("session_codec.zig");
@@ -1780,6 +1781,83 @@ pub const PendingInputRestore = struct {
     }
 };
 
+/// One schedule read or replacement at a time. Only the app thread touches
+/// the candidate state. Close keeps the writer lease until the I/O stops.
+pub const LoopIo = struct {
+    task: ?*Task = null,
+    candidate: ?loops.Loops = null,
+    notice: ?[]u8 = null,
+    staging: bool = false,
+    show_list: bool = false,
+    blocked: bool = false,
+    dispatch: u64 = 0,
+    finished: ?types.TurnFinished = null,
+
+    pub const Task = struct {
+        const alloc = std.heap.c_allocator;
+        session: *session_adapter.Session,
+        bytes: ?[]u8,
+        loading: bool,
+        reservation: u64,
+        future: std.Io.Future(void) = undefined,
+        done: std.atomic.Value(bool) = .init(false),
+        failure: ?anyerror = null,
+
+        fn run(task: *Task) void {
+            defer task.done.store(true, .release);
+            if (task.loading) {
+                task.bytes = task.session.readLoopSnapshot(alloc) catch |err| {
+                    task.failure = err;
+                    return;
+                };
+            } else task.session.writeLoopSnapshot(task.bytes.?) catch |err| {
+                task.failure = err;
+            };
+        }
+
+        pub fn deinit(task: *Task) void {
+            if (task.bytes) |bytes| alloc.free(bytes);
+            alloc.destroy(task);
+        }
+    };
+
+    /// Takes ownership of `bytes` on success. Null requests a read.
+    pub fn start(self: *LoopIo, session: *session_adapter.Session, bytes: ?[]u8, reservation: u64) !void {
+        std.debug.assert(self.task == null);
+        const task = try Task.alloc.create(Task);
+        errdefer Task.alloc.destroy(task);
+        task.* = .{ .session = session, .bytes = bytes, .loading = bytes == null, .reservation = reservation };
+        task.future = try io_mod.getIo().concurrent(Task.run, .{task});
+        self.task = task;
+    }
+
+    pub fn completed(self: *LoopIo) ?*Task {
+        const task = self.task orelse return null;
+        if (!task.done.load(.acquire)) return null;
+        self.task = null;
+        task.future.await(io_mod.getIo());
+        return task;
+    }
+
+    pub fn discardCandidate(self: *LoopIo, alloc: Allocator) void {
+        if (self.candidate) |*candidate| candidate.deinit(alloc);
+        self.candidate = null;
+        if (self.notice) |notice| alloc.free(notice);
+        self.notice = null;
+    }
+
+    pub fn close(self: *LoopIo, alloc: Allocator) void {
+        if (self.task) |task| {
+            // A graceful exit lets a replacement already submitted finish.
+            // It never starts a new write just to save the in-memory state.
+            if (task.loading) task.future.cancel(io_mod.getIo()) else task.future.await(io_mod.getIo());
+            task.deinit();
+        }
+        self.discardCandidate(alloc);
+        self.* = .{};
+    }
+};
+
 pub const Persistence = struct {
     // Serializes event-log mutations with worker usage callbacks. Usage takes
     // its checkpoint mutex first, so callers must not checkpoint while held.
@@ -1861,6 +1939,7 @@ pub const Persistence = struct {
     /// copying the app after it opens the store (`adoptStore`).
     v2_store: ?*session_adapter.Store = null,
     v2: ?*session_adapter.Session = null,
+    loop_io: LoopIo = .{},
     /// The MCP tools `v2` called, by alias, so a resume names each call's
     /// server and tool before the servers connect (D46). The worker thread
     /// records them, so it allocates with `std.heap.c_allocator`.
@@ -1870,7 +1949,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 45) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 46) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -1919,6 +1998,7 @@ pub const Persistence = struct {
         storage.shutdown_failure = null;
         storage.v2_store = null;
         storage.v2 = null;
+        storage.loop_io = .{};
         storage.tool_identities = .{};
     }
 

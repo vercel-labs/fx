@@ -13,6 +13,7 @@ const tool_admission = @import("../agent/runtime/tool_admission.zig");
 const tool_presentation = @import("../agent/runtime/tool_presentation.zig");
 const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const app_loop_runtime = @import("app_loop_runtime.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_capability = @import("../hosts/host.zig");
@@ -1048,7 +1049,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.pending_live_session_policy = decision.pending_policy;
             switch (decision.action) {
                 .apply_now => |policy| {
-                    if (!freshSessionResizeReady(app)) {
+                    if (agent.session_persistence.loop_io.task != null or !freshSessionResizeReady(app)) {
                         agent.session_persistence.pending_live_session_policy = policy;
                         if (processing) agent.worker.requestCancel();
                         debug_trace.logf("session", "event=live_session_transition_deferred reason=resize_pending", .{});
@@ -1152,7 +1153,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn settlePendingLiveSessionTransition(app: *App, agent: *AppAgent) !void {
-            if (agent.session_persistence.pending_live_session_policy == null) return;
+            if (agent.session_persistence.pending_live_session_policy == null or agent.session_persistence.loop_io.task != null) return;
             const processing = agent.worker.isProcessing();
             // The handoff goes on only while the agent is idle, and no agent's
             // transcript can be swapped in until it ends. A turn that starts
@@ -1823,6 +1824,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             const task = open.completed() orelse return;
+            if (agent.session_persistence.loop_io.task != null) return;
             switch (session_persistence.SessionPickerOpen.planDone(task.abandoned, task.stage, task.failure)) {
                 .drop => {
                     debug_trace.logf("session", "event=picker_open_dropped reason=cancelled stage={s} session={s}", .{ @tagName(task.stage), task.request.session_id });
@@ -2065,6 +2067,7 @@ pub fn Runtime(comptime App: type) type {
             // the one open before (`SessionOpen.tla` OldKeptUntilInstall). A
             // replay into a detached transcript has written it already.
             task.showNotices(.{ .context = app, .emit = conversionNotice });
+            if (comptime agents.hasAgentField(App, "loops")) app_loop_runtime.Runtime(App).load(app, agent, v2);
             startPendingResume(app, agent);
             if (startup_pick) {
                 if (comptime @hasDecl(App, "restoreStartupPickerGroup")) app.restoreStartupPickerGroup();
@@ -2106,6 +2109,10 @@ pub fn Runtime(comptime App: type) type {
         /// copy of each of them or of none. Returns the chosen prompt's text
         /// for the composer once it forked, else null; caller owns it.
         pub fn submitForkMenu(app: *App, agent: *AppAgent, bring: ?bool) !?[]u8 {
+            if (agent.session_persistence.loop_io.task != null) {
+                try app.writeDomainNotice(.{ .topic = "loop", .tone = .neutral, .body = "Saving or loading loops. Try /fork again when it finishes." }, true);
+                return null;
+            }
             const menu = &agent.session_persistence.fork_menu;
             if (menu.question) |children| {
                 const yes = bring orelse return null;
@@ -2205,6 +2212,7 @@ pub fn Runtime(comptime App: type) type {
             syncTranscriptArchiveAvailable(app, agent);
             // A fork is a new session: it continues nothing on its own.
             if (notice != .fork) {
+                if (comptime agents.hasAgentField(App, "loops")) app_loop_runtime.Runtime(App).load(app, agent, v2);
                 noteInterruptedRequest(agent, v2);
                 if (comptime runtime_profile.allows(App, .durable_sessions)) {
                     try schedulePendingAcceptedInputsRestore(agent, v2);
@@ -3867,7 +3875,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// The id of `agent`'s session once it is on disk, so `fx --resume`
-        /// finds it; null for one that holds no turn yet (D2).
+        /// finds it; null until the log reaches disk (D2).
         pub fn savedSessionId(agent: *AppAgent) ?[]const u8 {
             const v2 = agent.session_persistence.v2 orelse return null;
             if (!v2.saved()) return null;
@@ -3884,6 +3892,9 @@ pub fn Runtime(comptime App: type) type {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
             const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse return;
+            if (comptime agents.hasAgentField(App, "loops")) {
+                if (agent.session_persistence.loop_io.task != null) return;
+            }
             const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
             const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
@@ -6625,6 +6636,10 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn closeWritableSessionWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
+            if (comptime agents.hasAgentField(App, "loops")) {
+                agent.session_persistence.loop_io.close(app.alloc);
+                agent.loops.deinit(app.alloc);
+            }
             // Clear worker hooks before taking write_mutex to keep lock order worker_mutex -> write_mutex.
             clearAcceptedInputHooks(agent);
             const handoff_intent = agent.session_persistence.resume_handoff_intent;

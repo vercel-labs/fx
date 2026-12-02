@@ -9,6 +9,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const token_pass_runtime = @import("token_pass_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_loop_runtime = @import("app_loop_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const personal_shortcut_runtime = @import("personal_shortcut_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -1795,6 +1796,10 @@ pub fn Runtime(comptime App: type) type {
             }
             if (comptime agents.hasAgentField(App, "child_run")) {
                 if (lifecycle == .turn_finished) app_agents_runtime.Runtime(App).noteChildTurnFinished(app, agent, lifecycle.turn_finished);
+            }
+            if (comptime agents.hasAgentField(App, "loops")) {
+                if (lifecycle == .turn_finished) app_loop_runtime.Runtime(App).noteTurnFinished(app, agent, lifecycle.turn_finished) catch |err|
+                    debug_trace.logf("loop", "event=note_failed turn={d} err={s}", .{ lifecycle.turn_finished.turn_id, @errorName(err) });
             }
             if (lifecycle == .turn_finished) personal_shortcut_runtime.Runtime(App).reloadAfterTurn(app);
             if (transition.applied_activity_kind) |kind| {

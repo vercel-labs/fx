@@ -102,6 +102,7 @@ const max_inline_piece_bytes: usize = 256 * 1024;
 /// The most bytes of a child line's data the session keeps; a spawn line
 /// that is longer is refused (`sm.max_child_data_bytes`).
 pub const max_child_data_bytes = sm.max_child_data_bytes;
+pub const max_loop_snapshot_bytes = sm.max_loop_snapshot_bytes;
 /// A workspace capture always fits inline: one held for a turn not on disk
 /// yet could not go to a blob, which needs the turn on disk (D44, D98).
 const max_workspace_capture_bytes = max_inline_piece_bytes;
@@ -2434,9 +2435,25 @@ pub const Session = struct {
         return lines.items;
     }
 
+    /// Reads the opaque snapshot under this session's lease. The caller
+    /// owns the bytes, and must keep this session open through the call.
+    pub fn readLoopSnapshot(self: *Session, alloc: Allocator) !?[]u8 {
+        return self.handle.readLoopSnapshot(alloc);
+    }
+
+    /// Replaces the opaque snapshot under this session's lease. The caller
+    /// must keep this session open through the call.
+    pub fn writeLoopSnapshot(self: *Session, bytes: []const u8) !void {
+        const io = io_mod.getIo();
+        self.host.write_lock.lockUncancelable(io);
+        defer self.host.write_lock.unlock(io);
+        // Publication may succeed even if the catalog write reports an error.
+        defer self.last_seq = @max(self.last_seq, self.handle.lastWrittenSeq());
+        try self.handle.writeLoopSnapshot(bytes);
+    }
+
     /// The session is on disk, so `fx --resume` opens it: from its first
-    /// turn, ended or open, or from its open when it was resumed or forked.
-    /// A fork before the first prompt holds no turn and is saved (D90).
+    /// turn or loop snapshot, or from its open when resumed or forked.
     pub fn saved(self: *const Session) bool {
         return self.handle.onDisk();
     }
@@ -7656,8 +7673,8 @@ fn historyToolCall(call: session_event.ConversationToolCall) types.ToolCall {
 const list_page_size: usize = 256;
 
 /// Every saved root session, newest first, as v1's picker summaries, leaving
-/// out `active_id`. A saved session always has a turn (D2), so each one can
-/// be resumed. Stops with `error.Cancelled` once `cancel` is set. Caller
+/// out `active_id`. A saved session can be resumed even without a turn.
+/// Stops with `error.Cancelled` once `cancel` is set. Caller
 /// owns the list and every summary; safe from any thread.
 pub fn listSummaries(
     store: *Store,
@@ -20347,6 +20364,61 @@ test "accepted input ids continue after session reopen" {
     var pending = try reopened.pendingAcceptedInputs(testing.allocator);
     defer pending.deinit(testing.allocator);
     try testing.expectEqualSlices(u64, &.{ id2, id3 }, pending.ids);
+}
+
+test "loop snapshot publishes a zero-turn session with its held records and never follows a fork" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const s = try Session.create(alloc, &t.store, "/w", .app, testSeed(&model));
+    var closed = false;
+    defer if (!closed) s.close();
+    const id = try alloc.dupe(u8, s.id());
+    defer alloc.free(id);
+    _ = try s.recordInputAccepted("held input");
+    try testing.expect(!s.saved());
+    try testing.expectEqual(null, try s.readLoopSnapshot(alloc));
+
+    try s.writeLoopSnapshot("opaque snapshot");
+    try testing.expect(s.saved());
+    {
+        var listed = try t.store.manager.list(alloc, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
+        try testing.expectEqual(@as(u64, 0), listed.items[0].turns);
+    }
+    try testing.expectError(error.SessionBusy, Session.resumeSessionWithoutWaiting(alloc, &t.store, .{ .id = id }, "/w", .app));
+
+    var forked = try forkSession(&t.store, alloc, id);
+    defer forked.deinit(alloc);
+    const copy = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .app);
+    defer copy.close();
+    try testing.expectEqual(null, try copy.readLoopSnapshot(alloc));
+
+    try s.writeLoopSnapshot("empty snapshot with next ID");
+    s.close();
+    closed = true;
+    const resumed = try Session.resumeSession(alloc, &t.store, .{ .id = id }, "/w", .app);
+    defer resumed.close();
+    const bytes = (try resumed.readLoopSnapshot(alloc)).?;
+    defer alloc.free(bytes);
+    try testing.expectEqualStrings("empty snapshot with next ID", bytes);
+    var pending = try resumed.pendingAcceptedInputs(alloc);
+    defer pending.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), pending.texts.len);
+    try testing.expectEqualStrings("held input", pending.texts[0]);
+    var restored = try resumed.restore(alloc);
+    defer restored.deinit(alloc);
+    try testing.expectEqualStrings("test-model", restored.preferences.?.model);
+    try testing.expectEqual(@as(usize, 0), restored.history.len);
+
+    try resumed.commitTurn(assistantTurn("first turn", "ok"), types.ConversationLanguage.default());
+    const after_turn = (try resumed.readLoopSnapshot(alloc)).?;
+    defer alloc.free(after_turn);
+    try testing.expectEqualSlices(u8, bytes, after_turn);
 }
 
 test "input records held before turn 1 publish with turn 1" {

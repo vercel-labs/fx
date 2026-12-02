@@ -46,6 +46,7 @@ pub const ParsedCommand = union(enum) {
     statusline: []const u8,
     notifications: []const u8,
     workspace: []const u8,
+    loop: []const u8,
     shell: []const u8,
     sandbox: []const u8,
     version,
@@ -157,6 +158,7 @@ pub const CommandHandlers = struct {
     rename_session: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_notifications: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_workspace: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_loop: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_shell: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_sandbox: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_version: *const fn (ctx: *anyopaque) anyerror!void,
@@ -210,6 +212,7 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .statusline => .{ .statusline = payload },
         .notifications => .{ .notifications = payload },
         .workspace => .{ .workspace = payload },
+        .loop => .{ .loop = payload },
         .shell => .{ .shell = payload },
         .sandbox => .{ .sandbox = payload },
         .version => .version,
@@ -280,6 +283,7 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .statusline => |rest| try handlers.handle_statusline(handlers.ctx, rest),
         .notifications => |rest| try handlers.handle_notifications(handlers.ctx, rest),
         .workspace => |rest| try handlers.handle_workspace(handlers.ctx, rest),
+        .loop => |rest| try handlers.handle_loop(handlers.ctx, rest),
         .shell => |rest| try handlers.handle_shell(handlers.ctx, rest),
         .sandbox => |rest| try handlers.handle_sandbox(handlers.ctx, rest),
         .version => try handlers.show_version(handlers.ctx),
@@ -636,6 +640,7 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .rename_session = unexpectedPayload,
         .handle_notifications = unexpectedPayload,
         .handle_workspace = unexpectedPayload,
+        .handle_loop = unexpectedPayload,
         .handle_shell = unexpectedPayload,
         .handle_sandbox = unexpectedPayload,
         .show_version = unexpectedNoPayload,
@@ -698,6 +703,27 @@ test "removed /setup names /provider, and other commands get no removed notice" 
     try std.testing.expectEqualStrings("/setup was removed; use /provider", removedSlashNotice("/setup extra").?);
     try std.testing.expect(removedSlashNotice("/provider") == null);
     try std.testing.expect(removedSlashNotice("/setupx") == null);
+}
+
+test "loop routes its payload" {
+    const Record = struct {
+        fn loop(ctx: *anyopaque, value: []const u8) anyerror!void {
+            const test_context = testContext(ctx);
+            test_context.called = "loop";
+            test_context.payload = value;
+        }
+    };
+    for ([_]struct { cmd: []const u8, payload: []const u8 }{
+        .{ .cmd = "/loop 5m check", .payload = "5m check" },
+        .{ .cmd = "/loop", .payload = "" },
+    }) |case| {
+        var ctx: TestContext = .{};
+        var handlers = testHandlers(&ctx);
+        handlers.handle_loop = Record.loop;
+        try route(testSlashRegistry(), &handlers, case.cmd);
+        try std.testing.expectEqualStrings("loop", ctx.called);
+        try std.testing.expectEqualStrings(case.payload, ctx.payload);
+    }
 }
 
 test "copy parses and routes its target" {
