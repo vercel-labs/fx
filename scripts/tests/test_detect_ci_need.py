@@ -148,8 +148,6 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/sdk/ui-order.ts",
             "tests/tla/drivers/sdk/recovery-process.mjs",
             "src/core/hosts/host.zig",
-            "src/core/session_manager/api.zig",
-            "src/core/session_storage/storage.zig",
             "scripts/sdk-model-check.sh",
         ), libfx=True, mcp=False)
 
@@ -288,6 +286,21 @@ class DetectCiNeedTests(unittest.TestCase):
             transcript_window=True,
             subagent=True,
         )
+
+    def test_the_session_format_and_its_storage_need_the_libfx_and_storage_socket_checks(self) -> None:
+        self.commit_each((
+            "src/core/session_manager/api.zig",
+            "src/core/session_storage/storage.zig",
+        ), libfx=True, mcp=False, subagent=True)
+
+    def test_the_storage_socket_model_and_driver_need_only_the_session_write_check(self) -> None:
+        self.commit_each((
+            "tests/tla/session_manager/StorageSocket.tla",
+            "tests/tla/session_manager/StorageSocket-mutant-cut_is_noop.cfg",
+            "tests/tla/session_manager/check.sh",
+            "tests/tla/drivers/session_manager/storage-socket.test.ts",
+            "tests/tla/drivers/session_manager/storage_socket_lab.zig",
+        ), libfx=False, mcp=False, subagent=True)
 
     def test_subagent_and_session_write_paths_need_only_that_check(self) -> None:
         self.commit_each((
