@@ -2701,7 +2701,7 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
         if (sessionPromptRunning(membership.session)) {
             const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
             if (!keeps) handleCancel(membership.session, false);
-            traceLastInputEnd(membership.session, keeps);
+            traceLastInputEnd(membership.session, membership.member.connection_id, keeps);
         }
         reapSessionPrompt(membership.session, true);
         // A client that joined during the wait keeps the session: this holder only lets go of it, and
@@ -3387,7 +3387,7 @@ fn runServer(
             const keeps = keepsTurns(own_member) or runningTurnKeeps(session);
             const running = sessionPromptRunning(session);
             if (!keeps) handleCancel(session, false);
-            if (running) traceLastInputEnd(session, keeps);
+            if (running) traceLastInputEnd(session, own_member.connection_id, keeps);
             if (!keeps) {
                 // The client can't answer any more, so what the turn waits on ends before the turn is awaited.
                 endClientInput(&state);
@@ -3407,9 +3407,9 @@ fn keepsTurns(member: *const Member) bool {
 
 /// Traces what the last member's input end did with the session's running turn: `keep=true` lets it
 /// finish, and `keep=false` has stopped it, to be saved as interrupted. The line comes after the stop,
-/// once for each input end that finds a running turn.
-fn traceLastInputEnd(session: *const ActiveSessionState, keeps: bool) void {
-    debug_trace.logf("acp", "event=last_input_end session={s} keep={s}", .{ session.session_id, if (keeps) "true" else "false" });
+/// once for each input end that finds a running turn, with the connection whose input ended.
+fn traceLastInputEnd(session: *const ActiveSessionState, connection_id: ConnectionId, keeps: bool) void {
+    debug_trace.logf("acp", "event=last_input_end session={s} connection={any} keep={s}", .{ session.session_id, connection_id, if (keeps) "true" else "false" });
 }
 
 /// Whether the session's running turn was started by a client that listed
