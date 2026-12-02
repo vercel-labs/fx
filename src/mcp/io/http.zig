@@ -886,9 +886,13 @@ const test_wait_ms = test_wait_seconds * std.time.ms_per_s;
 /// The wait for a request that a fake server answers only after several
 /// other things have happened.
 const long_wait_ms = 10_000;
+/// The wait where the fake server must not answer at all before it ends.
+const short_wait_ms = 20;
 /// The wait where the fake server answers at once, so a failure shows up
 /// quickly.
-const short_wait_ms = 20;
+const quick_wait_ms = 20;
+/// The wait that gives a queued request time to be posted.
+const posted_wait_ms = 200;
 
 /// How long one poll waits while a test watches a socket, and how much of the
 /// test's wait each one takes.
@@ -950,7 +954,7 @@ test "a request past the slots waits for one, oldest first, and one cancelled wh
     for (1..5) |key| try c.send(key, .post, "{}", &.{});
     c.cancel(3);
     for ([_]u64{ 1, 2, 4 }) |key| try testing.expectEqual(key, (try c.next(long_wait_ms)).ended.key);
-    try testing.expect((try c.next(short_wait_ms)) == .timeout);
+    try testing.expect((try c.next(posted_wait_ms)) == .timeout);
     // Cancelling the one in flight lets the next one in.
     try c.send(5, .post, "{}", &.{});
     try c.send(6, .post, "{}", &.{});
@@ -1351,7 +1355,7 @@ test "a timed wait starts no task, so it works where none can run" {
     var c: Client = undefined;
     try c.init(threaded.io(), testing.allocator, .{ .url = "http://127.0.0.1:1/mcp" });
     defer c.deinit();
-    try testing.expect((try c.next(short_wait_ms)) == .timeout);
+    try testing.expect((try c.next(quick_wait_ms)) == .timeout);
 }
 
 /// What a test server does to each connection once it has answered on it.

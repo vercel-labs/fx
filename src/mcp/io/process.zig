@@ -838,6 +838,8 @@ const long_wait_ms = 10_000;
 /// The wait a test uses where the helper must answer at once, so a failure
 /// shows up quickly.
 const short_wait_ms = 20;
+/// The wait that gives the helper time to reach its next state.
+const reached_wait_ms = 50;
 
 const test_config: core.Config = .{ .max_attempts = 2, .grace_ms = 100, .term_ms = 100, .backoff_ms = 20, .backoff_cap_ms = 40 };
 
@@ -1088,7 +1090,7 @@ test "a write failure from an earlier process is ignored" {
     defer p.deinit();
     try p.start();
     try p.post(.{ .write_failed = p.conn.generation -% 1 });
-    try testing.expect(try p.next(short_wait_ms) == .timeout);
+    try testing.expect(try p.next(reached_wait_ms) == .timeout);
     try testing.expectEqual(core.State.running, p.conn.state);
     try p.post(.{ .write_failed = p.conn.generation });
     try expectState(&p, .killing);
