@@ -15698,7 +15698,7 @@ function tearLogAt(home: string, id: string, index: number): any {
 /// The index of session `id`'s newest `recovery` line: the latest save.
 /// A `model_recovery` status line may follow it.
 function lastRecoveryLine(home: string, id: string): number {
-  const lines = readFileSync(logOf(home, id), "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line));
+  const lines = parseCompleteJsonlLines<any>(readFileSync(logOf(home, id), "utf8"));
   return lines.findLastIndex((line: any) => line.kind === "item" && line.type === "recovery");
 }
 

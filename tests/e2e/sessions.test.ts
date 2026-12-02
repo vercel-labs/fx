@@ -45,7 +45,7 @@ import {
   shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
-import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
+import { childLines, childWork, committedRootTurns, compactionRecordPath, copyV1Fixture, holdChildAnswer, type LogLine, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSessionIds, savedText, sessionDir, storeRoot, waitForRootTurnCommitted } from "./saved-sessions";
 
 // The session store: every `fx ask` entry and exit, the files it writes, and the faults a real disk and a real
 // crash produce: kills mid-stream and mid-tool, a torn tail, a flipped
@@ -321,12 +321,11 @@ function fixtureGit(fixture: Fixture, args: string[], gitDir?: string): string {
 }
 
 /// The `workspace_capture` items of a session's log, as their records (D98).
-function workspaceCaptures(fixture: Fixture, id: string): any[] {
+/// Pass `killed` when fx was SIGKILLed, since its log may end torn.
+function workspaceCaptures(fixture: Fixture, id: string, killed = false): any[] {
   const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-  return text
-    .split("\n")
-    .filter(Boolean)
-    .map((line) => JSON.parse(line))
+  const lines = killed ? parseCompleteJsonlLines<any>(text) : parseEndedJsonlLines<any>(text);
+  return lines
     .filter((line) => line.kind === "item" && line.type === "workspace_capture")
     .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
 }
@@ -416,10 +415,7 @@ test("fx ask records the repository at each turn's start and end only with exper
     expect(records.map((record) => record.phase)).toEqual(["start", "end"]);
     // The prompt reached the log before the start capture, so a kill
     // during the capture keeps it.
-    const kinds = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8")
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
+    const kinds = parseEndedJsonlLines<any>(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8"))
       .filter((line) => line.kind === "item")
       .map((line) => line.type);
     expect(kinds.indexOf("user")).toBeGreaterThanOrEqual(0);
@@ -642,7 +638,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
 
     const id = onlySessionId(fixture.home);
     expect(readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8")).toContain("Before the kill.");
-    expect(workspaceCaptures(fixture, id)).toEqual([]);
+    expect(workspaceCaptures(fixture, id, true)).toEqual([]);
     const resumed = await ask(fixture, gateway, ["--resume", id, "After the kill."]);
     expect(resumed.code).toBe(0);
     expect(JSON.parse(resumed.stdout).output).toBe("AFTER_KILL");
@@ -790,10 +786,7 @@ test("fx ask leaves fx's profile folder out of a captured repository that holds 
     expect(result.code).toBe(0);
     const id: string = JSON.parse(result.stdout).session_id;
     const log = readFileSync(join(profile, "sessions", "v2", id, "log.jsonl"), "utf8");
-    const records = log
-      .split("\n")
-      .filter(Boolean)
-      .map((line) => JSON.parse(line))
+    const records = parseEndedJsonlLines<any>(log)
       .filter((line) => line.kind === "item" && line.type === "workspace_capture")
       .map((line) => (typeof line.data === "string" ? JSON.parse(line.data) : line.data));
     expect(records.map((record) => [record.phase, record.status, record.reason])).toEqual([
@@ -1718,12 +1711,12 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     const kept = data.keep_from_turn;
     expect(typeof kept).toBe("number");
     const path = join(storeRoot(fixture.home), id, "log.jsonl");
-    const raw = readFileSync(path, "utf8").split("\n");
-    const at = raw.findIndex((line) => {
-      if (!line) return false;
-      const parsed = JSON.parse(line);
-      return parsed.kind === "item" && parsed.type === "user" && parsed.turn === kept;
-    });
+    const text = readFileSync(path, "utf8");
+    // fx exited on its own, and writes one record per line, so a record's index is its raw line's index.
+    const records = parseEndedJsonlLines<any>(text);
+    const raw = text.split("\n");
+    expect(raw.filter((line) => line.length > 0)).toHaveLength(records.length);
+    const at = records.findIndex((record) => record.kind === "item" && record.type === "user" && record.turn === kept);
     expect(at).toBeGreaterThan(0);
     raw[at] = raw[at]!.replace("request.", "requast.");
     const damaged = raw.join("\n");
@@ -2616,8 +2609,9 @@ test.skipIf(!tmuxAvailable())(forkTest, async () => {
     // only the manager's clean-close line.
     const sourceAfterFork = readFileSync(sourcePath);
     expect(sourceAfterFork.subarray(0, sourceLog.length).equals(sourceLog)).toBe(true);
-    const added = sourceAfterFork.subarray(sourceLog.length).toString("utf8").trimEnd().split("\n");
-    expect(added.map((line) => JSON.parse(line).kind)).toEqual(["closed"]);
+    // The app keeps running after the switch, so the source's log may end torn.
+    const added = parseCompleteJsonlLines<any>(sourceAfterFork.subarray(sourceLog.length).toString("utf8"));
+    expect(added.map((line) => line.kind)).toEqual(["closed"]);
 
     // The next prompt goes on in the fork; the source stays as it was.
     await app.session.sendKeys("C-u");
@@ -4340,8 +4334,8 @@ test.skipIf(!tmuxAvailable())("ACP load after a compaction shows every earlier t
     // Load adds no history: its writable open ends with the clean-exit
     // marker every close appends.
     expect(after.subarray(0, saved.length)).toEqual(saved);
-    const appended = after.subarray(saved.length).toString("utf8").split("\n").filter(Boolean);
-    expect(appended.map((line) => JSON.parse(line).kind)).toEqual(["closed"]);
+    const appended = parseEndedJsonlLines<any>(after.subarray(saved.length).toString("utf8"));
+    expect(appended.map((line) => line.kind)).toEqual(["closed"]);
     expect(readFileSync(join(fixture.workspace, "replay-effects.txt"), "utf8")).toBe("V2_SAVED_TOOL_OUTPUT\n");
     expect(gateway.requests).toHaveLength(5);
     expectWholeLog(fixture, id);
@@ -6818,7 +6812,8 @@ test("a parent killed while a named child runs a tool records that work interrup
     // piece: a child writes its pieces whole at its end.
     const childAfter = readFileSync(join(storeRoot(fixture.home), childId, "log.jsonl"));
     expect(childAfter.subarray(0, childBefore.length).equals(childBefore)).toBe(true);
-    const added = childAfter.subarray(childBefore.length).toString("utf8").trimEnd().split("\n").map((line) => JSON.parse(line));
+    // fx was killed, so the child's log may end torn.
+    const added = parseCompleteJsonlLines<any>(childAfter.subarray(childBefore.length).toString("utf8"));
     expect(added.map((line) => line.kind)).toEqual(["turn_started"]);
 
     phase = "again";
@@ -8511,7 +8506,8 @@ function expectGridHistory(exit: GridExit, body: string, label: string) {
 function expectLogKept(faulted: Buffer, after: Buffer, exit: GridExit, fault: GridFault, label: string) {
   if (fault !== "lost-blob") return expect(after.equals(faulted), `${label} log unchanged`).toBe(true);
   expect(after.subarray(0, faulted.length).equals(faulted), `${label} log kept`).toBe(true);
-  const added = after.subarray(faulted.length).toString("utf8").trimEnd().split("\n").filter(Boolean).map((line) => JSON.parse(line).kind);
+  // The open that refused ended on its own, so the log it left is complete.
+  const added = parseEndedJsonlLines<any>(after.subarray(faulted.length).toString("utf8")).map((line) => line.kind);
   expect(added, label).toEqual(exit.startsWith("crashed") ? ["turn_interrupted", "closed"] : ["closed"]);
 }
 
