@@ -5050,6 +5050,89 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP applies a permission mode changed during a turn to a subagent child's next action",
+    async () => {
+      // Each direction starts in one mode and runs a subagent that writes two files. The change lands
+      // while the child's second request is held, so the child's second write runs or asks in the new mode.
+      const directions = [
+        { start: "full-access", change: "ask", asked: ["child_two"], written: "child-one.txt" },
+        { start: "ask", change: "full-access", asked: ["child_one"], written: "child-two.txt" },
+      ] as const;
+      for (const direction of directions) {
+        const root = createIsolatedRoot("fx-acp-subagent-mode-");
+        const heldSecond = deferred<Response>();
+        const answered = new Set<unknown>();
+        let childRequests = 0;
+        const gateway = startDynamicFakeGateway((body) => {
+          if (body.includes('"name":"subagent"')) {
+            if (acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_MODE_PARENT_DONE");
+            return fakeGatewayToolCall("sub_mode_call", "subagent", {
+              request: { action: "message", agent: "writer", message: "Write child-one.txt, then child-two.txt." },
+            });
+          }
+          childRequests += 1;
+          if (childRequests === 1) return fakeGatewayToolCall("child_one", "write_file", { path: "child-one.txt", content: "one\n" });
+          if (childRequests === 2) return heldSecond.promise;
+          return finalText("CHILD_MODE_DONE");
+        });
+        let client: AcpClient | undefined;
+        // Answers each question once: the subagent call is allowed, and each child write is rejected.
+        const answerQuestions = () => {
+          for (const line of client!.rawLines) {
+            const message = JSON.parse(line);
+            if (message.method !== "session/request_permission" || answered.has(message.id)) continue;
+            answered.add(message.id);
+            const optionId = message.params.toolCall.toolCallId === "sub_mode_call" ? "allow_once" : "reject_once";
+            client!.send({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } });
+          }
+        };
+        const readUntil = async (label: string, done: () => boolean) => {
+          const deadline = Date.now() + TIMEOUT;
+          while (!done()) {
+            answerQuestions();
+            if (done()) break;
+            if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+            try {
+              await client!.readLine(500);
+            } catch (err) {
+              if (!(err instanceof AcpReadTimeoutError)) throw err;
+            }
+          }
+          answerQuestions();
+        };
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          client.holdPermissionRequests();
+          await startAutoSession(client);
+          await client.request("session/set_mode", { modeId: direction.start }, 4);
+          sendPrompt(client, 5, "Have the writer write its two files.");
+          await readUntil("the child's second request", () => childRequests === 2);
+          const changed = await client.request("session/set_mode", { modeId: direction.change }, 6) as any;
+          expect(changed.error).toBeUndefined();
+          heldSecond.resolve(fakeGatewayToolCall("child_two", "write_file", { path: "child-two.txt", content: "two\n" }));
+          // The child's third request follows its tool results, so its writes and questions are done by then.
+          await readUntil("the child's last request", () => childRequests >= 3);
+          const asked = client.rawLines
+            .map((line) => JSON.parse(line))
+            .filter((message) => message.method === "session/request_permission")
+            .map((message) => message.params.toolCall.toolCallId)
+            .filter((id) => id !== "sub_mode_call");
+          expect(asked).toEqual([...direction.asked]);
+          expect(existsSync(join(root.workspace, "child-one.txt"))).toBe(direction.written === "child-one.txt");
+          expect(existsSync(join(root.workspace, "child-two.txt"))).toBe(direction.written === "child-two.txt");
+          expect(client.stderr).toBe("");
+        } finally {
+          heldSecond.resolve(finalText("CHILD_MODE_CLEANUP"));
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP shows an edit's whole file before and after as a diff, in its approval and its completed update",
     async () => {
       const lines = () => client.rawLines.map((line) => JSON.parse(line));
