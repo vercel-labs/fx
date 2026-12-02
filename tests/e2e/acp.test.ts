@@ -4794,8 +4794,8 @@ describe("acp: model-independent", () => {
       // Each direction starts in one mode, changes it while the turn's second request is held,
       // then lets the second write_file run. The first write runs or asks in the starting mode.
       const directions = [
-        { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt" },
-        { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt" },
+        { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt", startNote: "yolo", changedNote: "ask" },
+        { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt", startNote: "ask", changedNote: "yolo" },
       ] as const;
       // Reads the client's lines until `done` holds. Only a read answers a permission question.
       const readUntil = async (client: AcpClient, label: string, done: () => boolean) => {
@@ -4838,6 +4838,10 @@ describe("acp: model-independent", () => {
           expect(asked).toEqual([...direction.asked]);
           expect(existsSync(join(root.workspace, "mid-one.txt"))).toBe(direction.written === "mid-one.txt");
           expect(existsSync(join(root.workspace, "mid-two.txt"))).toBe(direction.written === "mid-two.txt");
+          // The runtime note names the mode in force: the start mode in the request sent before
+          // the change, and the changed mode in the request that follows the second call.
+          expectPermissionModeContext(gateway.requests[1]!.body, direction.startNote);
+          expectPermissionModeContext(gateway.requests[2]!.body, direction.changedNote);
           expect(client.stderr).toBe("");
         } finally {
           heldSecond.resolve(finalText("MID_TURN_MODE_CLEANUP"));
