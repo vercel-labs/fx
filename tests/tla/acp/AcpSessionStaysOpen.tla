@@ -43,8 +43,8 @@ Rules the model checks, in plain words:
   turn that goes on past the last leave, when its sender has no queued prompt
   that could start in that step, was kept, on an input end
   (LastLeaveStopsUnkeptTurn). The other half: an input end where the leaver or
-  the turn's sender kept leaves that same turn running, when its sender has no
-  queued prompt that could start in that step (LastInputEndKeepsKeptTurn). A close answers the leaver's
+  the turn's sender kept leaves a turn of that sender running
+  (LastInputEndKeepsKeptTurn). A close answers the leaver's
   own queued prompts as cancelled. After an input end they stay queued as left
   work, which leaves the queue only by starting its turn (LastKeepQueueRuns).
 - Left work: a leave that leaves a member behind never cancels or answers
@@ -410,14 +410,15 @@ LastLeaveStopsUnkeptTurn ==
 \* The last member's input end, when the leaver or the turn's sender kept the running turn,
 \* leaves that same turn running ("Keeping turns after a disconnect"; runServer's end loop with
 \* runningTurnKeeps and releaseMembershipAt in src/acp/server.zig). An input end drops the
-\* leaver's connection, and a close keeps it. As in LastLeaveStopsUnkeptTurn, the rule reads only
-\* a step where the turn's sender has no queued prompt that could start in it, so a running turn
-\* with the same sender after the step is the same turn. This is the other half of
-\* LastLeaveStopsUnkeptTurn, and the mutant lastStopsKept breaks it.
+\* leaver's connection, and a close keeps it. The model has no turn id, so a turn of the same
+\* sender after the step stands for the kept turn; a stop that the sender's own next queued prompt
+\* follows in the same step is not told apart. This is the other half of LastLeaveStopsUnkeptTurn.
+\* The mutant lastStopsKept breaks it, and so does stopKeptQueued, which stops the kept turn only
+\* while its sender has a prompt queued.
 LastInputEndKeepsKeptTurn ==
   [][ \A c \in Clients :
         (s.members = <<c>> /\ s'.members = <<>> /\ s'.procAlive /\ s.conn[c] /\ ~s'.conn[c]
-         /\ s.turn = "running" /\ ~Queued(s, s.turnSender)
+         /\ s.turn = "running"
          /\ (s.keep[c] \/ s.keep[s.turnSender]))
           => (s'.turn = "running" /\ s'.turnSender = s.turnSender) ]_s
 
