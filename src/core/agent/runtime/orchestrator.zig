@@ -1073,7 +1073,8 @@ const EarlierRun = struct {
 };
 
 /// Saves a turn that saw the cancel before its first step, with no steering
-/// to join, as interrupted, with the text `earlier_run` holds.
+/// to join, as interrupted, with the text `earlier_run` holds, as a cancel in
+/// a step does (`StepCancel.interrupt`).
 fn interruptBeforeFirstStep(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -1086,12 +1087,12 @@ fn interruptBeforeFirstStep(
 ) !void {
     runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
     var terminal_materializing = false;
-    try runtime_interruption.persistInterruptedTurnOnce(
+    try persistCancelledTurn(
         deps,
         finalization,
         job,
         earlier_run.text(),
-        null,
+        .turn,
         completed_tool_names,
         interrupted_persisted,
         finish_trace.ctx,

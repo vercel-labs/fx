@@ -5722,6 +5722,39 @@ test "a cancel before a resumed turn's first step keeps the text its earlier run
     try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
 }
 
+test "a cancel before a resumed turn's first step still clears its checkpoint when saving the turn fails" {
+    const alloc = std.testing.allocator;
+    // The cancel lands before the turn resolves the model's capabilities,
+    // and while it resolves them.
+    for ([_]bool{ false, true }) |while_resolving| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        hooks.history_propagation_error = error.TestHistoryPropagationFailed;
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, &.{});
+        defer gateway.deinit();
+        var config = fixture.config();
+        var job = fixture.job();
+        if (while_resolving) {
+            hooks.cancel_on_capability_resolution = &fixture.cancel_flag;
+            config.effort = types.ReasoningEffort.literal("high");
+            job.model = @constCast("provider/new-reasoning-model");
+        } else fixture.cancel_flag.store(true, .seq_cst);
+        job.recovery_checkpoint = resumedCheckpoint(job, "EARLIER_RUN_TEXT", .none);
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
+
+        try std.testing.expectError(error.TestHistoryPropagationFailed, runFakePrompt(&gateway, &hooks, config, job));
+
+        // No commit reached the host, so only the clear keeps a later resume
+        // from continuing the turn the person stopped.
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        try std.testing.expectEqual(@as(usize, @intFromBool(while_resolving)), hooks.capability_queries.items.len);
+        try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+        try std.testing.expectEqual(@as(usize, 1), hooks.recovery_checkpoint_clears);
+    }
+}
+
 test "steering before a resumed turn's first step follows the text its earlier run wrote, even a reply saved to deliver" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{steered_reply};
