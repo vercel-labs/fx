@@ -1155,6 +1155,10 @@ def exempt_cold_startup_functions(
         require_empty_stderr=True,
     )
     attributes = json.loads(attributes_path.read_text(encoding="utf-8"))
+    if not isinstance(attributes, dict):
+        raise PgsoError(
+            f"minsize-functions wrote a non-object JSON summary: {attributes!r}"
+        )
     defined = set(attributes["defined"])
     cold = set(attributes["minsize"])
     benchmark_functions: set[str] = set()
