@@ -213,7 +213,9 @@ export async function runAcpCase(name: string, worktree: string): Promise<AcpRun
       const allow = options.find((option) => String(option?.kind ?? "").startsWith("allow"));
       const reject = options.find((option) => String(option?.kind ?? "").startsWith("reject"));
       const chosen = spec.client === "allow" ? allow : reject;
-      ops.push({ op: "answer", id: 1, ans: spec.client === "allow" ? "yes" : "no" });
+      // The answer is what the client sent: an allow option is yes, a reject option is no, and no option is cancelled.
+      const sent = chosen === undefined ? "cancelled" : String(chosen.kind ?? "").startsWith("allow") ? "yes" : "no";
+      ops.push({ op: "answer", id: 1, ans: sent });
       return chosen
         ? { result: { outcome: { outcome: "selected", optionId: chosen.optionId } } }
         : { result: { outcome: { outcome: "cancelled" } } };
