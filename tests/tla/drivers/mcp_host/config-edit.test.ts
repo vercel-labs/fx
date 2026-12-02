@@ -133,7 +133,7 @@ class Scenario {
   }
 
   /**
-   * The servers a real `fx acp` session that asks for the profile's servers (`_meta.fx.profileMcpServers`) lists: the
+   * The servers a real `fx acp` session that asks for the profile's servers (`sh.fx/profileMcpServers`) lists: the
    * names the model's first request holds in its list of MCP servers. The session's project servers are left out, as
    * a project server runs only once the person approves it.
    */
@@ -173,7 +173,7 @@ class Scenario {
     };
     try {
       expect((await rpc(1, "initialize", { protocolVersion: 1 })).error).toBeUndefined();
-      const created = await rpc(2, "session/new", { cwd: this.f.workspace, mcpServers: [], _meta: { fx: { profileMcpServers: true } } });
+      const created = await rpc(2, "session/new", { cwd: this.f.workspace, mcpServers: [], _meta: { "sh.fx/profileMcpServers": true } });
       expect(created.error).toBeUndefined();
       const prompt = rpc(3, "session/prompt", { sessionId: created.result.sessionId, prompt: [{ type: "text", text: "List the servers." }] });
       const body = await waitFor("the model's first request", () => gateway.requests[0]?.body, 30_000);
