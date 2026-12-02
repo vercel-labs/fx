@@ -6156,6 +6156,7 @@ test {
     _ = @import("ui/assistant/pacer.zig");
     _ = @import("ui/render_engine/assistant_wrap.zig");
     _ = @import("ui/render_engine/transcript_blocks.zig");
+    _ = @import("ui/render_engine/table_layout.zig");
     _ = @import("ui/render_engine/transcript_measure.zig");
     _ = @import("ui/render_engine/viewport_selection.zig");
     _ = @import("core/agent/assistant_presentation.zig");

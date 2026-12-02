@@ -63,6 +63,18 @@ const PATH_COLUMN_TABLE =
   "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" +
   "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
 
+const RISK_TABLE =
+  "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" +
+  "|---:|---|---|---|---|\n" +
+  "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" +
+  "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+
+const SHORT_COLUMNS_TABLE =
+  "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" +
+  "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" +
+  "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" +
+  "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
+
 const roots: string[] = [];
 const gateways: Array<{ stop(): void }> = [];
 const sessions: TmuxSession[] = [];
@@ -1306,6 +1318,76 @@ describe("fx ask presentation", () => {
       expect(pathCells.filter((cell) => /^[,.;:)]+$/.test(cell))).toEqual([]);
       expect(new Set(grid.map((line) => line.length)).size).toBe(1);
       expect(Math.max(...grid.map((line) => line.length))).toBeLessThanOrEqual(241);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables on a phone-width pane show each row as fields with whole words",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText(RISK_TABLE)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the risk table fixture."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 44,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const lines = scrollback.split("\n").map((line) => line.trim());
+      expect(scrollback).not.toMatch(/[┌┬│┼└]/);
+      expect(lines).toContain("Rank: 1");
+      expect(lines).toContain("Sev: P0");
+      expect(lines).toContain("Failure Mode (Source-Verified on 48785e1)");
+      expect(lines).toContain("GET /v1/pg Describe can execute");
+      expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
+      expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
+      expect(Math.max(...scrollback.split("\n").map((line) => line.trimEnd().length))).toBeLessThanOrEqual(44);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables drop the frame when only the frame keeps many short columns from fitting",
+    async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText(SHORT_COLUMNS_TABLE)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the short columns fixture."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 72,
+        height: 40,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const lines = scrollback.split("\n").map((line) => line.trim());
+      expect(scrollback).not.toMatch(/[┌┬│┼└]/);
+      expect(lines).toContain("Model     In     Out   p50   p95   Err   Cost   Cache  Tools");
+      expect(lines).toContain("deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes");
+      expect(lines).toContain("quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
