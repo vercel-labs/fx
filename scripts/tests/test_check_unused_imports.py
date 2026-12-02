@@ -250,6 +250,12 @@ class CheckUnusedImportsTests(unittest.TestCase):
                     source = 'const N = @import("x.zig");\n' + body.replace("{q0}", spellings[0]).replace("{q}", quoted)
                     self.assertEqual(unused(source), [])
 
+    def test_an_import_with_a_quoted_field_is_an_import(self) -> None:
+        for field in ('@"f"', '@"\\x66"', '@"a b"'):
+            with self.subTest(field=field):
+                self.assertEqual(unused('const a = @import("a.zig").' + field + ';\n'), ["a"])
+                self.assertEqual(unused('const a = @import("a.zig").' + field + '.g;\nconst t = a.h;\n'), [])
+
     def test_a_closed_quoted_name_is_a_name(self) -> None:
         self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
         self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])
