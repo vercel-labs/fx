@@ -84,7 +84,12 @@
 # whoever started it, on a close, and on an input end unless the leaver or the
 # turn's sender kept (LastLeaveStopsUnkeptTurn): mutant-b-left-turn-runs is the
 # model before that rule, which let a turn that an earlier leaver left running go
-# on, and mutant-b-left-turn-runs-others shows that it breaks no other rule.
+# on, and mutant-b-left-turn-runs-others shows that it breaks no other rule. An
+# input end where the leaver or the turn's sender kept leaves that same turn
+# running, when its sender has no queued prompt that could start in that step
+# (LastInputEndKeepsKeptTurn): mutant-b-last-stops-kept stops a kept turn at the
+# last input end, and mutant-b-last-stops-kept-others shows that it breaks no
+# other rule.
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
