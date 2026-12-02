@@ -6992,10 +6992,7 @@ pub fn Runtime(comptime App: type) type {
                     next.history = history;
                     next.context_history_start = 0;
                     const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    if (owner.revision) |old| app.alloc.free(old);
-                    owner.state.deinit(app.alloc);
-                    owner.state = next;
-                    owner.revision = revision;
+                    owner.replaceCommitted(app.alloc, next, revision);
                     next_owned = false;
                 }
             }
@@ -7096,10 +7093,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
 
-            if (owner.revision) |old_revision| app.alloc.free(old_revision);
-            owner.state.deinit(app.alloc);
-            owner.state = next;
-            owner.revision = revision;
+            owner.replaceCommitted(app.alloc, next, revision);
             switch (checkpoint) {
                 .keep, .clear => {},
                 .set => |value| owner.saved_turn = value.turn,
@@ -8589,6 +8583,53 @@ test "js-host /new starts with what the closing session saved, not the workspace
     try std.testing.expectEqualStrings("resumed/model", fresh.preferences.model);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), fresh.preferences.effort);
     try std.testing.expectEqualStrings("resumed/model", app.agent().session_persistence.session_preferences.?.model);
+}
+
+test "js-host snapshot commits keep activeSessionId memory stable across a turn" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "test/model",
+        .user_global,
+        "test/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, (&app).agent(), null);
+
+    // Borrowed at turn start by `lifecycleContext` and held across mid-turn commits.
+    const borrowed = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    const expected = try alloc.dupe(u8, borrowed);
+    defer alloc.free(expected);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "turn_piece", .keep);
+    const after_snapshot = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_snapshot.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
+
+    try Runtime(TestApp).commitContextCompaction(
+        &app,
+        (&app).agent(),
+        .{ .summary = @constCast("summary"), .removed_turn_count = 0, .compaction_count = 1 },
+        null,
+        null,
+    );
+    const after_compaction = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_compaction.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
 }
 
 test "js-host preference changes snapshot the updated session preferences" {
