@@ -4,6 +4,7 @@ const app_agents_runtime = @import("app_agents_runtime.zig");
 const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const libfx = @import("../../libfx/lib.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -3660,66 +3661,68 @@ test "eb03: copyOwnedSteering preserves input_id across arena copy" {
     try std.testing.expectEqual(@as(?u64, null), copied[1].input_id);
 }
 
+/// A test app whose agent is a real `agents.Agent`, so its socket's session
+/// log hooks follow whether the agent has a v2 session.
+const CallbackSessionApp = struct {
+    alloc: Allocator,
+    main_agent: agents.Agent = .{},
+    shell: FakeShell = .{},
+    pacer: FakePacer = .{},
+    selected_model: std.ArrayList(u8) = .empty,
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
+    fn appendRuntimeContextMessage(_: *@This(), _: anytype, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) !void {}
+    fn validateToolCall(_: *@This(), _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
+        return .{ .failure = try arena.print("invalid {s}", .{call.name}) };
+    }
+    fn checkToolAvailability(_: *@This(), _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
+        return null;
+    }
+    fn requestToolPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: ?agent_runtime.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
+        return .{ .decision = .once, .execution_authority = .ordinary };
+    }
+    fn requestPreparedFileMutationPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: *tool_admission.PreparedFileMutationCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: []const []const u8) !command_admission.PermissionOutcome {
+        return .{ .decision = .once, .execution_authority = .ordinary };
+    }
+    fn resolveUnselectedMcpTool(_: *@This(), _: anytype, _: Allocator, _: []const u8) !?tool_mcp_runtime.SelectedTool {
+        return null;
+    }
+    fn describeToolActionWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, "");
+    }
+    fn describeToolActionCompletedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, "");
+    }
+    fn describeToolActionDeniedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, "");
+    }
+    fn permissionTargetForCallWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
+        return arena.dupe(u8, "");
+    }
+    fn executeToolCallWithAdvertised(_: *@This(), _: anytype, _: agent_runtime.ToolExecutionRequest) !ToolExecutionResult {
+        return .{ .model_output = "" };
+    }
+    fn publishCommittedFileHandoff(_: *@This(), _: anytype, _: types.CommittedFilePresentation) !void {}
+    fn propagateHistoryTurn(_: *@This(), _: anytype, _: types.HistoryTurn) !void {}
+    fn recordHistoryOutcome(_: *@This(), _: anytype, _: agent_runtime.HistoryOutcome) void {}
+    fn writeUserPromptCard(_: *@This(), _: anytype, _: types.UserTurn) !void {}
+    fn writeTranscript(_: *@This(), _: []const u8, _: bool) !void {}
+    fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
+    fn pacerCallbacks(_: *@This()) void {}
+    fn writeCommandOutputChunk(_: *@This(), _: command_output_content.Stream, _: []const u8, _: bool) !void {}
+    fn flushCommandOutputSummary(_: *@This(), _: bool) !void {}
+    fn formatToolExecutionErrorForAgent(_: *@This(), arena: Allocator, _: []const u8, err: anyerror) ![]const u8 {
+        return arena.dupe(u8, @errorName(err));
+    }
+};
+
 test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session is active" {
     const alloc = std.testing.allocator;
     const session_adapter = @import("../session/session_adapter.zig");
     const session_codec = @import("../session/session_codec.zig");
     const model_provider = @import("../config/model_provider.zig");
-
-    const CallbackSessionApp = struct {
-        alloc: Allocator,
-        main_agent: agents.Agent = .{},
-        shell: FakeShell = .{},
-        pacer: FakePacer = .{},
-        selected_model: std.ArrayList(u8) = .empty,
-
-        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
-            return &self.main_agent;
-        }
-        fn appendRuntimeContextMessage(_: *@This(), _: anytype, _: Allocator, _: []const u8, _: *std.ArrayList(ChatMessage)) !void {}
-        fn validateToolCall(_: *@This(), _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-            return .{ .failure = try arena.print("invalid {s}", .{call.name}) };
-        }
-        fn checkToolAvailability(_: *@This(), _: anytype, _: Allocator, _: ToolCall) !?[]const u8 {
-            return null;
-        }
-        fn requestToolPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: ?agent_runtime.LivePermissionRevalidation, _: []const []const u8, _: ?[]const u8) !command_admission.PermissionOutcome {
-            return .{ .decision = .once, .execution_authority = .ordinary };
-        }
-        fn requestPreparedFileMutationPermissionSyncWithAdvertised(_: *@This(), _: anytype, _: Allocator, _: ToolCall, _: *tool_admission.PreparedFileMutationCall, _: permission_auto_classifier.ReviewTurnContext, _: PermissionMode, _: []const PermissionGrant, _: ?agent_runtime.LiveToolAuthority, _: []const []const u8) !command_admission.PermissionOutcome {
-            return .{ .decision = .once, .execution_authority = .ordinary };
-        }
-        fn resolveUnselectedMcpTool(_: *@This(), _: anytype, _: Allocator, _: []const u8) !?tool_mcp_runtime.SelectedTool {
-            return null;
-        }
-        fn describeToolActionWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
-            return arena.dupe(u8, "");
-        }
-        fn describeToolActionCompletedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const []const u8) ![]const u8 {
-            return arena.dupe(u8, "");
-        }
-        fn describeToolActionDeniedWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: ?[]const u8, _: []const u8, _: []const []const u8) ![]const u8 {
-            return arena.dupe(u8, "");
-        }
-        fn permissionTargetForCallWithAdvertised(_: *@This(), _: anytype, arena: Allocator, _: ToolCall, _: []const []const u8) ![]const u8 {
-            return arena.dupe(u8, "");
-        }
-        fn executeToolCallWithAdvertised(_: *@This(), _: anytype, _: agent_runtime.ToolExecutionRequest) !ToolExecutionResult {
-            return .{ .model_output = "" };
-        }
-        fn publishCommittedFileHandoff(_: *@This(), _: anytype, _: types.CommittedFilePresentation) !void {}
-        fn propagateHistoryTurn(_: *@This(), _: anytype, _: types.HistoryTurn) !void {}
-        fn recordHistoryOutcome(_: *@This(), _: anytype, _: agent_runtime.HistoryOutcome) void {}
-        fn writeUserPromptCard(_: *@This(), _: anytype, _: types.UserTurn) !void {}
-        fn writeTranscript(_: *@This(), _: []const u8, _: bool) !void {}
-        fn writeDomainNotice(_: *@This(), _: types.SemanticNotice, _: bool) !void {}
-        fn pacerCallbacks(_: *@This()) void {}
-        fn writeCommandOutputChunk(_: *@This(), _: command_output_content.Stream, _: []const u8, _: bool) !void {}
-        fn flushCommandOutputSummary(_: *@This(), _: bool) !void {}
-        fn formatToolExecutionErrorForAgent(_: *@This(), arena: Allocator, _: []const u8, err: anyerror) ![]const u8 {
-            return arena.dupe(u8, @errorName(err));
-        }
-    };
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3764,6 +3767,248 @@ test "eb03: buildWorkerDeps wires withdraw_accepted_input only when v2 session i
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+}
+
+/// The TUI's socket as `agentRuntimeDeps` built it by hand before the shared
+/// builder, with the parts a turn then set on it in `app_agent_runtime.zig`:
+/// the provider's stream, the cache warmer, the compaction failure, and a
+/// child run's live authority. L15 changes no field of it.
+fn handBuiltTuiSocket(comptime App: type, app: *App, agent: anytype, turn: Bindings(App).TurnSocket) agent_runtime.AgentRuntimeDeps {
+    const B = Bindings(App);
+    var deps: agent_runtime.AgentRuntimeDeps = .{
+        .ctx = @ptrCast(agent),
+        .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
+            app.agentStreamProvider()
+        else
+            agent_stream_provider.unavailable_provider,
+        .cooperative_transport_pulse = if (comptime @hasDecl(App, "cooperativeTransportPulse")) .{
+            .ctx = @ptrCast(agent),
+            .run = B.cooperativeTransportPulse,
+        } else null,
+        .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
+        .context_registry = if (comptime @hasDecl(App, "contextRegistry")) app.contextRegistry() else null,
+        .context_enabled = if (comptime @hasField(App, "context_enabled")) app.context_enabled else false,
+        .image_folder_rules = comptime agents.hasAgentField(App, "pending_images"),
+        .snapshot_root_permission_mode = if (comptime @hasField(App, "permission_engine"))
+            B.agentSnapshotRootPermissionMode
+        else
+            null,
+        .finalize_turn = B.agentFinalizeTurn,
+        .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) B.agentTakeSteeringBoundary else null,
+        .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) B.agentWaitForHandoffMail else null,
+        .append_runtime_context = B.agentAppendRuntimeContext,
+        .append_static_context = B.agentAppendStaticContext,
+        .validate_tool_call = B.agentValidateToolCall,
+        .snapshot_mcp_definition = B.agentSnapshotMcpDefinition,
+        .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) B.agentResolveUnselectedMcpTool else null,
+        .check_tool_availability = B.agentCheckToolAvailability,
+        .request_tool_permission = B.agentRequestToolPermission,
+        .request_prepared_file_mutation_permission = B.agentRequestPreparedFileMutationPermission,
+        .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
+            B.agentResolveToolActionDisplayTarget
+        else
+            null,
+        .resolve_command_placement = if (comptime @hasDecl(App, "resolveCommandPlacement"))
+            B.agentResolveCommandPlacement
+        else
+            null,
+        .describe_tool_action = B.agentDescribeToolAction,
+        .describe_tool_action_completed = B.agentDescribeToolActionCompleted,
+        .describe_tool_action_denied = B.agentDescribeToolActionDenied,
+        .subagent_status_renderer = B.subagentStatusRenderer(agent),
+        .permission_target_for_call = B.agentPermissionTargetForCall,
+        .execute_tool_call = B.agentExecuteToolCall,
+        .publish_committed_file_handoff = B.agentPublishCommittedFileHandoff,
+        .propagate_history_turn = B.agentPropagateHistoryTurn,
+        .commit_context_compaction = .{ .commit = B.agentCommitContextCompaction },
+        .compaction_activity = if (comptime @hasDecl(@TypeOf(agent.worker), "beginCompactionActivity")) .{
+            .begin = B.beginCompactionActivity,
+            .running = B.runCompactionActivity,
+            .settle = B.settleCompactionActivity,
+            .written = if (comptime @hasDecl(@TypeOf(agent.worker), "writtenCompactionActivity")) B.writtenCompactionActivity else null,
+            .asked = if (comptime @hasDecl(@TypeOf(agent.worker), "askedCompactionActivity")) B.askedCompactionActivity else null,
+        } else null,
+        .append_turn_piece = if (comptime agents.hasAgentField(App, "session_persistence"))
+            if (agent.session_persistence.v2 != null)
+                B.agentAppendTurnPiece
+            else if (comptime runtime_profile.allows(App, .js_host_sessions))
+                B.agentSaveJsHostTurnPiece
+            else
+                null
+        else
+            null,
+        .record_usage = if (comptime agents.hasAgentField(App, "session_persistence"))
+            if (agent.session_persistence.v2 != null) B.agentRecordUsage else null
+        else
+            null,
+        .save_prompt_images = if (comptime agents.hasAgentField(App, "session_persistence"))
+            if (agent.session_persistence.v2 != null) B.agentSavePromptImages else null
+        else
+            null,
+        .start_workspace_capture = if (comptime agents.hasAgentField(App, "session_persistence") and turn_capture.supported)
+            if (agent.session_persistence.v2 != null and agent.session_persistence.workspace_capture) B.agentStartWorkspaceCapture else null
+        else
+            null,
+        .reach_workspace = if (comptime agents.hasAgentField(App, "session_persistence") and turn_capture.supported)
+            if (agent.session_persistence.v2 != null and agent.session_persistence.workspace_capture) B.agentReachWorkspace else null
+        else
+            null,
+        .save_recovery_record = if (comptime agents.hasAgentField(App, "session_persistence"))
+            if (agent.session_persistence.v2 != null) B.agentSaveRecoveryRecord else null
+        else
+            null,
+        .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
+            agent.session_persistence.v2 != null
+        else
+            false,
+        .mark_turn_yielded = if (comptime agents.hasAgentField(App, "session_persistence"))
+            if (agent.session_persistence.v2 != null) B.agentMarkTurnYielded else null
+        else
+            null,
+        // Only a host that upgrades itself restarts, so only it holds a turn.
+        .hold_for_restart = if (comptime agents.hasAgentField(App, "session_persistence") and runtime_profile.allows(App, .auto_upgrade))
+            if (agent.session_persistence.v2 != null) B.agentHoldForRestart else null
+        else
+            null,
+        .propagate_grant = B.agentPropagateGrant,
+        .emit_event = B.agentEmit,
+        .save_route_recovery_status = B.agentSaveRouteRecoveryStatus,
+        .restore_failed_prompt = B.agentRestoreFailedPrompt,
+        .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
+            if (agent.session_persistence.v2 != null) B.agentWithdrawAcceptedInput else null
+        else
+            null,
+        .refresh_gateway_credential = if (comptime @hasField(App, "auth"))
+            B.refreshGatewayCredential
+        else
+            null,
+        .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
+            B.agentAskOutOfCredits
+        else
+            null,
+        .ask_daily_limit = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
+            B.agentAskDailyLimit
+        else
+            null,
+        .continue_selection = if (comptime provider_runtime.supported(App)) B.agentContinueSelection else null,
+        .stored_sign_in_resumed = if (comptime @hasDecl(@TypeOf(agent.worker), "markBeganWork"))
+            B.agentStoredSignInResumed
+        else
+            null,
+        .available_model_capabilities = B.agentAvailableModelCapabilities,
+        .resolve_model_capabilities = B.agentResolveModelCapabilities,
+        .model_catalog_failure = B.agentModelCatalogFailure,
+        .format_tool_execution_error = B.agentFormatToolExecutionError,
+        .record_tool_call_rejected = B.agentRecordToolCallRejected,
+        .record_tool_call_failed = B.agentRecordToolCallFailed,
+        .report_usage = B.agentReportUsage,
+        .report_inner_tool_usage = B.agentReportInnerToolUsage,
+        .diff_marker_styles = .{
+            .added = ui_render.diff_added_marker_style,
+            .removed = ui_render.diff_removed_marker_style,
+        },
+    };
+    if (comptime @hasDecl(App, "validateToolCallTexts")) {
+        deps.validate_tool_call_texts = B.agentValidateToolCallTexts;
+    }
+    if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
+        deps.release_agent_terminal_lease = B.agentReleaseTerminalLease;
+    }
+    if (comptime @hasDecl(App, "stopSteeringDetachedCommands")) {
+        deps.turn_ends_by_explicit_cancel = B.agentTurnEndsByExplicitCancel;
+        deps.stop_steering_detached_commands = B.agentStopSteeringDetachedCommands;
+    }
+    if (turn.agent_stream_provider) |provider| deps.agent_stream_provider = provider;
+    if (turn.cache_warmer) |warmer| deps.cache_warmer = warmer;
+    if (turn.compaction_failure) |out| deps.compaction_failure = out;
+    if (turn.live_tool_authority) |authority| deps.live_tool_authority = authority;
+    return deps;
+}
+
+const TestChildAuthority = struct {
+    fn resolve(
+        _: *anyopaque,
+        _: Allocator,
+        _: ToolCall,
+        _: []const u8,
+        _: []const u8,
+        _: @import("../tooling/tool_dispatch.zig").PermissionTargetKind,
+    ) anyerror!@import("../agent/runtime/deps.zig").ResolvedLiveToolAuthority {
+        return error.TestUnexpectedResult;
+    }
+};
+
+test "the TUI's socket is the shared builder's, field for field" {
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    const agent = (&app).agent();
+    const B = Bindings(FakeApp);
+
+    try libfx.socket.expectSameSocket(handBuiltTuiSocket(FakeApp, &app, agent, .{}), B.agentRuntimeDeps(&app, agent));
+    try libfx.socket.expectSameSocket(
+        handBuiltTuiSocket(FakeApp, &app, agent, .{}),
+        libfx.socket.build(B.socketCore(&app, agent), B.socketConfig(&app, agent, .{}), B.socketOptions(&app, agent, .{})),
+    );
+
+    // A child run's turn: its provider's stream, its compaction failure, and its live authority.
+    var provenance: ?compaction_activity.ErrorProvenance = null;
+    var stream_context: u8 = 0;
+    var child_context: u8 = 0;
+    const turn: B.TurnSocket = .{
+        .agent_stream_provider = .{ .context = &stream_context, .stream_fn = agent_stream_provider.unavailable_provider.stream_fn },
+        .compaction_failure = &provenance,
+        .live_tool_authority = .{ .context = &child_context, .resolve_fn = TestChildAuthority.resolve },
+    };
+    const child = B.agentTurnRuntimeDeps(&app, agent, turn);
+    try libfx.socket.expectSameSocket(handBuiltTuiSocket(FakeApp, &app, agent, turn), child);
+    // The comparison sees each of a turn's parts.
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(handBuiltTuiSocket(FakeApp, &app, agent, .{}), child));
+    var other = child;
+    other.finalize_turn = Bindings(CallbackSessionApp).agentFinalizeTurn;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(child, other));
+}
+
+test "the TUI's socket with and without a v2 session is the shared builder's" {
+    const alloc = std.testing.allocator;
+    const session_adapter = @import("../session/session_adapter.zig");
+    const model_provider = @import("../config/model_provider.zig");
+    const B = Bindings(CallbackSessionApp);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const store_ptr = try alloc.create(session_adapter.Store);
+    store_ptr.* = try session_adapter.Store.open(alloc, root);
+
+    var app = CallbackSessionApp{ .alloc = alloc };
+    app.agent().session_persistence.v2_store = store_ptr;
+    defer {
+        app_session_runtime.Runtime(CallbackSessionApp).deinitPersistence(&app, app.agent());
+        app.agent().session.deinit(alloc);
+        app.agent().worker.deinit(std.heap.c_allocator);
+        app.agent().managed_executions.deinit();
+        app.shell.lifecycle.deinit(alloc);
+        app.pacer.deinit(alloc);
+        app.selected_model.deinit(alloc);
+    }
+
+    const without_session = B.agentRuntimeDeps(&app, app.agent());
+    try libfx.socket.expectSameSocket(handBuiltTuiSocket(CallbackSessionApp, &app, app.agent(), .{}), without_session);
+
+    app.agent().session_persistence.v2 = try session_adapter.Session.create(alloc, store_ptr, root, .app, .{
+        .preferences = .{
+            .provider = model_provider.ProviderId.gateway,
+            .model = @constCast("m"),
+            .effort = .auto,
+            .fast_mode = false,
+        },
+        .language = types.ConversationLanguage.default(),
+        .permission_state = .{},
+    });
+    const with_session = B.agentRuntimeDeps(&app, app.agent());
+    try libfx.socket.expectSameSocket(handBuiltTuiSocket(CallbackSessionApp, &app, app.agent(), .{}), with_session);
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_session, with_session));
 }
 
 test "workerBridgeDrainAssistantText blocks while pacer has pending output" {

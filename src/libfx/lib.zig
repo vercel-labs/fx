@@ -32,6 +32,9 @@ pub const Event = turn_event.TurnEvent;
 /// answers and tool calls.
 pub const Socket = deps.AgentRuntimeDeps;
 
+/// `expectSameSocket`, which tests two sockets alike.
+pub const socket = @import("socket.zig");
+
 /// The session log's owner, one per process: its manager keeps one
 /// append-only log per session.
 pub const Store = session_adapter.Store;
