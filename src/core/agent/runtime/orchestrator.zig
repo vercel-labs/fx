@@ -593,11 +593,13 @@ fn take_steering_boundary(
 }
 
 /// A handoff ends the turn so the queued prompt can run as its own turn.
-/// Persist the interruption exactly once and report the finish reason.
+/// Persist the interruption exactly once, with `partial_assistant`, the text
+/// the turn wrote that no stream holds, and report the finish reason.
 fn finish_steering_handoff(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: QueuedPrompt,
+    partial_assistant: ?[]const u8,
     completed_tool_names: [][]u8,
     interrupted_persisted: *bool,
     step_ctx: TraceContext,
@@ -609,7 +611,7 @@ fn finish_steering_handoff(
         deps,
         finalization,
         job,
-        null,
+        partial_assistant,
         null,
         completed_tool_names,
         interrupted_persisted,
@@ -862,15 +864,12 @@ const StepCancel = struct {
         return true;
     }
 
-    /// Steering that set the flag joins the turn after `partial_assistant`,
-    /// which a newline ends on screen. It is the person's new request, so
-    /// the resend the step planned is dropped. Returns false when none waits.
+    /// Steering that set the flag joins the turn after `partial_assistant`
+    /// (`joinSteeringAfter`). It is the person's new request, so the resend
+    /// the step planned is dropped. Returns false when none waits.
     fn joinSteering(self: *const StepCancel, partial_assistant: []const u8) !bool {
-        if (!try append_immediate_steering_after_cancel(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) return false;
+        if (!try joinSteeringAfter(self.deps, self.arena, self.within_turn_suffix, self.turn_id, partial_assistant)) return false;
         self.resend.drop();
-        if (partial_assistant.len > 0) {
-            try self.deps.push_text(self.deps.ctx, .{ .assistant_rendered = "\n" });
-        }
         return true;
     }
 
@@ -893,6 +892,109 @@ const StepCancel = struct {
         self.finish_trace.finish("interrupted");
     }
 };
+
+/// Steering that set the cancel flag joins the turn after
+/// `partial_assistant`, which a newline ends on screen. Returns false when
+/// none waits.
+fn joinSteeringAfter(
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    within_turn_suffix: *std.ArrayList(ChatMessage),
+    turn_id: u64,
+    partial_assistant: []const u8,
+) !bool {
+    if (!try append_immediate_steering_after_cancel(deps, arena, within_turn_suffix, turn_id, partial_assistant)) return false;
+    if (partial_assistant.len > 0) try deps.push_text(deps.ctx, .{ .assistant_rendered = "\n" });
+    return true;
+}
+
+/// What a resumed turn keeps of its earlier run until its first step
+/// restores it: the text that run wrote and the request it left. Before
+/// then, a cancel saves the turn with that text, and steering joins after it
+/// as the person's new request, in the earlier run's place: the turn neither
+/// restores the text nor delivers it as the reply, and does not send that
+/// run's request again or resume it.
+const EarlierRun = struct {
+    checkpoint: ?session_codec.RecoveryCheckpoint,
+    /// The host shows the text already, or the turn showed it.
+    shown: bool,
+    /// Steering joined after the text.
+    steered: bool = false,
+    /// The first step restored the text into its stream.
+    restored: bool = false,
+
+    fn init(job: QueuedPrompt) EarlierRun {
+        return .{ .checkpoint = job.recovery_checkpoint, .shown = job.recovery_source_already_presented };
+    }
+
+    /// The checkpoint the first step restores, unless steering took its
+    /// place or the step restored it already.
+    fn toRestore(self: EarlierRun) ?session_codec.RecoveryCheckpoint {
+        if (self.steered or self.restored) return null;
+        return self.checkpoint;
+    }
+
+    /// The earlier run's text, while only this holds it.
+    fn text(self: EarlierRun) []const u8 {
+        const checkpoint = self.toRestore() orelse return "";
+        return checkpoint.assistant_source;
+    }
+
+    /// Shows the text once, on a host that does not show it yet, for a turn
+    /// that ends or steers before its first step's stream exists.
+    fn show(self: *EarlierRun, deps: *const AgentRuntimeDeps, semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink, turn_id: u64, step_id: u64) !void {
+        if (self.shown) return;
+        self.shown = true;
+        try showEarlierText(deps, semantic_presentation, turn_id, step_id, self.text());
+    }
+
+    /// Steering that set the cancel flag joins the turn after the text.
+    /// Returns false when none waits.
+    fn joinSteering(
+        self: *EarlierRun,
+        deps: *const AgentRuntimeDeps,
+        semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
+        arena: Allocator,
+        within_turn_suffix: *std.ArrayList(ChatMessage),
+        turn_id: u64,
+        step_id: u64,
+    ) !bool {
+        try self.show(deps, semantic_presentation, turn_id, step_id);
+        if (!try joinSteeringAfter(deps, arena, within_turn_suffix, turn_id, self.text())) return false;
+        self.steered = true;
+        return true;
+    }
+};
+
+/// Saves a turn that saw the cancel before its first step, with no steering
+/// to join, as interrupted, with the text `earlier_run` holds.
+fn interruptBeforeFirstStep(
+    deps: *const AgentRuntimeDeps,
+    finalization: *TurnFinalizationGuard,
+    job: QueuedPrompt,
+    earlier_run: EarlierRun,
+    completed_tool_names: [][]u8,
+    interrupted_persisted: *bool,
+    within_turn_suffix: []const ChatMessage,
+    finish_trace: *PromptFinishTrace,
+) !void {
+    runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
+    var terminal_materializing = false;
+    try runtime_interruption.persistInterruptedTurnOnce(
+        deps,
+        finalization,
+        job,
+        earlier_run.text(),
+        null,
+        completed_tool_names,
+        interrupted_persisted,
+        finish_trace.ctx,
+        within_turn_suffix,
+        null,
+        &terminal_materializing,
+    );
+    finish_trace.finish("interrupted");
+}
 
 /// Shows `text`, a resumed turn's text from its earlier run, on a host that
 /// does not show it yet, as restoring it would (`restoreRecoverySource`),
@@ -7957,6 +8059,7 @@ fn processQueuedPromptInner(
     var completed_tool_names: std.ArrayList([]u8) = .empty;
     defer completed_tool_names.deinit(arena);
     var interrupted_persisted = false;
+    var earlier_run = EarlierRun.init(job);
 
     debug_trace.eventf("agent", "prompt_start", finish_trace.ctx, "prompt_bytes={d} model={s}", .{ job.prompt.len, job.model });
     if (job.author == .child) subagent_reports.traceTaken(arena, finish_trace.ctx, job.prompt);
@@ -7975,58 +8078,16 @@ fn processQueuedPromptInner(
         resolve_capabilities: while (true) {
             request_capabilities = deps.resolve_model_capabilities(deps.ctx, arena, job.model) catch |err| {
                 if (err != error.Cancelled) return err;
-                if (try append_immediate_steering_after_cancel(
-                    deps,
-                    arena,
-                    &within_turn_suffix,
-                    turn_id,
-                    "",
-                )) continue :resolve_capabilities;
-                runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-                var terminal_materializing = false;
-                try runtime_interruption.persistInterruptedTurnOnce(
-                    deps,
-                    finalization,
-                    job,
-                    null,
-                    null,
-                    completed_tool_names.items,
-                    &interrupted_persisted,
-                    finish_trace.ctx,
-                    within_turn_suffix.items,
-                    null,
-                    &terminal_materializing,
-                );
-                finish_trace.finish("interrupted");
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :resolve_capabilities;
+                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
                 return;
             };
             break :resolve_capabilities;
         }
     }
     if (config.cancel_flag.load(.seq_cst)) {
-        if (!try append_immediate_steering_after_cancel(
-            deps,
-            arena,
-            &within_turn_suffix,
-            turn_id,
-            "",
-        )) {
-            runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            var terminal_materializing = false;
-            try runtime_interruption.persistInterruptedTurnOnce(
-                deps,
-                finalization,
-                job,
-                null,
-                null,
-                completed_tool_names.items,
-                &interrupted_persisted,
-                finish_trace.ctx,
-                within_turn_suffix.items,
-                null,
-                &terminal_materializing,
-            );
-            finish_trace.finish("interrupted");
+        if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) {
+            try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
             return;
         }
     }
@@ -8038,23 +8099,8 @@ fn processQueuedPromptInner(
         explicit_section = load_explicit: while (true) {
             const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
-                if (try append_immediate_steering_after_cancel(deps, arena, &within_turn_suffix, turn_id, "")) continue :load_explicit;
-                runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-                var terminal_materializing = false;
-                try runtime_interruption.persistInterruptedTurnOnce(
-                    deps,
-                    finalization,
-                    job,
-                    null,
-                    null,
-                    completed_tool_names.items,
-                    &interrupted_persisted,
-                    finish_trace.ctx,
-                    within_turn_suffix.items,
-                    null,
-                    &terminal_materializing,
-                );
-                finish_trace.finish("interrupted");
+                if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
+                try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);
                 return;
             };
             break :load_explicit prepared;
@@ -8239,6 +8285,7 @@ fn processQueuedPromptInner(
         current_user_message,
         &stop_state,
         agent,
+        &earlier_run,
     ) catch |err| {
         // A turn that yielded stays open for the host to resume, so nothing
         // it did is finished as a failure, and its trace says it yielded.
@@ -9500,6 +9547,7 @@ fn processQueuedPromptLoop(
     current_user_message: ChatMessage,
     stop_state: *CommonStopState,
     agent: *runtime_agent.Agent,
+    earlier_run: *EarlierRun,
 ) !void {
     // A refresh can move the job to another Vercel team (see
     // `refreshGatewayCredentialForJob`), so the loop keeps its own copy.
@@ -9716,24 +9764,25 @@ fn processQueuedPromptLoop(
     var response_language_correction_attempted = false;
     // How the next resend is phrased, from the tool evidence of the attempt
     // that failed. `src/core/recovery/` decides when to resend.
-    var recovery_strategy: ?resend_strategy.Strategy = if (job.recovery_checkpoint) |checkpoint|
+    var recovery_strategy: ?resend_strategy.Strategy = if (earlier_run.toRestore()) |checkpoint|
         restoredRecoveryStrategy(checkpoint)
     else
         null;
-    var recovery_cause: types.ModelRecoveryCause = if (job.recovery_checkpoint) |checkpoint|
+    var recovery_cause: types.ModelRecoveryCause = if (earlier_run.toRestore()) |checkpoint|
         checkpoint.cause
     else
         .network_interrupted;
-    var preserved_tool_evidence: resend_strategy.ToolEvidence = if (job.recovery_checkpoint) |checkpoint|
+    var preserved_tool_evidence: resend_strategy.ToolEvidence = if (earlier_run.toRestore()) |checkpoint|
         restoredRecoveryToolEvidence(checkpoint.tool_state)
     else
         .none;
-    var restore_recovery_source = job.recovery_checkpoint != null;
     // The turn's first model request resumes the one a previous fx process
-    // left unfinished, when there is one.
-    // A turn that continues a yielded one sends the request the yield
-    // stopped, so the recovery module shows no retry for it.
-    var recovery_resume: ?types.RecoveryResume = if (job.recovery_resume) |resumed|
+    // left unfinished, when there is one, unless steering that joined before
+    // it took its place. A turn that continues a yielded one sends the
+    // request the yield stopped, so the recovery module shows no retry for it.
+    var recovery_resume: ?types.RecoveryResume = if (earlier_run.steered)
+        null
+    else if (job.recovery_resume) |resumed|
         .{ .record = resumed.record, .stale = resumed.stale, .continues = job.continuation == .yielded }
     else
         null;
@@ -9799,17 +9848,16 @@ fn processQueuedPromptLoop(
         // The request never went out, so steering that joins here goes into
         // this step's request, and the step is not spent. The only text the
         // turn wrote so far is a resumed turn's, from its earlier run: the
-        // cancel keeps it, and steering follows it, so that text is neither
-        // restored nor delivered as the reply after it.
+        // cancel keeps it, and steering follows it in that run's place
+        // (`EarlierRun`), so the step sends a new request.
         if (config.cancel_flag.load(.seq_cst)) {
-            const earlier_text = if (restore_recovery_source) job.recovery_checkpoint.?.assistant_source else "";
-            restore_recovery_source = false;
-            if (!job.recovery_source_already_presented) try showEarlierText(deps, semantic_presentation, turn_id, step_ctx.step_id, earlier_text);
-            if (!try step_cancel.joinSteering(earlier_text)) {
+            if (!try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, step_ctx.step_id)) {
                 runtime_telemetry.traceCancelObserved(step_ctx, false);
-                try step_cancel.interrupt(earlier_text, .turn);
+                try step_cancel.interrupt(earlier_run.text(), .turn);
                 return;
             }
+            step_cancel.resend.drop();
+            recovery_resume = null;
         }
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
@@ -9830,10 +9878,14 @@ fn processQueuedPromptLoop(
         }
         const steering_action = try observe_steering_boundary(deps, arena, overlay_arena, &within_turn_suffix, turn_id, .model);
         if (steering_action == .handoff) {
+            // A resumed turn's first step keeps the text its earlier run
+            // wrote, as a cancel before it does.
+            try earlier_run.show(deps, semantic_presentation, turn_id, step_ctx.step_id);
             try finish_steering_handoff(
                 deps,
                 finalization,
                 job,
+                earlier_run.text(),
                 completed_tool_names.items,
                 &interrupted_persisted,
                 step_ctx,
@@ -9889,9 +9941,8 @@ fn processQueuedPromptLoop(
         };
         defer stream_ctx.deinit();
 
-        if (restore_recovery_source) {
-            const checkpoint = job.recovery_checkpoint.?;
-            restore_recovery_source = false;
+        if (earlier_run.toRestore()) |checkpoint| {
+            earlier_run.restored = true;
             // The reply finished before the turn was saved as done: deliver
             // it as saved. A steer that arrived, or a stop hook still to run,
             // means the turn goes on, so those cases restart as before.
@@ -10683,6 +10734,7 @@ fn processQueuedPromptLoop(
                                 deps,
                                 finalization,
                                 job,
+                                null,
                                 completed_tool_names.items,
                                 &interrupted_persisted,
                                 step_ctx,
