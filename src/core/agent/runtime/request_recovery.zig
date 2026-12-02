@@ -276,9 +276,11 @@ pub const RequestRecovery = struct {
     /// (`tests/tla/recovery/Resume.tla` NoFalseCrashQuestion). Main, its
     /// subagents and other instances can each have a request in flight.
     /// Waits at most `close_wait_ms` for each lock. Returns how many records
-    /// were written.
+    /// were written. From here on every agent's turn holds at its next
+    /// request, send, or tool start (`holdWhileClosing`).
     pub fn closeActive() usize {
         const io = io_mod.getIo();
+        process_closing.store(true, .seq_cst);
         if (!lockWithin(&registry_mutex, close_wait_ms)) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
@@ -291,6 +293,30 @@ pub const RequestRecovery = struct {
             if (request.close()) written += 1;
         }
         return written;
+    }
+
+    /// Holds the calling turn once fx is closing. The closer ends the
+    /// process after its save, so outside tests the hold lasts until then,
+    /// and the records the close saved stay the last true state
+    /// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    pub fn holdWhileClosing() void {
+        if (!process_closing.load(.seq_cst)) return;
+        if (builtin.is_test) _ = held_turns_for_test.fetchAdd(1, .seq_cst);
+        while (process_closing.load(.seq_cst)) io_mod.sleep(close_hold_poll_ms * std.time.ns_per_ms);
+    }
+
+    /// Test-only: ends every hold and lets turns run again, after a test
+    /// that called `closeActive`.
+    pub fn resetClosingForTest() void {
+        if (comptime !builtin.is_test) @compileError("resetClosingForTest is test-only");
+        process_closing.store(false, .seq_cst);
+        held_turns_for_test.store(0, .seq_cst);
+    }
+
+    /// Test-only: how many turns began to hold since the last reset.
+    pub fn heldTurnsForTest() u32 {
+        if (comptime !builtin.is_test) @compileError("heldTurnsForTest is test-only");
+        return held_turns_for_test.load(.seq_cst);
     }
 
     /// Closes this request for `closeActive`. Returns whether its clean
@@ -362,6 +388,9 @@ pub const RequestRecovery = struct {
     /// record and this fails, so no send goes out without its record.
     /// Called on the request's own thread.
     pub fn reopenAfterYield(self: *RequestRecovery) ReopenError!void {
+        // A restart cancelled while fx closes reopens nothing: its send's
+        // record would replace the clean one the close saved.
+        holdWhileClosing();
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -398,6 +427,22 @@ pub const RequestRecovery = struct {
         self.record_written = false;
         self.closed = false;
         debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled_rebuild", .{});
+    }
+
+    /// The restart this request's turn stopped for was cancelled, and the
+    /// turn ends with it: the request opens again as it was before
+    /// `closeForYield`, without saving its send's record again, so `cancel`
+    /// then ends it as any other request and clears what it shows. Called on
+    /// the request's own thread.
+    pub fn reopenToCancel(self: *RequestRecovery) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const before = self.before_yield orelse return;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.closed = false;
     }
 
     /// Whether this request's record is in the session log, so a turn
@@ -701,6 +746,7 @@ pub const RequestRecovery = struct {
     /// Single-threaded builds, such as wasm, tick from the transport's
     /// cooperative pulse on the turn loop's own thread instead.
     pub fn beginSend(self: *RequestRecovery) void {
+        holdWhileClosing();
         if (comptime builtin.single_threaded) {
             self.next_beat_ms = self.nowMs() +| tick_ms;
             return;
@@ -926,6 +972,12 @@ pub const RequestRecovery = struct {
 };
 
 const close_wait_ms: u64 = 1_000;
+/// How often a held turn looks at the latch again; only a test lifts it.
+const close_hold_poll_ms: u64 = 50;
+/// Set by `closeActive` and never cleared outside tests: fx is closing, and
+/// its closer ends the process.
+var process_closing = std.atomic.Value(bool).init(false);
+var held_turns_for_test = std.atomic.Value(u32).init(0);
 
 fn lockWithin(mutex: *std.Io.Mutex, ms: u64) bool {
     var waited_ms: u64 = 0;
@@ -945,11 +997,20 @@ var registry: std.DoublyLinkedList = .{};
 
 fn register(request: *RequestRecovery) void {
     const io = io_mod.getIo();
-    registry_mutex.lockUncancelable(io);
-    defer registry_mutex.unlock(io);
-    if (request.registered) return;
-    registry.append(&request.registry_node);
-    request.registered = true;
+    {
+        registry_mutex.lockUncancelable(io);
+        defer registry_mutex.unlock(io);
+        // `closeActive` sets the latch before it takes this lock, so a
+        // request either registers in time to be closed or sees the latch
+        // and holds before it writes a record or sends.
+        if (!process_closing.load(.seq_cst)) {
+            if (request.registered) return;
+            registry.append(&request.registry_node);
+            request.registered = true;
+            return;
+        }
+    }
+    RequestRecovery.holdWhileClosing();
 }
 
 /// Removes only `request`, so a request that ends never takes another
@@ -1678,6 +1739,7 @@ test "a success whose response write never ran clears through the host" {
 }
 
 test "closing saves a clean record that resumes without a death, and nothing replaces it" {
+    defer RequestRecovery.resetClosingForTest();
     var fake = recordingFake();
     defer fake.deinit();
     const deps = fake.deps();
@@ -1704,6 +1766,7 @@ test "closing saves a clean record that resumes without a death, and nothing rep
 }
 
 test "a yield saves a clean record that resumes without a death" {
+    defer RequestRecovery.resetClosingForTest();
     var fake = recordingFake();
     defer fake.deinit();
     const deps = fake.deps();
@@ -1842,6 +1905,7 @@ test "a request that never yielded cannot be reopened" {
 }
 
 test "closing saves a clean record for every request in flight" {
+    defer RequestRecovery.resetClosingForTest();
     var main_fake = recordingFake();
     defer main_fake.deinit();
     var subagent_fake = recordingFake();

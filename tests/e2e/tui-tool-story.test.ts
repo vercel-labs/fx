@@ -803,6 +803,52 @@ test.skipIf(!tmuxAvailable())(
 );
 
 test.skipIf(!tmuxAvailable())(
+  "a provider search that failed shows its arguments in Ctrl+O, live and after resume",
+  async () => {
+    const finalText = "The provider search failed.";
+    const input = { query: "github zig tls client", include_domains: ["github.com"], num_results: 5 };
+    const events = [
+      { type: "tool-input-start", id: "failed_0", toolName: "exa_search", providerExecuted: true },
+      { type: "tool-input-delta", id: "failed_0", delta: JSON.stringify(input) },
+      { type: "tool-input-end", id: "failed_0" },
+      { type: "tool-call", toolCallId: "failed_0", toolName: "exa_search", input, providerExecuted: true },
+      {
+        type: "tool-result",
+        toolCallId: "failed_0",
+        toolName: "exa_search",
+        result: { error: { type: "tool_execution_failed", message: "Exa API rate limit exceeded" } },
+        providerExecuted: true,
+      },
+      { type: "text-delta", id: "failed_text", delta: finalText },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+    ];
+    const steps: StoryStep[] = [{ at: 0, response: () => fakeGatewaySse(events) }];
+    const { root, gateway, session } = await runStory(steps, { prompt: "search GitHub", finalText, width: 120 });
+    // The provider ran the search, so its arguments were whole: Ctrl+O shows
+    // them live as it does after a resume.
+    const ctrlO = async (s: TmuxSession) => {
+      await s.sendKeys("C-o");
+      const full = await s.waitForText("esc close", TIMEOUT);
+      await s.sendKeys("C-o");
+      return full;
+    };
+    const live = await ctrlO(session);
+    expect(live).toContain('include_domains: ["github.com"]');
+    expect(live).toContain("num_results: 5");
+    await session.kill();
+    sessions.splice(sessions.indexOf(session), 1);
+    const resumed = await TmuxSession.create({ cmd: `${FX_BIN} --resume last`, cwd: root.workspace, env: storyEnv(root, gateway), width: 120, height: 60 });
+    sessions.push(resumed);
+    await resumed.waitForText(finalText, TIMEOUT);
+    await resumed.waitForComposer(TIMEOUT);
+    const after = await ctrlO(resumed);
+    expect(after).toContain('include_domains: ["github.com"]');
+    expect(after).toContain("num_results: 5");
+  },
+  TIMEOUT * 3,
+);
+
+test.skipIf(!tmuxAvailable())(
   "a single provider search names its site or the web, and one made twice shows once with its calls counted, live and after resume",
   async () => {
     const finalText = "Searched the web.";

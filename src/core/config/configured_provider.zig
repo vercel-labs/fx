@@ -331,7 +331,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
 pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]}; a mod's program must stay inside the mod",
-        error.ReservedProviderId => "gateway, codex, grok, and google are fx's own providers; give the connection another name",
+        error.ReservedProviderId => "gateway, google, codex, and grok are fx's own providers; give the connection another name",
         else => failure_advice(err),
     };
 }
@@ -1795,4 +1795,15 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
     var changed = rel.*;
     changed.base_url = "https://other.example.com/v1";
     try std.testing.expect(!std.mem.eql(u8, &rel.binding_identity(), &changed.binding_identity()));
+}
+
+// `model_provider.zig` imports this file, so the advice spells the providers
+// out; the test keeps them in the catalog's order.
+test "the mod reserved-name advice names fx's providers in catalog order" {
+    const provider_catalog = @import("../auth/provider_catalog.zig");
+    const advice = mod_failure_advice(error.ReservedProviderId).?;
+    var at: usize = 0;
+    for (provider_catalog.provider_names) |name| {
+        at = (std.mem.findPos(u8, advice, at, name) orelse return error.TestUnexpectedResult) + name.len;
+    }
 }

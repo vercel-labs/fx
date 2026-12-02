@@ -22,7 +22,7 @@ import { artifacts, binary, repetitions, targetHelpers, targetModule, testEnviro
 import { runTlc, TLA_ROOT, writeJson } from "../lib/tlc";
 
 const helpers = await targetHelpers();
-const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
+const { firstCompleteJsonlLine, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 const MODEL = "openai/gpt-5";
 const SPEC_DIR = join(TLA_ROOT, "session");
 const SPECS = ["SessionWrite.tla", "SessionWriteTrace.tla"];
@@ -146,7 +146,7 @@ function mainLog(home: string): string {
     const path = join(root, id, "log.jsonl");
     if (!existsSync(path)) continue;
     const text = readFileSync(path, "utf8");
-    const first = parseCompleteJsonlLines(text.slice(0, text.indexOf("\n") + 1))[0];
+    const first = firstCompleteJsonlLine(text);
     if (first && first.role !== "child") return text;
   }
   return "";

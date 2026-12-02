@@ -218,8 +218,9 @@ pub fn run(
     };
     // The parent's runtime outlives this frame, as the one `fx acp` holds does, so a command this run
     // yielded must not call back into `context` after return.
-    defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
     defer if (context.refreshed_credential) |*credential| credential.deinit(turn.alloc);
+    // Declared after the deinit above, so it runs first: no field of `context` changes before it is detached.
+    defer if (routed_config.tool_context.managed_executions) |runtime| runtime.detachOutputContext(@ptrCast(&context));
     turn.workspace_capture = config.workspace_capture;
     turn.capture_cancel = cancel;
     turn.beginTurn() catch |err| {
@@ -1247,6 +1248,8 @@ test "a yielded command that prints after its subagent's run returns never reach
 
         fn commandOutputTarget(managed: *managed_execution.Runtime) ?*anyopaque {
             const io = io_mod.getIo();
+            managed.mutex.lockUncancelable(io);
+            defer managed.mutex.unlock(io);
             for (managed.entries) |slot| {
                 const entry = slot orelse continue;
                 entry.output_mutex.lockUncancelable(io);
@@ -1382,10 +1385,11 @@ test "a yielded command that prints after its subagent's run returns never reach
     const bound_to_run_context = managed.commandRunningForOutputContext(captured, call.id);
     try std.testing.expect(!bound_to_run_context);
 
-    var gate_file = try tmp.dir.createFile(io_mod.getIo(), "w/gate", .{});
-    gate_file.close(io_mod.getIo());
+    // Read the execution while the command waits for the gate file: `list` skips an entry that has ended.
     const items = try managed.list(arena);
     try std.testing.expectEqual(@as(usize, 1), items.len);
+    var gate_file = try tmp.dir.createFile(io_mod.getIo(), "w/gate", .{});
+    gate_file.close(io_mod.getIo());
     var finished = try managed.wait(alloc, items[0].execution_id, 30_000, null);
     defer finished.deinit(alloc);
     try std.testing.expect(std.meta.activeTag(finished.snapshot.state) == .completed);

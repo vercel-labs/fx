@@ -2253,6 +2253,12 @@ pub const UserTurn = struct {
 /// Borrows both strings; use dupeProviderReplay/freeProviderReplay for ownership.
 pub const ProviderReplay = struct {
     pub const max_bytes: usize = 4 * 1024 * 1024;
+    /// The longest model ID a replay keeps. A replay keeps the model fx sent,
+    /// which settings and custom connections allow up to
+    /// `durable_model.max_bytes`. The rule stays `ConversationIdentity`'s,
+    /// because a subagent override may hold control bytes and older sessions
+    /// must still load.
+    pub const max_source_model_bytes: usize = durable_model.max_bytes;
     /// Joins distinct provider messages in assistant content. Replayed text
     /// spans exclude it, so each message returns to its provider unchanged.
     pub const message_separator = "\n\n";
@@ -2970,8 +2976,14 @@ pub const ConversationIdentity = struct {
     pub const Failure = enum { empty, too_long, invalid_utf8 };
 
     pub fn invalidReason(value: []const u8) ?Failure {
+        return invalidReasonWithin(value, max_bytes);
+    }
+
+    /// `invalidReason` with the caller's byte bound. Only the length changes
+    /// with `max`: the empty and UTF-8 checks stay the same.
+    pub fn invalidReasonWithin(value: []const u8, max: usize) ?Failure {
         if (value.len == 0) return .empty;
-        if (value.len > max_bytes) return .too_long;
+        if (value.len > max) return .too_long;
         if (!std.unicode.utf8ValidateSlice(value)) return .invalid_utf8;
         return null;
     }
@@ -2981,6 +2993,17 @@ pub const ConversationIdentity = struct {
         return std.mem.trim(u8, value, " \t\r\n").len == 0;
     }
 };
+
+test "ConversationIdentity's bounded form keeps its three checks at every bound" {
+    const oversized: [257]u8 = @splat('m');
+    for ([_][]const u8{ "", "\xff", "a", "a\nb", "\x00", " leading" }) |value| {
+        try std.testing.expectEqual(ConversationIdentity.invalidReason(value), ConversationIdentity.invalidReasonWithin(value, ConversationIdentity.max_bytes));
+    }
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .too_long), ConversationIdentity.invalidReasonWithin(&oversized, ConversationIdentity.max_bytes));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, null), ConversationIdentity.invalidReasonWithin(&oversized, 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .empty), ConversationIdentity.invalidReasonWithin("", 1024));
+    try std.testing.expectEqual(@as(?ConversationIdentity.Failure, .invalid_utf8), ConversationIdentity.invalidReasonWithin("\xff", 1024));
+}
 
 pub const AuthoritativeToolAdmission = union(enum) {
     admitted,

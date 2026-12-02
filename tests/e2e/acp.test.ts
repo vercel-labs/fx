@@ -5897,6 +5897,92 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a cancel stops a block-on-failure PreToolUse hook over ACP: no block notice, and the call does not run",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-cancel-block-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const pidFile = join(root.workspace, "hook.pid");
+      const marker = join(root.workspace, "acp-cancel-block-marker");
+      // A cancelled hook under `on_failure: "block"` merges into a deny. fx must not show that deny as a block,
+      // and the guarded call must not run.
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              {
+                matcher: "shell",
+                hooks: [
+                  {
+                    type: "command",
+                    id: "acp-pre-block",
+                    // The pid file is written whole: a temp file named for this shell, then mv into place.
+                    command: `echo $$ > '${pidFile}'.$$.tmp && mv '${pidFile}'.$$.tmp '${pidFile}'; sleep 30`,
+                    timeout: 60,
+                    on_failure: "block",
+                  },
+                ],
+              },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      // full-access: no permission prompt or review, so the running hook is the only thing the call waits on.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("call_acp_cancel_block", "shell", { command: `touch '${marker}'` }),
+        finalText("never reached"),
+      ]);
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0" },
+          args: ["acp"],
+        });
+        await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        const promptId = 40;
+        sendPrompt(client, promptId, "Create the marker with the shell tool.");
+        // The hook writes its pid before it sleeps: wait for that file, not for a fixed time.
+        await waitForPath(pidFile, TIMEOUT);
+        const pid = Number(readFileSync(pidFile, "utf8").trim());
+        expect(processAlive(pid)).toBe(true);
+
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        const response = await readResponse(client, promptId, TIMEOUT);
+        expect(response.error).toBeUndefined();
+        expect(response.result.stopReason).toBe("cancelled");
+        await waitForCondition("the cancelled hook process to end", () => !processAlive(pid), 5_000);
+
+        const updates = client.rawLines
+          .map(line => JSON.parse(line))
+          .map((message: any) => message.params?.update)
+          .filter(Boolean);
+        const blockNotices = updates.filter(
+          (update: any) => update.sessionUpdate === "notice" && String(update.title).includes("failed and is set to block"),
+        );
+        expect(blockNotices).toEqual([]);
+        const toolUpdates = updates.filter(
+          (update: any) => update.sessionUpdate === "tool_call_update" && update.toolCallId === "call_acp_cancel_block",
+        );
+        expect(JSON.stringify(toolUpdates)).not.toContain("failed and is set to block on failure");
+        expect(existsSync(marker)).toBe(false);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "a SIGTERM to fx acp ends a running PreToolUse hook and its process group",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-signal-");

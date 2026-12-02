@@ -2433,24 +2433,28 @@ fn startsWithIgnoreCase(text: []const u8, prefix: []const u8) bool {
     return text.len >= prefix.len and std.ascii.eqlIgnoreCase(text[0..prefix.len], prefix);
 }
 
-/// The site at `host`, in `scratch`.
-fn searchSiteAt(scratch: std.mem.Allocator, host: []const u8) !SearchSite {
+/// The site at `host`, in `scratch`. Null for a host that is only "www.",
+/// which names no site.
+fn searchSiteAt(scratch: std.mem.Allocator, host: []const u8) !?SearchSite {
     const bare = if (startsWithIgnoreCase(host, "www.")) host["www.".len..] else host;
+    if (bare.len == 0) return null;
     for (known_search_sites) |site| if (std.ascii.eqlIgnoreCase(site.host, bare)) return site;
     return .{ .host = bare, .name = try terminalSafeOrSame(scratch, bare) };
 }
 
 /// The sites the JSON list `field` of a search's site argument
-/// (`tool_presentation.webSearchSiteArgument`) names, in `scratch`. Empty for
-/// no list, an empty one, or one fx cannot read.
+/// (`tool_presentation.webSearchSiteArgument`) names, each once, in
+/// `scratch`. Empty for no list, one that names no site, or one fx cannot
+/// read.
 fn filterSearchSites(scratch: std.mem.Allocator, field: ?JsonField) ![]const SearchSite {
     const raw = switch (field orelse return &.{}) {
         .array => |raw| raw,
         else => return &.{},
     };
     if (plainSite(raw)) |host| {
+        const site = try searchSiteAt(scratch, host) orelse return &.{};
         const one = try scratch.alloc(SearchSite, 1);
-        one[0] = try searchSiteAt(scratch, host);
+        one[0] = site;
         return one;
     }
     if (json_depth.exceeds(raw)) return &.{};
@@ -2459,7 +2463,11 @@ fn filterSearchSites(scratch: std.mem.Allocator, field: ?JsonField) ![]const Sea
         else => return &.{},
     };
     var sites: std.ArrayList(SearchSite) = .empty;
-    for (hosts) |host| if (host.len > 0) try sites.append(scratch, try searchSiteAt(scratch, host));
+    next: for (hosts) |host| {
+        const site = try searchSiteAt(scratch, host) orelse continue;
+        for (sites.items) |named| if (std.ascii.eqlIgnoreCase(named.host, site.host)) continue :next;
+        try sites.append(scratch, site);
+    }
     return sites.items;
 }
 
@@ -2515,8 +2523,7 @@ fn namesSearchSite(word: []const u8, sites: []const SearchSite) bool {
 /// filter: a `site:` word first, then a site's own word, such as "github".
 fn querySearchSite(scratch: std.mem.Allocator, words: []const []const u8) !?SearchSite {
     for (words) |word| if (startsWithIgnoreCase(word, "site:")) {
-        const host = std.mem.trimEnd(u8, word["site:".len..], "/");
-        if (host.len > 0) return try searchSiteAt(scratch, host);
+        if (try searchSiteAt(scratch, std.mem.trimEnd(u8, word["site:".len..], "/"))) |site| return site;
     };
     for (words) |word| for (known_search_sites) |site| if (site.word) |site_word| {
         if (std.ascii.eqlIgnoreCase(word, site_word)) return site;
@@ -2675,15 +2682,67 @@ fn readWebSearches(scratch: std.mem.Allocator, rows: []StoryRow, read: *SearchSi
 
 /// How the web searches among a group's `rows` name themselves under its
 /// header: with no verb when the group holds only web searches, and with no
-/// site when the header names the one every search kept to.
-fn webSearchChildForm(rows: []const StoryRow, tally: StoryTally) WebSearchRowForm {
+/// site when `sites_in_header`, the header as drawn names the site every
+/// search kept to (`headerNamesSearchSite`).
+fn webSearchChildForm(rows: []const StoryRow, sites_in_header: bool) WebSearchRowForm {
     const only_searches = for (rows) |*row| {
         // A row with a search's words is a web search's.
         if (row.web_search != null) continue;
         const record = row.detail orelse break false;
         if (!tooling_presentation.isWebSearchName(record.tool_name)) break false;
     } else true;
-    return .{ .child = .{ .verb = !only_searches, .sites_in_header = tally.web_search_site == .shared } };
+    return .{ .child = .{ .verb = !only_searches, .sites_in_header = sites_in_header } };
+}
+
+/// Whether a group's drawn `header` names the site every web search kept to,
+/// whole, as "searched GitHub": only then do its search rows leave the site
+/// out. A header that folds the searches into ", and more", or that a
+/// narrow row cuts before the site, does not.
+fn headerNamesSearchSite(scratch: std.mem.Allocator, header: []const u8, tally: StoryTally) !bool {
+    const site = switch (tally.web_search_site) {
+        .shared => |shared| shared,
+        .none_yet, .the_web => return false,
+    };
+    var plain: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < header.len) {
+        if (header[index] == 0x1b and index + 1 < header.len and header[index + 1] == '[') {
+            index += 2;
+            while (index < header.len and !(header[index] >= 0x40 and header[index] <= 0x7e)) index += 1;
+            index += 1;
+            continue;
+        }
+        try plain.append(scratch, header[index]);
+        index += 1;
+    }
+    for ([_][]const u8{ "earched ", "earching " }) |verb| {
+        const phrase = try std.mem.concat(scratch, u8, &.{ verb, site });
+        var from: usize = 0;
+        while (std.mem.find(u8, plain.items[from..], phrase)) |at| {
+            const end = from + at + phrase.len;
+            if (end == plain.items.len or plain.items[end] == ' ' or plain.items[end] == ',') return true;
+            from = end;
+        }
+    }
+    return false;
+}
+
+/// Where the outermost parenthesis that `text` leaves open, from `from` on,
+/// opens, however many closed ones it holds; null when every one closes.
+fn firstUnclosedParen(text: []const u8, from: usize) ?usize {
+    var depth: usize = 0;
+    var outer: ?usize = null;
+    for (text[from..], from..) |byte, at| switch (byte) {
+        '(' => {
+            if (depth == 0) outer = at;
+            depth += 1;
+        },
+        ')' => if (depth > 0) {
+            depth -= 1;
+        },
+        else => {},
+    };
+    return if (depth > 0) outer else null;
 }
 
 /// Words a cut row never ends on, since what they lead to is cut away.
@@ -2717,9 +2776,7 @@ fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8,
     while (true) {
         const before = cut.len;
         cut = std.mem.trimEnd(u8, cut, " ,;:-");
-        if (std.mem.findScalarLast(u8, cut, '(')) |open| {
-            if (open >= words_start and std.mem.findScalar(u8, cut[open..], ')') == null) cut = cut[0..open];
-        }
+        if (firstUnclosedParen(cut, words_start)) |open| cut = cut[0..open];
         if (std.mem.findScalarLast(u8, cut, ' ')) |space| {
             if (space >= words_start and isCutEndWord(cut[space + 1 ..])) cut = cut[0..space];
         }
@@ -4324,6 +4381,9 @@ test "a web search with no site filter names a site its query names, and its row
         .{ .query = "github", .row = "● Searched GitHub for github" },
         // A query that is only search syntax names its site, and no syntax.
         .{ .query = "site:github.com", .row = "● Searched GitHub" },
+        // A `site:` word with no host names no site, so a site's own word
+        // after it still does.
+        .{ .query = "site:www. github zig", .row = "● Searched GitHub for zig" },
     };
     inline for (cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, 120, case.row);
     // A cut row never ends on a small word, on punctuation, or inside an
@@ -4336,6 +4396,65 @@ test "a web search with no site filter names a site its query names, and its row
         .{ .query = "zaubacorpscrapercinlookupdirectoryexport", .cols = 40, .row = "● Searched the web for zaubacorpscraper…" },
     };
     inline for (cut_cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", case.query, "", "", .completed)}, case.cols, case.row);
+    // A cut never ends inside a parenthesis that is still open, however many
+    // closed ones come before the cut.
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig agents (crawl4ai (python) firecrawl camoufox)", "", "", .completed)}, 55, "● Searched the web for zig agents…");
+    try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig agents (crawl4ai (python)) firecrawl camoufox and more tools", "", "", .completed)}, 60, "● Searched the web for zig agents (crawl4ai (python))…");
+}
+
+test "a site filter names each site once, and a host that is only www. names none" {
+    const alloc = std.testing.allocator;
+    const Case = struct { domains: []const u8, row: []const u8 };
+    const cases = [_]Case{
+        .{ .domains = ",\"include_domains\":[\"www.\",\"github.com\"]", .row = "● Searched GitHub for zig tls" },
+        .{ .domains = ",\"include_domains\":[\"www.\",\"www.\"]", .row = "● Searched the web for zig tls" },
+        .{ .domains = ",\"include_domains\":[\"github.com\",\"www.github.com\",\"GitHub.com\"]", .row = "● Searched GitHub for zig tls" },
+    };
+    inline for (cases) |case| try expectSearchRowsForTest(alloc, &.{webSearchCallForTest(1, "exa_search", "zig tls", case.domains, "", .completed)}, 120, case.row);
+}
+
+test "a search row names its site whenever the header it is drawn under does not" {
+    const alloc = std.testing.allocator;
+    const read = "● Read src/main.zig\n";
+    const reads = [_]SearchCallForTest{
+        .{ .entry = .{ .raw_bytes = .{ .id = 1, .bytes = read, .class = .tool_status } }, .detail = storyReadDetailForTest(1, "src/main.zig") },
+        .{ .entry = .{ .raw_bytes = .{ .id = 2, .bytes = "● Read src/net.zig\n", .class = .tool_status } }, .detail = storyReadDetailForTest(2, "src/net.zig") },
+    };
+    const page = "https://ziglang.org/download/";
+    const fetch = SearchCallForTest{ .entry = fetchEntryForTest(4, "● Fetched " ++ page ++ "\n"), .detail = fetchDetailForTest(4, page, .completed) };
+    const search = webSearchCallForTest(5, "exa_search", "zig tls client", ",\"include_domains\":[\"github.com\"]", "", .completed);
+    const command = SearchCallForTest{ .entry = .{ .raw_bytes = .{ .id = 3, .bytes = "● Ran sh check.sh\n", .class = .tool_status } }, .detail = storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"sh check.sh\"}", 0, null) };
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+    const Case = struct { calls: []const SearchCallForTest, cols: u16 };
+    // Three kinds of work fill the header, so ", and more" holds the
+    // searches; and a narrow header leaves the searches out.
+    const cases = [_]Case{
+        .{ .calls = &.{ reads[0], reads[1], command, fetch, search }, .cols = 120 },
+        .{ .calls = &.{ fetch, search }, .cols = 30 },
+    };
+    // Live, where the calls share one presentation group, and after a
+    // resume, where none has one.
+    for (cases) |case| for ([_]bool{ true, false }) |live| {
+        const entries = try scratch.alloc(TranscriptEntry, case.calls.len);
+        const details = try scratch.alloc(ToolDetailRecord, case.calls.len);
+        for (case.calls, entries, details) |call, *entry, *detail| {
+            entry.* = call.entry;
+            detail.* = call.detail;
+            if (live) detail.presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 };
+        }
+        const text = try visibleLinesForTest(scratch, try paintedGroupForTest(scratch, entries, details, case.cols), case.cols);
+        errdefer std.debug.print("{d} cols:\n{s}\n", .{ case.cols, text });
+        var lines = std.mem.splitScalar(u8, std.mem.trim(u8, text, "\n"), '\n');
+        const header = lines.first();
+        try std.testing.expect(std.mem.find(u8, header, "GitHub") == null);
+        var named = false;
+        while (lines.next()) |line| if (std.mem.find(u8, line, "Searched zig") != null) {
+            named = std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), " · GitHub");
+        };
+        try std.testing.expect(named);
+    };
 }
 
 test "web searches kept to different sites name the web, and each row names its own site" {
@@ -7671,7 +7790,7 @@ fn writeGroupBlock(
     if (collapse_tool_calls) return header;
     try out.writeAll(header);
 
-    const search_form = webSearchChildForm(rows.items, tally);
+    const search_form = webSearchChildForm(rows.items, try headerNamesSearchSite(scratch, header, tally));
     if (single_row) |row| {
         try writeRowDetails(alloc, scratch, out, lines, row, "  ", cols, style);
     } else for (rows.items, 0..) |*row, row_index| {

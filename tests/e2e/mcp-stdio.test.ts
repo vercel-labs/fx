@@ -6907,6 +6907,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       await tui.waitForComposer(15_000);
       await tui.sendText("Save the list to a file.");
       await tui.waitForText(`Using ${TOOL_ROW}`, 20_000);
+      // The row shows once fx starts the call, which can be before the server logs it.
+      expect(await waitForToolCalls(root, 1, 10_000)).toBe(1);
       expect(toolCalls(root)).toHaveLength(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
@@ -7175,7 +7177,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
       );
       expect(running).toContain(`Using ${TOOL_ROW}`);
       // The row shows once fx starts the call, which can be before the server logs it.
-      expect(await waitForFileText(root.wireLogPath, "tools/call", 10_000)).toBe(true);
+      expect(await waitForToolCalls(root, 1, 10_000)).toBe(1);
       expect(toolCalls(root)).toHaveLength(1);
       await tui.sendInterruptEscapePair(10_000);
       await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);

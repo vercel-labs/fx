@@ -2067,7 +2067,7 @@ pub const PickerView = struct {
             else
                 4,
             .connections => connectionChoiceCount(),
-            .provider => if (comptime host_target.is_wasm) 2 else 4,
+            .provider => provider_picker_catalog.visible_providers.len,
             .sign_in, .api_key => 0,
             .change_team => teamFilter(self.teams, self.team_query).count(),
             .switch_credential => gatewaySourceCount(self.available_sources) + 1,
@@ -2091,13 +2091,10 @@ pub const PickerView = struct {
                 else => null,
             },
             .connections => connectionChoiceAt(index),
-            .provider => switch (index) {
-                0 => .{ .provider = .gateway },
-                1 => if (comptime host_target.is_wasm) .{ .provider = .codex } else .{ .provider = .google },
-                2 => if (comptime host_target.is_wasm) null else .{ .provider = .codex },
-                3 => if (comptime host_target.is_wasm) null else .{ .provider = .grok },
-                else => null,
-            },
+            .provider => if (index < provider_picker_catalog.visible_providers.len)
+                .{ .provider = provider_picker_catalog.visible_providers[index] }
+            else
+                null,
             .sign_in, .api_key => null,
             .change_team => if (teamFilter(self.teams, self.team_query).at(index)) |team_index| .{ .team = team_index } else null,
             .switch_credential => if (index < gatewaySourceCount(self.available_sources))
@@ -2187,27 +2184,34 @@ pub const PickerView = struct {
     }
 };
 
+/// The sign-in rows a provider adds to the Welcome and Connections lists.
+/// The WASM terminal signs in only to Vercel, through its host's device
+/// login, so its other providers add none.
+fn connectionActions(id: model_provider.ProviderId) []const AcquisitionAction {
+    if (comptime host_target.is_wasm) return if (id == .gateway) &.{.login} else &.{};
+    return switch (id) {
+        .gateway => &.{.login},
+        .google => &.{ .google_login, .gemini_api_key },
+        .codex => &.{.chatgpt_login},
+        .grok => &.{.grok_login},
+        .configured => &.{},
+    };
+}
+
+/// Each visible provider's sign-in rows in catalog order, then the AI Gateway
+/// key row.
+const connection_actions: []const AcquisitionAction = blk: {
+    var actions: []const AcquisitionAction = &.{};
+    for (provider_picker_catalog.visible_providers) |id| actions = actions ++ connectionActions(id);
+    break :blk actions ++ [_]AcquisitionAction{.setup};
+};
+
 fn connectionChoiceCount() usize {
-    return if (comptime host_target.is_wasm) 2 else 6;
+    return connection_actions.len;
 }
 
 fn connectionChoiceAt(index: usize) ?Choice {
-    if (comptime host_target.is_wasm) {
-        return switch (index) {
-            0 => .{ .action = .login },
-            1 => .{ .action = .setup },
-            else => null,
-        };
-    }
-    return switch (index) {
-        0 => .{ .action = .login },
-        1 => .{ .action = .google_login },
-        2 => .{ .action = .gemini_api_key },
-        3 => .{ .action = .chatgpt_login },
-        4 => .{ .action = .grok_login },
-        5 => .{ .action = .setup },
-        else => null,
-    };
+    return if (index < connection_actions.len) .{ .action = connection_actions[index] } else null;
 }
 
 /// Teams match by name or slug, and keep their order, as every fx menu

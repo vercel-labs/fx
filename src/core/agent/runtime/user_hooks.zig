@@ -205,6 +205,10 @@ pub const TurnHooks = struct {
             debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
             return null;
         }) orelse return null;
+        // A cancel wins over every answer: fx never prompts and never allows after a cancel.
+        if (self.cancel) |flag| {
+            if (flag.load(.acquire)) return .cancelled;
+        }
         return switch (outcome.decision) {
             .allow => .allow,
             .deny => permissionRequestDenial(&outcome),
@@ -747,6 +751,10 @@ pub const TurnHooks = struct {
         const carried = subject.* != null and subject.*.?.carried_by != null;
         const updated_input_depth: usize = if (carried) json_depth.stringify_max_depth - 1 else json_depth.stringify_max_depth;
         const outcome = (try self.dispatchWithInputDepth(arena, .pre_tool_use, name, &fields, mode, updated_input_depth)) orelse return .{};
+        // The cancel already shows where it happened, and the orchestrator ends the still-ready call as cancelled before it can run.
+        if (self.cancel) |flag| {
+            if (flag.load(.acquire)) return .{};
+        }
 
         if (outcome.stop_reason) |stop_reason| {
             const reason = try arena.print("A hook ended the turn: {s}", .{stop_reason});
@@ -2280,6 +2288,114 @@ test "a block on failure denies a carried tool use whose hook input is too deep"
     try std.testing.expect(subject == null);
 }
 
+/// Writes one `event` hook that writes its pid to `pid_signal`, then sleeps, and fails into a block.
+fn writeSleepingBlockHook(alloc: std.mem.Allocator, fixture: *const HookFixtures, pid_signal: *const hooks_host.test_signal.Signal, event: []const u8) !void {
+    const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
+    defer alloc.free(command);
+    const text = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"",
+        event,
+        "\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"",
+        command,
+        "\",\"on_failure\":\"block\"}]}]}}",
+    });
+    defer alloc.free(text);
+    try writeHookFile(alloc, fixture, text);
+}
+
+/// Sets `cancel` once the hook has written its pid, so a test cancels the turn while the hook runs.
+fn cancelWhenHookStarts(pid_signal: *hooks_host.test_signal.Signal, cancel: *std.atomic.Value(bool)) void {
+    var buf: [64]u8 = undefined;
+    _ = pid_signal.waitLine(&buf, gate_wait_ms) catch return;
+    cancel.store(true, .seq_cst);
+}
+
+test "a cancel stops a block-on-failure PreToolUse hook: no notice, and the call stays ready" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, fixture.workspace, "pre.pid");
+    defer pid_signal.deinit(alloc);
+    try writeSleepingBlockHook(alloc, &fixture, &pid_signal, "PreToolUse");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    var cancel = std.atomic.Value(bool).init(false);
+    turn.cancel = &cancel;
+
+    var canceller = try io_mod.getIo().concurrent(cancelWhenHookStarts, .{ &pid_signal, &cancel });
+    defer canceller.await(io_mod.getIo());
+    var prepared = readyCall();
+    var subject: ?types.ToolCall = prepared.call();
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+
+    try std.testing.expect(prepared == .ready);
+    try std.testing.expect(subject != null);
+    try std.testing.expectEqual(@as(usize, 0), capture.hook_count);
+}
+
+test "a cancel stops a block-on-failure PermissionRequest hook, and the request ends as cancelled" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, fixture.workspace, "request.pid");
+    defer pid_signal.deinit(alloc);
+    try writeSleepingBlockHook(alloc, &fixture, &pid_signal, "PermissionRequest");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    var cancel = std.atomic.Value(bool).init(false);
+    turn.cancel = &cancel;
+
+    const hook = turn.permissionRequestHook() orelse return error.ExpectedHook;
+    const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
+    var canceller = try io_mod.getIo().concurrent(cancelWhenHookStarts, .{ &pid_signal, &cancel });
+    defer canceller.await(io_mod.getIo());
+    const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
+    switch (verdict) {
+        .cancelled => {},
+        .allow, .deny, .stopped => return error.ExpectedCancelled,
+    }
+}
+
+test "a PermissionRequest hook that allows does not answer once the turn is cancelled" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    try writeHookFile(alloc, &fixture, permission_allow_file);
+    runtime.refresh();
+    var cancel = std.atomic.Value(bool).init(true);
+    turn.cancel = &cancel;
+
+    const hook = turn.permissionRequestHook() orelse return error.ExpectedHook;
+    const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
+    const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
+    switch (verdict) {
+        .cancelled => {},
+        .allow, .deny, .stopped => return error.ExpectedCancelled,
+    }
+}
+
 test "PreToolUse applies deny, allow, stop, and context" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2366,7 +2482,7 @@ test "a PermissionRequest hook allow answers the prompt" {
     const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
     switch (verdict) {
         .allow => {},
-        .deny, .stopped => return error.ExpectedAllow,
+        .deny, .stopped, .cancelled => return error.ExpectedAllow,
     }
 }
 
@@ -2390,7 +2506,7 @@ test "a PermissionRequest hook deny carries its message" {
     switch (verdict) {
         .allow => return error.ExpectedDeny,
         .deny => |reason| try std.testing.expectEqualStrings("not here", reason),
-        .stopped => return error.ExpectedDeny,
+        .stopped, .cancelled => return error.ExpectedDeny,
     }
 }
 
