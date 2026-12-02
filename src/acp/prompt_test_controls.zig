@@ -187,9 +187,10 @@ pub fn noteSubagentHostTaken(host: *const anyopaque, close_begun: bool) void {
     }
 }
 
-/// Set by a unit test. A reader that has the session's subagent host in hand outside the audience lock
-/// records it in `subagent_host_in_hand` and parks on `subagent_host_in_hand_gate` (`parkFirst`) before
-/// it uses the host. A stopper that then takes the same host adds one to `subagent_host_taken_in_hand`:
+/// Set by a unit test. A reader that has the session's subagent host in hand outside the audience lock,
+/// such as a reload's `reuseOpenSession`, records it in `subagent_host_in_hand` and parks on
+/// `subagent_host_in_hand_gate` (`parkFirst`) before it uses the host. A stop takes the host in one hold
+/// (`stopSubagentHost`), so it never parks here. A stopper that then takes the same host adds one to `subagent_host_taken_in_hand`:
 /// the reader would use the host the stopper frees. A stop of a host before the session's close began
 /// adds one to `subagent_host_open_stops`. Null, or 0, outside a test.
 pub var subagent_host_in_hand = std.atomic.Value(usize).init(0);

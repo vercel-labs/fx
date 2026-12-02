@@ -1245,7 +1245,10 @@ fn reuseOpenSession(
     }
     var sources: runtime_tool_presentation.ReplayedSavedOutputSources = .{};
     defer sources.deinit(alloc);
+    // The host is freed only in the session's close (`stopSubagentHost`), which starts only when no member
+    // is listed, so a member's reload reads it without the lock.
     if (state.host.cfg.allowsNativeTools()) if (session.subagent_host) |subagents| {
+        @import("prompt_test_controls.zig").noteSubagentHostInHand(subagents);
         const interrupted = subagents.interruptApprovalWaits();
         if (interrupted > 0) {
             debug_trace.logf("acp", "event=reload_interrupted_approval_waits session={s} count={d} reason=approval_reaches_no_client", .{ session.session_id, interrupted });
