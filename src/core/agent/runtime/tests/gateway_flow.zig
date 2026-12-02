@@ -5613,8 +5613,8 @@ test "steering while a resumed request asks before it resends joins that step, s
     var hooks = FakeAgentRuntimeDeps.init(alloc);
     defer hooks.deinit();
     var fixture = PromptFixture{};
-    // The resume is a day old, so the request asks first, and steering
-    // cancels at the question.
+    // The request was waiting for its user to fix the account, so the resume
+    // asks again first, and steering cancels at the question.
     hooks.cancel_on_need_user = &fixture.cancel_flag;
     hooks.immediate_steering_messages = &steering;
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
@@ -5624,7 +5624,7 @@ test "steering while a resumed request asks before it resends joins that step, s
     var config = fixture.config();
     config.agent_step_limit = 1;
     var job = fixture.job();
-    job.recovery_resume = .{ .stale = true };
+    job.recovery_resume = .{ .record = quotaWaitRecord() };
     job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
     var gateway = FakeGateway.init(alloc, &completions);
     defer gateway.deinit();
