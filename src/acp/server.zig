@@ -6618,6 +6618,7 @@ fn steerResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, deliv
 fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
     if (comptime host_target.is_wasm) return;
     const line = &session.waiting_prompts;
+    var reached = false;
     const active = taken: {
         lockLine(session);
         defer line.unlock();
@@ -6634,10 +6635,19 @@ fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
                 break :taken active;
             }
             if (!wait) return;
+            if (!reached) {
+                // A test's marker is written outside the line lock; then the slot is read again.
+                reached = true;
+                line.unlock();
+                prompt_test_controls.noteReapReached();
+                lockLine(session);
+                continue;
+            }
             prompt_test_controls.noteTurnWaiting();
             line.waitForTurnChangeLocked();
         }
     };
+    if (!reached) prompt_test_controls.noteReapReached();
     prompt_test_controls.noteReapBeforeJoin();
     // AcpSessionReaders JoinOwn: the join runs outside the lock.
     active.thread.join();

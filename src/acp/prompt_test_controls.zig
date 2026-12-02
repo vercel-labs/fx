@@ -244,6 +244,11 @@ pub fn noteReapBeforeJoin() void {
     if (comptime builtin.is_test) {
         if (reap_gate) |gate| gate.park();
     }
+}
+
+/// Called once by each reap that finds a turn, outside the line lock: before it first
+/// waits for a turn that still runs, or else before its join.
+pub fn noteReapReached() void {
     if (comptime build_options.libfx) return;
     const control = terminalControls() orelse permissionControls() orelse return;
     // The marker only tells a test that the reap came first, and nothing
