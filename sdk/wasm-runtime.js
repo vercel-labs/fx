@@ -473,7 +473,7 @@ function createRuntime(options) {
       throw new RangeError(`steering text exceeds the ${maxSteeringMessageBytes} byte libfx limit`);
     }
     if (steering.length >= maxSteeringMessages || value.length > maxSteeringQueueBytes - steeringBytes) {
-      throw new Error("steering queue is full");
+      throw new Error("Steering queue is full");
     }
     steering.push({ id, value });
     steeringBytes += value.length;

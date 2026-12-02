@@ -2320,7 +2320,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (!resolvePromptStart) return apply();
       const bytes = encoder.encode(text).length;
       if (pendingSteeringCount >= maxSteeringMessages || bytes > maxSteeringQueueBytes - pendingSteeringBytes) {
-        return Promise.reject(new Error("steering queue is full"));
+        return Promise.reject(new Error("Steering queue is full"));
       }
       pendingSteeringCount++;
       pendingSteeringBytes += bytes;
