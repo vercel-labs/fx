@@ -3,21 +3,21 @@
 //! opens from the events the host stored through `_sh.fx/journal/open`.
 //! The events themselves are `core/agent/runtime/journal.zig`'s.
 const std = @import("std");
-const observation = @import("../../core/agent/runtime/observation.zig");
+const observation = @import("../../libfx/lib.zig").observation;
 const jsonrpc = @import("../jsonrpc.zig");
 const frame_writer = @import("writer.zig");
 const sh_fx = @import("../fx/sh_fx.zig");
-const journal = @import("../../core/agent/runtime/journal.zig");
-const session_runtime = @import("../../core/session/session.zig");
-const session_codec = @import("../../core/session/session_codec.zig");
-const types = @import("../../core/shared/types.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
-const quiesce = @import("../../core/quiesce/quiesce.zig");
-const continuation = @import("../../core/continuation/continuation.zig");
-const session_adapter = @import("../../core/session/session_adapter.zig");
-const checkpoint_codec = @import("../../core/agent/runtime/checkpoint.zig");
-const execution_memory = @import("../../core/agent/execution_memory.zig");
-const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const journal = @import("../../libfx/lib.zig").journal;
+const session_runtime = @import("../../libfx/lib.zig").session;
+const session_codec = @import("../../libfx/lib.zig").session_codec;
+const types = @import("../../libfx/lib.zig").types;
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
+const quiesce = @import("../../libfx/lib.zig").quiesce;
+const continuation = @import("../../libfx/lib.zig").continuation;
+const session_adapter = @import("../../libfx/lib.zig").session_adapter;
+const checkpoint_codec = @import("../../libfx/lib.zig").agent_checkpoint;
+const execution_memory = @import("../../libfx/lib.zig").execution_memory;
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
 
 const Allocator = std.mem.Allocator;
 

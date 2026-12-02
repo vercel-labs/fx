@@ -1,18 +1,18 @@
 //! The native/Wasm adapter for the shared semantic observer. This deliberately
 //! projects safe fields instead of serializing requests, history, or replay state.
 const std = @import("std");
-const observation = @import("../../core/agent/runtime/observation.zig");
-const types = @import("../../core/shared/types.zig");
-const limits = @import("../../core/config/context_limits.zig");
-const schemas = @import("../../core/tooling/model_tool_schema.zig");
-const io_mod = @import("../../core/shared/io.zig");
-const debug_trace = @import("../../core/shared/debug_trace.zig");
+const observation = @import("../../libfx/lib.zig").observation;
+const types = @import("../../libfx/lib.zig").types;
+const limits = @import("../../libfx/lib.zig").context_limits;
+const schemas = @import("../../libfx/lib.zig").model_tool_schema;
+const io_mod = @import("../../libfx/lib.zig").io_mod;
+const debug_trace = @import("../../libfx/lib.zig").debug_trace;
 const jsonrpc = @import("../jsonrpc.zig");
 const frame_writer = @import("writer.zig");
 const acp_types = @import("../acp/types.zig");
 const fx_messages = @import("fx_messages.zig");
 const sh_fx = @import("../fx/sh_fx.zig");
-const journal = @import("../../core/agent/runtime/journal.zig");
+const journal = @import("../../libfx/lib.zig").journal;
 
 pub const Config = struct { capture_content: bool = false };
 

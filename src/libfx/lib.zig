@@ -12,7 +12,6 @@ const agents = @import("../core/agents/agents.zig");
 const orchestrator = @import("../core/agent/runtime/orchestrator.zig");
 const turn_event = @import("../core/agent/runtime/turn_event.zig");
 const deps = @import("../core/agent/runtime/deps.zig");
-const session_adapter = @import("../core/session/session_adapter.zig");
 
 /// Runs a session's turns on its own worker thread.
 pub const Engine = worker_runtime.WorkerRuntime;
@@ -78,6 +77,16 @@ pub const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 pub const tool_presentation = @import("../core/tooling/tool_presentation.zig");
 pub const tool_result_errors = @import("../core/tooling/tool_result_errors.zig");
 pub const toolbox = @import("../core/tooling/toolbox.zig");
+pub const observation = @import("../core/agent/runtime/observation.zig");
+pub const journal = @import("../core/agent/runtime/journal.zig");
+pub const execution_memory = @import("../core/agent/execution_memory.zig");
+pub const continuation = @import("../core/continuation/continuation.zig");
+pub const quiesce = @import("../core/quiesce/quiesce.zig");
+pub const session = @import("../core/session/session.zig");
+pub const session_codec = @import("../core/session/session_codec.zig");
+pub const session_adapter = @import("../core/session/session_adapter.zig");
+pub const context_limits = @import("../core/config/context_limits.zig");
+pub const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
