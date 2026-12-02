@@ -666,8 +666,9 @@ def _check_size_pass_not_skipped(
 def rewrite_sparse_constants(toolchain: Toolchain, paths: PipelinePaths) -> None:
     """Replace copies of mostly undefined constants with their defined stores,
     pack the constants that are still referenced into one blob, move
-    mostly empty writable globals to zero-fill, and read error names
-    through one function over a compact table."""
+    mostly empty writable globals to zero-fill, read error names through one
+    function over a compact table, and for `fx` lower cold constant-length
+    memory intrinsics to `nobuiltin` libc calls."""
     rewritten = paths.profile_use_bitcode.with_name(
         paths.profile_use_bitcode.name + ".sparse"
     )

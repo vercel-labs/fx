@@ -1954,3 +1954,85 @@ class ColdMemopsTests(LlvmCase):
         result, _ = self.run_cold_memops(source, "--min-bytes", "-1")
         self.assertNotEqual(0, result.returncode)
         self.assertIn("--min-bytes must be non-negative", result.stderr)
+
+    def test_skips_non_c_calling_convention(self) -> None:
+        ir = (
+            self.MEMOPS_DECLS
+            + "define internal fastcc ptr @memcpy(ptr %dst, ptr %src, i64 %n) {\n"
+            "  ret ptr %dst\n}\n"
+            "define void @cold_fastcc(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("fastcc", ir), "--min-bytes", "16")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_calls"])
+        self.assertEqual(1, summary["skipped_signature"])
+        instcombined = subprocess.check_output(
+            [str(LLVM_BIN / "opt"), "-S", "-passes=instcombine,verify", str(output), "-o", "-"],
+            text=True,
+        )
+        cold_body = instcombined.split("define void @cold_fastcc")[1].split("}")[0]
+        self.assertIn("llvm.memcpy.p0.p0.i64", cold_body)
+        self.assertNotIn("poison", cold_body)
+        self.assertNotIn("call ptr @memcpy", cold_body)
+
+    def test_skips_global_alias_and_global_variable_collisions(self) -> None:
+        ir = (
+            self.MEMOPS_DECLS
+            + "define ptr @__memcpy_impl(ptr %dst, ptr %src, i64 %n) {\n"
+            "  ret ptr %dst\n}\n"
+            "@memcpy = weak alias ptr (ptr, ptr, i64), ptr @__memcpy_impl\n"
+            "@memset = global i32 0\n"
+            "define void @cold_collision(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 7, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("collision", ir), "--min-bytes", "16")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_calls"])
+        self.assertEqual(2, summary["skipped_signature"])
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("@memcpy.1", cleaned)
+        self.assertNotIn("@memset.1", cleaned)
+        self.assertIn("llvm.memcpy.p0.p0.i64", cleaned)
+        self.assertIn("llvm.memset.p0.i64", cleaned)
+
+    def test_ignores_indirect_call_named_like_intrinsic(self) -> None:
+        ir = (
+            "define void @indirect_memop(ptr %llvm.memcpy.p0.p0.i64, ptr %a, ptr %b) minsize {\n"
+            "  call void %llvm.memcpy.p0.p0.i64(ptr %a, ptr %b, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("indirect", ir), "--min-bytes", "16")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_calls"])
+        self.assertEqual(0, summary["skipped_signature"])
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("call void %llvm.memcpy.p0.p0.i64(ptr %a, ptr %b, i64 64, i1 false)", cleaned)
+        self.assertNotIn("@memcpy", cleaned)
+
+    def test_rejects_min_bytes_on_other_subcommands(self) -> None:
+        source = self.assemble("other_subcmd", "define void @f() {\n  ret void\n}\n")
+        output = self.root / "other_subcmd.out.bc"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "name-functions",
+                "--min-bytes",
+                "16",
+                str(source),
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(2, result.returncode)
+        self.assertIn("--min-bytes goes only with cold-memops", result.stderr)

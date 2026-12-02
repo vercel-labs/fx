@@ -213,10 +213,17 @@ aligned like the entry, and valid instruction-only constant GEPs into the table
 are lowered to entry reads first. Any entry or use the pass does not recognize
 leaves the table unchanged and records the skip reason, function, and user
 kind; unexpected skips in `zero-fill-globals` or `compact-error-names` fail the
-shipped `fx` build and log a warning while continuing on non-`fx` artifacts. `globaldce,verify` then drops the dead constants. Benchmark artifacts receive every pass so their candidates keep
-the production code shape. The candidate link passes
+shipped `fx` build and log a warning while continuing on non-`fx` artifacts. For
+the `fx` candidate only, `cold-memops` then rewrites non-volatile,
+constant-length (`> 16` bytes) `llvm.memcpy`, `llvm.memmove`, and `llvm.memset`
+intrinsics inside `minsize` functions into `nobuiltin` libc calls, leaving hot
+functions inline. `globaldce,verify` then drops the dead constants. Benchmark
+artifacts receive the other size passes (excluding `fx`-only `cold-memops`) so
+their candidates keep the production code shape. The macOS candidate link passes
 `-no_compact_unwind`: fx builds without unwind tables, and newer Apple linkers
-otherwise emit about 160 KB of compact unwind data.
+otherwise emit about 160 KB of compact unwind data. The Linux candidate link
+emits `-data-sections` and `--addrsig` on `fx` objects and links with
+`--icf=safe`.
 
 `python3 -m scripts.pgso.distributed plan` emits deterministic, non-empty
 GitHub Actions matrices. The remaining distributed subcommands are workflow
