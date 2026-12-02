@@ -13870,6 +13870,244 @@ test "a queued prompt's accepted record keeps its text blocks only" {
     try std.testing.expectEqualStrings("one\ntwo", text);
 }
 
+/// A session with an owner and a follower that lists the clients and whose writes fail once
+/// `fail` is set, so its next write drops it from the audience, for the lock order tests below.
+/// It lives on the heap: a test whose threads block leaves it in place, since a blocked thread
+/// still uses it.
+const DropFixture = struct {
+    log: LockTestLog = undefined,
+    test_host: Host = undefined,
+    owner: ServerState = undefined,
+    follower: ServerState = undefined,
+    session: *ActiveSessionState = undefined,
+    fail: std.atomic.Value(bool) = .init(false),
+
+    fn create(alloc: Allocator) !*DropFixture {
+        const self = try alloc.create(DropFixture);
+        self.* = .{};
+        try self.log.init(alloc);
+        self.test_host = testHost(alloc);
+        self.owner = .{
+            .alloc = alloc,
+            .host = &self.test_host,
+            .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+            .connection_id = 1,
+        };
+        self.follower = .{
+            .alloc = alloc,
+            .host = &self.test_host,
+            .writer = transport.Writer.initCallback(self, write),
+            .connection_id = 2,
+            .extensions = .initMany(&.{.session_clients}),
+        };
+        self.session = try openSession(&self.owner, try acceptedInputTestSession(alloc, self.log.v2.id(), self.log.v2), null);
+        try joinMemberForTest(self.session, &self.follower);
+        // The list that names the follower goes out while its writes still succeed.
+        var audience = lockAudience(self.session);
+        audience.unlock();
+        try self.log.v2.beginTurn();
+        return self;
+    }
+
+    fn destroy(self: *DropFixture, alloc: Allocator) void {
+        self.follower.deinit();
+        self.owner.deinit();
+        self.test_host.deinit();
+        self.log.deinit(alloc);
+        alloc.destroy(self);
+    }
+
+    fn write(raw: ?*anyopaque, _: []const u8) !void {
+        const self: *DropFixture = @ptrCast(@alignCast(raw.?));
+        if (self.fail.load(.acquire)) return error.InputOutput;
+    }
+
+    /// The follower's next write fails, and a list of clients is due, so the audience's next
+    /// unlock or flush drops it.
+    fn failFollowerLocked(self: *DropFixture) void {
+        self.fail.store(true, .release);
+        self.session.list_dirty = true;
+    }
+
+    fn followerListed(self: *DropFixture) bool {
+        var audience = lockAudience(self.session);
+        defer audience.unlock();
+        return findMemberLocked(self.session, self.follower.connection_id) != null;
+    }
+};
+
+/// The lock order tests run each side on its own thread and wait this long for both to end. One
+/// that has not ended by then waits for a lock the other side holds: a lock order cycle.
+const lock_cycle_timeout_ms: u64 = 10_000;
+
+const LockCycleFlags = struct {
+    a_started: std.atomic.Value(bool) = .init(false),
+    b_started: std.atomic.Value(bool) = .init(false),
+    a_done: std.atomic.Value(bool) = .init(false),
+    b_done: std.atomic.Value(bool) = .init(false),
+};
+
+fn waitFlag(flag: *const std.atomic.Value(bool), timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (!flag.load(.acquire)) : (waited += 1) {
+        if (waited >= timeout_ms) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Waits up to `timeout_ms` until another thread holds `mutex`. Returns whether one does.
+fn waitHeld(mutex: *std.Io.Mutex, timeout_ms: u64) bool {
+    var waited: u64 = 0;
+    while (mutex.tryLock()) : (waited += 1) {
+        mutex.unlock(io_mod.getIo());
+        if (waited >= timeout_ms) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
+}
+
+/// Waits for both sides of a lock order test. On a timeout the threads stay blocked, and the
+/// caller leaves its fixture in place for them.
+fn awaitBothSides(flags: *LockCycleFlags, a: std.Thread, b: std.Thread) error{LockOrderCycle}!void {
+    const ended = waitFlag(&flags.a_done, lock_cycle_timeout_ms) and waitFlag(&flags.b_done, lock_cycle_timeout_ms);
+    if (!ended) {
+        std.debug.print("lock order cycle: side a ended={}, side b ended={} after {d} ms\n", .{ flags.a_done.load(.acquire), flags.b_done.load(.acquire), lock_cycle_timeout_ms });
+        a.detach();
+        b.detach();
+        return error.LockOrderCycle;
+    }
+    a.join();
+    b.join();
+}
+
+// X100. A load holds `session_write_mutex` and then the audience lock, and its list of clients
+// can drop a follower whose write fails (`joinSession`). A steer holds the line lock and then
+// takes `session_write_mutex` (`deliverSteerLocked`). The drop must not take the line lock.
+test "a follower dropped during a load's replay does not wait for the line a steer holds" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fixture = try DropFixture.create(alloc);
+    var cycle = false;
+    defer if (!cycle) fixture.destroy(alloc);
+    const session = fixture.session;
+    // The follower's steer arrives while the turn takes none, so it waits on the line.
+    try std.testing.expect(try deliverSteerForTest(&fixture.follower, session, 7, "FOLLOWER_LATE") == .late);
+    session.steering.open(alloc);
+
+    var flags: LockCycleFlags = .{};
+    const Load = struct {
+        fn run(f: *DropFixture, fl: *LockCycleFlags) void {
+            const io = io_mod.getIo();
+            f.session.session_write_mutex.lockUncancelable(io);
+            fl.a_started.store(true, .release);
+            // The steer holds the line now, and waits for this lock.
+            _ = waitHeld(&f.session.waiting_prompts.mutex, lock_cycle_timeout_ms);
+            f.session.audience_mutex.lockUncancelable(io);
+            f.failFollowerLocked();
+            flushClientsListLocked(f.session);
+            f.session.audience_mutex.unlock(io);
+            f.session.session_write_mutex.unlock(io);
+            fl.a_done.store(true, .release);
+        }
+    };
+    const Steer = struct {
+        fn run(f: *DropFixture, fl: *LockCycleFlags) void {
+            _ = waitFlag(&fl.a_started, lock_cycle_timeout_ms);
+            _ = deliverSteerForTest(&f.owner, f.session, 21, "OWNER_STEER") catch {};
+            fl.b_done.store(true, .release);
+        }
+    };
+    const a = try std.Thread.spawn(.{}, Load.run, .{ fixture, &flags });
+    const b = try std.Thread.spawn(.{}, Steer.run, .{ fixture, &flags });
+    awaitBothSides(&flags, a, b) catch |err| {
+        cycle = true;
+        return err;
+    };
+
+    try std.testing.expect(!fixture.followerListed());
+    // The follower's late steer leaves with it, and its record is withdrawn.
+    _ = sessionPromptRunning(session);
+    var pending = try fixture.log.v2.pendingAcceptedInputs(alloc);
+    defer pending.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), pending.texts.len);
+    try std.testing.expectEqualStrings("OWNER_STEER", pending.texts[0]);
+}
+
+// X101. `setObserverHooks` holds the line lock and takes the audience lock (`holdMain`). A turn's
+// update holds the audience lock, and its write can drop a follower. The drop must not take the
+// line lock.
+test "a follower dropped by a turn's update does not wait for the line that setObserverHooks holds" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fixture = try DropFixture.create(alloc);
+    var cycle = false;
+    defer if (!cycle) fixture.destroy(alloc);
+
+    var flags: LockCycleFlags = .{};
+    const Update = struct {
+        fn run(f: *DropFixture, fl: *LockCycleFlags) void {
+            var audience = lockAudience(f.session);
+            fl.b_started.store(true, .release);
+            // Until the hooks change holds the line, or a short while when it waits for this lock first.
+            _ = waitHeld(&f.session.waiting_prompts.mutex, 300);
+            f.fail.store(true, .release);
+            if (findMemberLocked(f.session, f.follower.connection_id)) |member| {
+                audience.writeNotification(member, f.owner.alloc, "session/update", .none, "{}", null) catch {};
+            }
+            audience.unlock();
+            fl.b_done.store(true, .release);
+        }
+    };
+    const Hooks = struct {
+        fn run(f: *DropFixture, fl: *LockCycleFlags) void {
+            _ = waitFlag(&fl.b_started, lock_cycle_timeout_ms);
+            sessions.setObserverHooksForTest(f.session, null);
+            fl.a_done.store(true, .release);
+        }
+    };
+    const b = try std.Thread.spawn(.{}, Update.run, .{ fixture, &flags });
+    const a = try std.Thread.spawn(.{}, Hooks.run, .{ fixture, &flags });
+    awaitBothSides(&flags, a, b) catch |err| {
+        cycle = true;
+        return err;
+    };
+    try std.testing.expect(!fixture.followerListed());
+}
+
+// X101, on one thread: `holdMain`'s unlock sends a due list of clients, which can drop a follower,
+// inside `setObserverHooks`'s hold of the line lock.
+test "setObserverHooks finishes when its holdMain drops a follower" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fixture = try DropFixture.create(alloc);
+    var cycle = false;
+    defer if (!cycle) fixture.destroy(alloc);
+    // The mutex itself, not `lockAudience`, so no flush sends the list: it is still due for
+    // `holdMain`'s unlock.
+    fixture.session.audience_mutex.lockUncancelable(io_mod.getIo());
+    fixture.failFollowerLocked();
+    fixture.session.audience_mutex.unlock(io_mod.getIo());
+
+    var flags: LockCycleFlags = .{};
+    const Hooks = struct {
+        fn run(f: *DropFixture, fl: *LockCycleFlags) void {
+            sessions.setObserverHooksForTest(f.session, null);
+            fl.a_done.store(true, .release);
+        }
+        fn idle(fl: *LockCycleFlags) void {
+            fl.b_done.store(true, .release);
+        }
+    };
+    const a = try std.Thread.spawn(.{}, Hooks.run, .{ fixture, &flags });
+    const b = try std.Thread.spawn(.{}, Hooks.idle, .{&flags});
+    awaitBothSides(&flags, a, b) catch |err| {
+        cycle = true;
+        return err;
+    };
+    try std.testing.expect(!fixture.followerListed());
+}
+
 test "eb03: $/cancel_request traces unqueued steering cancellation" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

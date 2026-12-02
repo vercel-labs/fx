@@ -1323,6 +1323,12 @@ fn setObserverHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_
     session.observer_hooks = observer_hooks;
 }
 
+/// Test only: `setObserverHooks`, for the lock order tests in server.zig.
+pub fn setObserverHooksForTest(session: *server.ActiveSessionState, observer_hooks: ?libfx_hooks.Config) void {
+    if (comptime !builtin.is_test) return;
+    setObserverHooks(session, observer_hooks);
+}
+
 /// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
 /// `sh.fx/profileMcpServers` in the params' `_meta`. ACP sessions otherwise use only client-supplied and approved project
 /// servers. With the profile, the servers are the ones the terminal app runs: an entry fx can't read is skipped, `${VAR}`
