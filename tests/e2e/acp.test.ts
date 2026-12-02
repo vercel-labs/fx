@@ -4789,6 +4789,60 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a PreToolUse hook sees a permission mode changed during a turn in its input",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-mode-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const record = join(root.root, "hook-inputs.jsonl");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              { matcher: "write_file", hooks: [{ type: "command", command: `cat >> '${record}'; echo >> '${record}'` }] },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const heldSecond = deferred<Response>();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("hook_one", "write_file", { path: "hook-one.txt", content: "one\n" }),
+        () => heldSecond.promise,
+        finalText("HOOK_MODE_DONE"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "full-access" }, 4);
+        sendPrompt(client, 5, "Write hook-one.txt, then hook-two.txt.");
+        await waitForCondition("the turn's second Gateway request", () => gateway.requests.length === 2, TIMEOUT);
+        const changed = (await client.request("session/set_mode", { modeId: "ask" }, 6)) as any;
+        expect(changed.error).toBeUndefined();
+        heldSecond.resolve(fakeGatewayToolCall("hook_two", "write_file", { path: "hook-two.txt", content: "two\n" }));
+        const answer = await readResponse(client, 5);
+        expect(answer.result.stopReason).toBe("end_turn");
+        const inputs = readFileSync(record, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line));
+        expect(inputs.map((input) => input.hook_event_name)).toEqual(["PreToolUse", "PreToolUse"]);
+        expect(inputs.map((input) => input.permission_mode)).toEqual(["full-access", "ask"]);
+        expect(client.stderr).toBe("");
+      } finally {
+        heldSecond.resolve(finalText("HOOK_MODE_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "ACP applies a permission mode changed during a turn to the turn's next action",
     async () => {
       // Each direction starts in one mode, changes it while the turn's second request is held,
