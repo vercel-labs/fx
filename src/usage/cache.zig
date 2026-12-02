@@ -326,6 +326,64 @@ test "merge keeps the newer part of each half" {
     try testing.expectEqual(@as(f64, 5), fresh.budget.?.value.spent);
 }
 
+test "usage cache decodes a model name of 300 and 1024 bytes" {
+    const id = identityOf(.api_key, "k", "");
+    inline for (.{ 300, 1024 }) |len| {
+        const name = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(name);
+        @memset(name, 'm');
+        const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+        const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = &rows } };
+        const bytes = try encode(testing.allocator, id, entry);
+        defer testing.allocator.free(bytes);
+        var decoded = decode(testing.allocator, id, bytes) orelse return error.TestUnexpectedResult;
+        defer decoded.deinit();
+        try testing.expectEqual(@as(usize, len), decoded.entry.today.?.models[0].model.len);
+        var owned = try own(testing.allocator, id, entry);
+        owned.deinit();
+    }
+}
+
+test "usage cache refuses a model name of 1025 bytes" {
+    const id = identityOf(.api_key, "k", "");
+    const name = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(name);
+    @memset(name, 'm');
+    const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+    const entry: Entry = .{ .today = .{ .day = 1, .at_ms = 1, .models = &rows } };
+    try testing.expectError(error.InvalidCache, own(testing.allocator, id, entry));
+    const bytes = try encode(testing.allocator, id, entry);
+    defer testing.allocator.free(bytes);
+    try testing.expect(decode(testing.allocator, id, bytes) == null);
+}
+
+test "usage cache store keeps a model name of 300 and 1024 bytes and refuses 1025" {
+    const io = testing.io;
+    const id = identityOf(.api_key, "k", "");
+    inline for (.{ 300, 1024 }) |len| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const name = try testing.allocator.alloc(u8, len);
+        defer testing.allocator.free(name);
+        @memset(name, 'm');
+        const rows = [_]report.ModelRow{.{ .model = name, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+        var stored = try store(testing.allocator, io, tmp.dir, id, .{
+            .today = .{ .day = 5, .at_ms = 600, .models = &rows },
+        }, test_now, null);
+        defer stored.deinit();
+        try testing.expectEqual(@as(usize, len), stored.entry.today.?.models[0].model.len);
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const too_long = try testing.allocator.alloc(u8, 1025);
+    defer testing.allocator.free(too_long);
+    @memset(too_long, 'm');
+    const rows = [_]report.ModelRow{.{ .model = too_long, .totals = .{ .request_count = 1, .total_cost = 1 } }};
+    try testing.expectError(error.InvalidCache, store(testing.allocator, io, tmp.dir, id, .{
+        .today = .{ .day = 5, .at_ms = 600, .models = &rows },
+    }, test_now, null));
+}
+
 test "the cache file round-trips and rejects other identities" {
     const a = identityOf(.member, "acct_1", "team_1");
     const b = identityOf(.api_key, "acct_1", "team_1");
