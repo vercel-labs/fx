@@ -55,7 +55,13 @@
 # subagent: the TLA+ subagent and session-write models job model-checks the
 # design configs of tests/tla/subagent/ and the session-write, live sessions,
 # and accepted-input models in tests/tla/session/, and drives a built fx along
-# them, which takes a few minutes. A pull request runs it only when it touches
+# them, which takes a few minutes. It also checks the storage socket model,
+# tests/tla/session_manager/StorageSocket.tla with its planted bugs, and runs
+# the real session format over each planted storage defect
+# (tests/tla/drivers/session_manager/storage-socket.test.ts). A pull request
+# runs it only when it touches src/libfx/session_manager/,
+# src/core/session_storage/, that model and its check.sh, that driver and its
+# lab,
 # src/core/subagent/, src/core/session/, src/core/agent/worker_runtime.zig,
 # src/core/agent/runtime/parallel_execution.zig,
 # src/core/app/app_session_runtime.zig, those models, their drivers in
@@ -247,7 +253,10 @@ while IFS= read -r -d '' path; do
     src/core/hosts/native_keychain.zig)
       require_libfx "$path: code libfx owns changed"
       require_mcp "$path: the keychain timeout StoreLockBudget.tla checks changed" ;;
-    src/core/hosts/* | src/libfx/session_manager/* | src/core/session_storage/*)
+    src/libfx/session_manager/* | src/core/session_storage/*)
+      require_libfx "$path: code libfx owns changed"
+      require_subagent "$path: the session format or its storage, which the storage socket driver runs, changed" ;;
+    src/core/hosts/*)
       require_libfx "$path: code libfx owns changed" ;;
     src/mcp/* | src/core/mcp_host/* | src/core/mcp/* | src/core/shared/net_connect.zig)
       require_mcp "$path: MCP code changed" ;;
@@ -270,6 +279,10 @@ while IFS= read -r -d '' path; do
       require_subagent "$path: subagent, session, or accepted-input code changed" ;;
     tests/tla/subagent/* | tests/tla/session/SessionWrite* | tests/tla/session/session-write* | tests/tla/session/LiveSessions* | tests/tla/session/live-* | tests/tla/session/AcceptedInput* | tests/tla/session/accepted-*)
       require_subagent "$path: subagent, session-write, live sessions, or accepted-input model changed" ;;
+    tests/tla/session_manager/StorageSocket* | tests/tla/session_manager/check.sh)
+      require_subagent "$path: the storage socket model or its checker changed" ;;
+    tests/tla/drivers/session_manager/storage-socket.test.ts | tests/tla/drivers/session_manager/storage_socket_lab.zig)
+      require_subagent "$path: the storage socket driver changed" ;;
     tests/tla/acp/*)
       require_acp "$path: ACP model changed" ;;
     tests/tla/lib/*)
