@@ -385,7 +385,7 @@ pub const Store = struct {
         const raw = peeked.state.title orelse return null;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        return try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, scratch.allocator(), raw, .{}));
+        return try alloc.dupe(u8, try decodeSavedText(scratch.allocator(), raw));
     }
 
     /// Every saved session's id, children included, owned by `arena`; null
@@ -1345,7 +1345,7 @@ fn latestForkTurn(state: sm.State) u64 {
 /// else the one its first line names. Borrows from its arguments and `arena`.
 fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_workspace: ?[]const u8) ![]const u8 {
     const raw = state_workspace orelse return line1_workspace;
-    const saved = json_decode.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
+    const saved = decodeSavedText(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return line1_workspace,
     };
@@ -1353,10 +1353,20 @@ fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_
     return saved;
 }
 
+/// The text a `set` title, workspace, client prompt or language value
+/// holds. fx writes each as a JSON string, and only a JSON string is read:
+/// a typed parse of text would also take an array of numbers as its bytes,
+/// which can be invalid UTF-8. Strings are in `a` or `raw`.
+fn decodeSavedText(a: Allocator, raw: []const u8) ![]const u8 {
+    const start = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (start.len == 0 or start[0] != '"') return error.UnexpectedToken;
+    return json_decode.parseFromSliceLeaky([]const u8, a, raw, .{});
+}
+
 /// The saved title as text, or null when there is none or it cannot be read.
 fn decodeOptionalTitle(arena: Allocator, raw_title: ?[]const u8) error{OutOfMemory}!?[]const u8 {
     const raw = raw_title orelse return null;
-    return json_decode.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
+    return decodeSavedText(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
@@ -4332,7 +4342,7 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).client_prompt orelse return null;
-        return try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, sa, raw, .{}));
+        return try alloc.dupe(u8, try decodeSavedText(sa, raw));
     }
 
     /// Keeps the ACP client's system prompt with the session; the same
@@ -4427,7 +4437,7 @@ pub const Session = struct {
         var state = try self.handle.state(a);
         defer state.deinit(a);
         if (state.title) |raw| {
-            const current = try json_decode.parseFromSliceLeaky([]const u8, a, raw, .{});
+            const current = try decodeSavedText(a, raw);
             var display = try session_display_metadata.deriveFromHistory(a, history);
             defer display.deinit(a);
             if (!display.present or !std.mem.eql(u8, current, display.title)) {
@@ -4761,7 +4771,7 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const st = try self.handle.state(sa);
-        const title = if (st.title) |raw| try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, sa, raw, .{})) else null;
+        const title = if (st.title) |raw| try alloc.dupe(u8, try decodeSavedText(sa, raw)) else null;
         return .{ .title = title, .updated_ms = std.math.cast(i64, st.updated_ms) orelse 0 };
     }
 
@@ -6660,7 +6670,7 @@ fn settingsFrom(alloc: Allocator, sa: Allocator, state: sm.State) !Restored {
         .updated_at_ms = std.math.cast(i64, state.updated_ms) orelse 0,
     };
     errdefer restored.deinit(alloc);
-    if (state.title) |raw| restored.title = try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, sa, raw, .{}));
+    if (state.title) |raw| restored.title = try alloc.dupe(u8, try decodeSavedText(sa, raw));
     if (state.prefs) |raw| restored.preferences = try decodePreferences(alloc, raw);
     if (state.permissions) |raw| restored.permission_state = try session_codec.decodePermissionState(alloc, raw);
     return restored;
@@ -7723,7 +7733,7 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
     const origin = try alloc.dupe(u8, item.workspace);
     errdefer alloc.free(origin);
     const title: ?[]u8 = if (item.title) |raw|
-        try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, scratch, raw, .{}))
+        try alloc.dupe(u8, try decodeSavedText(scratch, raw))
     else
         null;
     errdefer if (title) |value| alloc.free(value);
@@ -8791,6 +8801,10 @@ test "v2 session settings and compaction lines stay bounded under fuzzed bytes" 
             "\"Plan (fork)\"",
             "\"\"",
             "\"\\ud800\"",
+            // Arrays of numbers, which fx never writes: no text is read from them.
+            "[255]",
+            "[27,91,50,74]",
+            "[101,110]",
             // A saved workspace.
             "\"/w/sub\"",
             // Preferences as fx writes them, with a child's instructions,
@@ -8869,13 +8883,37 @@ fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
     if (decodeBlobMap(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
     // A converted session's v1 source keeps its files or names its fingerprint.
     if (try parseV1Source(a, data)) |source| try std.testing.expect(source.keeps() or source.fingerprint.len == 64);
-    // Every setting a resume restores at once: when one fails, what the
-    // others decoded is freed.
-    const state: sm.State = .{ .title = data, .prefs = data, .permissions = data, .language = data };
-    if (settingsFrom(gpa, a, state)) |restored| {
-        var owned = restored;
-        owned.deinit(gpa);
-    } else |err| if (err == error.OutOfMemory) return err;
+    // Every setting a resume restores at once. Each field in turn holds the
+    // bytes while the others hold settings fx writes, so each decode can
+    // fail after the ones before it succeeded, and the whole restore can
+    // succeed; a failure frees what the others decoded.
+    inline for (.{ "language", "title", "prefs", "permissions" }) |field| {
+        var state = try fuzzSavedState(a);
+        @field(state, field) = data;
+        if (settingsFrom(gpa, a, state)) |restored| {
+            var owned = restored;
+            owned.deinit(gpa);
+        } else |err| if (err == error.OutOfMemory) return err;
+    }
+}
+
+/// Settings in the form fx writes them, which `fuzzSessionSetting` keeps in
+/// every field of a restore but the one it fills.
+const fuzz_saved_settings = .{
+    .language = "\"en\"",
+    .title = "\"Plan\"",
+    .prefs = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-5\",\"effort\":\"auto\",\"fast_mode\":false}",
+    .permissions = "{\"schema_version\":2,\"next_generation\":1,\"rules\":[]}",
+};
+
+/// `fuzz_saved_settings` as the state a resume reads, copied into `a`.
+fn fuzzSavedState(a: Allocator) !sm.State {
+    return .{
+        .language = try a.dupe(u8, fuzz_saved_settings.language),
+        .title = try a.dupe(u8, fuzz_saved_settings.title),
+        .prefs = try a.dupe(u8, fuzz_saved_settings.prefs),
+        .permissions = try a.dupe(u8, fuzz_saved_settings.permissions),
+    };
 }
 
 /// A user piece as v2 writes it: `session_event.ConversationUser` field for
@@ -9053,7 +9091,7 @@ fn decodeInstructions(alloc: Allocator, raw: []const u8) !?[]u8 {
 }
 
 fn decodeLanguage(arena: Allocator, raw: []const u8) !types.ConversationLanguage {
-    const tag = try json_decode.parseFromSliceLeaky([]const u8, arena, raw, .{});
+    const tag = try decodeSavedText(arena, raw);
     return session_codec.parseConversationLanguage(tag);
 }
 
@@ -9667,6 +9705,45 @@ test "a file review item reads as its checked rows, and one fx refuses says why"
     try testing.expect(unnamed == .invalid and unnamed.invalid.len > 0);
     const garbled = try decodeFileReview(a, "not json");
     try testing.expect(garbled == .invalid and garbled.invalid.len > 0);
+}
+
+test "a saved title, workspace or language that is not a JSON string is not read as its bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An array of numbers is a typed parse's text too, and can hold bytes
+    // that are not UTF-8, or a terminal's escape sequence.
+    try testing.expect((try decodeOptionalTitle(a, "[255]")) == null);
+    try testing.expect((try decodeOptionalTitle(a, "[27,91,50,74]")) == null);
+    try testing.expectEqualStrings("Plan", (try decodeOptionalTitle(a, " \"Plan\"")).?);
+    try testing.expectEqualStrings("/w", try resolveSessionWorkspace(a, "/w", "[255]"));
+    try testing.expectEqualStrings("/w/sub", try resolveSessionWorkspace(a, "/w", "\"/w/sub\""));
+    try testing.expectError(error.UnexpectedToken, decodeLanguage(a, "[101,110]"));
+    _ = try decodeLanguage(a, "\"en\"");
+}
+
+test "the settings the session_settings fuzz target keeps are the ones fx writes, restore whole, and a failure on any one frees the rest" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(fuzz_saved_settings.prefs, try encodePreferences(a, .{ .model = try a.dupe(u8, "openai/gpt-5"), .effort = .auto, .fast_mode = false }, null));
+    try testing.expectEqualStrings(fuzz_saved_settings.permissions, try session_codec.encodePermissionState(a, .{}));
+    var restored = try settingsFrom(testing.allocator, a, try fuzzSavedState(a));
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("Plan", restored.title.?);
+    try testing.expectEqualStrings("openai/gpt-5", restored.preferences.?.model);
+    try testing.expect(restored.permission_state != null);
+    // Each setting fx cannot read fails the restore after the ones before it
+    // decoded; the testing allocator finds anything left unfreed.
+    inline for (.{ "language", "title", "prefs", "permissions" }) |field| {
+        var state = try fuzzSavedState(a);
+        @field(state, field) = try a.dupe(u8, "[]");
+        if (settingsFrom(testing.allocator, a, state)) |read| {
+            var owned = read;
+            owned.deinit(testing.allocator);
+            return error.TestExpectedRefusal;
+        } else |_| {}
+    }
 }
 
 test "a session's usage, compaction and map values read as fx writes them" {
