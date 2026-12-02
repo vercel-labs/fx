@@ -1200,7 +1200,20 @@ const FakeTool = struct {
         self.calling.store(true, .release);
         _ = self.most_running.fetchMax(self.running.fetchAdd(1, .acq_rel) + 1, .acq_rel);
         defer _ = self.running.fetchSub(1, .acq_rel);
-        while (self.hold.load(.acquire) and !cancel.load(.acquire)) io_mod.sleep(2 * std.time.ns_per_ms);
+        {
+            const io = io_mod.getIo();
+            bridge.mutex.lockUncancelable(io);
+            defer bridge.mutex.unlock(io);
+            // Tells a test that waits for calls that one started.
+            bridge.changed.broadcast(io);
+            // `releaseHold` and a cancel each wake this wait (`applyLocked`).
+            while (self.hold.load(.acquire) and !cancel.load(.acquire)) {
+                bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(wake_safety_poll_ms), .clock = .awake } }) catch |err| switch (err) {
+                    error.Timeout => {},
+                    error.Canceled => return err,
+                };
+            }
+        }
         if (self.long_call.load(.acquire)) {
             const io = io_mod.getIo();
             bridge.mutex.lockUncancelable(io);
@@ -1594,7 +1607,14 @@ const PendingCall = struct {
     done: std.atomic.Value(bool) = .init(false),
 
     fn run(self: *PendingCall) void {
-        defer self.done.store(true, .release);
+        defer {
+            self.done.store(true, .release);
+            // Wakes a test that waits on the bridge for a call to end.
+            const io = io_mod.getIo();
+            bridge.mutex.lockUncancelable(io);
+            bridge.changed.broadcast(io);
+            bridge.mutex.unlock(io);
+        }
         self.reply = client.call(self.arena_state.allocator(), io_mod.getIo(), self.socket_path, self.token, .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } }) catch |err| {
             self.err = err;
             return;
@@ -2012,19 +2032,43 @@ fn finishCalls(calls: []PendingCall, threads: []std.Thread) void {
     for (calls) |*pending| pending.arena_state.deinit();
 }
 
-fn waitForAtLeast(value: *const std.atomic.Value(u32), want: u32) !void {
+/// Waits on `bridge.changed` until `done` holds, for at most 5 s. `done`
+/// runs with the bridge mutex held.
+fn waitOnBridge(context: anytype, comptime done: fn (@TypeOf(context)) bool) !void {
+    const io = io_mod.getIo();
     const deadline = io_mod.milliTimestamp() + 5_000;
-    while (value.load(.acquire) < want) {
-        if (io_mod.milliTimestamp() > deadline) return error.TestTimedOut;
-        io_mod.sleep(2 * std.time.ns_per_ms);
+    bridge.mutex.lockUncancelable(io);
+    defer bridge.mutex.unlock(io);
+    while (!done(context)) {
+        const remaining = deadline - io_mod.milliTimestamp();
+        if (remaining <= 0) return error.TestTimedOut;
+        bridge.changed.waitTimeout(io, &bridge.mutex, .{ .duration = .{ .raw = .fromMilliseconds(remaining), .clock = .awake } }) catch |err| switch (err) {
+            error.Timeout => {},
+            error.Canceled => |e| return e,
+        };
     }
 }
 
-/// The requests the core holds now in `stage`.
-fn entriesIn(stage: mcp_call.Stage) usize {
+/// Ends the hold on `tool`'s calls and wakes them.
+fn releaseHold(tool: *FakeTool) void {
     const io = io_mod.getIo();
     bridge.mutex.lockUncancelable(io);
     defer bridge.mutex.unlock(io);
+    tool.hold.store(false, .release);
+    bridge.changed.broadcast(io);
+}
+
+fn waitForAtLeast(value: *const std.atomic.Value(u32), want: u32) !void {
+    const Context = struct { value: *const std.atomic.Value(u32), want: u32 };
+    try waitOnBridge(Context{ .value = value, .want = want }, struct {
+        fn done(context: Context) bool {
+            return context.value.load(.acquire) >= context.want;
+        }
+    }.done);
+}
+
+/// The requests the core holds now in `stage`. Called with the bridge mutex held.
+fn entriesInLocked(stage: mcp_call.Stage) usize {
     const view = mcp_call.abstract(&bridge.state);
     var count: usize = 0;
     for (view.entries()) |entry| count += @intFromBool(entry.stage == stage);
@@ -2032,11 +2076,12 @@ fn entriesIn(stage: mcp_call.Stage) usize {
 }
 
 fn waitForEntriesIn(stage: mcp_call.Stage, want: usize) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (entriesIn(stage) != want) {
-        if (io_mod.milliTimestamp() > deadline) return error.TestTimedOut;
-        io_mod.sleep(2 * std.time.ns_per_ms);
-    }
+    const Context = struct { stage: mcp_call.Stage, want: usize };
+    try waitOnBridge(Context{ .stage = stage, .want = want }, struct {
+        fn done(context: Context) bool {
+            return entriesInLocked(context.stage) == context.want;
+        }
+    }.done);
 }
 
 fn waitForConnections(io: std.Io, want: u32) !void {
@@ -2063,16 +2108,17 @@ test "an allowed request past the calls in flight waits its turn and runs when o
     var threads: [calls.len]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
     defer finishCalls(&calls, &threads);
-    errdefer tool.hold.store(false, .release);
+    errdefer releaseHold(&tool);
 
     try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
     try waitForEntriesIn(.queued, 1);
+    // A fixed window is the point: no event announces a refusal or a call that never comes.
     io_mod.sleep(100 * std.time.ns_per_ms);
     // The seventeenth waits: no refusal, and no seventeenth call.
     try std.testing.expectEqual(@as(u32, mcp_call.default_capacity), tool.calls.load(.acquire));
     for (&calls) |*pending| try std.testing.expect(!pending.done.load(.acquire));
 
-    tool.hold.store(false, .release);
+    releaseHold(&tool);
     for (&calls) |*pending| try waitFor(&pending.done);
     for (&calls) |*pending| {
         try std.testing.expectEqual(@as(?anyerror, null), pending.err);
@@ -2095,18 +2141,19 @@ test "a request that waits past the queue's limit hears busy, with the limit, an
     var threads: [calls.len]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
     defer finishCalls(&calls, &threads);
-    defer tool.hold.store(false, .release);
+    defer releaseHold(&tool);
 
     try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
     // One request waited out its limit; find its reply.
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    const refused = found: while (true) {
-        for (&calls) |*pending| {
-            if (pending.done.load(.acquire)) break :found pending;
+    try waitOnBridge(@as([]PendingCall, &calls), struct {
+        fn done(context: []PendingCall) bool {
+            for (context) |*pending| if (pending.done.load(.acquire)) return true;
+            return false;
         }
-        if (io_mod.milliTimestamp() > deadline) return error.TestTimedOut;
-        io_mod.sleep(5 * std.time.ns_per_ms);
-    };
+    }.done);
+    const refused = for (&calls) |*pending| {
+        if (pending.done.load(.acquire)) break pending;
+    } else unreachable;
     const reply = refused.reply orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(wire.Status.refused, reply.header.status);
     try std.testing.expectEqual(wire.Reason.busy, reply.header.reason.?);
@@ -2135,6 +2182,7 @@ test "a client past the most connections the bridge serves waits until one ends,
     var threads: [1]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
     defer finishCalls(&calls, &threads);
+    // A fixed window is the point: no event announces an accept that never comes.
     io_mod.sleep(200 * std.time.ns_per_ms);
     // It waits, unaccepted: not refused, and not run.
     try std.testing.expect(!calls[0].done.load(.acquire));
@@ -2184,7 +2232,7 @@ test "a queued request its command's end lets go hears that it ended, and runs n
     defer finishCalls(&calls, &threads);
     {
         errdefer {
-            tool.hold.store(false, .release);
+            releaseHold(&tool);
             endCommandAndUnfollow(registration);
         }
         try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
@@ -2220,7 +2268,7 @@ test "a queued request whose client leaves gives up its place and never runs" {
     var threads: [calls.len]std.Thread = undefined;
     try startCalls(&calls, &threads, registration);
     defer finishCalls(&calls, &threads);
-    defer tool.hold.store(false, .release);
+    defer releaseHold(&tool);
     try waitForAtLeast(&tool.calls, mcp_call.default_capacity);
 
     const variables = registration.environment();
@@ -2234,7 +2282,7 @@ test "a queued request whose client leaves gives up its place and never runs" {
     stream.close(io);
     try waitForEntriesIn(.queued, 0);
 
-    tool.hold.store(false, .release);
+    releaseHold(&tool);
     for (&calls) |*pending| try waitFor(&pending.done);
     try waitForConnections(io, 0);
     try std.testing.expectEqual(@as(u32, mcp_call.default_capacity), tool.calls.load(.acquire));
@@ -2248,16 +2296,11 @@ fn stepsNow() u64 {
 }
 
 fn waitForWaitingFollows(want: u32) !void {
-    const deadline = io_mod.milliTimestamp() + 5_000;
-    while (true) {
-        const io = io_mod.getIo();
-        bridge.mutex.lockUncancelable(io);
-        const now = bridge.waiting_follows;
-        bridge.mutex.unlock(io);
-        if (now >= want) return;
-        if (io_mod.milliTimestamp() > deadline) return error.TestTimedOut;
-        io_mod.sleep(2 * std.time.ns_per_ms);
-    }
+    try waitOnBridge(want, struct {
+        fn done(context: u32) bool {
+            return bridge.waiting_follows >= context;
+        }
+    }.done);
 }
 
 test "requests that wait for a shell call to follow do not wake each other" {
@@ -2276,6 +2319,7 @@ test "requests that wait for a shell call to follow do not wake each other" {
         errdefer commandEnded(id);
         try waitForWaitingFollows(calls.len);
         const before = stepsNow();
+        // The measure is a rate, so it is taken over a fixed window.
         io_mod.sleep(500 * std.time.ns_per_ms);
         const taken = stepsNow() - before;
         // Each checks again once per poll slice, about 5 times in 500 ms. Waiters

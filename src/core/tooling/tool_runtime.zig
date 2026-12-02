@@ -1504,7 +1504,8 @@ fn callBridgeToolWithin(
 }
 
 /// Sleeps `ms`, in short steps so that a cancel ends it soon. Returns false
-/// when `cancel` is set.
+/// when `cancel` is set. The MCP runtime announces no room on a full server,
+/// so a call that waits for it pauses.
 fn pauseUnlessCancelled(ms: u64, cancel: *std.atomic.Value(bool)) bool {
     var left = ms;
     while (left > 0) {

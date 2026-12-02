@@ -5839,6 +5839,12 @@ describe("fx mcp call", () => {
     while (!fileText(path).includes(text) && Date.now() < deadline) await Bun.sleep(50);
     return fileText(path).includes(text);
   };
+  // Polls `check` until it holds, for at most `timeoutMs`. Returns whether it did.
+  const waitUntil = async (check: () => boolean, timeoutMs: number) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!check() && Date.now() < deadline) await Bun.sleep(50);
+    return check();
+  };
   // Polls a file until it has text, for at most `timeoutMs`. Returns "" if none came.
   const waitForFileValue = async (path: string, timeoutMs: number) => {
     const deadline = Date.now() + timeoutMs;
@@ -6218,9 +6224,9 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     let runningAtOnce = -1;
     let endedWhileHeld = -1;
     const watcher = (async () => {
-      const deadline = Date.now() + 40_000;
-      while (startedCalls(root) < 16 && Date.now() < deadline) await Bun.sleep(50);
-      // No more reach the server while sixteen run, and none fails meanwhile.
+      await waitUntil(() => startedCalls(root) >= 16, 40_000);
+      // No more reach the server while sixteen run, and none fails meanwhile. A
+      // fixed window is the point: no event announces a call that never starts.
       await Bun.sleep(1000);
       runningAtOnce = startedCalls(root);
       endedWhileHeld = exitCodes(root).length;
@@ -6238,8 +6244,7 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
   test("a call that waits past its limit for room exits 4, names the limit, and never reaches the server", async () => {
     const root = queueRoot("bridge-queue-timeout", true);
     const watcher = (async () => {
-      const deadline = Date.now() + 40_000;
-      while (!exitCodes(root).includes("4") && Date.now() < deadline) await Bun.sleep(50);
+      await waitUntil(() => exitCodes(root).includes("4"), 40_000);
       writeFileSync(join(root.root, "release"), "");
     })();
     const seen = await runQueueCommand(root, `${manyCalls(17)}; cat err*.txt`, { FX_TEST_MCP_CALL_ROOM_WAIT_MS: "1500" });
@@ -6264,8 +6269,8 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
         writeFileSync(join(root.workspace, "go"), "");
         // 64 wait at the bridge for a shell call to follow, and the rest in its listener's queue.
         const waiting = () => fileText(traceLogFor(root)).split(WAITING_CALL_TRACE).length - 1;
-        const deadline = Date.now() + 30_000;
-        while (waiting() < 64 && Date.now() < deadline) await Bun.sleep(50);
+        await waitUntil(() => waiting() >= 64, 30_000);
+        // A fixed window is the point: no event announces a call that never ends.
         await Bun.sleep(500);
         waitingBeforeInteract = waiting();
         endedBeforeInteract = exitCodes(root).length;

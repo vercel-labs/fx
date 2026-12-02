@@ -4693,19 +4693,25 @@ test "a call past the most calls its server's engine takes fails at once as Serv
 
     // The fake never answers a call that mentions "slow", so a call holds its
     // place until it is cancelled.
+    const Full = struct {
+        count: std.atomic.Value(u32) = .init(0),
+        first: std.Io.Event = .unset,
+    };
     const Caller = struct {
-        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *std.atomic.Value(u32)) void {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *Full) void {
             var ca: std.heap.ArenaAllocator = .init(testing.allocator);
             defer ca.deinit();
             _ = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
-                if (err == error.ServerFull) _ = full.fetchAdd(1, .acq_rel);
+                if (err != error.ServerFull) return;
+                _ = full.count.fetchAdd(1, .acq_rel);
+                full.first.set(testing.io);
             };
         }
     };
     // One more call than the engine takes for one server.
     const calls = mcp.core.engine.max_calls + 1;
     var cancel: std.atomic.Value(bool) = .init(false);
-    var full: std.atomic.Value(u32) = .init(0);
+    var full: Full = .{};
     var callers: [calls]std.Thread = undefined;
     for (&callers) |*caller| caller.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &full });
     defer {
@@ -4713,14 +4719,11 @@ test "a call past the most calls its server's engine takes fails at once as Serv
         for (callers) |caller| caller.join();
     }
 
-    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
-    while (full.load(.acquire) == 0) {
-        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.TestTimedOut;
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    }
+    try full.first.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
     // Only the one past the limit ends; the others still hold their places.
+    // A fixed window is the point: no event announces a refusal that never comes.
     try testing.io.sleep(.fromMilliseconds(200), .awake);
-    try testing.expectEqual(@as(u32, 1), full.load(.acquire));
+    try testing.expectEqual(@as(u32, 1), full.count.load(.acquire));
 }
 
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {

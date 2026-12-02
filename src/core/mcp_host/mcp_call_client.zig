@@ -114,6 +114,7 @@ fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (st
         return address.connect(io) catch |err| {
             if (err != error.ConnectionRefused) return err;
             if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
+            // Nothing announces room in another process's listen queue, so it pauses.
             io_mod.sleep(pause_ms * std.time.ns_per_ms);
             pause_ms = @min(pause_ms * 2, 500);
             continue;
@@ -817,6 +818,8 @@ test "where a full listen queue refuses a connection, the client connects again 
     // Room comes while it waits: it connects.
     const Accepter = struct {
         fn run(server: *std.Io.net.Server) void {
+            // Room comes only after the client was refused: the delay is the scenario,
+            // since nothing announces a refused connect.
             io_mod.sleep(150 * std.time.ns_per_ms);
             const stream = server.accept(std.testing.io) catch return;
             stream.close(std.testing.io);
