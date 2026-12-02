@@ -1500,6 +1500,43 @@ class CompactErrorNameTests(LlvmCase):
                 "  ret i32 %v\n}\n",
                 "error name length used other than by a load",
             ),
+            "loop_carried_entry_phi": (
+                "@fb_name = private constant [2 x i8] c\"X\\00\"\n"
+                "@fb_entry = private constant { ptr, i64 } { ptr @fb_name, i64 1 }\n"
+                "define i64 @use() {\n"
+                "entry:\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+                "  %saved = phi ptr [ @fb_entry, %entry ], [ %gep, %loop ]\n"
+                "  %gep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %i\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %saved, i64 8\n"
+                "  %len = load i64, ptr %len_at, align 8\n"
+                "  %next = add i64 %i, 1\n"
+                "  %done = icmp eq i64 %next, 3\n"
+                "  br i1 %done, label %exit, label %loop\n"
+                "exit:\n"
+                "  ret i64 %len\n}\n",
+                "error name entry used other than by reading it",
+            ),
+            "loop_carried_length_phi": (
+                "@fb_len = private constant i64 1\n"
+                "define i64 @use() {\n"
+                "entry:\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+                "  %saved = phi ptr [ @fb_len, %entry ], [ %len_at, %loop ]\n"
+                "  %gep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %i\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %gep, i64 8\n"
+                "  %len = load i64, ptr %saved, align 8\n"
+                "  %next = add i64 %i, 1\n"
+                "  %done = icmp eq i64 %next, 3\n"
+                "  br i1 %done, label %exit, label %loop\n"
+                "exit:\n"
+                "  ret i64 %len\n}\n",
+                "error name length used other than by a load",
+            ),
             "select_escaping": (
                 "declare void @keep(ptr)\n"
                 "define void @use(i1 %c, ptr %other, i64 %e) {\n"

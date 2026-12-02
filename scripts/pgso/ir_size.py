@@ -1323,6 +1323,60 @@ def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> Non
                         llvm.SetOperand(u, k, get_value(u, entry_index, rem))
 
 
+def _slot_clobbered_before_read(llvm: Llvm, gep, phi, readers: set) -> bool:
+    """Whether a CFG path from `phi` can execute `gep` (overwriting its stack
+    slot) and then reach any instruction in `readers` before re-entering
+    `phi`'s block (where `phi` takes its next iteration's value)."""
+    phi_block = llvm.InstParent(phi)
+    gep_block = llvm.InstParent(gep)
+    seen_gep = False
+    inst = llvm.FirstInstruction(phi_block)
+    while inst:
+        if not llvm.IsAPHINode(inst):
+            if inst == gep:
+                seen_gep = True
+            elif inst in readers and seen_gep:
+                return True
+        inst = llvm.NextInstruction(inst)
+    worklist = []
+    visited = set()
+    term = llvm.BlockTerminator(phi_block)
+    if term:
+        for i in range(llvm.NumSuccessors(term)):
+            succ = llvm.Successor(term, i)
+            if succ != phi_block:
+                state = (succ, seen_gep)
+                if state not in visited:
+                    visited.add(state)
+                    worklist.append(state)
+    while worklist:
+        block, clobbered = worklist.pop()
+        if block == gep_block:
+            inst = llvm.FirstInstruction(block)
+            while inst:
+                if inst == gep:
+                    clobbered = True
+                elif inst in readers and clobbered:
+                    return True
+                inst = llvm.NextInstruction(inst)
+        elif clobbered:
+            inst = llvm.FirstInstruction(block)
+            while inst:
+                if inst in readers:
+                    return True
+                inst = llvm.NextInstruction(inst)
+        term = llvm.BlockTerminator(block)
+        if term:
+            for i in range(llvm.NumSuccessors(term)):
+                succ = llvm.Successor(term, i)
+                if succ != phi_block:
+                    state = (succ, clobbered)
+                    if state not in visited:
+                        visited.add(state)
+                        worklist.append(state)
+    return False
+
+
 def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     """Reads error names through one function over a compact table.
 
@@ -1367,16 +1421,29 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
                 sel_plan = _select_plan(llvm, user, reads[5], reads[6])
                 if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4, 7, 8)):
                     raise _Skip("error name entry used other than by reading it")
+                for lphi, _ in reads[7]:
+                    if _slot_clobbered_before_read(llvm, user, lphi, set(_users(llvm, lphi))):
+                        raise _Skip("error name length used other than by a load")
             except _Skip as reason:
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
                 raise reason
             plans.append((user, index, reads, sel_plan))
             for phi in reads[3]:
-                phis[phi] = None
-        for phi in phis:
-            # The merged pointer must itself be read only as an entry.
+                phis.setdefault(phi, []).append(user)
+        for phi, sources in phis.items():
+            # The merged pointer must itself be read only as an entry, and no
+            # spilled GEP feeding it may overwrite its stack slot before a read.
             try:
-                _entry_reads(llvm, phi, allow_phi=False)
+                phi_reads = _entry_reads(llvm, phi, allow_phi=False)
+                readers = (
+                    set(phi_reads[0])
+                    | set(phi_reads[1])
+                    | set(phi_reads[4])
+                    | {call for call, _ in phi_reads[8]}
+                )
+                for src_gep in sources:
+                    if _slot_clobbered_before_read(llvm, src_gep, phi, readers):
+                        raise _Skip("error name entry used other than by reading it")
             except _Skip as reason:
                 summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
                 raise reason
