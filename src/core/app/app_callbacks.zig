@@ -1940,11 +1940,9 @@ pub fn Bindings(comptime App: type) type {
                     // Main's own Ctrl+P picker already serves main's worker.
                     if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back once its query is cleared above,
-                // as `openModelPickerForAgent` does.
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
+                // flow gives its draft back as its menus close.
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }

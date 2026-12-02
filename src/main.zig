@@ -13095,16 +13095,31 @@ test "a typed query menu's query never becomes the draft when another surface re
     }
 }
 
-test "an auth picker that opens on its own closes the query menu under it, and the session picker's open" {
+test "an auth picker that opens on its own leaves every menu it closes clean, and the next key is kept" {
     const alloc = std.testing.allocator;
-    const Menu = enum { settings, model, mcp, session_picker };
+    const SessionPickerOpen = @import("core/session/session_persistence.zig").SessionPickerOpen;
+    // `ctrl_p` is the Ctrl+P catalog over a draft it set aside, and
+    // `ctrl_p_stage` its inline effort stage once the catalog closed.
+    // `card_model` is the picker a card's "Change model" opens for a
+    // subagent, and `session_picker` has an open queued on a row.
+    const Menu = enum { settings, model, ctrl_p, ctrl_p_stage, card_model, mcp, command_skills, session_picker };
     // The pickers a background step opens from closed: onboarding once the
     // launch credential settles, the picker an inventory refresh opens, and
     // a provider switch's key field. A team list opens only inside an open
     // picker (`collectTeamListFacts`).
     const Opener = enum { onboarding, inventory, provider_key };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
     for (std.enums.values(Menu)) |menu| {
         for (std.enums.values(Opener)) |opener| {
+            const trace_path = try alloc.print("{s}/{t}-{t}.log", .{ root, menu, opener });
+            defer alloc.free(trace_path);
+            debug_trace.resetForTest();
+            defer debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(alloc, trace_path, "input");
+
             var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
             defer sink.close(io_mod.getIo());
             var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
@@ -13112,36 +13127,79 @@ test "an auth picker that opens on its own closes the query menu under it, and t
             defer app.pacer.deinit(alloc);
             defer app.input_runtime.deinit(alloc);
             defer app.auth.deinit(alloc);
+            defer App.AgentsAppRuntime.deinitChildren(&app);
+            defer app.instances.agents_menu.deinit(alloc);
             app.rebindAfterInit(&app.main_agent);
+            const lends_draft = menu == .ctrl_p or menu == .ctrl_p_stage or menu == .card_model;
+            if (lends_draft) try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
+            if (menu == .ctrl_p or menu == .ctrl_p_stage) {
+                app.input_runtime.model_picker_draft = composer_stash.State.capture(app.input_runtime.composerStashView());
+            }
             switch (menu) {
                 .settings => app.input_runtime.settings_menu.open(),
-                .model => app.model_cache.menu.active = true,
+                .model, .ctrl_p => app.model_cache.menu.active = true,
+                .ctrl_p_stage => {},
+                .card_model => {
+                    const child = try addTestChildAgent(&app, "card-child-id");
+                    child.name = try alloc.dupe(u8, "card-child");
+                    try app.openModelPickerFor(&child.agent);
+                },
                 .mcp => app.mcp.openHostMenu(),
-                .session_picker => app.main_agent.session_persistence.session_picker.active = true,
+                .command_skills => {
+                    app.skills.menu.active = true;
+                    app.skills.menu.origin = .command;
+                },
+                .session_picker => {
+                    app.main_agent.session_persistence.session_picker.active = true;
+                    app.main_agent.session_persistence.session_picker_open.pending = try SessionPickerOpen.Request.init("1786460757753-opening", "/w");
+                },
             }
-            try app.input_runtime.textReplacementState().replace(alloc, "sound");
+            try app.input_runtime.textReplacementState().replace(alloc, if (menu == .ctrl_p_stage) "/model gp" else "sound");
 
             switch (opener) {
                 .onboarding => app.auth.openOnboardingPicker(alloc),
                 .inventory => app.auth.openPickerForProvider(alloc, .gateway),
                 .provider_key => app.auth.openGoogleApiKeyPicker(alloc),
             }
-            errdefer std.debug.print("menu={t} opener={t} auth={} sessions={} settings={} model={} mcp={} query=\"{s}\"\n", .{
+            // A card's picker gives its draft back on the next tick, once the
+            // picker no longer holds the composer, as after Esc.
+            App.AgentsAppRuntime.settleModelChoiceTarget(&app);
+            errdefer std.debug.print("menu={t} opener={t} auth={} sessions={} open_busy={} settings={} model={} mcp={} skills={} draft={} query=\"{s}\"\n", .{
                 menu,
                 opener,
                 app.auth.pickerView().active,
                 app.main_agent.session_persistence.session_picker.active,
+                app.main_agent.session_persistence.session_picker_open.busy(),
                 app.input_runtime.settings_menu.active,
                 app.model_cache.menu.active,
                 app.mcp.hostMenuActive(),
+                app.skills.menu.active,
+                app.input_runtime.model_picker_draft != null,
                 app.input_runtime.edit_state.input.items,
             });
             try std.testing.expect(app.auth.pickerView().active);
             try std.testing.expect(!app.main_agent.session_persistence.session_picker.active);
+            try std.testing.expect(!app.main_agent.session_persistence.session_picker_open.busy());
             try std.testing.expect(!app.input_runtime.settings_menu.active);
             try std.testing.expect(!app.model_cache.menu.active);
             try std.testing.expect(!app.mcp.hostMenuActive());
-            try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
+            try std.testing.expect(!app.skills.menu.active);
+            // No draft stays set aside behind the picker: a Ctrl+P flow's
+            // comes back into the composer.
+            try std.testing.expect(app.input_runtime.model_picker_draft == null);
+            try std.testing.expect(app.input_runtime.card_model_picker_draft == null);
+            try std.testing.expectEqualStrings(if (lends_draft) "keep my draft" else "", app.input_runtime.edit_state.input.items);
+
+            // The next key goes to the picker or the composer, and nothing
+            // drops it to bring back a draft (R3.8).
+            try sendTerminalBytes(&app, "x");
+            debug_trace.shutdown();
+            var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
+            defer trace_file.close(io_mod.getIo());
+            const trace = try io_mod.readFileToEnd(alloc, &trace_file, 16384);
+            defer alloc.free(trace);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "discarding borrowed composer"));
+            try std.testing.expect(app.input_runtime.model_picker_draft == null);
         }
     }
 }

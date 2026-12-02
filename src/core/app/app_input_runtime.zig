@@ -2056,7 +2056,6 @@ pub fn Runtime(comptime App: type) type {
                 // The catalog's query, or an effort or fast stage's, is traced
                 // once, and the draft comes back.
                 _ = app_commands.Handlers(App).closeQueryMenus(app, agent, reason);
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
             } else if (app.input_runtime.card_model_picker_draft != null) {
                 debug_trace.logf("input", "card model picker closed and its query cleared reason={s} query_bytes={d}", .{ reason, app.input_runtime.edit_state.input.items.len });
                 // Cleared before the draft comes back: a draft that itself
@@ -2790,10 +2789,18 @@ pub fn Runtime(comptime App: type) type {
 
         fn openModelBrowseCatalog(app: *App) !void {
             if (comptime !@hasField(App, "model_cache")) return;
-            // `/effort` names `/model` as what closed it; the other footer
-            // menus close as for any typed command's menu.
+            closeMenusForModelCatalog(app);
+            try showModelCatalog(app);
+        }
+
+        /// `/effort` names `/model` as what closed it; the other footer menus
+        /// close as for any typed command's menu.
+        fn closeMenusForModelCatalog(app: *App) void {
             _ = cancelEffortMenu(app, "model_menu_opened");
             app_commands.Handlers(App).closeFooterMenus(app);
+        }
+
+        fn showModelCatalog(app: *App) !void {
             try openModelMenu(app);
             app.input_runtime.inputResetState().clearCurrent(app.alloc);
             paste_blocks.clearBlocks(app.alloc, &app.input_runtime.entities.pasted_blocks);
@@ -2893,10 +2900,13 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("input", "model picker draft stashed with menu closed; restoring before reopen", .{});
                 restoreModelPickerDraft(app);
             }
+            // Before the draft is set aside: a menu's query is not a draft,
+            // and closing a query menu gives back a Ctrl+P draft.
+            closeMenusForModelCatalog(app);
             app.input_runtime.model_picker_draft = composer_stash.State.capture(
                 app.input_runtime.composerStashView(),
             );
-            openModelBrowseCatalog(app) catch |err| {
+            showModelCatalog(app) catch |err| {
                 restoreModelPickerDraft(app);
                 return err;
             };
@@ -3977,10 +3987,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (sessionPickerOpening(agent) and app_session_runtime.Runtime(App).cancelSessionPickerOpen(app, agent)) return true;
             }
-            if (app_commands.Handlers(App).closeQueryMenus(app, agent, "escape")) {
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, "escape");
-                return true;
-            }
+            if (app_commands.Handlers(App).closeQueryMenus(app, agent, "escape")) return true;
             if (dismissSkillMention(app)) return true;
             if (cancelForkMenu(app, agent)) return true;
             return cancelEffortMenu(app, "escape");

@@ -1703,7 +1703,6 @@ pub fn Runtime(comptime App: type) type {
                 _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
                 closed = true;
             }
-            if (app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason)) closed = true;
             return closed;
         }
 

@@ -1485,11 +1485,11 @@ pub fn CompletionRuntime(comptime App: type) type {
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
             if (comptime @hasField(App, "input_runtime")) {
+                // A Ctrl+P flow gives its draft back as its menus close, so
+                // the draft set aside below is the person's and not the
+                // catalog's query. A card picker already open keeps the draft
+                // it set aside.
                 closeComposerMenusForPicker(app, reason);
-                // A Ctrl+P flow gives its draft back first, so the draft set
-                // aside below is the person's and not the catalog's query. A
-                // card picker already open keeps the draft it set aside.
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
                 app.input_runtime.stashModelPickerDraft();
             }
             try openCurrentModelPicker(app);
