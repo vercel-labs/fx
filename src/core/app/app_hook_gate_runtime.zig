@@ -264,9 +264,9 @@ pub const State = struct {
     }
 };
 
-/// Whether a finished change still reaches the agent it was made for, and why not when it does not (R2.1).
+/// Why a finished change did not reach the agent it was made for (R2.1). A change that reaches it is
+/// `GatedTarget.agent` (`app_agent_runtime.gatedTarget`), so it has no reason here.
 pub const Reach = enum {
-    reaches,
     /// The agent or the instance that started the change closed while its hooks ran.
     agent_closed,
     /// The change belongs to the screen, and another agent is on screen now.
@@ -278,7 +278,7 @@ pub const Reach = enum {
     pub fn droppedNotice(self: Reach, comptime change: []const u8) []const u8 {
         return switch (self) {
             .agent_closed => "The " ++ change ++ " was dropped: its agent closed while its hooks ran.",
-            .reaches, .screen_changed, .session_changed => "The " ++ change ++ " was dropped: the session changed while its hooks ran.",
+            .screen_changed, .session_changed => "The " ++ change ++ " was dropped: the session changed while its hooks ran.",
         };
     }
 };

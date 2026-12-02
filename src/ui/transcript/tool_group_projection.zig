@@ -1730,7 +1730,7 @@ const StoryTally = struct {
             .read, .list => {
                 if (std.mem.eql(u8, name, "read_file")) {
                     if (storyArgString(scratch, record, "path")) |path| try addDistinct(&self.read_paths, scratch, path) else self.unnamed_reads += 1;
-                } else if (std.mem.eql(u8, name, "toolbox")) {
+                } else if (toolbox.isCall(name)) {
                     if (storyArgString(scratch, record, "open") == null) {
                         self.toolbox_searches += 1;
                     } else if (toolboxOpensSkill(scratch, record)) {
@@ -5894,7 +5894,7 @@ fn statusFileIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail
 fn streamingToolboxIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
     if (identity.kind != .mcp) return identity;
     const record = detail orelse return identity;
-    if (record.outcome != null or !std.mem.eql(u8, record.tool_name, "toolbox")) return identity;
+    if (record.outcome != null or !toolbox.isCall(record.tool_name)) return identity;
     if (storyArgString(scratch, record, "run") != null) return identity;
     const phrase = try entryStatus(scratch, entry) orelse return identity;
     const prefix = tooling_presentation.mcp_running_label ++ " ";
@@ -7543,7 +7543,7 @@ fn failedVerb(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]co
     };
     for (verbs) |entry| if (std.mem.eql(u8, record.tool_name, entry.tool)) return entry.verb;
     if (std.mem.eql(u8, record.tool_name, "subagent")) return null;
-    if (std.mem.eql(u8, record.tool_name, "toolbox")) {
+    if (toolbox.isCall(record.tool_name)) {
         for ([_][]const u8{ "open", "run", "search" }) |action| if (storyArgString(scratch, record, action) != null) return action;
         return "use";
     }

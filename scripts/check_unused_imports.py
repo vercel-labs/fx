@@ -41,7 +41,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from scripts.zig_imports import string_value
+from scripts.zig_imports import display, string_value
 
 ROOT_DIR = "src"
 
@@ -257,23 +257,6 @@ def unused_imports(root: Path, files: list[str]) -> tuple[list[UnusedImport], li
             continue
         found.extend(unused_in(path, source))
     return found, unreadable
-
-
-def display(text: str) -> str:
-    """`text` made safe to print: a quoted name is decoded, and a path comes
-    from the repository, so their control bytes and the bytes that are not
-    UTF-8 are written as \\xNN and cannot drive the terminal. This is the rule
-    of `display` in `.fx/skills/zig/scripts/zig_source.py`."""
-    out = []
-    for ch in text:
-        o = ord(ch)
-        if 0xDC80 <= o <= 0xDCFF:
-            out.append(f"\\x{o - 0xDC00:02x}")
-        elif o < 0x20 or 0x7F <= o < 0xA0:
-            out.append(f"\\x{o:02x}")
-        else:
-            out.append(ch)
-    return "".join(out)
 
 
 def main(argv: list[str] | None = None) -> int:
