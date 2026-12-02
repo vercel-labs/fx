@@ -193,6 +193,9 @@ class LinuxPlatformTests(unittest.TestCase):
         ):
             with self.subTest(cnts=cnts, data=data), self.assertRaisesRegex(PgsoError, "lacks profile sections"):
                 self.link_instrumented_with_sections(table.format(cnts=cnts, data=data))
+        # A row with no name gives its type, which is no profile section.
+        with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
+            self.link_instrumented_with_sections(table.format(cnts="               ", data="__llvm_prf_data"))
         # A name that only mentions a section, outside the table, does not count.
         with self.assertRaisesRegex(PgsoError, "lacks profile sections"):
             self.link_instrumented_with_sections(

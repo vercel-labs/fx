@@ -244,13 +244,14 @@ def _readelf(toolchain: Toolchain, binary: pathlib.Path, log_path: pathlib.Path,
 
 
 # A row of the `readelf --sections --wide` table: `[Nr] Name Type ...`.
-_SECTION_ROW = re.compile(r"^[ \t]*\[[ \t]*(\d+)\][ \t]+(\S+)", re.MULTILINE)
+_SECTION_ROW = re.compile(r"^[ \t]*\[[ \t]*\d+\][ \t]+(\S+)", re.MULTILINE)
 
 
 def section_names(sections: str) -> set[str]:
-    """The whole section names in a `readelf --sections --wide` table. Row 0 is
-    the null section, which has no name."""
-    return {name for index, name in _SECTION_ROW.findall(sections) if index != "0"}
+    """The whole section names in a `readelf --sections --wide` table. A row
+    with no name, such as the null section in row 0, gives its type instead,
+    and no type starts with `__llvm_prf_`."""
+    return set(_SECTION_ROW.findall(sections))
 
 
 def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, object]:
