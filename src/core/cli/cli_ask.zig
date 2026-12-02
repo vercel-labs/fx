@@ -5,6 +5,7 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
+const libfx = @import("../../libfx/lib.zig");
 const runtime_user_hooks = @import("../agent/runtime/user_hooks.zig");
 const agent_stream_provider = @import("../agent/stream_provider.zig");
 const startup_state = @import("../config/startup_state.zig");
@@ -11148,6 +11149,118 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
     defer reopened.close();
     const interrupted = (try reopened.interruptedRequest()) orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualSlices(u8, &rec2, &(interrupted.record orelse return error.TestUnexpectedResult));
+}
+
+/// `fx ask`'s socket as `agentRuntimeDeps` built it by hand before the shared
+/// builder. L15 changes no field of it.
+fn handBuiltAskSocket(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
+    return .{
+        .ctx = @ptrCast(ctx),
+        .agent_stream_provider = ctx.agentStreamProvider(),
+        .render_assistant_text = ctx.output_mode.isTerminal(),
+        .tool_registry = ctx.toolRegistry(),
+        .context_registry = ctx.deps.context_registry,
+        .context_enabled = ctx.context_enabled,
+        .image_folder_rules = true,
+        .finalize_turn = finalizeTurn,
+        .take_steering_boundary = takeSteeringBoundary,
+        .release_agent_terminal_lease = releaseAgentTerminalLease,
+        .append_runtime_context = appendRuntimeContext,
+        .append_static_context = appendStaticContext,
+        .validate_tool_call = validateToolCall,
+        .validate_tool_call_texts = validateToolCallTexts,
+        .snapshot_mcp_definition = snapshotMcpDefinition,
+        .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
+        .check_tool_availability = checkToolAvailability,
+        .request_tool_permission = requestToolPermissionOutcomeWithRequest,
+        .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
+        .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
+        .resolve_command_placement = resolveCommandPlacement,
+        .describe_tool_action = describeToolAction,
+        .describe_tool_action_completed = describeToolActionCompleted,
+        .describe_tool_action_denied = describeToolActionDenied,
+        .permission_target_for_call = permissionTargetForCall,
+        .execute_tool_call = executeToolCallAuthorized,
+        .publish_committed_file_handoff = publishCommittedFileHandoff,
+        .propagate_history_turn = propagateHistoryTurn,
+        .commit_context_compaction = .{ .commit = commitContextCompaction },
+        .append_turn_piece = if (ctx.v2 != null) appendTurnPiece else null,
+        .save_recovery_record = if (ctx.v2 != null) saveRecoveryRecord else null,
+        .session_log_turns = ctx.v2 != null,
+        .save_route_recovery_status = if (ctx.v2 != null) saveRouteRecoveryStatus else null,
+        .record_usage = if (ctx.v2 != null) recordUsage else null,
+        .save_prompt_images = if (ctx.v2 != null) savePromptImages else null,
+        .start_workspace_capture = if (ctx.workspaceCaptureContext() != null) startWorkspaceCapture else null,
+        .reach_workspace = if (ctx.workspaceCaptureContext() != null) reachWorkspace else null,
+        .propagate_grant = propagateGrant,
+        .emit_event = emitEvent,
+        .begin_route_recovery_request = beginRouteRecoveryRequest,
+        .refresh_gateway_credential = refreshGatewayCredential,
+        .available_model_capabilities = availableModelCapabilities,
+        .resolve_model_capabilities = resolveModelCapabilities,
+        .model_catalog_failure = modelCatalogFailure,
+        .format_tool_execution_error = formatToolExecutionError,
+        .record_tool_call_rejected = recordToolCallRejected,
+        .record_tool_call_failed = recordToolCallFailed,
+    };
+}
+
+/// Fails when `fx ask`'s socket, or the shared builder's from `fx ask`'s
+/// parts, differs from the hand-built one.
+fn expectAskSocketIsBuilders(ctx: *AskContext) !void {
+    try libfx.socket.expectSameSocket(handBuiltAskSocket(ctx), agentRuntimeDeps(ctx));
+    try libfx.socket.expectSameSocket(
+        handBuiltAskSocket(ctx),
+        libfx.socket.build(askSocketCore(ctx), askSocketConfig(ctx), askSocketOptions(ctx)),
+    );
+}
+
+test "fx ask's socket is the shared builder's, field for field, for text and JSON output, with and without a v2 session" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+
+    var stdout_capture: TestCapture = .{};
+    defer stdout_capture.deinit(alloc);
+    var stderr_capture: TestCapture = .{};
+    defer stderr_capture.deinit(alloc);
+    var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), workspace);
+    defer ctx.deinit();
+
+    ctx.output_mode = .terminal;
+    try expectAskSocketIsBuilders(&ctx);
+    const text_socket = agentRuntimeDeps(&ctx);
+    ctx.output_mode = .json;
+    try expectAskSocketIsBuilders(&ctx);
+    // The comparison sees the output mode.
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(text_socket, agentRuntimeDeps(&ctx)));
+    const without_session = agentRuntimeDeps(&ctx);
+
+    var store = try session_adapter.Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var permission_state = try ctx.session.snapshotPermissionState(alloc);
+    defer permission_state.deinit(alloc);
+    const v2 = try session_adapter.Session.create(alloc, &store, workspace, .ask, .{
+        .preferences = .{ .provider = .gateway, .model = @constCast("model"), .effort = .auto, .fast_mode = false, .ultrafast_mode = false },
+        .language = ctx.session.languageSnapshot(),
+        .permission_state = permission_state,
+    });
+    defer v2.close();
+    ctx.v2 = v2;
+    defer ctx.v2 = null;
+
+    try expectAskSocketIsBuilders(&ctx);
+    ctx.output_mode = .terminal;
+    try expectAskSocketIsBuilders(&ctx);
+    // The comparison sees the session log.
+    ctx.output_mode = .json;
+    try std.testing.expectError(error.SocketsDiffer, libfx.socket.expectSameSocket(without_session, agentRuntimeDeps(&ctx)));
 }
 
 const RefusedStderr = struct {
