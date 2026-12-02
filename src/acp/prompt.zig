@@ -8171,6 +8171,7 @@ test "ACP's turn reads the session's live permission mode at each action" {
         .turn = &turn_settings,
         .session_id = session.session_id,
         .captured_permission_mode = .ask,
+        .updates = turnUpdates(alloc, session, session.session_id),
     };
     const deps = agentRuntimeDeps(&ctx);
     const live_mode = deps.snapshot_root_permission_mode orelse return error.TestExpectedEqual;
