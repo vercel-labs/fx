@@ -143,42 +143,34 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
     return if (peeled) command[cursor..] else original;
 }
 
-/// Returns the deterministic final command segment for default sh list semantics.
+/// Returns the deterministic final command segment for default sh list
+/// semantics. Quotes, substitutions, and `#` comments are read as the shell
+/// reads them, as in `word_end`, so an operator inside one ends no segment.
+/// Returns null when a quote or substitution is never closed.
 pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, command, whitespace);
     if (trimmed.len == 0) return null;
 
-    var in_single = false;
-    var in_double = false;
-    var escaped = false;
     var segment_start: usize = 0;
+    var segment_end = command.len;
+    // Whether the next byte starts a word: only a `#` there starts a comment.
+    var word_start = true;
     var i: usize = 0;
-
-    while (i < command.len) : (i += 1) {
+    while (i < command.len) {
         const ch = command[i];
-        if (escaped) {
-            escaped = false;
+        if (ch == '#' and word_start) {
+            // The comment runs to the end of its line, and that newline ends the segment.
+            i = std.mem.findScalarPos(u8, command, i, '\n') orelse {
+                segment_end = i;
+                break;
+            };
             continue;
         }
-        if (ch == '\\' and !in_single) {
-            escaped = true;
-            continue;
-        }
-        if (ch == '\'' and !in_double) {
-            in_single = !in_single;
-            continue;
-        }
-        if (ch == '"' and !in_single) {
-            in_double = !in_double;
-            continue;
-        }
-        if (in_single or in_double) continue;
-
+        // A backslash before a newline joins the lines and keeps the state.
+        const joins_lines = ch == '\\' and i + 1 < command.len and command[i + 1] == '\n';
+        if (!joins_lines) word_start = std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null;
         switch (ch) {
-            '&' => {
-                if (i + 1 < command.len and command[i + 1] == '&') return null;
-                return null;
-            },
+            '&' => return null,
             '|' => {
                 if (i + 1 < command.len and command[i + 1] == '|') return null;
                 segment_start = i + 1;
@@ -186,10 +178,14 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
             ';', '\n' => segment_start = i + 1,
             else => {},
         }
+        if (ch == '\\') {
+            i += 2;
+            continue;
+        }
+        i = pieceEnd(command, i, .word, 0) orelse return null;
     }
 
-    if (in_single or in_double) return null;
-    const segment = std.mem.trim(u8, command[segment_start..], whitespace);
+    const segment = std.mem.trim(u8, command[segment_start..segment_end], whitespace);
     return if (segment.len == 0) null else segment;
 }
 
@@ -268,24 +264,31 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             i += 1;
             continue;
         }
-        const next: u8 = if (i + 1 < input.len) input[i + 1] else 0;
-        if (ch == '\'' and text != .double_quote) {
-            i = (std.mem.findScalarPos(u8, input, i + 1, '\'') orelse return null) + 1;
-        } else if (ch == '$' and next == '\'' and text != .double_quote) {
-            i = ansiCQuoteEnd(input, i + 2) orelse return null;
-        } else if (ch == '$' and next == '(') {
-            i = shellTextEnd(input, i + 2, .command, depth + 1) orelse return null;
-        } else if (ch == '$' and next == '{') {
-            i = shellTextEnd(input, i + 2, .parameter, depth + 1) orelse return null;
-        } else if (ch == '`') {
-            i = shellTextEnd(input, i + 1, .backquote, depth + 1) orelse return null;
-        } else if (ch == '"') {
-            i = shellTextEnd(input, i + 1, .double_quote, depth + 1) orelse return null;
-        } else {
-            i += 1;
-        }
+        i = pieceEnd(input, i, text, depth) orelse return null;
     }
     return if (text == .word) i else null;
+}
+
+/// Where the piece of shell text at `i` ends: a quote or a substitution
+/// that starts there, read past its close, or else the one byte at `i`.
+/// Returns null when the piece is never closed.
+fn pieceEnd(input: []const u8, i: usize, text: ShellText, depth: usize) ?usize {
+    const ch = input[i];
+    const next: u8 = if (i + 1 < input.len) input[i + 1] else 0;
+    if (ch == '\'' and text != .double_quote) {
+        return (std.mem.findScalarPos(u8, input, i + 1, '\'') orelse return null) + 1;
+    } else if (ch == '$' and next == '\'' and text != .double_quote) {
+        return ansiCQuoteEnd(input, i + 2);
+    } else if (ch == '$' and next == '(') {
+        return shellTextEnd(input, i + 2, .command, depth + 1);
+    } else if (ch == '$' and next == '{') {
+        return shellTextEnd(input, i + 2, .parameter, depth + 1);
+    } else if (ch == '`') {
+        return shellTextEnd(input, i + 1, .backquote, depth + 1);
+    } else if (ch == '"') {
+        return shellTextEnd(input, i + 1, .double_quote, depth + 1);
+    }
+    return i + 1;
 }
 
 /// Where a `$'...'` quote whose text starts at `start` ends. A backslash
@@ -529,6 +532,34 @@ test "terminal segment declines short circuit and background operators" {
 test "terminal segment ignores quoted pipe and rejects unbalanced quote" {
     try std.testing.expectEqualStrings("grep 'foo|bar' baz", terminal_exit_segment("grep 'foo|bar' baz").?);
     try std.testing.expect(terminal_exit_segment("grep 'foo bar") == null);
+}
+
+test "terminal segment skips comments as the shell does" {
+    // A `#` that starts a word comments out the rest of its line, so an
+    // operator in the comment ends no segment.
+    try std.testing.expectEqualStrings("ls", terminal_exit_segment("ls # ; grep foo").?);
+    try std.testing.expectEqualStrings("diff a b", terminal_exit_segment("diff a b # | grep x").?);
+    try std.testing.expect(terminal_exit_segment("# grep foo") == null);
+    // The comment ends at its line.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("ls # ; x\ngrep foo").?);
+    // Inside a word, escaped, or after a `\r`, `#` starts no comment.
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("echo a#b; grep foo").?);
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("echo \\#; grep foo").?);
+    try std.testing.expectEqualStrings("grep foo", terminal_exit_segment("echo a\r#b; grep foo").?);
+}
+
+test "terminal segment reads substitutions and ANSI-C quotes as one word" {
+    for ([_][]const u8{
+        "grep $(echo a; echo b) file",
+        "grep \"$(echo a; echo b)\" file",
+        "grep `echo a; echo b` file",
+        "grep ${X:-a;b} file",
+        "grep $'it\\'s;x' file",
+    }) |command| {
+        try std.testing.expectEqualStrings(command, terminal_exit_segment(command).?);
+    }
+    // One that never closes names no segment.
+    try std.testing.expect(terminal_exit_segment("grep $(echo a; b") == null);
 }
 
 test "assignment values with quotes or escapes stay one word" {
