@@ -7715,6 +7715,54 @@ test "model picker typed explicit selection reads the picked model's capabilitie
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
 }
 
+test "model picker pick of a model with no levels and no speed reads its capabilities once" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    app.setGatewayControls("acme/plain-1", &.{}, false);
+    app.capability_reads = 0;
+
+    // With no effort or speed stage to open, the pick applies at once.
+    try input_completion_runtime.CompletionRuntime(RoutingFakeApp).beginExactModelSelection(&app, (&app).agent(), "acme/plain-1");
+    try std.testing.expectEqualStrings("acme/plain-1", app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "a model preset shortcut reads the preset model's capabilities once" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    const credentials = @import("../auth/credentials.zig");
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    const high = types.ReasoningEffort.literal("high");
+    const efforts = [_]types.ReasoningEffort{high};
+    app.setGatewayControls("acme/preset-1", &efforts, false);
+    // The preset's model must be in the catalog for the preset to apply.
+    var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
+    errdefer model_catalog.freeModelCatalog(alloc, &entries);
+    try entries.append(alloc, .{
+        .id = try alloc.dupe(u8, "acme/preset-1"),
+        .name = try alloc.dupe(u8, "Preset One"),
+        .model_type = try alloc.dupe(u8, "language"),
+    });
+    app.model_cache.adoptOwnedCatalog(credentials.catalogAccessForCredential(.ai_gateway_api_key, "gw-key", null), &entries, false, .gateway);
+
+    const model = "acme/preset-1";
+    var preset: shortcut_rules.Preset = .{
+        .provider = .gateway,
+        .model_bytes = undefined,
+        .model_len = model.len,
+        .effort = high,
+        .fast_mode = false,
+    };
+    @memcpy(preset.model_bytes[0..model.len], model);
+    app.capability_reads = 0;
+
+    try personal_shortcut_runtime.Runtime(RoutingFakeApp).applyPreset(&app, (&app).agent(), &preset);
+    try std.testing.expectEqualStrings(model, app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
 test "model picker enter commits normal speed from the speed stage" {
     const alloc = std.testing.allocator;
     var app = try RoutingFakeApp.init(alloc);

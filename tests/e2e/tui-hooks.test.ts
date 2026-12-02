@@ -990,6 +990,7 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("esc again to interrupt", TIMEOUT);
     await session.sendKeys("Escape");
     await session.waitForText("The setting change was cancelled. Its hooks were stopped.", TIMEOUT);
+    expect(await session.captureFullScrollback()).not.toMatch(/failed:\s+was\s+cancelled/);
     await session.waitForText("held answer", TIMEOUT);
     expect(gateway.requestCount()).toBe(1);
     expect(requestSpeed(gateway.requests[0]!.body)).not.toBe("fast");

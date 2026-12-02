@@ -28,11 +28,6 @@ const Bell = @import("bell.zig").Bell;
 
 /// Every `Process` between `init` and `deinit`, and whether the program
 /// is exiting.
-/// The longest a test waits for the fake helper to say something.
-const test_wait_ms = 5_000;
-/// The longest a test waits where the helper has a deadline of its own.
-const long_wait_ms = 10_000;
-
 const everyone = struct {
     var mutex: std.Io.Mutex = .init;
     var list: std.DoublyLinkedList = .{};
@@ -836,6 +831,14 @@ pub const Process = struct {
 
 const testing = std.testing;
 
+/// The longest a test waits for the fake helper to say something.
+const test_wait_ms = 5_000;
+/// The longest a test waits where the helper has a deadline of its own.
+const long_wait_ms = 10_000;
+/// The wait a test uses where the helper must answer at once, so a failure
+/// shows up quickly.
+const short_wait_ms = 20;
+
 const test_config: core.Config = .{ .max_attempts = 2, .grace_ms = 100, .term_ms = 100, .backoff_ms = 20, .backoff_cap_ms = 40 };
 
 fn shell(script: []const u8) [3][]const u8 {
@@ -1070,7 +1073,7 @@ test "a server that closes its stdin is a broken connection once a write fails" 
     // Writes before the shell closes stdin still land in the pipe.
     for (0..250) |_| {
         try p.send(.notification, "{}");
-        switch (try p.next(20)) {
+        switch (try p.next(short_wait_ms)) {
             .changed => |c| if (c.state == .killing) return,
             else => {},
         }
@@ -1085,7 +1088,7 @@ test "a write failure from an earlier process is ignored" {
     defer p.deinit();
     try p.start();
     try p.post(.{ .write_failed = p.conn.generation -% 1 });
-    try testing.expect(try p.next(50) == .timeout);
+    try testing.expect(try p.next(short_wait_ms) == .timeout);
     try testing.expectEqual(core.State.running, p.conn.state);
     try p.post(.{ .write_failed = p.conn.generation });
     try expectState(&p, .killing);
@@ -1286,9 +1289,13 @@ test "deinit kills the server's whole process group, so its children stop too" {
     const argv = shell("sleep 30 & echo $! >&2; wait");
     var p: Process = undefined;
     initTest(&p, &argv);
+    // A failure before the explicit `deinit` below still kills the server's group.
+    var deinited = false;
+    defer if (!deinited) p.deinit();
     try p.start();
     const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
     p.deinit();
+    deinited = true;
     if (child <= 0) return error.TestUnexpectedResult;
     var child_alive = true;
     defer if (child_alive) std.posix.kill(child, .KILL) catch {};
@@ -1433,7 +1440,7 @@ test "a timed wait starts no task, so it works where none can run" {
     var p: Process = undefined;
     p.init(threaded.io(), testing.allocator, .{ .argv = &.{"/bin/true"}, .config = test_config });
     defer p.deinit();
-    try testing.expect((try p.next(20)) == .timeout);
+    try testing.expect((try p.next(short_wait_ms)) == .timeout);
 }
 
 test "a server wait that a signal interrupted asks again" {

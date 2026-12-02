@@ -9,7 +9,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.
 const skills_built = !build_options.libfx_kernel;
-const builtin_tools_built = build_options.builtin_tools;
 const agent_steps = @import("../../config/agent_steps.zig");
 const context_limits = @import("../../config/context_limits.zig");
 const model_capabilities = @import("../../config/model_capabilities.zig");
@@ -898,6 +897,28 @@ const StepCancel = struct {
         self.finish_trace.finish("interrupted");
     }
 };
+
+/// Shows `text`, a resumed turn's text from its earlier run, on a host that
+/// does not show it yet, as restoring it would (`restoreRecoverySource`),
+/// for a step that ends or steers before its own stream exists.
+fn showEarlierText(
+    deps: *const AgentRuntimeDeps,
+    semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
+    turn_id: u64,
+    step_id: u64,
+    text: []const u8,
+) !void {
+    if (text.len == 0) return;
+    var shown: runtime_assistant_stream.StreamChunkContext = .{
+        .hooks = deps,
+        .flush_assistant_stream_per_content_chunk = deps.flush_assistant_stream_per_content_chunk,
+        .semantic_presentation = semantic_presentation,
+        .turn_id = turn_id,
+        .step_id = step_id,
+    };
+    defer shown.deinit();
+    try shown.restoreRecoverySource(text, false);
+}
 
 /// shell, subagent, and read_tool_result are advertised with top-level
 /// arguments. Every step except a required vision call, which offers no other
@@ -3241,7 +3262,6 @@ fn toolboxRunSubject(
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
-    if (!std.mem.eql(u8, call.name, toolbox.tool_name) or call.argument_integrity != .valid) return null;
     const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return null;
     if (std.mem.eql(u8, run.name, toolbox.tool_name)) return null;
     if (run.arguments_from_text) debug_trace.logf("toolbox", "run arguments read from JSON text call={s} tool={s}", .{ call.id, run.name });
@@ -3290,8 +3310,8 @@ fn toolboxSubject(
     advertised_tools: *[]const agent_stream_provider.DynamicFunctionTool,
     advertised_names: *[][]const u8,
 ) !?ToolCall {
+    if (!toolbox.isCall(call.name) or call.argument_integrity != .valid) return null;
     if (try toolboxRunSubject(deps, arena, call, advertised_tools, advertised_names)) |subject| return subject;
-    if (call.argument_integrity != .valid) return null;
     const lookup = (try toolbox.lookupOf(arena, call, locations, servers, deps.tool_registry)) orelse return null;
     var marked = call;
     marked.toolbox_lookup = lookup;
@@ -6410,6 +6430,26 @@ fn loweredRequestByteLimit(rejected_bytes: usize) usize {
     return rejected_bytes / 4 * 3;
 }
 
+/// The body an attempt sends for `request`: built, with the oldest images
+/// left out until it fits `limits` (`fitRequestImages`) and the cut rounded
+/// to a block (`holdImagesToBlocks`). `request` ends up with the images the
+/// body carries. Null when the provider builds no body. Each build can see
+/// the cancel, so the caller handles `error.Cancelled` from all of them in
+/// one place.
+fn buildFittedRequest(
+    arena: Allocator,
+    provider: agent_stream_provider.Provider,
+    request: *agent_stream_provider.RequestData,
+    sizes: []const usize,
+    limits: request_image_budget.Limits,
+    tool_text_limit: usize,
+    trace_ctx: TraceContext,
+) !?[]const u8 {
+    const built = (try provider.buildRequest(arena, request.*)) orelse return null;
+    const fitted = try fitRequestImages(arena, provider, request, built, limits, tool_text_limit, trace_ctx);
+    return try holdImagesToBlocks(arena, provider, request, fitted, sizes, limits, tool_text_limit, trace_ctx);
+}
+
 /// Leaves the oldest images out of `request` until its serialized body fits
 /// `limits`, rebuilding after each change, and returns the body to send.
 /// Every pass leaves out at least one more image, so the loop ends.
@@ -7619,9 +7659,7 @@ fn toolboxMenu(
         if (execution.toolbox_menu) |menu| finalization.saved_toolbox_menu = .{ .text = try arena.dupe(u8, menu.text), .entries_hash = menu.entries_hash };
         finalization.toolbox_noted = execution.toolbox_noted;
     }
-    // The toolbox tool is one of fx's own tools, so a build without them,
-    // such as libfx, never advertises it and lists no menu.
-    if (!builtin_tools_built or !toolbox.isAdvertised(config.advertised_tool_names)) return null;
+    if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
     try agent.restoreToolboxMenu(arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
@@ -9683,7 +9721,7 @@ fn processQueuedPromptLoop(
     var pending_image_ids: []const usize = initial_pending_image_ids;
     var configured_first_tool_choice_pending = true;
     var active_presentation_group_id: ?types.ToolPresentationGroupId = null;
-    const selected_fast_mode = config.fast_mode and !config.ultrafast_mode;
+    const selected_fast_mode = model_capabilities.requestsFastMode(config.fast_mode, config.ultrafast_mode);
     const selected_ultrafast_mode = job.agent_settings.ultrafast_mode;
     const selection_changed = if (job.recovery_checkpoint) |checkpoint|
         recoverySelectionChanged(
@@ -9805,14 +9843,21 @@ fn processQueuedPromptLoop(
             .stop_state = stop_state,
             .finish_trace = &finish_trace,
         };
-        // The request never went out and wrote nothing, so steering that
-        // joins here goes into this step's request, and the step is not
-        // spent.
-        if (config.cancel_flag.load(.seq_cst)) if (!try step_cancel.joinSteering("")) {
-            runtime_telemetry.traceCancelObserved(step_ctx, false);
-            try step_cancel.interrupt("", .turn);
-            return;
-        };
+        // The request never went out, so steering that joins here goes into
+        // this step's request, and the step is not spent. The only text the
+        // turn wrote so far is a resumed turn's, from its earlier run: the
+        // cancel keeps it, and steering follows it, so that text is neither
+        // restored nor delivered as the reply after it.
+        if (config.cancel_flag.load(.seq_cst)) {
+            const earlier_text = if (restore_recovery_source) job.recovery_checkpoint.?.assistant_source else "";
+            restore_recovery_source = false;
+            if (!job.recovery_source_already_presented) try showEarlierText(deps, semantic_presentation, turn_id, step_ctx.step_id, earlier_text);
+            if (!try step_cancel.joinSteering(earlier_text)) {
+                runtime_telemetry.traceCancelObserved(step_ctx, false);
+                try step_cancel.interrupt(earlier_text, .turn);
+                return;
+            }
+        }
         _ = overlay_arena_state.reset(.retain_capacity);
         const overlay_arena = overlay_arena_state.allocator();
         // A changed runtime context joins this boundary before its steering,
@@ -10393,35 +10438,24 @@ fn processQueuedPromptLoop(
             var prepared_request_body: ?[]const u8 = null;
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
+            const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
+                agent.requestByteLimit(gateway_model),
+                deps.agent_stream_provider.max_request_bytes,
+            ) };
             // A build that sees the cancel ends the step at the attempt's
             // start, as a cancel seen before the build does.
-            if (deps.agent_stream_provider.buildRequest(overlay_arena, request_data) catch |err| {
+            if (buildFittedRequest(
+                overlay_arena,
+                deps.agent_stream_provider,
+                &request_data,
+                request_image_sizes,
+                image_limits,
+                config.max_tool_result_bytes,
+                step_ctx,
+            ) catch |err| {
                 if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                 return err;
-            }) |built_request_body| {
-                const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
-                    agent.requestByteLimit(gateway_model),
-                    deps.agent_stream_provider.max_request_bytes,
-                ) };
-                const fitted_body = try fitRequestImages(
-                    overlay_arena,
-                    deps.agent_stream_provider,
-                    &request_data,
-                    built_request_body,
-                    image_limits,
-                    config.max_tool_result_bytes,
-                    step_ctx,
-                );
-                const request_body = try holdImagesToBlocks(
-                    overlay_arena,
-                    deps.agent_stream_provider,
-                    &request_data,
-                    fitted_body,
-                    request_image_sizes,
-                    image_limits,
-                    config.max_tool_result_bytes,
-                    step_ctx,
-                );
+            }) |request_body| {
                 prepared_request_body = request_body;
                 request_images_for_attempt = image_data.countRequestImages(request_data.messages);
                 const measured_request_cost = try runtime_prompt_context.measureProviderRequest(std.heap.c_allocator, request_body, request_data);
@@ -10587,7 +10621,6 @@ fn processQueuedPromptLoop(
                             .fold_every_turn = refold_kept != null,
                         },
                     });
-                    refold_kept = null;
                     // The turn's duration leaves out the compaction, as its
                     // live clock does.
                     summary_accumulator.addCompaction(compaction_started_ms, io_mod.milliTimestamp());
@@ -10608,10 +10641,11 @@ fn processQueuedPromptLoop(
                     const compacted = compaction_result catch |err| {
                         if (compaction_activity.failure(err, .summary, config.cancel_flag.load(.seq_cst)).outcome == .cancelled) {
                             // Steering joins this request in the same step, so
-                            // the next pass compacts again and runs the hooks
-                            // again. A person's cancel, and an image or `$skill`
-                            // steer that the boundary reports as `.interrupt`,
-                            // ends the turn as a cancelled compaction.
+                            // the next pass compacts again, a refold too, and
+                            // runs the hooks again. A person's cancel, and an
+                            // image or `$skill` steer that the boundary reports
+                            // as `.interrupt`, ends the turn as a cancelled
+                            // compaction.
                             if (try step_cancel.steerInStep(&stream_ctx)) {
                                 if (compaction_was_requested) agent.compaction_requested = true;
                                 continue;
@@ -10622,6 +10656,7 @@ fn processQueuedPromptLoop(
                         if (deps.compaction_failure) |out| out.* = compaction_failure;
                         return err;
                     };
+                    refold_kept = null;
                     if (compacted) |outcome| {
                         user_hooks.postCompact(arena, "auto", outcome.cut.turns, outcome.model_text.len);
                         const raw_history_turns = history_range.rawHistoryTurnCount(compaction_history);
@@ -10782,6 +10817,9 @@ fn processQueuedPromptLoop(
                             try request_recovery.reopenAfterYield();
                             continue;
                         }
+                        // The close for the restart was not fx's exit, so
+                        // the cancel ends the request as it ends any other.
+                        request_recovery.reopenToCancel();
                         try step_cancel.interrupt(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn);
                         return;
                     },

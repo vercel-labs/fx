@@ -3135,6 +3135,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const finalSentinel = "FX_NAMED_ROW_DONE";
         const encoder = new TextEncoder();
         let timer: ReturnType<typeof setInterval> | undefined;
+        let heartbeats = 0;
         let sendRest: (() => void) | undefined;
         await launchRouteRecoveryTui("fx-named-row-", [
           () =>
@@ -3145,7 +3146,10 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
                   send({ type: "tool-input-start", id: "call_named", toolName: scenario.tool });
                   send({ type: "tool-input-delta", id: "call_named", delta: scenario.held });
                   // The stream holds here, as a slow model's would.
-                  timer = setInterval(() => controller.enqueue(encoder.encode(": hold\n\n")), 50);
+                  timer = setInterval(() => {
+                    controller.enqueue(encoder.encode(": hold\n\n"));
+                    heartbeats += 1;
+                  }, 50);
                   sendRest = () => {
                     clearInterval(timer);
                     send({ type: "tool-input-delta", id: "call_named", delta: scenario.rest });
@@ -3177,8 +3181,9 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const held: string[][] = [];
         if (scenario.whileHeld) await session!.waitForText(scenario.whileHeld, TIMEOUT);
         for (let frame = 0; frame < 20; frame += 1) {
+          const seen = heartbeats;
+          await waitForCondition(() => heartbeats > seen, "a heartbeat of the held named-row call");
           held.push(toolRows(await session!.capturePane()));
-          await new Promise((resolve) => setTimeout(resolve, 50));
         }
         for (const rows of held) {
           expect(rows.filter((row) => bare.test(row))).toEqual([]);
@@ -3465,6 +3470,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const finalSentinel = "FX_SUBAGENT_PENDING_ROW_COMPLETE";
       const encoder = new TextEncoder();
       let timer: ReturnType<typeof setInterval> | undefined;
+      let heartbeats = 0;
       let sendRest: (() => void) | undefined;
       let sendFinish: (() => void) | undefined;
       const { stderrPath } = await launchRouteRecoveryTui("fx-tui-subagent-pending-row-", [
@@ -3477,13 +3483,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
                   controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
                 send({ type: "tool-input-start", id: "status_second", toolName: "subagent" });
                 send({ type: "tool-input-delta", id: "status_second", delta: '{"act' });
-                timer = setInterval(() => controller.enqueue(encoder.encode(": hold-subagent-arguments\n\n")), 50);
+                timer = setInterval(() => {
+                  controller.enqueue(encoder.encode(": hold-subagent-arguments\n\n"));
+                  heartbeats += 1;
+                }, 50);
                 sendRest = () => {
                   clearInterval(timer);
                   send({ type: "tool-input-delta", id: "status_second", delta: 'ion":"status"}' });
                   send({ type: "tool-input-end", id: "status_second" });
                   send({ type: "tool-call", toolCallId: "status_second", toolName: "subagent", input: { action: "status" } });
-                  timer = setInterval(() => controller.enqueue(encoder.encode(": hold-after-tool-call\n\n")), 50);
+                  timer = setInterval(() => {
+                    controller.enqueue(encoder.encode(": hold-after-tool-call\n\n"));
+                    heartbeats += 1;
+                  }, 50);
                 };
                 sendFinish = () => {
                   clearInterval(timer);
@@ -3508,15 +3520,17 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const frames: string[][] = [];
       await waitForScrollback(session!, (value) => value.includes("Checked subagents"), "the first status row");
       for (let i = 0; i < 15; i += 1) {
+        const seen = heartbeats;
+        await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent arguments");
         frames.push(treeRows(await session!.capturePane()));
-        await new Promise((resolve) => setTimeout(resolve, 50));
       }
       sendRest?.();
       // Its arguments have ended but it has not run yet: core still says
       // "Managing", which a slow machine can paint before the call runs.
       for (let i = 0; i < 15; i += 1) {
+        const seen = heartbeats;
+        await waitForCondition(() => heartbeats > seen, "a heartbeat of the held subagent call after its tool call");
         frames.push(treeRows(await session!.capturePane()));
-        await new Promise((resolve) => setTimeout(resolve, 50));
       }
       sendFinish?.();
       for (let i = 0; i < 200; i += 1) {

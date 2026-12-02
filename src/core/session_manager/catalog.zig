@@ -346,8 +346,9 @@ pub const Catalog = struct {
     /// Reads and folds the index without its lock. The file only grows,
     /// or is replaced whole by a rename, so a reader always sees a prefix
     /// of whole lines plus at most one torn line, which the fold ignores.
-    /// Damaged lines are dropped by rewriting the index, reported once.
-    pub fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
+    /// Damaged lines are dropped by rewriting the index, reported once, and
+    /// a rewrite the store refuses clears `write_allowed` for the pass.
+    fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
         const bytes = try cat.readIndex(gpa);
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
@@ -1016,7 +1017,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
-    const payload = std.mem.trimEnd(u8, raw, " \t\r\n");
+    const payload = std.mem.trimEnd(u8, raw, schema.json_space);
     const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
         payload[0 .. payload.len - 1]
     else

@@ -8,6 +8,7 @@ const io_mod = @import("../shared/io.zig");
 const test_signal = @import("test_signal.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const live_groups = @import("live_groups.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 /// Why the read loop stopped before both streams ended.
 const Stop = enum { none, cancelled, timed_out, too_much_output };
@@ -714,7 +715,7 @@ fn hookGroup(alloc: std.mem.Allocator, io: std.Io, dir: std.Io.Dir) !std.posix.p
     defer file.close(io);
     const bytes = try io_mod.readFileToEnd(alloc, &file, 64);
     defer alloc.free(bytes);
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, bytes, " \n"), 10);
+    return testing_pid.parse(bytes);
 }
 
 test "a hook that closes its output is still stopped at its timeout" {

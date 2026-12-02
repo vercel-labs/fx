@@ -140,7 +140,7 @@ pub fn Runtime(comptime App: type) type {
                 try writeRefusal(app, refusal, model);
                 return;
             }
-            try Commands.selectModelFromPicker(app, agent, model, preset.effort, preset.fast_mode, false);
+            try Commands.selectModelFromPickerFrom(app, agent, model, capabilities, preset.effort, preset.fast_mode, false);
             app.shell.render_requests.request(.footer);
         }
 

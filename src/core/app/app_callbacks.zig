@@ -359,6 +359,7 @@ pub fn Bindings(comptime App: type) type {
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
                 .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) agentResolveUnselectedMcpTool else null,
                 .check_tool_availability = agentCheckToolAvailability,
+                .validate_tool_call_texts = agentValidateToolCallTexts,
                 .request_tool_permission = agentRequestToolPermission,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
                 .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
@@ -476,9 +477,6 @@ pub fn Bindings(comptime App: type) type {
                     .removed = ui_render.diff_removed_marker_style,
                 },
             };
-            if (comptime @hasDecl(App, "validateToolCallTexts")) {
-                deps.validate_tool_call_texts = agentValidateToolCallTexts;
-            }
             if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
                 deps.release_agent_terminal_lease = agentReleaseTerminalLease;
             }

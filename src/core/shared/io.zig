@@ -345,22 +345,12 @@ pub fn openExistingRegularFile(
     });
 }
 
-/// Opens a regular file for appending, creating it with `mode` when it is missing. A symbolic link
-/// at that name is refused, never followed, and every write goes to the end of the file.
-pub fn openAppendNoFollow(dir: std.Io.Dir, sub_path: []const u8, mode: std.posix.mode_t) !std.Io.File {
+/// Opens a regular file for appending, creating it with owner-only mode when it is missing. A symbolic
+/// link at that name is refused, never followed, and every write goes to the end of the file. A FIFO or
+/// other non-regular file fails with `error.DurablePathUnsafe` at once, without waiting for a reader.
+pub fn openAppendNoFollow(dir: std.Io.Dir, sub_path: []const u8) !std.Io.File {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.Unsupported;
-    var flags: std.posix.O = .{
-        .ACCMODE = .WRONLY,
-        .CREAT = true,
-        .APPEND = true,
-        .NOFOLLOW = true,
-    };
-    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
-    const fd = std.posix.openat(dir.handle, sub_path, flags, mode) catch |err| switch (err) {
-        error.SymLinkLoop => return error.DurablePathUnsafe,
-        else => return err,
-    };
-    return .{ .handle = fd, .flags = .{ .nonblocking = false } };
+    return openRegularFileForAppend(dir, sub_path, .no_follow);
 }
 
 /// Opens an existing read-only regular file according to `final_symlink`.
@@ -680,6 +670,51 @@ test "append open follows a symlink to a regular file, but not under no_follow" 
     const bytes = try readFileToEnd(alloc, &target, 64);
     defer alloc.free(bytes);
     try std.testing.expectEqualStrings("through link", bytes);
+}
+
+test "FXC-2689: openAppendNoFollow refuses a FIFO at once and never waits for a reader" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.join(alloc, &.{ root, "journal.fifo" });
+    defer alloc.free(fifo);
+    const fifo_z = try alloc.dupeSentinel(u8, fifo, 0);
+    defer alloc.free(fifo_z);
+    try testing_fifo.makeFifo(fifo_z.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(fifo_z.ptr);
+    defer guard.finish();
+    const opened = openAppendNoFollow(tmp.dir, "journal.fifo");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, opened);
+}
+
+test "FXC-2689: openAppendNoFollow creates a missing file with mode 0600 and appends to it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var first = try openAppendNoFollow(tmp.dir, "journal.jsonl");
+    try first.writeStreamingAll(getIo(), "one\n");
+    first.close(getIo());
+
+    var second = try openAppendNoFollow(tmp.dir, "journal.jsonl");
+    try second.writeStreamingAll(getIo(), "two\n");
+    second.close(getIo());
+
+    const stat = try tmp.dir.statFile(getIo(), "journal.jsonl", .{});
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o600), stat.permissions.toMode() & 0o777);
+    var read = try tmp.dir.openFile(getIo(), "journal.jsonl", .{});
+    defer read.close(getIo());
+    const bytes = try readFileToEnd(alloc, &read, 64);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("one\ntwo\n", bytes);
 }
 
 test "read-only regular files remain valid when atomic replacement unlinks the descriptor" {

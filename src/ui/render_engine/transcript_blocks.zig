@@ -6468,12 +6468,11 @@ test "current compact rendering reflows user prompts with the fill after the rai
     const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
     defer alloc.free(out);
 
-    // The fill is the terminal background tinted toward white, and its erase
-    // reaches the screen's last column.
+    // The fill is the terminal background tinted toward white.
     try std.testing.expect(std.mem.startsWith(
         u8,
         out,
-        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[64X\x1b[0m\n",
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
     ));
 }
 

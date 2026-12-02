@@ -968,6 +968,38 @@ test "a held turn that is cancelled keeps the reply text an attempt wrote before
     }
 }
 
+test "a held turn that is cancelled ends its request as cancelled before the turn is saved" {
+    const alloc = std.testing.allocator;
+    const partial = [_][]const u8{"PARTIAL_BEFORE_HOLD"};
+    // The first attempt loses its connection, so its resend shows a retry
+    // status, and stops for the restart asked for meanwhile.
+    var yield_flag = std.atomic.Value(bool).init(false);
+    const completions = [_]FakeCompletion{
+        .{ .chunks = &partial, .stream_error_after_chunks = error.ReadFailed, .set_before_answer = &yield_flag },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var fixture = PromptFixture{};
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_record = true;
+    var config = fixture.config();
+    config.yield_flag = &yield_flag;
+    hooks.restart_hold_end = .cancelled;
+    hooks.restart_yield_flag = &yield_flag;
+
+    try runFakePrompt(&gateway, &hooks, config, fixture.job());
+
+    // The restart did not go ahead, so the close for it was not fx's exit:
+    // the cancel ends the request, and its status goes before the turn is
+    // saved as interrupted, not after.
+    const saved = test_support.logIndex(&hooks, "history:interrupted") orelse return error.TestExpectedInterruptedTurn;
+    const cleared = test_support.logIndex(&hooks, "event:clear_route_recovery_status") orelse return error.TestExpectedStatusClear;
+    try std.testing.expect(cleared < saved);
+    for (hooks.log.items[saved..]) |entry| try std.testing.expect(!std.mem.eql(u8, entry, "event:clear_route_recovery_status"));
+    try std.testing.expectEqual(types.TurnPresentationOutcome.interrupted, hooks.finalized_outcome.?);
+}
+
 test "a held turn cancelled by steering sends its request in the last step" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};

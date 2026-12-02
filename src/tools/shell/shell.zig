@@ -14,6 +14,7 @@ const mcp_call_bridge = @import("../../core/mcp_host/mcp_call_bridge.zig");
 const mcp_call_capability = @import("../../core/tooling/mcp_call_capability.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const testing_threads = @import("../../core/shared/testing_threads.zig");
+const testing_pid = @import("../../core/shared/testing_pid.zig");
 const self_exe = @import("../../core/shared/self_exe.zig");
 const mem_utils = @import("../../core/shared/mem_utils.zig");
 const pathing = @import("../../core/workspace/pathing.zig");
@@ -6573,7 +6574,7 @@ fn recordedShell(t: *TtySteeringCancelTest, session_id: []const u8) !RecordedShe
     const pid_text = (record.get("pid") orelse return error.TestMissingPid).string;
     const lifecycle = (record.get("lifecycle") orelse return error.TestUnexpectedResult).string;
     return .{
-        .pid = try std.fmt.parseInt(std.posix.pid_t, pid_text, 10),
+        .pid = try testing_pid.parse(pid_text),
         .closed = std.mem.eql(u8, lifecycle, "closed"),
     };
 }

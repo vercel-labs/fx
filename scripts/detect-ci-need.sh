@@ -79,8 +79,9 @@
 # drives the built fx acp along those models. A pull request runs it only when
 # it touches src/acp/, those models, their drivers in tests/tla/drivers/acp/,
 # the code they share: tests/tla/drivers/lib/ and tests/tla/lib/, or the
-# helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts and
-# tests/evals/eval-helpers.ts.
+# helpers the drivers load: the fake Gateway in tests/e2e/tmux-helpers.ts,
+# tests/evals/eval-helpers.ts, and the saved-session helpers in
+# tests/e2e/saved-sessions.ts.
 #
 # All six run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
@@ -266,7 +267,8 @@ while IFS= read -r -d '' path; do
       require_managed_execution "$path: a file the shell quiet notice driver loads changed"
       require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/saved-sessions.ts)
-      require_subagent "$path: a file the accepted-input driver loads changed" ;;
+      require_subagent "$path: a file the accepted-input driver loads changed"
+      require_acp "$path: a file the ACP drivers load changed" ;;
     tests/e2e/fixtures/mcp-* | tests/e2e/render-lab/tape.ts)
       require_mcp "$path: a file the MCP drivers load changed" ;;
   esac

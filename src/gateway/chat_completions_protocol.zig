@@ -1784,6 +1784,11 @@ test "chat completions usage counts the total's tokens beyond prompt and complet
         .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .output = 4, .reasoning = 1 },
         // A chunk that counts its reasoning keeps that count.
         .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":20}", .output = 10, .reasoning = 5 },
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":20}", .output = 10, .reasoning = 0 },
+        // A reasoning count above the new output is left out, so the rest counts.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":11},\"total_tokens\":20}", .output = 10, .reasoning = 7 },
+        // A reply that is all thinking.
+        .{ .usage = "{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":5}", .output = 5, .reasoning = 5 },
         // A total that matches its parts is unchanged.
         .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .output = 3, .reasoning = null },
     };
@@ -2660,6 +2665,14 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const empty_model = smith.boolWeighted(1, 1);
     const with_placeholder = smith.boolWeighted(1, 1);
     const trailer = smith.valueRangeAtMost(u8, 0, 2);
+    // The trailer's usage: a total that may count thinking the completion
+    // leaves out, and a reasoning count that may be listed, and may be larger
+    // than the output.
+    const prompt_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const completion_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const with_total = smith.boolWeighted(1, 1);
+    const uncounted: u16 = if (with_total) smith.valueRangeAtMost(u16, 0, 1000) else 0;
+    const listed_reasoning: ?u16 = if (smith.boolWeighted(1, 1)) smith.valueRangeAtMost(u16, 0, 2000) else null;
     const without_done = smith.boolWeighted(1, 1);
 
     var wire_buffer: std.Io.Writer.Allocating = .init(arena);
@@ -2690,10 +2703,12 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const reason = if (with_tool) "tool_calls" else "stop";
     const placeholder = if (with_placeholder) "\"function_call\":{\"name\":\"\",\"arguments\":\"\"}" else "";
     try wire.print("data: {{\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{{s}}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{ if (empty_model) "" else "resolved-model", placeholder, reason });
-    switch (trailer) {
-        0 => {},
-        1 => try wire.writeAll("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n"),
-        else => try wire.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n"),
+    if (trailer != 0) {
+        const choices = if (trailer == 1) "[]" else "[{\"index\":0,\"delta\":{}}]";
+        try wire.print("data: {{\"choices\":{s},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d}", .{ choices, prompt_tokens, completion_tokens });
+        if (with_total) try wire.print(",\"total_tokens\":{d}", .{@as(u32, prompt_tokens) + completion_tokens + uncounted});
+        if (listed_reasoning) |count| try wire.print(",\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}", .{count});
+        try wire.writeAll("}}\n\n");
     }
     if (!without_done) try wire.writeAll("data: [DONE]\n\n");
 
@@ -2710,7 +2725,21 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
     try deltas.expectEqual(content.text.items, reasoning.text.items);
     try stream_fuzz.expectToolCall(completion.tool_calls, with_tool, "call-1", arguments.text.items);
-    try std.testing.expectEqual(@as(?u64, if (trailer == 0) null else 7), completion.usage.input_tokens);
+    const usage = completion.usage;
+    if (trailer == 0) {
+        try std.testing.expectEqual(@as(?u64, null), usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.reasoning_tokens);
+        return;
+    }
+    // Tokens only the total counts are output, and reasoning unless the
+    // trailer lists a reasoning count that fits in the output.
+    const output: u64 = @as(u64, completion_tokens) + uncounted;
+    const kept_listed: ?u64 = if (listed_reasoning) |count| (if (count <= output) count else null) else null;
+    const reasoning_tokens: ?u64 = kept_listed orelse (if (uncounted > 0) @as(u64, uncounted) else null);
+    try std.testing.expectEqual(@as(?u64, prompt_tokens), usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, output), usage.output_tokens);
+    try std.testing.expectEqual(reasoning_tokens, usage.reasoning_tokens);
 }
 
 test "chat completions streams give the same result however they are cut into events and reads" {

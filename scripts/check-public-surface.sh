@@ -2,15 +2,21 @@
 
 set -euo pipefail
 
+# Bytes, not characters: in a UTF-8 locale the greps skip or split a line
+# with a byte that is not valid UTF-8, so a binary file could hide a match.
+export LC_ALL=C
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 # -a reads binary files, such as saved fuzz inputs, as text, so the
 # allowed paths in them are filtered like any other line. -o prints each
 # match on a line of its own, after its file and line number, so an allowed
-# path cannot hide a personal one on the same line.
+# path cannot hide a personal one on the same line. The leading / is
+# optional because the match before takes it: in /Users/example/Users/alice/
+# the second path is matched as Users/alice/, which no allowed path is.
 personal_paths="$({
-  git grep -a -n -o -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+  git grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
 } | grep -a -Ev ':/Users/(example|tester|private|me|<you>)/$' || true)"
 if [[ -n "$personal_paths" ]]; then
   printf 'Tracked personal paths found:\n%s\n' "$personal_paths" >&2
@@ -55,10 +61,12 @@ tar -xzf "$capture" -C "$extract_dir"
 
 # As above, one match per line. The filter needs -a too: without it, GNU grep
 # drops a line it reads as binary and only warns about it on stderr, so a
-# match from a binary file in the archive would pass.
+# match from a binary file in the archive would pass. Each match is named by
+# its path inside the archive.
 archive_matches="$({
-  grep -R -a -n -o -E '/Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
+  grep -R -a -n -o -E '/?Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
 } | grep -a -Ev ':(/Users/(guest|example|tester|private|me)/|team_0{24})$' || true)"
+archive_matches="${archive_matches//"$extract_dir/"/}"
 if [[ -n "$archive_matches" ]]; then
   printf 'Render fixture contains personal or internal data:\n%s\n' "$archive_matches" >&2
   exit 1

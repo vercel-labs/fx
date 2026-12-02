@@ -471,10 +471,6 @@ pub const Fields = struct {
         }
     }
 
-    fn isJsonSpace(byte: u8) bool {
-        return byte == ' ' or byte == '\t' or byte == '\r' or byte == '\n';
-    }
-
     /// Just past the closing quote of the string opening at `open`: the next
     /// quote not escaped by an odd run of backslashes.
     fn stringEnd(bytes: []const u8, open: usize) ?usize {
@@ -512,7 +508,7 @@ pub const Fields = struct {
             };
             const start = scanner.cursor;
             scanner.skipValue() catch |err| return bodyError(err);
-            const value = std.mem.trimStart(u8, object[start..scanner.cursor], ": \t\r\n");
+            const value = std.mem.trimStart(u8, object[start..scanner.cursor], ":" ++ json_space);
             try names.append(arena, field_name);
             try values.append(arena, value);
         }
@@ -557,7 +553,7 @@ pub fn rawElements(arena: std.mem.Allocator, array: []const u8) BodyError![]cons
         }
         const start = scanner.cursor;
         scanner.skipValue() catch |err| return bodyError(err);
-        try out.append(arena, std.mem.trimStart(u8, array[start..scanner.cursor], ", \t\r\n"));
+        try out.append(arena, std.mem.trimStart(u8, array[start..scanner.cursor], "," ++ json_space));
     }
     return out.items;
 }
@@ -657,6 +653,15 @@ pub fn appendJsonString(gpa: std.mem.Allocator, out: *std.ArrayList(u8), s: []co
     }
     try out.appendSlice(gpa, s[start..]);
     try out.append(gpa, '"');
+}
+
+/// JSON's whitespace: space, tab, CR and LF. The fast path refuses a value
+/// with it at either end, `api.zig` refuses a raw value that has it there,
+/// and the strict path trims it.
+pub const json_space = " \t\r\n";
+
+pub fn isJsonSpace(byte: u8) bool {
+    return std.mem.findScalar(u8, json_space, byte) != null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1078,7 +1083,7 @@ const FieldsFuzzer = struct {
 
     fn gap(f: *FieldsFuzzer) void {
         if (!f.spaced or !f.smith.boolWeighted(2, 1)) return;
-        const spaces = " \t\r\n";
+        const spaces = json_space;
         f.byte(spaces[f.smith.index(spaces.len)]);
     }
 

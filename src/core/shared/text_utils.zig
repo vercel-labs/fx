@@ -431,6 +431,36 @@ const TerminalSafe = struct {
     }
 };
 
+/// Writes `raw` into `out` as `terminalSafe` does, in whole escapes only,
+/// and stops before the first one that does not fit. Returns the written
+/// part of `out`.
+pub fn writeTerminalSafePrefix(out: []u8, raw: []const u8) []const u8 {
+    var written: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(raw, index, &token_buf);
+        if (token.bytes.len > out.len - written) break;
+        @memcpy(out[written..][0..token.bytes.len], token.bytes);
+        written += token.bytes.len;
+        index += token.source_len;
+    }
+    return out[0..written];
+}
+
+test "a terminal-safe prefix keeps whole escapes and characters and stops at the first that does not fit" {
+    var roomy: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("ab\\x1b\\x1bc", writeTerminalSafePrefix(&roomy, "ab\x1b\x1bc"));
+    var short: [9]u8 = undefined;
+    try std.testing.expectEqualStrings("ab\\x1b", writeTerminalSafePrefix(&short, "ab\x1b\x1bc"));
+    var exact: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("a\xc3\xa9", writeTerminalSafePrefix(&exact, "a\xc3\xa9"));
+    var tight: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("a", writeTerminalSafePrefix(&tight, "a\xc3\xa9"));
+    var none: [0]u8 = undefined;
+    try std.testing.expectEqualStrings("", writeTerminalSafePrefix(&none, "a"));
+}
+
 test "terminalSafe writes what encodeTerminalSafe returns" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{ "plain --model", "dark\x1b]0;owned\x07\x1b[2J", "tab\there\r\n", "caf\xc3\xa9 \xff\xfe", "\x7f\xc2\x9b" }) |raw| {

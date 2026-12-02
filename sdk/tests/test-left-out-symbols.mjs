@@ -3,13 +3,23 @@
 // functions libfx builds leave out. That build keeps the function names (the
 // ELF .symtab) and the debug strings (.debug_str) that the shipped addon
 // strips, and a function LLVM inlined into a caller still has its name in
-// .debug_str. So the file's bytes are searched for each name, and a match in
-// either place fails, even when the code moved into a caller under another
-// name. test-package-size.mjs checks the shipped files by the text they hold;
-// this check finds code that holds no text of its own.
+// .debug_str. So a left-out name fails when it is the name of a function
+// symbol in .symtab, or a whole string in .debug_str, even when the code moved
+// into a caller under another name. test-package-size.mjs checks the shipped
+// files by the text they hold; this check finds code that holds no text of
+// its own.
 //
 //   node sdk/tests/test-left-out-symbols.mjs <libfx.node built with -Dlibfx-symbols=true> ...
 import { readFileSync } from "node:fs";
+import {
+  ELF_SECTION_TYPE_SYMTAB,
+  ELF_SYMBOL_TYPE_FUNC,
+  readNamedSections,
+  readString,
+  requireElf64,
+  requireSectionInFile,
+  symbols,
+} from "../scripts/elf64.mjs";
 
 // libfx hosts get MCP through sdk/mcp.js, so libfx's ACP sessions never
 // prepare, take, or destroy an fx MCP host: `allowsAcpMcp()` in
@@ -27,9 +37,22 @@ const leftOut = [
   "core.subagent.tool_host.Runtime.quiet",
   "core.subagent.managed_owner.Owner.closeTree",
   "core.subagent.managed_owner.Owner.interruptApprovalWaits",
-  // The toolbox tool is one of fx's own tools, so libfx lists no toolbox
-  // menu and none of the skills it would hold (toolboxMenu in
-  // src/core/agent/runtime/orchestrator.zig).
+  // The toolbox tool is one of fx's own tools, so in libfx no call is a
+  // toolbox call (`toolbox.isCall` in src/core/tooling/toolbox.zig), even a
+  // host tool's that has its name, and no toolbox menu is listed, with none
+  // of the skills it would hold.
+  "core.tooling.toolbox.isAdvertised",
+  "core.tooling.toolbox.lookupOf",
+  "core.tooling.toolbox.skillNamed",
+  "core.tooling.toolbox.runs",
+  "core.tooling.toolbox.runArguments",
+  "core.tooling.toolbox.carriedCall",
+  "core.tooling.toolbox.shownBuiltinRun",
+  "core.tooling.tool_presentation.toolboxStreamedAction",
+  "core.agent.runtime.tool_presentation.toolboxBuiltinRunRow",
+  "core.agent.runtime.orchestrator.toolboxRunSubject",
+  "core.agent.runtime.orchestrator.toolboxSubject",
+  "core.agent.runtime.agent.Agent.restoreToolboxMenu",
   "core.skills.skill_runtime.writeDescriptionsShortened",
   "core.skills.skill_runtime.discoveryWarningMarker",
   "core.skills.skill_runtime.skillListBudget",
@@ -43,25 +66,71 @@ if (paths.length === 0) {
 }
 
 // Without .debug_str, a function LLVM inlined into a caller has no name left
-// to find, so a file that lacks either section is refused, not passed. ELF
-// ends each section name with a NUL byte, so .debug_str_offsets is not a
-// match for .debug_str.
-const sections = [".symtab", ".debug_str"];
+// to find, so a file that lacks either section, or whose section holds no
+// name at all, is refused, not passed.
+const required = [".symtab", ".debug_str"];
+
+function functionNames(bytes, symtab, sections) {
+  if (symtab.type !== ELF_SECTION_TYPE_SYMTAB) throw new Error("has a .symtab section that is not a symbol table");
+  const strtab = sections[symtab.link];
+  if (!strtab) throw new Error("its .symtab has no linked string table");
+  requireSectionInFile(bytes, symtab, ".symtab");
+  requireSectionInFile(bytes, strtab, "its string table");
+  const names = new Set();
+  for (const symbol of symbols(bytes, symtab)) {
+    if (symbol.type === ELF_SYMBOL_TYPE_FUNC) names.add(readString(bytes, strtab, symbol.nameOffset, "a symbol name"));
+  }
+  names.delete("");
+  if (names.size === 0) throw new Error("has no function names in its .symtab section (build with -Dlibfx-symbols=true)");
+  return names;
+}
+
+// A debug string is read at an offset, and a linker may point that offset
+// into the tail of a longer string, so a name counts as present wherever it
+// ends a string. A longer name that merely starts with it, such as
+// `...Runtime.quietly` for `...Runtime.quiet`, does not count.
+function endsAString(table, name) {
+  return table.includes(Buffer.from(`${name}\0`));
+}
+
+// The left-out names the file holds, or the reasons it can't be checked.
+function check(bytes) {
+  requireElf64(bytes);
+  const sections = readNamedSections(bytes);
+  const missing = required.filter((name) => !sections.some((section) => section.name === name));
+  if (missing.length > 0) {
+    return { refused: missing.map((name) => `has no ${name} section (build with -Dlibfx-symbols=true)`) };
+  }
+  const named = (name) => sections.find((section) => section.name === name);
+  const functions = functionNames(bytes, named(".symtab"), sections);
+  const debugStr = named(".debug_str");
+  requireSectionInFile(bytes, debugStr, ".debug_str");
+  const debugStrings = bytes.subarray(debugStr.offset, debugStr.offset + debugStr.size);
+  if (!debugStrings.some((byte) => byte !== 0)) throw new Error("has no strings in its .debug_str section (build with -Dlibfx-symbols=true)");
+  return { found: leftOut.filter((name) => functions.has(name) || endsAString(debugStrings, name)) };
+}
 
 let failed = false;
 for (const path of paths) {
-  const bytes = readFileSync(path);
-  const missing = sections.filter((section) => !bytes.includes(Buffer.from(`${section}\0`)));
-  if (missing.length > 0) {
-    for (const section of missing) {
-      console.error(`FAIL ${path} has no ${section} section (build with -Dlibfx-symbols=true)`);
-    }
+  let bytes;
+  try {
+    bytes = readFileSync(path);
+  } catch (error) {
+    console.error(`FAIL ${path} cannot be read: ${error.message}`);
     failed = true;
     continue;
   }
-  const found = leftOut.filter((name) => bytes.includes(Buffer.from(name)));
-  if (found.length > 0) {
-    console.error(`FAIL ${path} names code libfx leaves out: ${found.join(", ")}`);
+  let result;
+  try {
+    result = check(bytes);
+  } catch (error) {
+    result = { refused: [error.message] };
+  }
+  if (result.refused) {
+    for (const reason of result.refused) console.error(`FAIL ${path} ${reason}`);
+    failed = true;
+  } else if (result.found.length > 0) {
+    console.error(`FAIL ${path} names code libfx leaves out: ${result.found.join(", ")}`);
     failed = true;
   } else {
     console.log(`PASS ${path} names none of the ${leftOut.length} functions libfx leaves out`);
