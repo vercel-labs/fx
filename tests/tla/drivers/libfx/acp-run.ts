@@ -184,7 +184,9 @@ export async function runAcpCase(name: string, worktree: string): Promise<AcpRun
     const modeOption = (created.result?.configOptions ?? []).find((option: any) => option?.id === "mode");
     const mode = String(modeOption?.currentValue ?? "");
     evidence.mode = mode;
-    if (mode === "full-access" || mode === "yolo") ops.push({ op: "policy" });
+    // fx's own modes are its policy, so every mode but ask is a policy. In ask
+  // mode fx asks the client before each tool call and no policy is set.
+  if (mode !== "ask") ops.push({ op: "policy" });
 
     const seen = new Set<string>();
     const onUpdate = (message: Message) => {
@@ -213,7 +215,9 @@ export async function runAcpCase(name: string, worktree: string): Promise<AcpRun
       const allow = options.find((option) => String(option?.kind ?? "").startsWith("allow"));
       const reject = options.find((option) => String(option?.kind ?? "").startsWith("reject"));
       const chosen = spec.client === "allow" ? allow : reject;
-      ops.push({ op: "answer", id: 1, ans: spec.client === "allow" ? "yes" : "no" });
+      // The answer is what the client sent: an allow option is yes, a reject option is no, and no option is cancelled.
+      const sent = chosen === undefined ? "cancelled" : String(chosen.kind ?? "").startsWith("allow") ? "yes" : "no";
+      ops.push({ op: "answer", id: 1, ans: sent });
       return chosen
         ? { result: { outcome: { outcome: "selected", optionId: chosen.optionId } } }
         : { result: { outcome: { outcome: "cancelled" } } };

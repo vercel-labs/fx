@@ -27,9 +27,17 @@
 //
 // --self-check also checks runs the model must reject: on acp, one with two
 // events swapped and one with the end missing; on napi and wasm, the SDK's
-// mutants (turn_events_sdk.mjs --mutant): drop-tool-end (ResultAfterCall) and
-// late-text (NothingAfterEnd); on tui, the real run with its last text moved
-// after the end (NothingAfterEnd) and with a second end (EndsOnce).
+// mutants (turn_events_sdk.mjs --mutant): drop-tool-end (ResultAfterCall),
+// late-text (NothingAfterEnd), and double-final-text (TurnEvents: no rule
+// forbids a repeated text, but the loop emits each text once); on ask, the
+// real output with its final answer printed twice (TurnEvents) and with a
+// tool line printed again (ResultAfterCall: a second result for one call); on
+// tui, the real run with its last text moved after the end (NothingAfterEnd)
+// and with a second end (EndsOnce).
+//
+// The three short sleeps after an end (acp, tui, and turn_events_sdk.mjs) are
+// not waits for state: each is a window that catches an event a surface sends
+// after its end, which the rules must then reject.
 //
 // Usage (from the repository root, after zig build; napi needs
 // zig build libfx-napi -Dnapi-surface=core, and wasm needs
@@ -121,12 +129,18 @@ class Fixture {
   }
 }
 
+/// The number of a text that is exactly one TE_TEXT_<n> marker, else 0.
+function textNumber(body: string): number {
+  return Number(/^TE_TEXT_(\d)$/.exec(body.trim())?.[1] ?? 0);
+}
+
 function failure(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
 /// Adds a piece of text: pieces with nothing between them are one event,
-/// numbered by the TE_TEXT_<n> marker it holds (0 for none).
+/// numbered n only when the merged text is exactly the marker TE_TEXT_<n>,
+/// and 0 otherwise, so a text sent twice is not taken for one.
 function pushText(events: Event[], open: { body: string; event: Event | null }, piece: string) {
   if (!piece.trim()) return;
   if (open.event && events.at(-1) === open.event) {
@@ -136,16 +150,18 @@ function pushText(events: Event[], open: { body: string; event: Event | null }, 
     open.event = { k: "text", c: 0 };
     events.push(open.event);
   }
-  open.event.c = Number(/TE_TEXT_(\d)/.exec(open.body)?.[1] ?? 0);
+  open.event.c = textNumber(open.body);
 }
 
 /// fx acp: everything a plain ACP client read after its prompt, in order,
 /// with the prompt's answer as the end.
 async function runAcp(): Promise<Run> {
   const fixture = new Fixture();
+  let client: Client | null = null;
+  let closed = false;
   try {
     const env = await fixture.env();
-    const client = new Client(Bun.spawn([binary, "acp"], { cwd: fixture.workspace, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
+    client = new Client(Bun.spawn([binary, "acp"], { cwd: fixture.workspace, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" }));
     await client.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
     const created = await client.request("session/new", { cwd: fixture.workspace, mcpServers: [] });
     const sessionId = created.answer.result.sessionId;
@@ -155,6 +171,7 @@ async function runAcp(): Promise<Run> {
     // Anything fx still sends after the answer shows up here.
     await Bun.sleep(300);
     const end = await client.close();
+    closed = true;
     if (end.exit !== 0 || end.stderr !== "") throw new Error(`fx acp exited ${end.exit}: ${end.stderr.slice(0, 300)}`);
     const events: Event[] = [START];
     const open = { body: "", event: null as Event | null };
@@ -178,36 +195,70 @@ async function runAcp(): Promise<Run> {
   } catch (err) {
     return { events: [], error: failure(err) };
   } finally {
+    // A failed run still ends its fx acp: close() ends its input and kills it after 5 s.
+    if (client && !closed) await client.close().catch(() => {});
     fixture.dispose();
   }
 }
 
-/// The markers of a line surface in the order they first appear in `shown`:
-/// each text's TE_TEXT_<n>, and a tool call's line by the file it names.
+/// Every marker of a line surface, in the order it appears in `shown`:
+/// each text's TE_TEXT_<n>, and a tool call's line by the file it names. A
+/// marker that shows twice is two events, so TLC sees a repeated line.
 function lineEvents(shown: string): Event[] {
-  const seen = new Set<string>();
   const events: Event[] = [];
   for (const match of shown.matchAll(/TE_TEXT_\d|read-me\.txt|edit-me\.txt/g)) {
     const token = match[0];
-    if (seen.has(token)) continue;
-    seen.add(token);
     if (token.startsWith("TE_TEXT_")) events.push(text(Number(token.slice(-1))));
     else events.push({ k: "tool", c: token === "read-me.txt" ? 1 : 2 });
   }
   return events;
 }
 
+/// How long fx ask may take; a hung fx ask fails this run, not the CI job.
+const ASK_LIMIT_MS = 60_000;
+
+/// The self-check's changes to fx ask's real output, as a wrapper that
+/// rewrote what fx printed would make them.
+const ASK_MUTANTS: Record<string, (output: string) => string> = {
+  // The final answer printed twice.
+  "final-answer-twice": (output) => {
+    const last = output.split("\n").filter((line) => line.trim()).at(-1) ?? "";
+    return `${output.replace(/\n*$/, "")}\n${last}\n`;
+  },
+  // The read tool's line printed again after the answer.
+  "tool-line-twice": (output) => {
+    const line = output.split("\n").find((entry) => entry.includes("read-me.txt")) ?? "";
+    return `${output.replace(/\n*$/, "")}\n${line.replace(/TE_TEXT_\d/g, "")}\n`;
+  },
+};
+
 /// fx ask: its text answer and its tool lines, written to one pipe in the
 /// order fx wrote them, then its exit.
-async function runAsk(): Promise<Run> {
+async function runAsk(mutant: string | null = null): Promise<Run> {
   const fixture = new Fixture();
   try {
     const env = await fixture.env();
+    // exec, so the time limit's kill reaches fx itself.
     const child = Bun.spawn(["/bin/sh", "-c", 'exec "$0" ask --no-save "$1" 2>&1', binary, PROMPT], {
       cwd: fixture.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
-    const [output, exit] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-    if (exit !== 0) throw new Error(`fx ask exited ${exit}: ${output.slice(-300)}`);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, ASK_LIMIT_MS);
+    const chunks: Uint8Array[] = [];
+    const reading = (async () => {
+      for await (const chunk of child.stdout as ReadableStream<Uint8Array>) chunks.push(chunk);
+    })();
+    const exit = await child.exited;
+    clearTimeout(timer);
+    // A process fx left behind can hold the pipe open, so stop reading soon after the exit.
+    await Promise.race([reading, Bun.sleep(2_000)]);
+    const raw = Buffer.concat(chunks).toString("utf8");
+    if (timedOut) throw new Error(`fx ask did not finish in ${ASK_LIMIT_MS / 1000} s: ${raw.slice(-300)}`);
+    if (exit !== 0) throw new Error(`fx ask exited ${exit}: ${raw.slice(-300)}`);
+    const output = mutant ? ASK_MUTANTS[mutant](raw) : raw;
     return { events: [START, ...lineEvents(output), END], error: null, output };
   } catch (err) {
     return { events: [], error: failure(err), output: "" };
@@ -233,7 +284,8 @@ async function runTui(): Promise<Run> {
     await Bun.sleep(500);
     const later = await session.captureFullScrollback();
     const before = lineEvents(settled);
-    const after = lineEvents(later).filter((event) => !before.some((seen) => seen.k === event.k && seen.c === event.c));
+    // The scrollback only grows, so the markers past the settled capture's are what showed later.
+    const after = lineEvents(later).slice(before.length);
     return { events: [START, ...before, END, ...after], error: null, output: later };
   } catch (err) {
     return { events: [], error: failure(err), output: "" };
@@ -388,6 +440,11 @@ async function main(): Promise<number> {
       if (!surfaces.includes(surface)) continue;
       await check(`${surface} mutant drop-tool-end`, surface, await runSdk(surface, "drop-tool-end"), "REJECTED", "ResultAfterCall");
       await check(`${surface} mutant late-text`, surface, await runSdk(surface, "late-text"), "REJECTED", "NothingAfterEnd");
+      await check(`${surface} mutant double-final-text`, surface, await runSdk(surface, "double-final-text"), "REJECTED", "TurnEvents");
+    }
+    if (surfaces.includes("ask")) {
+      await check("ask mutant final-answer-twice", "ask", await runAsk("final-answer-twice"), "REJECTED", "TurnEvents");
+      await check("ask mutant tool-line-twice", "ask", await runAsk("tool-line-twice"), "REJECTED", "ResultAfterCall");
     }
     const tui = runs.tui;
     if (tui && !tui.error) {

@@ -518,6 +518,8 @@ export interface FxSharedOptions<Event> {
   gatewayChatUrl?: string;
   /** Receives runtime diagnostics separately from model output. */
   onEvent?: (event: Event) => void;
+  /** Answers the permission question libfx asks before a tool call, with an option id from the request, such as `"allow_once"` or `"reject_once"`. Without it, the SDK answers `"allow_once"`. Returning nothing, returning an id the request does not offer, or throwing, refuses the call. */
+  onPermission?: (request: unknown) => string | null | undefined | Promise<string | null | undefined>;
 }
 
 /** Where a Node.js factory's backend comes from. */
