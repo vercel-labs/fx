@@ -15,6 +15,7 @@
 //! text about the tools that agent may use, so a command can find a tool and
 //! learn its arguments the same way.
 const std = @import("std");
+const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const json_depth = @import("../shared/json_depth.zig");
 const server_json_depth = @import("../mcp/server_json_depth.zig");
@@ -38,7 +39,7 @@ pub const exit = struct {
     /// No running fx shell command to reach: outside fx, after the command
     /// ended, no shell call followed within 2 minutes, or another fx version.
     pub const unavailable: u8 = 3;
-    /// Too many calls are running; nothing ran.
+    /// fx had no room for the call within its wait; nothing ran.
     pub const busy: u8 = 4;
     /// Permission was not granted; nothing ran.
     pub const denied: u8 = 5;
@@ -51,7 +52,7 @@ pub const Reply = struct {
     bytes: []const u8,
 };
 
-pub const CallError = error{ MalformedReply, UnsupportedReply, ConnectionLost, OutOfMemory };
+pub const CallError = error{ MalformedReply, UnsupportedReply, ConnectionLost, OutOfMemory, FxBusy };
 
 /// What `fx mcp call` was asked: a tool to run, or a question about tools.
 pub const Command = union(enum) {
@@ -74,7 +75,7 @@ pub fn call(
     operation: wire.Operation,
 ) (CallError || std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError)!Reply {
     const address = try std.Io.net.UnixAddress.init(socket_path);
-    const stream = try address.connect(io);
+    const stream = try connect(io, &address, capability_mod.roomWaitMs());
     defer stream.close(io);
     var write_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &write_buffer);
@@ -94,6 +95,30 @@ pub fn call(
         error.EndOfStream, error.ReadFailed => return error.ConnectionLost,
     };
     return .{ .header = header, .bytes = bytes };
+}
+
+/// Whether a listen queue that is full refuses a new connection, as on macOS,
+/// rather than making it wait, as on Linux.
+const full_queue_refuses = builtin.target.os.tag.isDarwin();
+
+/// Connects to the bridge. A bridge with its most connections open lets new
+/// clients wait in its listen queue. Where a full queue refuses a connection,
+/// the client connects again, with a growing pause, for up to `wait_ms`, then
+/// fails with `error.FxBusy`. A refused connection sent nothing, so this
+/// never sends a request twice.
+fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || error{FxBusy})!std.Io.net.Stream {
+    if (comptime !full_queue_refuses) return address.connect(io);
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var pause_ms: u64 = 20;
+    while (true) {
+        return address.connect(io) catch |err| {
+            if (err != error.ConnectionRefused) return err;
+            if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
+            io_mod.sleep(pause_ms * std.time.ns_per_ms);
+            pause_ms = @min(pause_ms * 2, 500);
+            continue;
+        };
+    }
 }
 
 /// Reads all of `file` as the arguments text. A read that fails or ends on a
@@ -260,6 +285,12 @@ pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Co
         error.UnsupportedReply => {
             try err.writeAll("fx mcp call: the running fx session is another fx version. Run the fx that started the session, or restart the session with this one.\n");
             return exit.unavailable;
+        },
+        error.FxBusy => {
+            try err.writeAll("fx mcp call: fx did not take this call within ");
+            try capability_mod.formatWait(capability_mod.roomWaitMs(), err);
+            try err.print(": it already had {d} fx mcp call requests open in this process and a full queue, or it stopped answering. Nothing ran; run it again when its calls finish.\n", .{mcp_call.max_entries});
+            return exit.busy;
         },
         error.ConnectionLost, error.MalformedReply => {
             try err.print("fx mcp call: the connection to fx was lost ({s}). The call may have run; check its effect before running it again.\n", .{@errorName(e)});
@@ -759,4 +790,40 @@ test "a shape summary of a million nested arrays says so, parses nothing, and al
     const summary = try shapeSummary(arena_state.allocator(), bytes);
     try std.testing.expectEqualStrings("wrote 2000000 bytes, nested more than 128 levels deep", summary);
     try std.testing.expect(counting.requested_bytes < 64 * 1024);
+}
+
+test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
+    if (comptime !full_queue_refuses) return error.SkipZigTest;
+    const io = std.testing.io;
+    // A short path: a socket path has at most 104 bytes on macOS.
+    var suffix: [8]u8 = undefined;
+    io.random(&suffix);
+    const path = try std.testing.allocator.print("/tmp/fxmc-{s}.sock", .{std.fmt.bytesToHex(suffix, .lower)});
+    defer std.testing.allocator.free(path);
+    // Ignored: the listener may not have made the file, and one left in /tmp does no harm.
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{ .kernel_backlog = 1 });
+    defer listener.deinit(io);
+    // Fill the queue with connections the listener never accepts.
+    var queued: [8]?std.Io.net.Stream = @splat(null);
+    defer for (queued) |stream| if (stream) |value| value.close(io);
+    for (&queued) |*slot| slot.* = address.connect(io) catch break;
+    try std.testing.expectError(error.ConnectionRefused, address.connect(io));
+
+    // Full for the whole wait: busy.
+    try std.testing.expectError(error.FxBusy, connect(io, &address, 100));
+
+    // Room comes while it waits: it connects.
+    const Accepter = struct {
+        fn run(server: *std.Io.net.Server) void {
+            io_mod.sleep(150 * std.time.ns_per_ms);
+            const stream = server.accept(std.testing.io) catch return;
+            stream.close(std.testing.io);
+        }
+    };
+    const accepter = try std.Thread.spawn(.{}, Accepter.run, .{&listener});
+    defer accepter.join();
+    const stream = try connect(io, &address, 5_000);
+    stream.close(io);
 }

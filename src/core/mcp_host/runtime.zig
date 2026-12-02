@@ -4682,6 +4682,47 @@ test "a call in flight keeps an idle server up" {
     try testing.expectEqual(@as(?engine.Outcome, .cancelled), outcome);
 }
 
+test "a call past the most calls its server's engine takes fails at once as ServerFull" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+
+    // The fake never answers a call that mentions "slow", so a call holds its
+    // place until it is cancelled.
+    const Caller = struct {
+        fn run(runtime: *Runtime, cancel: *std.atomic.Value(bool), full: *std.atomic.Value(u32)) void {
+            var ca: std.heap.ArenaAllocator = .init(testing.allocator);
+            defer ca.deinit();
+            _ = runtime.call(ca.allocator(), "fake", "echo", "{\"text\":\"slow\"}", cancel, null) catch |err| {
+                if (err == error.ServerFull) _ = full.fetchAdd(1, .acq_rel);
+            };
+        }
+    };
+    // One more call than the engine takes for one server.
+    const calls = mcp.core.engine.max_calls + 1;
+    var cancel: std.atomic.Value(bool) = .init(false);
+    var full: std.atomic.Value(u32) = .init(0);
+    var callers: [calls]std.Thread = undefined;
+    for (&callers) |*caller| caller.* = try std.Thread.spawn(.{}, Caller.run, .{ &r, &cancel, &full });
+    defer {
+        cancel.store(true, .release);
+        for (callers) |caller| caller.join();
+    }
+
+    const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + 10_000;
+    while (full.load(.acquire) == 0) {
+        if (std.Io.Clock.awake.now(testing.io).toMilliseconds() > deadline) return error.TestTimedOut;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+    // Only the one past the limit ends; the others still hold their places.
+    try testing.io.sleep(.fromMilliseconds(200), .awake);
+    try testing.expectEqual(@as(u32, 1), full.load(.acquire));
+}
+
 test "a reload keeps a server whose config is the same on its process, and restarts the changed ones" {
     var f: Fixture = undefined;
     try f.init();
