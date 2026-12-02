@@ -5117,7 +5117,8 @@ describe("acp: model-independent", () => {
           const asked = client.rawLines
             .map((line) => JSON.parse(line))
             .filter((message) => message.method === "session/request_permission")
-            .map((message) => message.params.toolCall.toolCallId)
+            // A child's question names its call as `subagent:<name>:<call id>`.
+            .map((message) => String(message.params.toolCall.toolCallId).split(":").pop())
             .filter((id) => id !== "sub_mode_call");
           expect(asked).toEqual([...direction.asked]);
           expect(existsSync(join(root.workspace, "child-one.txt"))).toBe(direction.written === "child-one.txt");
