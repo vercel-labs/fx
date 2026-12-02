@@ -7607,10 +7607,8 @@ pub const TranscriptRuntime = struct {
             null;
         defer if (projected_shell_result) |value| alloc.free(value);
         const presentation_result = projected_shell_result orelse (result.display_output orelse result.output);
-        var check_arena = std.heap.ArenaAllocator.init(alloc);
-        defer check_arena.deinit();
         const check_found_command_ended = shell_command and
-            try agent_tool_presentation.checkFoundCommandEnded(check_arena.allocator(), call, result.output);
+            try agent_tool_presentation.checkFoundCommandEnded(call, result.output);
         const command_artifact_handle = if (!deferred and
             !permission_denied and
             activity_kind == .command and
