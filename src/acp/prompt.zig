@@ -2152,7 +2152,7 @@ pub fn handlePromptWithInputId(
     var hook_bridge: libfx_hooks.Bridge = undefined;
     // A load of this session can set its hooks while a turn runs.
     const observer_hooks = hooks: {
-        session.waiting_prompts.lock();
+        server.lockLine(session);
         defer session.waiting_prompts.unlock();
         break :hooks session.observer_hooks;
     };
