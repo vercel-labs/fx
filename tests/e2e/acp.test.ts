@@ -4797,6 +4797,18 @@ describe("acp: model-independent", () => {
         { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt" },
         { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt" },
       ] as const;
+      // Reads the client's lines until `done` holds. Only a read answers a permission question.
+      const readUntil = async (client: AcpClient, label: string, done: () => boolean) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!done()) {
+          if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+          try {
+            await client.readLine(500);
+          } catch (err) {
+            if (!(err instanceof AcpReadTimeoutError)) throw err;
+          }
+        }
+      };
       for (const direction of directions) {
         const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
         const heldSecond = deferred<Response>();
@@ -4812,16 +4824,13 @@ describe("acp: model-independent", () => {
           await startAutoSession(client);
           await client.request("session/set_mode", { modeId: direction.start }, 4);
           sendPrompt(client, 5, "Write mid-one.txt, then mid-two.txt.");
-          await waitForCondition(
-            "the turn's second Gateway request",
-            () => gateway.requests.length === 2,
-            TIMEOUT,
-          );
+          await readUntil(client, "the turn's second Gateway request", () => gateway.requests.length === 2);
           const changed = await client.request("session/set_mode", { modeId: direction.change }, 6) as any;
           expect(changed.error).toBeUndefined();
           heldSecond.resolve(fakeGatewayToolCall("mid_two", "write_file", { path: "mid-two.txt", content: "two\n" }));
-          await waitForCondition("the prompt's answer", () => rawResponse(client!, 5) !== undefined, TIMEOUT);
-          expect(rawResponse(client, 5).result.stopReason).toBe("end_turn");
+          const answer = await readResponse(client, 5);
+          expect(answer.error).toBeUndefined();
+          expect(answer.result.stopReason).toBe("end_turn");
           const asked = client.rawLines
             .map((line) => JSON.parse(line))
             .filter((message) => message.method === "session/request_permission")
@@ -14234,8 +14243,8 @@ describe("acp: model-independent", () => {
         expect(listed.error).toBeUndefined();
         expect(Array.isArray(listed.result.sessions)).toBe(true);
 
-        // set_config_option is answered during a turn; the turn keeps its own
-        // settings, so the change applies from the next turn.
+        // set_config_option is answered during a turn. A mode change reaches the turn's next
+        // action (the mid-turn mode test checks it); the other settings apply from the next turn.
         client.send({
           jsonrpc: "2.0",
           id: 98,

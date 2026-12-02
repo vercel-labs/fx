@@ -3232,6 +3232,16 @@ fn acpCacheWarmer(proc: *server.Host, session: *server.ActiveSessionState) ?*@im
     return session.session_rt.cacheWarmer();
 }
 
+/// The session's permission mode now. `selectSessionMode` writes it under
+/// `subagent_authority_mutex`, so this read takes that lock too and holds nothing else.
+/// `tests/tla/acp/AcpPermissionModes.tla` ActionUsesModeInForce pins the rule.
+fn acpSnapshotRootPermissionMode(raw_ctx: *anyopaque) PermissionMode {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer ctx.host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return ctx.session.permission_mode;
+}
+
 fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
     const session = ctx.session;
     session.capture_home = if (!ctx.session.workspace_capture)
@@ -3269,6 +3279,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .describe_tool_action_completed = describeToolActionCompleted,
         .describe_tool_action_denied = describeToolActionDenied,
         .permission_target_for_call = permissionTargetForCall,
+        .snapshot_root_permission_mode = acpSnapshotRootPermissionMode,
         .execute_tool_call = executeToolCall,
         .publish_committed_file_handoff = publishCommittedFileHandoff,
         .publish_deferred_tool_completion = publishDeferredToolCompletion,
