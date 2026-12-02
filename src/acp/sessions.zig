@@ -828,6 +828,12 @@ fn followSharedSession(
     const main_record = server.holdMain(session);
     defer main_record.drop();
     if (main_record.connection_id == state.connection_id) return false;
+    // A session whose close has begun takes no joiner, and its request changes nothing. `joinSession`
+    // looks again in the hold that lists the joiner.
+    if (server.closeDecided(session)) {
+        try state.writer.writeError(alloc, msg.id, server.closingSessionRefused(session_id));
+        return true;
+    }
     if (requested_system_prompt) |text| switch (commitClientSystemPrompt(session, text)) {
         .unchanged, .applied => {},
         .save_failed => |err| {
@@ -874,6 +880,9 @@ fn joinSession(
     defer if (kind.replaysHistory()) session.session_write_mutex.unlock(io_mod.getIo());
     session.audience_mutex.lockUncancelable(io_mod.getIo());
     defer session.audience_mutex.unlock(io_mod.getIo());
+    // The decision to close is made in a hold of this lock, so a join either comes before it, and the
+    // closer sees this member, or sees the mark (`close_decided`) and is refused.
+    if (session.close_decided) return state.writer.writeError(alloc, msg.id, server.closingSessionRefused(session.session_id));
     // The joiner's record is made first: the replay writes through it while the audience lock is held.
     try server.reserveMemberLocked(session, state.host.alloc);
     try state.memberships.ensureUnusedCapacity(state.alloc, 1);
@@ -5090,6 +5099,37 @@ test "a joiner's first clients list names both clients, comes before its load an
     const answer_at = std.mem.find(u8, joiner_frames.bytes.items, "\"sh.fx/cwd\"") orelse return error.TestExpectedEqual;
     try std.testing.expect(list_at < answer_at);
     try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"clients\":[{\"clientId\":\"c1\",\"main\":true},{\"clientId\":\"c2\",\"main\":false}]") != null);
+}
+
+test "a load of a session whose last client closed it gets -32002 with a load-again message and joins nothing" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var owner_frames = JoinFrames{ .alloc = alloc };
+    defer owner_frames.deinit();
+    var joiner_frames = JoinFrames{ .alloc = alloc };
+    defer joiner_frames.deinit();
+    var owner = try joinTestState(alloc, &test_host, &owner_frames, "/tmp/workspace");
+    owner.connection_id = 1;
+    defer owner.deinit();
+    const session = try openJoinSession(&owner);
+    // The owner, the last member, closes the session: its close is decided before it starts.
+    try std.testing.expect(!server.leaveMember(&owner, session, .closed));
+
+    var joiner = try joinTestState(alloc, &test_host, &joiner_frames, "/tmp/elsewhere");
+    joiner.connection_id = 2;
+    defer joiner.deinit();
+    var load_msg = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/load",
+        .params_raw = "{\"sessionId\":\"session_joined\",\"cwd\":\"/elsewhere\",\"mcpServers\":[]}",
+    };
+    try handleLoadSession(&joiner, alloc, &load_msg);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"code\":-32002") != null);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "Session is closing; load it again") != null);
+    try std.testing.expect(std.mem.find(u8, joiner_frames.bytes.items, "\"sessionId\":\"session_joined\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), joiner.memberships.items.len);
+    server.closeSession(&owner, session);
 }
 
 test "a resume joins a session another connection has open, with no replay" {
