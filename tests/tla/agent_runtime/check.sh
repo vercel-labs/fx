@@ -98,8 +98,13 @@
 #
 # turn-events*.cfg check what the loop tells a front end through
 # AgentRuntimeDeps.emit: in order, every event, and its lent payload freed
-# once, by the loop. turn-events-today.cfg is fx before it, whose push_event
-# and push_diff_block took the loop's payload (LoopFrees). Each
+# once, by the loop; and what the client sees of the turn: one turn at a
+# time, one end, each ask resolved once, each tool result after its call,
+# nothing after the end, a cancel that ends the turn, and, in libfx mode, a
+# cancel that hands the queued steers back. turn-events.cfg is fx acp and fx
+# ask, turn-events-queued.cfg the TUI, and turn-events-libfx.cfg the Node
+# addon and fx-core.wasm. turn-events-today.cfg is fx before emit, whose
+# push_event and push_diff_block took the loop's payload (LoopFrees). Each
 # turn-events-mutation-*.cfg plants one defect, checked against the rule it
 # names alone:
 #
@@ -108,9 +113,21 @@
 #   no-free           the loop never frees what it emitted                NoLeak
 #   drop-kind         a front end drops notices                           Complete
 #   bypass-queue      the TUI shows text ahead of its queue               InOrder
+#   second-turn       a second prompt starts a turn while one runs        OneTurnAtATime
+#   double-end        the loop emits the end twice                        EndsOnce
+#   answer-twice      a cancel resolves the ask, and its answer counts    AskResolvedOnce
+#   result-first      the first call's result comes before the call       ResultAfterCall
+#   late-event        text comes after the end                            NothingAfterEnd
+#   cancel-ignored    the loop runs on after a cancel                     CancelEnds
+#   drop-steers       a cancelled libfx turn drops its queued steers      CancelHandsBack
 #
-# TurnEventsTrace.tla checks turns of the built fx binary against that model;
-# tests/tla/drivers/agent_runtime/turn_events.ts runs it.
+# Each of the last seven also has a turn-events-mutation-<name>-others.cfg,
+# which must pass: the defect breaks only the rule it names.
+#
+# TurnEventsTrace.tla checks turns of the built fx binary against that model,
+# after TurnEventsRules.tla checks each turn against the rules of
+# TurnRules.tla; tests/tla/drivers/agent_runtime/turn_events.ts runs both on
+# fx acp, fx ask, the TUI, the Node addon, and fx-core.wasm.
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -177,10 +194,25 @@ ResponseLanguage response-language-mutation-retry-twice OneCorrection
 ResponseLanguage response-language-mutation-tools-reject CallsKept
 MCTurnEvents turn-events -
 MCTurnEvents turn-events-queued -
+MCTurnEvents turn-events-libfx -
 MCTurnEvents turn-events-today LoopFrees
 MCTurnEvents turn-events-mutation-keep-lent MemorySafe
 MCTurnEvents turn-events-mutation-free-in-front MemorySafe
 MCTurnEvents turn-events-mutation-no-free NoLeak
 MCTurnEvents turn-events-mutation-drop-kind Complete
 MCTurnEvents turn-events-mutation-bypass-queue InOrder
+MCTurnEvents turn-events-mutation-second-turn OneTurnAtATime
+MCTurnEvents turn-events-mutation-second-turn-others -
+MCTurnEvents turn-events-mutation-double-end EndsOnce
+MCTurnEvents turn-events-mutation-double-end-others -
+MCTurnEvents turn-events-mutation-answer-twice AskResolvedOnce
+MCTurnEvents turn-events-mutation-answer-twice-others -
+MCTurnEvents turn-events-mutation-result-first ResultAfterCall
+MCTurnEvents turn-events-mutation-result-first-others -
+MCTurnEvents turn-events-mutation-late-event NothingAfterEnd
+MCTurnEvents turn-events-mutation-late-event-others -
+MCTurnEvents turn-events-mutation-cancel-ignored CancelEnds
+MCTurnEvents turn-events-mutation-cancel-ignored-others -
+MCTurnEvents turn-events-mutation-drop-steers CancelHandsBack
+MCTurnEvents turn-events-mutation-drop-steers-others -
 VERDICTS
