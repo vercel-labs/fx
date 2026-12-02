@@ -41,10 +41,17 @@
 (*   answer-twice      a cancel resolves the ask, and its answer counts too *)
 (*   result-first      the first call's result comes before the call       *)
 (*   late-event        text comes after the end                            *)
-(*   cancel-ignored    the loop runs on after a cancel                     *)
+(*   cancel-as-done    the end of a cancelled turn says it is done         *)
 (*   drop-steers       a cancelled libfx turn drops its queued steers      *)
-(* Each of the last seven has a turn-events-mutation-<name>-others config  *)
+(*   cancel-late       the loop runs the rest of the turn after a cancel   *)
+(*   cancel-hang       the loop emits nothing after a cancel, not the end  *)
+(*   no-end            the loop never emits the end                        *)
+(*   result-twice      the loop emits each tool_end twice                  *)
+(* Each of the last eleven has a turn-events-mutation-<name>-others config *)
 (* too, which checks that every other rule still holds.                    *)
+(*                                                                         *)
+(* LiveSpec adds the loop's fairness: an enabled emit, return, and drain   *)
+(* happen, and a client answers an open ask. CancelledTurnEnds needs it.   *)
 (*                                                                         *)
 (* Script is what the loop emits when nothing cancels the turn. A run of  *)
 (* the real fx through tests/tla/drivers/agent_runtime/turn_events.ts     *)
@@ -100,11 +107,13 @@ VARIABLES
     handedBack, \* the steers the end handed back to the host
     waiting,    \* the permission ask the loop waits on, 0 for none
     resolved,   \* [AskIds -> Nat]: how often each ask was answered or cancelled
-    openCall    \* the tool call the loop has open, 0 for none
+    openCall,   \* the tool call the loop has open, 0 for none
+    cutCall,    \* the tool call the loop had open when the client cancelled
+    stray       \* after a cancel, the loop emitted more than the end and that call's end
 
 vars == <<n, ev, pos, extra, inEmit, buf, freedBy, copy, aliased, queue,
           shown, bad, open, ended, reason, cancel, cancelAt, prompted,
-          steers, handedBack, waiting, resolved, openCall>>
+          steers, handedBack, waiting, resolved, openCall, cutCall, stray>>
 
 \* What the client got, in order.
 Sent == [j \in 1..Len(shown) |-> ev[shown[j]]]
@@ -121,6 +130,7 @@ Init ==
     /\ cancel = FALSE /\ cancelAt = "none" /\ prompted = FALSE
     /\ steers = 0 /\ handedBack = 0
     /\ waiting = 0 /\ resolved = [a \in AskIds |-> 0] /\ openCall = 0
+    /\ cutCall = 0 /\ stray = FALSE
 
 \* The first tool call in Script, for result-first.
 FirstStart == CHOOSE j \in 1..Max :
@@ -134,17 +144,22 @@ Planned(p) ==
     ELSE IF Mutation = "result-first" /\ p = FirstEnd THEN Script[FirstStart]
     ELSE Script[p]
 
-\* The loop stops after a cancel, unless cancel-ignored plants that it
-\* runs on.
-Stopping == cancel /\ ~ended /\ Mutation # "cancel-ignored"
+\* After a cancel, the loop ends the call it has open and then the turn.
+\* cancel-late plants that it runs on to the end of Script instead, and
+\* cancel-hang that it emits nothing more.
+Stopping == cancel /\ ~ended /\ Mutation \notin {"cancel-late", "cancel-hang"}
+
+\* no-end plants a loop that never emits the end.
+Unended(e) == IF Mutation = "no-end" /\ e.k = "end" THEN None ELSE e
 
 NextEvent ==
     IF extra # None THEN extra
     ELSE IF ended THEN None
+    ELSE IF cancel /\ Mutation = "cancel-hang" THEN None
     ELSE IF Stopping
-         THEN IF openCall # 0 THEN [k |-> "tool_end", c |-> openCall]
-              ELSE [k |-> "end", c |-> 0]
-    ELSE IF pos <= Max THEN Planned(pos)
+         THEN Unended(IF openCall # 0 THEN [k |-> "tool_end", c |-> openCall]
+                      ELSE [k |-> "end", c |-> 0])
+    ELSE IF pos <= Max THEN Unended(Planned(pos))
     ELSE None
 
 \* The front end gets the loop's own payload, which it then owns: before
@@ -170,12 +185,17 @@ Emit ==
        /\ extra' = IF extra # None THEN None
                    ELSE IF first /\ Mutation = "late-event" THEN [k |-> "text", c |-> 0]
                    ELSE IF first /\ Mutation = "double-end" THEN e
+                   ELSE IF k = "tool_end" /\ Mutation = "result-twice" THEN e
                    ELSE None
        /\ open' = IF k = "start" THEN TRUE ELSE IF first THEN FALSE ELSE open
        /\ ended' = (ended \/ first)
-       /\ reason' = IF first THEN (IF Stopping THEN "cancelled" ELSE "done") ELSE reason
-       /\ handedBack' = IF first /\ Stopping /\ Libfx /\ Mutation # "drop-steers"
+       /\ reason' = IF first THEN (IF cancel /\ Mutation # "cancel-as-done" THEN "cancelled" ELSE "done")
+                     ELSE reason
+       /\ handedBack' = IF first /\ cancel /\ Libfx /\ Mutation # "drop-steers"
                         THEN steers ELSE handedBack
+       \* An extra event is another rule's planted defect, so it is left to that rule.
+       /\ stray' = (stray \/ (cancel /\ ~ended /\ extra = None
+                              /\ ~(k = "end" \/ (k = "tool_end" /\ e.c = cutCall))))
        /\ waiting' = IF k = "ask" THEN e.c ELSE waiting
        /\ openCall' = IF k = "tool_start" THEN e.c
                       ELSE IF k = "tool_end" /\ e.c = openCall THEN 0
@@ -198,7 +218,7 @@ Emit ==
                        /\ freedBy' = [freedBy EXCEPT ![i] = "front"]
                   ELSE /\ buf' = [buf EXCEPT ![i] = "live"]
                        /\ freedBy' = freedBy
-       /\ UNCHANGED <<bad, cancel, cancelAt, prompted, steers, resolved>>
+       /\ UNCHANGED <<bad, cancel, cancelAt, prompted, steers, resolved, cutCall>>
 
 \* emit returns, and the loop frees the payload, unless it handed it over
 \* under the old rule.
@@ -216,7 +236,7 @@ Return ==
                     /\ UNCHANGED bad
     /\ UNCHANGED <<n, ev, pos, extra, copy, aliased, queue, shown, open,
                    ended, reason, cancel, cancelAt, prompted, steers,
-                   handedBack, waiting, resolved, openCall>>
+                   handedBack, waiting, resolved, openCall, cutCall, stray>>
 
 \* The TUI's screen thread shows the head of its queue and frees what it
 \* held, at any time, also while the loop is in an emit call.
@@ -238,17 +258,17 @@ Drain ==
                     /\ UNCHANGED <<buf, freedBy, bad>>
     /\ UNCHANGED <<n, ev, pos, extra, inEmit, aliased, open, ended, reason,
                    cancel, cancelAt, prompted, steers, handedBack, waiting,
-                   resolved, openCall>>
+                   resolved, openCall, cutCall, stray>>
 
 LoopVars == <<n, ev, pos, inEmit, buf, freedBy, copy, aliased, queue, shown,
-              bad, open, ended, reason, handedBack, openCall>>
+              bad, open, ended, reason, handedBack, openCall, stray>>
 
 \* The client answers the ask the loop waits on.
 Answer ==
     /\ waiting # 0
     /\ resolved' = [resolved EXCEPT ![waiting] = @ + 1]
     /\ waiting' = 0
-    /\ UNCHANGED <<cancel, cancelAt, prompted, steers, extra>>
+    /\ UNCHANGED <<cancel, cancelAt, prompted, steers, extra, cutCall>>
     /\ UNCHANGED LoopVars
 
 \* The client cancels the turn, while it runs or after it ended. A cancel
@@ -258,6 +278,7 @@ Cancel ==
     /\ Clients /\ ~cancel /\ (open \/ ended)
     /\ cancel' = TRUE
     /\ cancelAt' = IF ended THEN "after" ELSE "open"
+    /\ cutCall' = openCall
     /\ IF waiting # 0
        THEN /\ resolved' = [resolved EXCEPT ![waiting] = @ + 1]
             /\ waiting' = IF Mutation = "answer-twice" THEN waiting ELSE 0
@@ -271,19 +292,23 @@ Prompt ==
     /\ Clients /\ open /\ ~prompted /\ extra = None
     /\ prompted' = TRUE
     /\ extra' = IF Mutation = "second-turn" THEN [k |-> "start", c |-> 0] ELSE None
-    /\ UNCHANGED <<cancel, cancelAt, steers, waiting, resolved>>
+    /\ UNCHANGED <<cancel, cancelAt, steers, waiting, resolved, cutCall>>
     /\ UNCHANGED LoopVars
 
 \* The client steers the running turn, which queues the steer.
 Steer ==
     /\ Clients /\ open /\ ~cancel /\ steers < MaxSteers
     /\ steers' = steers + 1
-    /\ UNCHANGED <<cancel, cancelAt, prompted, waiting, resolved, extra>>
+    /\ UNCHANGED <<cancel, cancelAt, prompted, waiting, resolved, extra, cutCall>>
     /\ UNCHANGED LoopVars
 
 Next == Emit \/ Return \/ Drain \/ Answer \/ Cancel \/ Prompt \/ Steer
 
 Spec == Init /\ [][Next]_vars
+
+\* The loop's fairness: an enabled emit, return, or drain happens, and a client
+\* answers an ask the loop waits on.
+LiveSpec == Spec /\ WF_vars(Emit) /\ WF_vars(Return) /\ WF_vars(Drain) /\ WF_vars(Answer)
 
 Done == ended /\ inEmit = 0 /\ queue = <<>> /\ extra = None
 
@@ -304,7 +329,8 @@ TypeOK ==
     /\ steers \in 0..MaxSteers /\ handedBack \in 0..MaxSteers
     /\ waiting \in AskIds \cup {0}
     /\ resolved \in [AskIds -> 0..2]
-    /\ openCall \in Calls
+    /\ openCall \in Calls /\ cutCall \in Calls
+    /\ stray \in BOOLEAN
 
 \* Nothing is read after it was freed, and nothing is freed twice.
 MemorySafe == ~bad
@@ -336,6 +362,13 @@ AskResolvedOnce ==
 
 \* A cancel while the turn runs ends it, as cancelled.
 CancelEnds == (ended /\ cancelAt = "open") => reason = "cancelled"
+
+\* After a cancel, the loop emits nothing but the end and the end of the
+\* tool call it had open.
+StopsAfterCancel == ~stray
+
+\* A turn cancelled while it runs ends, under LiveSpec's fairness.
+CancelledTurnEnds == (cancelAt = "open") ~> ended
 
 \* In libfx mode, the end of a cancelled turn hands every queued steer back
 \* to the host.

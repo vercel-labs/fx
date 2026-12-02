@@ -91,7 +91,11 @@
 # (TurnEvents*, TurnRules.tla, MCTurnEvents.tla, and turn-events*), the
 # driver and its runners (tests/tla/drivers/agent_runtime/turn_events*), the
 # ACP client it loads (tests/tla/drivers/acp/turn_events/), or the shared
-# driver code in tests/tla/drivers/lib/.
+# driver code in tests/tla/drivers/lib/. The same builds then run libfx's
+# socket driver (tests/tla/drivers/libfx/sockets.ts), which a change to its
+# model (tests/tla/libfx/), the driver, or the rules it checks
+# (src/core/tooling/host_tool_runtime.zig, src/core/tooling/tool_admission.zig)
+# also starts.
 #
 # All seven run when the change touches build.zig, build.zig.zon,
 # .github/workflows/ci.yml, this script, or scripts/ci-diff-base.sh, which picks
@@ -304,6 +308,8 @@ while IFS= read -r -d '' path; do
       require_turns "$path: turn event model changed" ;;
     tests/tla/drivers/agent_runtime/turn_events* | tests/tla/drivers/acp/turn_events/* | tests/tla/drivers/lib/*)
       require_turns "$path: turn event driver or its shared code changed" ;;
+    tests/tla/libfx/* | tests/tla/drivers/libfx/* | src/core/tooling/host_tool_runtime.zig | src/core/tooling/tool_admission.zig)
+      require_turns "$path: libfx's socket model, its driver, or the rules it checks changed" ;;
   esac
 done < "$tmp"
 
