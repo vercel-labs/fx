@@ -8,6 +8,9 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runTlc, sha256File, sha256Text, TLA_ROOT, writeJson } from "../lib/tlc";
+import { targetModule } from "../lib/context";
+
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 /// One `sessions_v2_stream` decision, or the session log fx left ("disk").
 /// Fields a phase does not use are false, 0 or empty.
@@ -89,9 +92,7 @@ export function diskTurn(folder: string): { calls: string[]; stamps: number[]; w
   let written: number[] = [];
   let superseded = 0;
   let ended = false;
-  for (const line of readFileSync(join(folder, "log.jsonl"), "utf8").split("\n")) {
-    if (!line) continue;
-    const value = JSON.parse(line);
+  for (const value of parseCompleteJsonlLines(readFileSync(join(folder, "log.jsonl"), "utf8"))) {
     if (value.kind === "turn_committed" || value.kind === "turn_interrupted") ended = true;
     if (value.kind !== "item") continue;
     if (value.type === "superseded") {

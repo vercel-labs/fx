@@ -235,13 +235,14 @@ class DetectCiNeedTests(unittest.TestCase):
             acp=True,
         )
 
-    def test_the_saved_session_helpers_need_the_subagent_and_transcript_window_checks(self) -> None:
+    def test_the_saved_session_helpers_need_the_subagent_transcript_window_and_acp_checks(self) -> None:
         self.commit_each(
             ("tests/e2e/saved-sessions.ts",),
             libfx=False,
             mcp=False,
             transcript_window=True,
             subagent=True,
+            acp=True,
         )
 
     def test_subagent_and_session_write_paths_need_only_that_check(self) -> None:
