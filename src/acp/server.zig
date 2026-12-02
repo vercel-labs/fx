@@ -11275,6 +11275,77 @@ test "a last member that leaves as a follower after a stale read still runs its 
     try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
 }
 
+// X104. The last holder's input ends with keep, so it waits for the kept turn before it closes the
+// session. A client that joins during that wait keeps the session open: the close looks at the
+// members again after the wait (`tests/tla/acp/AcpSessionStaysOpen.tla` StaysOpenWhileMember,
+// mutant-b-wait-no-recheck).
+test "a client that joins while the last holder waits for its kept turn keeps the session" {
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var follower_wire = AnswerWire{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var joiner_wire = AnswerWire{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .connection_id = 2,
+        .extensions = .initMany(&.{.keep_turn_on_disconnect}),
+    };
+    defer follower.deinit();
+    var joiner = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&joiner_wire, AnswerWire.write),
+        .connection_id = 3,
+    };
+    defer joiner.deinit();
+    const session = try openAnswerSession(alloc, &state, &follower);
+
+    try claimTurnForTest(&state, alloc, session);
+    var worker = LastLeaveWorker{ .session = session, .wait_for_cancel = false };
+    session.prompt.?.thread = try std.Thread.spawn(.{}, LastLeaveWorker.run, .{&worker});
+    var reap_gate = prompt_test_controls.Gate{};
+    prompt_test_controls.reap_gate = &reap_gate;
+    defer prompt_test_controls.reap_gate = null;
+
+    // The owner leaves first and lets go. The follower, which keeps, is then the last member, and its
+    // end waits for the kept turn on its own thread, as a socket connection's end does.
+    try std.testing.expect(leaveMember(&state, session, .left));
+    releaseMembershipForSession(&state, session, .left);
+    const Leaver = struct {
+        fn run(leaver: *ServerState) void {
+            detachFollower(leaver, "session_answers", .left);
+        }
+    };
+    const leaver = try std.Thread.spawn(.{}, Leaver.run, .{&follower});
+    reap_gate.awaitReached();
+    // A client joins during the wait.
+    try joinMemberForTest(session, &joiner);
+    reap_gate.release();
+    worker.release.store(true, .release);
+    leaver.join();
+
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    try std.testing.expect(!session.closed);
+    try std.testing.expect(findMemberLocked(session, joiner.connection_id) != null);
+}
+
 test "a queued prompt's answer is written on the connection that sent it, not on the owner's" {
     const alloc = std.testing.allocator;
     var test_host = testHost(alloc);
