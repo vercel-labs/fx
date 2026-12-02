@@ -890,12 +890,12 @@ const long_wait_ms = 10_000;
 const quick_wait_ms = 20;
 /// The quiet window after a cancel, long enough for a stray event to show.
 const quiet_wait_ms = 200;
-/// How long a fake server waits before it answers, or for a request that never
-/// comes.
+/// How long the test waits for the readers to fill the budget before it asks
+/// for the next answer.
 const server_wait_ms = 500;
 /// How long a fake server keeps a connection that the test never uses.
 const idle_server_wait_ms = 30_000;
-/// The wait between polls of a fake server's state.
+/// The wait between the two requests that let an idle budget expire.
 const poll_step_ms = 20;
 
 /// How long one poll waits while a test watches a socket, and how much of the

@@ -211,8 +211,6 @@ fn settle() void {
     Io.sleep(testing.io, .fromMilliseconds(settle_ms), .awake) catch {};
 }
 
-/// Whether `done` is set within `ms`: a reader that never wakes fails a test
-/// instead of hanging it.
 /// The cap on a wait for a budget's task to say it is done.
 const wait_ms = 2_000;
 /// The pause that lets a fresh task reach its first wait.
@@ -220,9 +218,11 @@ const settle_ms = 50;
 /// The wait between polls of a task that is not done yet.
 const poll_step_ms = 10;
 
+/// Whether `done` is set within `ms`: a reader that never wakes fails a test
+/// instead of hanging it.
 fn doneWithin(done: *std.atomic.Value(bool), ms: u32) bool {
     var waited: u32 = 0;
-    while (!done.load(.acquire)) : (waited += 10) {
+    while (!done.load(.acquire)) : (waited += poll_step_ms) {
         if (waited >= ms) return false;
         Io.sleep(testing.io, .fromMilliseconds(poll_step_ms), .awake) catch {};
     }
