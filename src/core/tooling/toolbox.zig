@@ -100,14 +100,14 @@ pub fn lookupOf(
     else
         null;
     if (kind) |chosen| return switch (chosen) {
-        .skill => .{ .permission = "skill", .target = (try skillNamed(arena, locations, target, true)) orelse target },
+        .skill => .{ .permission = "skill", .target = (try skillNamed(arena, locations, target)) orelse target },
         .mcp_server => .{ .permission = "mcp_select_tool", .target = target },
         .tool => if (registry.lookup(target) != null) null else .{ .permission = "mcp_select_tool", .target = target },
     };
     if (parsed.object.get("resource") != null or parsed.object.get("offset") != null) {
-        return .{ .permission = "skill", .target = (try skillNamed(arena, locations, target, true)) orelse target };
+        return .{ .permission = "skill", .target = (try skillNamed(arena, locations, target)) orelse target };
     }
-    if (try skillNamed(arena, locations, target, false)) |skill| return .{ .permission = "skill", .target = skill };
+    if (try skillNamed(arena, locations, target)) |skill| return .{ .permission = "skill", .target = skill };
     if (opensBehindBuiltin(registry, behind, target)) return null;
     if (core_types.isMcpToolName(target)) return .{ .permission = "mcp_select_tool", .target = target };
     for (servers) |server| {
@@ -119,17 +119,12 @@ pub fn lookupOf(
 /// The name of the skill `target` opens, a name or a location, or null when
 /// it names no skill. A location fx can't resolve keeps its own text, so a
 /// rule for every skill still holds.
-fn skillNamed(
-    arena: Allocator,
-    locations: ?*const skill_contract.Locations,
-    target: []const u8,
-    include_hidden: bool,
-) Allocator.Error!?[]const u8 {
+fn skillNamed(arena: Allocator, locations: ?*const skill_contract.Locations, target: []const u8) Allocator.Error!?[]const u8 {
     const catalog = if (locations) |value| value.* else skill_contract.Locations{};
     const is_location = std.mem.startsWith(u8, target, "skill:") or std.Io.Dir.path.isAbsolute(target);
     if (!is_location) {
         for (catalog.skills) |skill| {
-            if (!include_hidden and skill.disable_model_invocation) continue;
+            if (skill.disable_model_invocation) continue;
             if (std.mem.eql(u8, skill.name, target)) return skill.name;
         }
         return null;

@@ -7815,17 +7815,35 @@ fn keepExplicitSkillNote(
     return cut;
 }
 
+/// Skills visible to this turn: root turns keep manual-only skills for explicit
+/// user invocation, while model-started subagent turns omit them so assistant
+/// delegation cannot discover or trigger them.
+fn turnSkillCatalog(
+    arena: Allocator,
+    origin: runtime_config.TurnOrigin,
+    catalog: skill_invocation.Catalog,
+) Allocator.Error!skill_invocation.Catalog {
+    if (origin != .subagent) return catalog;
+    var kept: std.ArrayList(skill_runtime.Skill) = .empty;
+    for (catalog.skills) |skill| {
+        if (skill.disable_model_invocation) continue;
+        try kept.append(arena, skill);
+    }
+    return .{ .skills = kept.items, .diagnostics = catalog.diagnostics };
+}
+
 fn prepareSkillCatalog(
     alloc: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
+    catalog: skill_invocation.Catalog,
     context_window: ?u32,
 ) !?skill_runtime.BoundedPromptSection {
-    if (config.skill_catalog.skills.len == 0 and config.skill_catalog.diagnostics.len == 0) return null;
+    if (catalog.skills.len == 0 and catalog.diagnostics.len == 0) return null;
     var section = try skill_runtime.buildSkillPrompt(
         alloc,
-        config.skill_catalog.skills,
-        config.skill_catalog.diagnostics,
+        catalog.skills,
+        catalog.diagnostics,
         config.context_limits,
         context_window,
         config.workspace_root,
@@ -8122,6 +8140,14 @@ test "the toolbox menu omits disable-model-invocation skills and keeps its hash 
     try std.testing.expectEqual(@as(usize, 1), colliding_entries.items.len);
     try std.testing.expectEqualStrings("Visible deploy.", colliding_entries.items[0].description);
     try std.testing.expect(colliding_entries.items[0].open_as == null);
+
+    // Model-started subagents omit manual-only skills from their turn catalog;
+    // root turns retain them for explicit user invocation.
+    const root_catalog = try turnSkillCatalog(arena, .root, .{ .skills = &with_hidden });
+    try std.testing.expectEqual(@as(usize, 2), root_catalog.skills.len);
+    const subagent_catalog = try turnSkillCatalog(arena, .subagent, .{ .skills = &with_hidden });
+    try std.testing.expectEqual(@as(usize, 1), subagent_catalog.skills.len);
+    try std.testing.expectEqualStrings("review", subagent_catalog.skills[0].name);
 }
 
 test "an unconfigured skill description is cut to the catalog's 200 characters in the menu" {
@@ -8315,13 +8341,14 @@ fn processQueuedPromptInner(
             return;
         }
     }
-    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, request_capabilities.context_window) else null;
+    const turn_skill_catalog = try turnSkillCatalog(arena, config.origin, config.skill_catalog);
+    var skill_section: ?skill_runtime.BoundedPromptSection = if (skills_built) try prepareSkillCatalog(arena, deps, config, turn_skill_catalog, request_capabilities.context_window) else null;
     defer if (skills_built) if (skill_section) |*section| section.deinit(arena);
     var explicit_section: ?skill_invocation.ExplicitPromptSection = null;
     defer if (skills_built) if (explicit_section) |*section| section.deinit(arena);
     if (skills_built and (skill_section != null or config.skill_bindings.len > 0)) {
         explicit_section = load_explicit: while (true) {
-            const prepared = skill_invocation.buildExplicitPromptSection(arena, config.skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
+            const prepared = skill_invocation.buildExplicitPromptSection(arena, turn_skill_catalog, job.prompt, config.skill_bindings, config.context_limits, config.cancel_flag) catch |err| {
                 if (err != error.Cancelled or !config.cancel_flag.load(.seq_cst)) return err;
                 if (try earlier_run.joinSteering(deps, semantic_presentation, arena, &within_turn_suffix, turn_id, 0)) continue :load_explicit;
                 try interruptBeforeFirstStep(deps, finalization, job, earlier_run, completed_tool_names.items, &interrupted_persisted, within_turn_suffix.items, &finish_trace);

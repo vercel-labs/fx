@@ -1126,10 +1126,17 @@ test "toolbox decode parses its arguments in the scratch allocator and leaves on
     try std.testing.expect(turn.requested_bytes < input.target.len + 4096);
 }
 
-test "toolbox open still reads bundled resources and offsets of a disable-model-invocation skill" {
+test "toolbox open routes hidden skill resources, whole reads, server collisions, and visible-first opens" {
     const io = @import("../../core/shared/io.zig").getIo();
     const io_mod = @import("../../core/shared/io.zig");
     const skill_contract = @import("../../core/skills/skill_contract.zig");
+    const Helper = struct {
+        fn open(ctx: tool_dispatch.DispatchContext, args: []const u8) !tool_dispatch.ToolResult {
+            const decoded = try decode(ctx, args);
+            defer decoded.input.deinit(ctx.allocator);
+            return call(ctx, decoded.input);
+        }
+    };
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1138,10 +1145,13 @@ test "toolbox open still reads bundled resources and offsets of a disable-model-
         .sub_path = "skills/manual-only/SKILL.md",
         .data = "---\nname: manual-only\ndescription: Manual only.\ndisable-model-invocation: true\n---\nMAIN_BODY\n",
     });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "skills/manual-only/references/guide.md",
-        .data = "FIRST_LINE\nSECOND_LINE\n",
-    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/manual-only/references/guide.md", .data = "FIRST_LINE\nSECOND_LINE\n" });
+    const big_guide = try alloc.alloc(u8, 22 * 1024);
+    defer alloc.free(big_guide);
+    @memset(big_guide, 'a');
+    @memcpy(big_guide[big_guide.len - "\nBIG_GUIDE_TAIL_LINE\n".len ..], "\nBIG_GUIDE_TAIL_LINE\n");
+    try tmp.dir.writeFile(io, .{ .sub_path = "skills/manual-only/references/big.md", .data = big_guide });
+
     const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
     defer alloc.free(root);
     const skills_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "skills");
@@ -1155,7 +1165,6 @@ test "toolbox open still reads bundled resources and offsets of a disable-model-
         .source = .global_fx,
         .disable_model_invocation = true,
     }};
-    // Roots are empty when all skills are hidden; open must still load resources and offsets.
     const locations: skill_contract.Locations = .{ .namespace = 0, .roots = &.{}, .skills = &skills };
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = alloc,
@@ -1164,115 +1173,57 @@ test "toolbox open still reads bundled resources and offsets of a disable-model-
         .skill_locations = &locations,
     };
 
-    const res_decoded = try decode(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
-    defer res_decoded.input.deinit(alloc);
-    const res_result = try call(ctx, res_decoded.input);
-    defer res_result.deinit(alloc);
-    try std.testing.expect(res_result == .success);
-    try std.testing.expect(std.mem.find(u8, res_result.success, "FIRST_LINE\nSECOND_LINE\n") != null);
+    // Resource, offset, and >20 KB whole-file read work even when roots is empty.
+    const res = try Helper.open(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
+    defer res.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, res.success, "FIRST_LINE\nSECOND_LINE\n") != null);
 
-    const off_decoded = try decode(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\",\"offset\":11}");
-    defer off_decoded.input.deinit(alloc);
-    const off_result = try call(ctx, off_decoded.input);
-    defer off_result.deinit(alloc);
-    try std.testing.expect(off_result == .success);
-    try std.testing.expect(std.mem.find(u8, off_result.success, "SECOND_LINE\n") != null);
-    try std.testing.expect(std.mem.find(u8, off_result.success, "FIRST_LINE") == null);
+    const off = try Helper.open(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\",\"offset\":11}");
+    defer off.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, off.success, "SECOND_LINE\n") != null and std.mem.find(u8, off.success, "FIRST_LINE") == null);
 
-    // A hidden skill sharing a name with an MCP server does not claim it is in the toolbox menu.
-    const server_ctx: tool_dispatch.DispatchContext = .{
-        .allocator = alloc,
-        .workspace_root = root,
-        .skills_dir = skills_dir,
-        .skill_locations = &locations,
-        .toolbox_mcp_servers = &.{"manual-only"},
-        .mcp_call_capability = BallastFixture.mcp,
-    };
-    const srv_decoded = try decode(server_ctx, "{\"open\":\"manual-only\"}");
-    defer srv_decoded.input.deinit(alloc);
-    const srv_result = try call(server_ctx, srv_decoded.input);
-    defer srv_result.deinit(alloc);
-    try std.testing.expect(srv_result == .success);
-    try std.testing.expect(std.mem.find(u8, srv_result.success, "Tools of MCP server manual-only") != null);
+    const big = try Helper.open(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/big.md\"}");
+    defer big.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, big.success, "complete=\"true\"") != null and std.mem.find(u8, big.success, "BIG_GUIDE_TAIL_LINE") != null);
 
-    // Even when the MCP server is unavailable, a bare open admitted as an MCP
-    // server never falls through to reading the hidden skill.
-    const unavailable_server_ctx: tool_dispatch.DispatchContext = .{
-        .allocator = alloc,
-        .workspace_root = root,
-        .skills_dir = skills_dir,
-        .skill_locations = &locations,
-        .toolbox_mcp_servers = &.{"manual-only"},
-    };
-    const unavail_decoded = try decode(unavailable_server_ctx, "{\"open\":\"manual-only\"}");
-    defer unavail_decoded.input.deinit(alloc);
-    const unavail_result = try call(unavailable_server_ctx, unavail_decoded.input);
-    defer unavail_result.deinit(alloc);
-    try std.testing.expect(unavail_result == .failure);
-    try std.testing.expect(std.mem.find(u8, unavail_result.failure, "No MCP server named manual-only") != null);
+    // Colliding MCP server: bare open opens server (or fails if unavailable, never reading the hidden skill);
+    // `resource` still routes to the hidden skill.
+    var server_ctx = ctx;
+    server_ctx.toolbox_mcp_servers = &.{"manual-only"};
+    const unavail = try Helper.open(server_ctx, "{\"open\":\"manual-only\"}");
+    defer unavail.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, unavail.failure, "No MCP server named manual-only") != null);
 
-    // Passing `resource` or `offset` routes to the hidden skill even when the
-    // name matches a listed MCP server or behind-toolbox built-in tool.
-    const server_res_decoded = try decode(server_ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
-    defer server_res_decoded.input.deinit(alloc);
-    const server_res_result = try call(server_ctx, server_res_decoded.input);
-    defer server_res_result.deinit(alloc);
-    try std.testing.expect(server_res_result == .success);
-    try std.testing.expect(std.mem.find(u8, server_res_result.success, "FIRST_LINE\nSECOND_LINE\n") != null);
+    server_ctx.mcp_call_capability = BallastFixture.mcp;
+    const srv = try Helper.open(server_ctx, "{\"open\":\"manual-only\"}");
+    defer srv.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, srv.success, "Tools of MCP server manual-only") != null);
 
-    // A >20 KB guide in a hidden-only root still performs a whole-file read
-    // (`complete="true"`) rather than switching to chunked reads.
-    const big_guide = try alloc.alloc(u8, 22 * 1024);
-    defer alloc.free(big_guide);
-    @memset(big_guide, 'a');
-    const tail_marker = "\nBIG_GUIDE_TAIL_LINE\n";
-    @memcpy(big_guide[big_guide.len - tail_marker.len ..], tail_marker);
-    try tmp.dir.writeFile(io, .{ .sub_path = "skills/manual-only/references/big.md", .data = big_guide });
-    const big_decoded = try decode(ctx, "{\"open\":\"manual-only\",\"resource\":\"references/big.md\"}");
-    defer big_decoded.input.deinit(alloc);
-    const big_result = try call(ctx, big_decoded.input);
-    defer big_result.deinit(alloc);
-    try std.testing.expect(big_result == .success);
-    try std.testing.expect(std.mem.find(u8, big_result.success, "complete=\"true\"") != null);
-    try std.testing.expect(std.mem.find(u8, big_result.success, "BIG_GUIDE_TAIL_LINE") != null);
+    const srv_res = try Helper.open(server_ctx, "{\"open\":\"manual-only\",\"resource\":\"references/guide.md\"}");
+    defer srv_res.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, srv_res.success, "FIRST_LINE\nSECOND_LINE\n") != null);
 
-    // When a visible skill and a hidden copy share a name across roots, opening
-    // by bare name (whole or chunked) resolves the visible skill without
-    // ambiguity or leaking the hidden path.
+    // Visible + hidden copy sharing a name: bare whole and offset opens resolve the visible copy.
     try tmp.dir.createDirPath(io, "root-a/review");
     try tmp.dir.createDirPath(io, "root-b/review");
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "root-a/review/SKILL.md",
-        .data = "---\nname: review\ndescription: Visible review.\n---\nVISIBLE_REVIEW_BODY\n",
-    });
-    try tmp.dir.writeFile(io, .{
-        .sub_path = "root-b/review/SKILL.md",
-        .data = "---\nname: review\ndescription: Hidden review.\ndisable-model-invocation: true\n---\nHIDDEN_REVIEW_BODY\n",
-    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root-a/review/SKILL.md", .data = "---\nname: review\ndescription: Visible.\n---\nVISIBLE_REVIEW_BODY\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "root-b/review/SKILL.md", .data = "---\nname: review\ndescription: Hidden.\ndisable-model-invocation: true\n---\nHIDDEN_REVIEW_BODY\n" });
     const root_a = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-a");
     defer alloc.free(root_a);
     const visible_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-a/review");
     defer alloc.free(visible_path);
     const hidden_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "root-b/review");
     defer alloc.free(hidden_path);
-    const colliding_skills = [_]skill_contract.Skill{
-        .{ .name = "review", .description = "Visible review.", .path = visible_path, .source = .workspace_fx },
-        .{ .name = "review", .description = "Hidden review.", .path = hidden_path, .source = .global_fx, .disable_model_invocation = true },
+    const colliding = [_]skill_contract.Skill{
+        .{ .name = "review", .description = "Visible.", .path = visible_path, .source = .workspace_fx },
+        .{ .name = "review", .description = "Hidden.", .path = hidden_path, .source = .global_fx, .disable_model_invocation = true },
     };
-    const colliding_locations: skill_contract.Locations = .{ .namespace = 5, .roots = &.{root_a}, .skills = &colliding_skills };
-    const colliding_ctx: tool_dispatch.DispatchContext = .{
-        .allocator = alloc,
-        .workspace_root = root,
-        .skills_dir = skills_dir,
-        .skill_locations = &colliding_locations,
-    };
+    const colliding_locations: skill_contract.Locations = .{ .namespace = 5, .roots = &.{root_a}, .skills = &colliding };
+    var colliding_ctx = ctx;
+    colliding_ctx.skill_locations = &colliding_locations;
     for ([_][]const u8{ "{\"open\":\"review\"}", "{\"open\":\"review\",\"offset\":0}" }) |args| {
-        const d = try decode(colliding_ctx, args);
-        defer d.input.deinit(alloc);
-        const r = try call(colliding_ctx, d.input);
+        const r = try Helper.open(colliding_ctx, args);
         defer r.deinit(alloc);
-        try std.testing.expect(r == .success);
-        try std.testing.expect(std.mem.find(u8, r.success, "VISIBLE_REVIEW_BODY") != null);
-        try std.testing.expect(std.mem.find(u8, r.success, "HIDDEN_REVIEW_BODY") == null);
+        try std.testing.expect(std.mem.find(u8, r.success, "VISIBLE_REVIEW_BODY") != null and std.mem.find(u8, r.success, "HIDDEN_REVIEW_BODY") == null);
     }
 }
