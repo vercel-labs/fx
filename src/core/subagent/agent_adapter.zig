@@ -539,8 +539,10 @@ fn childSocketConfig(context: *Context) libfx.socket.SocketConfig {
 }
 
 fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
+    const parent_resolver = context.config.tool_context.model_capability_resolver;
     return .{
         .store = .{ .child_log = recordUsage },
+        .catalog_failure = if (parent_resolver != null and parent_resolver.?.catalog_failure_fn != null) childModelCatalogFailure else null,
         .route_recovery_status = saveRouteRecoveryStatus,
         .child = .{
             .live_tool_authority = context.turn.liveToolAuthorityProvider(),
@@ -556,6 +558,15 @@ fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
             .report_usage = reportUsage,
         },
     };
+}
+
+/// The parent's catalog failure, read through the capability resolver the
+/// child shares with it, so the child's image route names the same cause.
+fn childModelCatalogFailure(raw: *anyopaque) ?model_capabilities.CatalogFailureCategory {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    const resolver = context.config.tool_context.model_capability_resolver orelse return null;
+    const failure = resolver.catalog_failure_fn orelse return null;
+    return failure(resolver.ctx);
 }
 
 fn startWorkspaceCapture(raw: *anyopaque, fresh: bool, step: agent_runtime.AgentRuntimeDeps.WorkspaceCaptureStep) void {
@@ -699,7 +710,7 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
 }
 
 /// A subagent's socket as `runtimeDeps` built it by hand before the shared
-/// builder. L15 changes no field of it.
+/// builder, with the fixes since: the parent's catalog failure (X96).
 fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
@@ -743,6 +754,10 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .format_tool_execution_error = formatToolExecutionError,
         .report_usage = reportUsage,
         .record_usage = recordUsage,
+        .model_catalog_failure = if (context.config.tool_context.model_capability_resolver) |resolver|
+            if (resolver.catalog_failure_fn != null) childModelCatalogFailure else null
+        else
+            null,
     };
 }
 

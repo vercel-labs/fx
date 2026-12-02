@@ -41,17 +41,9 @@ pub const RenewAfterRejection = struct {
     }
 };
 
-pub const FailureCategory = enum {
-    authentication,
-    rate_limited,
-    gateway_unavailable,
-    cancellation,
-    transport,
-    malformed_response,
-    http_status,
-    resource_exhausted,
-    runtime,
-};
+/// Why the catalog is down. It lives with the capability resolver, which
+/// reports it to a subagent too.
+pub const FailureCategory = model_capabilities.CatalogFailureCategory;
 
 pub const Failure = struct {
     category: FailureCategory,

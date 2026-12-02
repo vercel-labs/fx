@@ -1317,6 +1317,7 @@ const AcpContext = struct {
             .model_capability_resolver = .{
                 .ctx = @ptrCast(self),
                 .resolve_fn = resolveModelCapabilities,
+                .catalog_failure_fn = modelCatalogFailure,
             },
             .model_override_resolver = .{
                 .context = @ptrCast(self),

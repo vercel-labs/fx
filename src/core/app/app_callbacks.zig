@@ -562,6 +562,7 @@ pub fn Bindings(comptime App: type) type {
             return .{
                 .ctx = @ptrCast(agent),
                 .resolve_fn = agentResolveModelCapabilities,
+                .catalog_failure_fn = agentModelCatalogFailure,
             };
         }
 
