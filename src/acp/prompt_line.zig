@@ -27,6 +27,9 @@ pub const max_queued_prompts: usize = 64;
 pub const Queued = struct {
     msg: jsonrpc.Message,
     from: connection.ConnectionId = connection.no_connection,
+    /// The session log record fx wrote as the prompt arrived, which its turn's save delivers,
+    /// or null when the log keeps none (no log, a journal that keeps inputs, or a failed write).
+    v2_input_id: ?u64 = null,
 };
 
 /// What runs after a turn ends. Owned by the caller.
@@ -110,14 +113,16 @@ pub const Line = struct {
         return self.late.items.len == 0 and self.queue.items.len == 0;
     }
 
-    /// Adds a steer that arrived after the running turn stopped taking input.
-    /// The steer limits count the steers that already wait here.
+    /// Adds a steer that arrived after the running turn stopped taking input, with the session
+    /// log record fx wrote for it (`v2_input_id`, null for none). The steer limits count the
+    /// steers that already wait here.
     pub fn addLateLocked(
         self: *Line,
         alloc: Allocator,
         text: []const u8,
         id: RequestId,
         from: connection.ConnectionId,
+        v2_input_id: ?u64,
     ) (Allocator.Error || error{SteeringQueueFull})!void {
         if (self.late.items.len >= libfx_steering.max_messages or
             self.late_bytes > libfx_steering.max_queued_bytes - text.len)
@@ -127,7 +132,7 @@ pub const Line = struct {
         try self.late.ensureUnusedCapacity(alloc, 1);
         const owned_text = try alloc.dupe(u8, text);
         errdefer alloc.free(owned_text);
-        self.late.appendAssumeCapacity(.{ .text = owned_text, .request_id = try jsonrpc.dupeRequestId(alloc, id), .from = from });
+        self.late.appendAssumeCapacity(.{ .text = owned_text, .request_id = try jsonrpc.dupeRequestId(alloc, id), .from = from, .v2_input_id = v2_input_id });
         self.late_bytes += owned_text.len;
     }
 
@@ -140,15 +145,17 @@ pub const Line = struct {
         for (untaken) |steer| self.late_bytes += steer.text.len;
     }
 
-    /// Queues a prompt. On success the line owns `msg`.
+    /// Queues a prompt, with the session log record fx wrote for it (`v2_input_id`, null for
+    /// none). On success the line owns `msg`.
     pub fn addQueuedLocked(
         self: *Line,
         alloc: Allocator,
         msg: jsonrpc.Message,
         from: connection.ConnectionId,
+        v2_input_id: ?u64,
     ) (Allocator.Error || error{PromptQueueFull})!void {
         if (self.queue.items.len >= max_queued_prompts) return error.PromptQueueFull;
-        try self.queue.append(alloc, .{ .msg = msg, .from = from });
+        try self.queue.append(alloc, .{ .msg = msg, .from = from, .v2_input_id = v2_input_id });
     }
 
     /// Takes what runs next: every late steer together, else the first
@@ -161,6 +168,20 @@ pub const Line = struct {
             return .{ .steers = steers };
         }
         if (self.queue.items.len > 0) return .{ .prompt = self.queue.orderedRemove(0) };
+        return null;
+    }
+
+    /// The session log record of the late steer or queued prompt that connection `from`
+    /// sent with request `id`. Null when the line holds no such request or the log never
+    /// accepted it.
+    pub fn waitingInputIdLocked(self: *const Line, from: connection.ConnectionId, id: RequestId) ?u64 {
+        for (self.late.items) |steer| {
+            if (connection.sameConnection(steer.from, from) and jsonrpc.requestIdsEqual(steer.request_id, id)) return steer.v2_input_id;
+        }
+        for (self.queue.items) |queued| {
+            const queued_id = queued.msg.id orelse continue;
+            if (connection.sameConnection(queued.from, from) and jsonrpc.requestIdsEqual(queued_id, id)) return queued.v2_input_id;
+        }
         return null;
     }
 
@@ -250,10 +271,10 @@ test "the next turn runs every late steer together, then each queued prompt in o
     var line: Line = .{};
     defer line.deinit(alloc);
 
-    try line.addQueuedLocked(alloc, try testPrompt(alloc, 10), 1);
-    try line.addQueuedLocked(alloc, try testPrompt(alloc, 11), 1);
-    try line.addLateLocked(alloc, "late one", .{ .integer = 1 }, 1);
-    try line.addLateLocked(alloc, "late two", .{ .string = "s2" }, 1);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 10), 1, null);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 11), 1, null);
+    try line.addLateLocked(alloc, "late one", .{ .integer = 1 }, 1, null);
+    try line.addLateLocked(alloc, "late two", .{ .string = "s2" }, 1, null);
 
     var first = line.takeNextLocked().?;
     defer first.deinit(alloc);
@@ -276,7 +297,7 @@ test "steers a turn never took go ahead of the steers that arrived after it" {
     const alloc = std.testing.allocator;
     var line: Line = .{};
     defer line.deinit(alloc);
-    try line.addLateLocked(alloc, "after input closed", .{ .integer = 3 }, 1);
+    try line.addLateLocked(alloc, "after input closed", .{ .integer = 3 }, 1, null);
 
     const untaken = try alloc.alloc(Steer, 2);
     defer alloc.free(untaken);
@@ -297,21 +318,21 @@ test "a full line refuses the next queued prompt and the next late steer" {
     const alloc = std.testing.allocator;
     var line: Line = .{};
     defer line.deinit(alloc);
-    for (0..max_queued_prompts) |index| try line.addQueuedLocked(alloc, try testPrompt(alloc, @intCast(index)), 1);
+    for (0..max_queued_prompts) |index| try line.addQueuedLocked(alloc, try testPrompt(alloc, @intCast(index)), 1, null);
     var overflow = try testPrompt(alloc, 99);
     defer jsonrpc.freeMessage(alloc, &overflow);
-    try std.testing.expectError(error.PromptQueueFull, line.addQueuedLocked(alloc, overflow, 1));
+    try std.testing.expectError(error.PromptQueueFull, line.addQueuedLocked(alloc, overflow, 1, null));
 
-    for (0..libfx_steering.max_messages) |index| try line.addLateLocked(alloc, "x", .{ .integer = @intCast(index) }, 1);
-    try std.testing.expectError(error.SteeringQueueFull, line.addLateLocked(alloc, "x", .{ .integer = 99 }, 1));
+    for (0..libfx_steering.max_messages) |index| try line.addLateLocked(alloc, "x", .{ .integer = @intCast(index) }, 1, null);
+    try std.testing.expectError(error.SteeringQueueFull, line.addLateLocked(alloc, "x", .{ .integer = 99 }, 1, null));
 }
 
 test "a late steer or queued prompt is withdrawn by its request id" {
     const alloc = std.testing.allocator;
     var line: Line = .{};
     defer line.deinit(alloc);
-    try line.addLateLocked(alloc, "steer", .{ .integer = 1 }, 1);
-    try line.addQueuedLocked(alloc, try testPrompt(alloc, 2), 1);
+    try line.addLateLocked(alloc, "steer", .{ .integer = 1 }, 1, null);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 2), 1, null);
 
     try std.testing.expect(line.withdrawLocked(alloc, 1, .{ .integer = 2 }));
     try std.testing.expect(!line.withdrawLocked(alloc, 1, .{ .integer = 2 }));
@@ -324,8 +345,8 @@ test "a closing session drains the whole line to answer it" {
     const alloc = std.testing.allocator;
     var line: Line = .{};
     defer line.deinit(alloc);
-    try line.addLateLocked(alloc, "steer", .{ .integer = 1 }, 1);
-    try line.addQueuedLocked(alloc, try testPrompt(alloc, 2), 1);
+    try line.addLateLocked(alloc, "steer", .{ .integer = 1 }, 1, null);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 2), 1, null);
 
     var drained = line.drainLocked();
     defer drained.deinit(alloc);
@@ -339,8 +360,8 @@ test "a withdrawal from one connection leaves a late steer with the same request
     const alloc = std.testing.allocator;
     var line: Line = .{};
     defer line.deinit(alloc);
-    try line.addLateLocked(alloc, "from a", .{ .integer = 5 }, 1);
-    try line.addLateLocked(alloc, "from b", .{ .integer = 5 }, 2);
+    try line.addLateLocked(alloc, "from a", .{ .integer = 5 }, 1, null);
+    try line.addLateLocked(alloc, "from b", .{ .integer = 5 }, 2, null);
 
     try std.testing.expect(line.withdrawLocked(alloc, 1, .{ .integer = 5 }));
     try std.testing.expect(!line.withdrawLocked(alloc, 1, .{ .integer = 5 }));
@@ -356,8 +377,8 @@ test "a withdrawal from one connection leaves a queued prompt with the same requ
     const alloc = std.testing.allocator;
     var line: Line = .{};
     defer line.deinit(alloc);
-    try line.addQueuedLocked(alloc, try testPrompt(alloc, 5), 1);
-    try line.addQueuedLocked(alloc, try testPrompt(alloc, 5), 2);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 5), 1, null);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 5), 2, null);
 
     try std.testing.expect(line.withdrawLocked(alloc, 1, .{ .integer = 5 }));
     try std.testing.expect(!line.withdrawLocked(alloc, 1, .{ .integer = 5 }));
@@ -366,4 +387,27 @@ test "a withdrawal from one connection leaves a queued prompt with the same requ
 
     try std.testing.expect(line.withdrawLocked(alloc, 2, .{ .integer = 5 }));
     try std.testing.expect(line.emptyLocked());
+}
+
+test "a late steer and a queued prompt keep their session log records in the line" {
+    const alloc = std.testing.allocator;
+    var line: Line = .{};
+    defer line.deinit(alloc);
+    try line.addLateLocked(alloc, "late", .{ .integer = 1 }, 1, 41);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 2), 1, 42);
+    try line.addQueuedLocked(alloc, try testPrompt(alloc, 3), 2, null);
+
+    try std.testing.expectEqual(@as(?u64, 41), line.waitingInputIdLocked(1, .{ .integer = 1 }));
+    try std.testing.expectEqual(@as(?u64, 42), line.waitingInputIdLocked(1, .{ .integer = 2 }));
+    try std.testing.expectEqual(@as(?u64, null), line.waitingInputIdLocked(2, .{ .integer = 3 }));
+    try std.testing.expectEqual(@as(?u64, null), line.waitingInputIdLocked(2, .{ .integer = 2 }));
+
+    var taken = try line.takeFromLocked(alloc, 1);
+    defer taken.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 41), taken.late.items[0].v2_input_id);
+    try std.testing.expectEqual(@as(?u64, 42), taken.queue.items[0].v2_input_id);
+
+    var next = line.takeNextLocked().?;
+    defer next.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, null), next.prompt.v2_input_id);
 }

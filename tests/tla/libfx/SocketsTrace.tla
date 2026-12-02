@@ -30,14 +30,14 @@ TReg(o) ==
     /\ registry' = registry \cup {o.name}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, answer, ran, errored, power, ranAtOff, startSnap>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap>>
 
 TPolicy(o) ==
     /\ policy = "none"
     /\ policy' = "some"
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, answer, ran, errored, power, ranAtOff, startSnap>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap>>
 
 TProvider(o) ==
     /\ o.name \in Providers
@@ -46,7 +46,7 @@ TProvider(o) ==
     /\ turnedOn' = turnedOn \cup {o.name}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, answer, ran, errored, power, ranAtOff, startSnap>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap>>
 
 \* The model offers the names it lists as offered. A provider tool counts as
 \* offered only when the observed request listed it.
@@ -60,13 +60,14 @@ TCall(o) ==
     /\ unknownCall' = IF Available(o.name) THEN unknownCall ELSE unknownCall \cup {o.id}
     /\ seenProviders' = seenProviders \cup (o.offered \cap Providers)
     /\ effects' = EffAdd(o)
-    /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, asked, answer, ran, errored, power, ranAtOff, startSnap>>
+    /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, asked, everAsked, answer, ran, errored, power, ranAtOff, startSnap>>
 
 TAsk(o) ==
     /\ o.id \in pending
     /\ o.id \notin asked
     /\ answer[o.id] = "none"
     /\ asked' = asked \cup {o.id}
+    /\ everAsked' = everAsked \cup {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
                    pending, unknownCall, answer, ran, errored, power, ranAtOff, startSnap>>
@@ -78,7 +79,7 @@ TAnswer(o) ==
     /\ asked' = asked \ {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, ran, errored, power, ranAtOff, startSnap>>
+                   pending, unknownCall, everAsked, ran, errored, power, ranAtOff, startSnap>>
 
 TRun(o) ==
     /\ o.id \in pending
@@ -86,7 +87,7 @@ TRun(o) ==
     /\ ran' = ran \cup {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   unknownCall, asked, answer, errored, power, ranAtOff, startSnap>>
+                   unknownCall, asked, everAsked, answer, errored, power, ranAtOff, startSnap>>
 
 TError(o) ==
     /\ o.id \in pending
@@ -94,7 +95,7 @@ TError(o) ==
     /\ errored' = errored \cup {o.id}
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   unknownCall, asked, answer, ran, power, ranAtOff, startSnap>>
+                   unknownCall, asked, everAsked, answer, ran, power, ranAtOff, startSnap>>
 
 TPowerOff(o) ==
     /\ power = "on"
@@ -102,7 +103,7 @@ TPowerOff(o) ==
     /\ ranAtOff' = ran
     /\ effects' = EffAdd(o)
     /\ UNCHANGED <<registry, policy, isSdk, providerOn, turnedOn, seenProviders, callName, nextId,
-                   pending, unknownCall, asked, answer, ran, errored, startSnap>>
+                   pending, unknownCall, asked, everAsked, answer, ran, errored, startSnap>>
 
 TStep(o) ==
     CASE o.op = "register" -> TReg(o)

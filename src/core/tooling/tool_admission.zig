@@ -151,6 +151,10 @@ fn toolRequiresApproval(input: Input, name: []const u8) bool {
     return if (registeredTool(input, name)) |spec| spec.requires_approval else false;
 }
 
+fn isHostTool(input: Input, name: []const u8) bool {
+    return if (registeredTool(input, name)) |spec| spec.executor_kind == .host else false;
+}
+
 fn registeredTerminalCallReadsOnly(
     input: Input,
     arena: Allocator,
@@ -1516,7 +1520,10 @@ fn resolveOrdinaryPermissionOutcome(
     {
         return ordinaryPermissionOutcome(.once);
     }
-    if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool) {
+    // A host tool runs in the host, so in ask mode libfx asks the host before
+    // each call. Auto keeps its own rules, as a host that passes a mode expects.
+    const host_tool_asks = permission_mode == .ask and isHostTool(input, call.name);
+    if (!command_call and !toolRequiresApproval(input, call.name) and !is_dynamic_tool and !host_tool_asks) {
         return ordinaryPermissionOutcome(.once);
     }
 
@@ -5336,6 +5343,34 @@ fn testInputWithClassifier(
         .auto_classifier = classifier,
         .permission_review_turn = testReviewTurn(),
     };
+}
+
+test "a host tool runs with no review in auto, and waits for the host in ask" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = host_tools.toolSet().registry;
+    const call: ToolCall = .{ .id = "host_call", .name = "lookup", .arguments_json = "{}" };
+
+    const auto_outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, auto_outcome.decision);
+    const ask_outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, ask_outcome.decision);
 }
 
 test "a toolbox open is decided by its skill's name and keeps ordinary execution authority" {
