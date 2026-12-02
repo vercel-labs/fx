@@ -835,8 +835,8 @@ const testing = std.testing;
 const test_wait_ms = 5_000;
 /// The longest a test waits where the helper has a deadline of its own.
 const long_wait_ms = 10_000;
-/// The wait a test uses where the helper must answer at once, so a failure
-/// shows up quickly.
+/// The wait where the test expects a timeout, or polls for a state it expects
+/// at once, so a failure shows up quickly.
 const short_wait_ms = 20;
 /// The wait that gives the helper time to reach its next state.
 const reached_wait_ms = 50;
@@ -1153,7 +1153,7 @@ const SlowSink = struct {
 
     fn line(context: *anyopaque, bytes: []const u8) void {
         const s: *SlowSink = @ptrCast(@alignCast(context));
-        testing.io.sleep(.fromMilliseconds(40), .awake) catch {};
+        testing.io.sleep(.fromMilliseconds(settle_ms), .awake) catch {};
         s.mutex.lockUncancelable(testing.io);
         defer s.mutex.unlock(testing.io);
         s.len = @min(bytes.len, s.seen.len);
@@ -1224,7 +1224,7 @@ test "a stop signals the server's whole process group, so its children stop too"
             },
             else => return err,
         };
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
     }
     return error.ChildStillRunning;
 }
@@ -1309,7 +1309,7 @@ test "deinit kills the server's whole process group, so its children stop too" {
             },
             else => return err,
         };
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
+        try testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake);
     }
     return error.ChildStillRunning;
 }
@@ -1330,10 +1330,21 @@ fn stubbornGroup() !std.process.Child {
 }
 
 /// Whether child `pid` has ended within `ms`, reaping it if so.
+/// The cap on a wait for a helper that is expected to be gone.
+const gone_wait_ms = 1_000;
+/// The cap on a wait for a helper that the test starts a round of kills for.
+const reap_wait_ms = 6_000;
+/// The wait for a helper that a test already saw disappear.
+const confirmed_gone_wait_ms = 100;
+/// The wait between polls of a helper's state.
+const poll_step_ms = 10;
+/// The pause that lets a helper reach the state a test just asked for.
+const settle_ms = 40;
+
 fn endsWithin(pid: std.posix.pid_t, ms: u32) bool {
     for (0..ms / 10) |_| {
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == pid) return true;
-        testing.io.sleep(.fromMilliseconds(10), .awake) catch {};
+        testing.io.sleep(.fromMilliseconds(poll_step_ms), .awake) catch {};
     }
     return false;
 }
@@ -1346,12 +1357,12 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     // A group the test already reaped is not signalled again: its id may be reused.
     var listed_reaped = false;
     var gone_reaped = false;
-    defer if (!gone_reaped and !endsWithin(gone.id.?, 10)) {
+    defer if (!gone_reaped and !endsWithin(gone.id.?, poll_step_ms)) {
         std.posix.kill(-gone.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(gone.id.?, &system);
     };
-    defer if (!listed_reaped and !endsWithin(listed.id.?, 10)) {
+    defer if (!listed_reaped and !endsWithin(listed.id.?, poll_step_ms)) {
         std.posix.kill(-listed.id.?, .KILL) catch {};
         var system: SystemWaiter = .{};
         reapKilled(listed.id.?, &system);
@@ -1362,12 +1373,12 @@ test "the helper kills the groups it still lists 2 s after its stdin closes, and
     try testing.expectEqual(@as(isize, @intCast(told.len)), std.c.write(reaper.stdin.?.handle, told.ptr, told.len));
     reaper.stdin.?.close(testing.io);
     const closed = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    try testing.expect(endsWithin(reaper.id.?, 6_000));
+    try testing.expect(endsWithin(reaper.id.?, reap_wait_ms));
     const waited = std.Io.Clock.awake.now(testing.io).toMilliseconds() - closed;
     try testing.expect(waited >= 1_900);
-    listed_reaped = endsWithin(listed.id.?, 1_000);
+    listed_reaped = endsWithin(listed.id.?, gone_wait_ms);
     try testing.expect(listed_reaped);
-    gone_reaped = endsWithin(gone.id.?, 100);
+    gone_reaped = endsWithin(gone.id.?, confirmed_gone_wait_ms);
     try testing.expect(!gone_reaped);
 }
 

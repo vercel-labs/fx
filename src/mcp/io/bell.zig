@@ -50,12 +50,14 @@ fn timed(b: *Bell, timeout_ms: ?u32) !i64 {
     return std.Io.Clock.awake.now(b.io).toMilliseconds() - started;
 }
 
-/// The longest a test waits for a ring that a thread sends.
+/// The cap on a wait for a ring that is already pending, or that no one sends.
 const ring_wait_ms = 2_000;
-/// The wait a test uses where the ring must come back at once.
+/// The wait where the test expects a timeout, so no ring arrives within it.
 const short_wait_ms = 20;
-/// The longest a test waits where the ring is sent while it waits.
+/// The cap on a wait that a ring from another thread ends early.
 const early_ring_wait_ms = 3_000;
+/// How long that thread waits before it rings.
+const ring_after_ms = 30;
 
 test "a ring is kept for the next wait, a second pending ring is the same one, and a timeout ends a wait" {
     var b: Bell = undefined;
@@ -79,7 +81,7 @@ test "a timed wait starts no task, so it works where none can run" {
 test "a ring from another thread ends a long timed wait early" {
     const Ringer = struct {
         fn run(b: *Bell) void {
-            std.Io.sleep(b.io, .fromMilliseconds(30), .awake) catch {};
+            std.Io.sleep(b.io, .fromMilliseconds(ring_after_ms), .awake) catch {};
             b.ring();
         }
     };
