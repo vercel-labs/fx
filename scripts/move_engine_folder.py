@@ -8,7 +8,12 @@ A move of OLD to NEW, both folders under src/:
 
 0. refuses, and changes nothing, when it would split a named module: a
    module that build.zig roots at a file imports only files under that
-   file's folder, so a move takes all of the folder or none of it;
+   file's folder, so a move takes all of the folder or none of it. It also
+   refuses when a file would change the module that owns it: the import
+   graph gives each file to the innermost folder of DOORS in
+   scripts/import_graph.py that holds it, so a folder with no front door of
+   its own that moves under src/libfx/ would become part of libfx, and each
+   import of it from outside would pass libfx's door;
 1. reads the import graph of src/ before it changes anything;
 2. moves each file under OLD to the same place under NEW, with git mv for a
    tracked file, except the files that scripts/libfx-folder-pending.txt keeps
@@ -38,7 +43,8 @@ file under OLD or an import of a path under OLD, a rerun moves the file and
 rewrites the import.
 
 --verify-graph BASE checks a moved tree later: the graph of commit BASE, with
-every path moved, must be the working tree's graph.
+every path moved, must be the working tree's graph, and each file must keep
+the module that owned it at BASE, moved.
 
 Usage:
   python3 -m scripts.move_engine_folder [--repo DIR] [--no-fmt] OLD=NEW [OLD=NEW ...]
@@ -48,6 +54,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import io
 import os
 import pathlib
@@ -67,6 +74,7 @@ from scripts.check_libfx_boundary import IMPORT, code_of, string_value  # noqa: 
 from scripts.import_graph import NOT_READ, import_targets  # noqa: E402
 
 PENDING = "scripts/libfx-folder-pending.txt"
+IMPORT_GRAPH = "scripts/import_graph.py"
 UNIT_TEST_FILES = f"src/{unit_test_shards.IMPORTS_FILE}"
 # Files the tool reads but never rewrites as path text: RULES.md changes only
 # with its owner's approval (R0.1); the pending list and the unit test list
@@ -375,6 +383,56 @@ def names_folder(line: str, item: Move, mapping: Mapping, rewritten: bool, zig: 
     return not zig and short_form(item.old).search(line) is not None
 
 
+class DoorsUnreadable(Exception):
+    """scripts/import_graph.py has no DOORS table the tool can read."""
+
+
+def doors_in(text: str | None) -> list[str]:
+    """The module folders of the DOORS table in the text of
+    scripts/import_graph.py: each folder whose files outside code reaches only
+    through its front door. No file means no table."""
+    if text is None:
+        return []
+    try:
+        tree = ast.parse(text)
+    except SyntaxError as error:
+        raise DoorsUnreadable(f"{IMPORT_GRAPH} does not parse: {error.msg}, line {error.lineno}") from error
+    for node in tree.body:
+        targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+        if any(isinstance(target, ast.Name) and target.id == "DOORS" for target in targets) and node.value is not None:
+            try:
+                table = ast.literal_eval(node.value)
+            except ValueError as error:
+                raise DoorsUnreadable(f"{IMPORT_GRAPH}: DOORS is not a literal table") from error
+            if not isinstance(table, dict) or not all(isinstance(folder, str) for folder in table):
+                raise DoorsUnreadable(f"{IMPORT_GRAPH}: DOORS is not a table of folders")
+            return sorted(table)
+    raise DoorsUnreadable(f"{IMPORT_GRAPH} has no DOORS table")
+
+
+def owner_of(path: str, folders: Iterable[str]) -> str | None:
+    """The innermost module folder that holds `path`, as scripts/import_graph.py's module_of reads it."""
+    holding = [folder for folder in folders if path.startswith(folder + "/")]
+    return max(holding, key=len) if holding else None
+
+
+def owner_changes(files: Iterable[str], mapping: Mapping, before: list[str], after: list[str]) -> list[str]:
+    """Each Zig file whose module owner after the move, from the `after`
+    folders, is not its owner before it, from the `before` folders, moved."""
+    lines = []
+    for path in zig_sources(files):
+        was = owner_of(path, before)
+        expected = mapping.moved(was) if was is not None else None
+        now = owner_of(mapping.moved(path), after)
+        if now != expected:
+            lines.append(f"{mapping.moved(path)}: {owner_name(expected)} before the move, {owner_name(now)} after it")
+    return lines
+
+
+def owner_name(folder: str | None) -> str:
+    return folder if folder is not None else "no module with a front door"
+
+
 def module_roots(repo: pathlib.Path) -> list[str]:
     """The files under src/ that build.zig names, outside its comments: the
     roots of its modules, such as src/main.zig."""
@@ -417,6 +475,23 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
             print(f"  {line}", file=sys.stderr)
         return 1
     before_files = listed_files(repo)
+    try:
+        doors = doors_in(read_text(repo, IMPORT_GRAPH))
+    except DoorsUnreadable as error:
+        print(f"{error}; nothing changed", file=sys.stderr)
+        return 1
+    # The path text step rewrites DOORS with the move, so a moved folder's
+    # door moves with it.
+    changes = owner_changes(before_files, mapping, doors, [mapping.moved(folder) for folder in doors])
+    if changes:
+        print(
+            "The move would change the module that owns these files, though every import stays; "
+            f"give the folder its own front door in DOORS of {IMPORT_GRAPH} first. Nothing changed:",
+            file=sys.stderr,
+        )
+        for line in changes:
+            print(f"  {line}", file=sys.stderr)
+        return 1
     mapping.after = {mapping.moved(path) for path in before_files}
     before_graph = graph_of(repo, before_files, mapping)
     to_move = [path for path in before_files if mapping.moved(path) != path]
@@ -521,11 +596,24 @@ def verify_graph(repo: pathlib.Path, base: str, moves: list[Move]) -> int:
         mapping = Mapping(moves, kept)
         mapping.after = {mapping.moved(path) for path in before_files}
         before_graph = graph_of(root, before_files)
+    base_doors = subprocess.run(["git", "show", f"{base}:{IMPORT_GRAPH}"], cwd=repo, capture_output=True, text=True)
+    try:
+        doors_before = doors_in(base_doors.stdout if base_doors.returncode == 0 else None)
+        doors_now = doors_in(read_text(repo, IMPORT_GRAPH))
+    except DoorsUnreadable as error:
+        print(str(error), file=sys.stderr)
+        return 1
     after_graph = graph_of(repo, now)
     difference = graph_difference(before_graph, after_graph, mapping)
     if difference:
         print(f"The import graph is not {base}'s graph, moved:", file=sys.stderr)
         for line in difference:
+            print(f"  {line}", file=sys.stderr)
+        return 1
+    changes = owner_changes(before_files, mapping, doors_before, doors_now)
+    if changes:
+        print(f"A file changed the module that owns it since {base}, moved:", file=sys.stderr)
+        for line in changes:
             print(f"  {line}", file=sys.stderr)
         return 1
     print(f"same graph as {base}, moved: {len(after_graph[0])} files, {len(after_graph[1])} import edges")
