@@ -176,8 +176,144 @@ class CheckProtocolBoundaryTests(unittest.TestCase):
         self.assertEqual(0, status)
         self.assertEqual("", stderr.getvalue())
 
+    def test_libfx_files_may_import_the_front_door_and_the_protocol(self) -> None:
+        found = self.reaches(
+            {
+                "src/protocol/libfx/prompt_line.zig": (
+                    'const std = @import("std");\n'
+                    'const builtin = @import("builtin");\n'
+                    'const lib = @import("../../libfx/lib.zig");\n'
+                    'const jsonrpc = @import("../jsonrpc.zig");\n'
+                    'const steering = @import("libfx_steering.zig");\n'
+                ),
+                "src/protocol/libfx/libfx_steering.zig": 'const acp = @import("../acp/types.zig");\n',
+                "src/protocol/acp/types.zig": "",
+                "src/protocol/jsonrpc.zig": "",
+                "src/libfx/lib.zig": "",
+            }
+        )
+        self.assertEqual([], found)
+
+    def test_a_libfx_file_that_imports_an_engine_file_directly_is_named(self) -> None:
+        found = self.reaches(
+            {
+                "src/protocol/libfx/fx_messages.zig": 'const lib = @import("../../libfx/lib.zig");\nconst io_mod = @import("../../core/shared/io.zig");\n',
+                "src/libfx/lib.zig": "",
+                "src/core/shared/io.zig": "",
+            }
+        )
+        self.assertEqual(
+            [check_protocol_boundary.Reach("src/protocol/libfx/fx_messages.zig", 2, "src/core/shared/io.zig")],
+            found,
+        )
+
+    def test_a_libfx_file_that_imports_a_build_module_is_named(self) -> None:
+        found = self.reaches(
+            {"src/protocol/libfx/prompt_test_controls.zig": 'const build_options = @import("build_options");\n'}
+        )
+        self.assertEqual(
+            [check_protocol_boundary.Reach("src/protocol/libfx/prompt_test_controls.zig", 1, "build_options")],
+            found,
+        )
+
+    def test_a_libfx_file_that_imports_another_libfx_folder_file_counts(self) -> None:
+        found = self.reaches(
+            {
+                "src/protocol/libfx/connection.zig": 'const engine = @import("../../libfx/engine.zig");\n',
+                "src/libfx/lib.zig": "",
+                "src/libfx/engine.zig": "",
+            }
+        )
+        self.assertEqual(["src/libfx/engine.zig"], [r.target for r in found])
+
+    def test_the_rest_of_the_protocol_never_imports_its_libfx_folder(self) -> None:
+        found = self.reaches(
+            {
+                "src/protocol/protocol.zig": 'pub const libfx = @import("libfx/prompt_line.zig");\n',
+                "src/protocol/acp/types.zig": 'const lib = @import("../../libfx/lib.zig");\n',
+                "src/protocol/libfx/prompt_line.zig": "",
+                "src/libfx/lib.zig": "",
+            }
+        )
+        self.assertEqual(
+            [
+                check_protocol_boundary.Reach("src/protocol/acp/types.zig", 1, "src/libfx/lib.zig"),
+                check_protocol_boundary.Reach("src/protocol/protocol.zig", 1, "src/protocol/libfx/prompt_line.zig"),
+            ],
+            found,
+        )
+
+    def test_the_front_door_that_imports_the_libfx_folder_is_named_with_its_chain(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    "src/libfx/lib.zig": 'const tools = @import("../core/tooling/tool_dispatch.zig");\n',
+                    "src/core/tooling/tool_dispatch.zig": 'const std = @import("std");\nconst acp = @import("../../acp/server.zig");\n',
+                    "src/acp/server.zig": 'const prompt_line = @import("../protocol/libfx/prompt_line.zig");\n',
+                    "src/protocol/libfx/prompt_line.zig": "",
+                },
+            )
+            found = check_protocol_boundary.front_door_reaches(root)
+        self.assertEqual(
+            [
+                check_protocol_boundary.FrontDoorReach(
+                    source="src/acp/server.zig",
+                    line=1,
+                    target="src/protocol/libfx/prompt_line.zig",
+                    chain=("src/libfx/lib.zig", "src/core/tooling/tool_dispatch.zig", "src/acp/server.zig"),
+                )
+            ],
+            found,
+        )
+
+    def test_the_front_door_may_reach_the_rest_of_the_protocol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    "src/libfx/lib.zig": 'const types = @import("../protocol/acp/types.zig");\n',
+                    "src/protocol/acp/types.zig": 'const std = @import("std");\n',
+                },
+            )
+            self.assertEqual([], check_protocol_boundary.front_door_reaches(root))
+
+    def test_a_tree_without_the_front_door_has_nothing_to_follow(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(root, {"src/protocol/jsonrpc.zig": 'const std = @import("std");\n'})
+            self.assertEqual([], check_protocol_boundary.front_door_reaches(root))
+
+    def test_main_names_each_rule_that_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            write_tree(
+                root,
+                {
+                    "src/protocol/libfx/fx_messages.zig": 'const io_mod = @import("../../core/shared/io.zig");\n',
+                    "src/protocol/jsonrpc.zig": 'const steering = @import("libfx/fx_messages.zig");\n',
+                    "src/core/shared/io.zig": "",
+                    "src/libfx/lib.zig": 'const messages = @import("../protocol/libfx/fx_messages.zig");\n',
+                },
+            )
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                status = check_protocol_boundary.main(["--repo", str(root)])
+        self.assertEqual(1, status)
+        text = stderr.getvalue()
+        self.assertIn("src/protocol/libfx/ imports only src/libfx/lib.zig, src/protocol/, std and builtin:", text)
+        self.assertIn("  src/protocol/libfx/fx_messages.zig:1 imports src/core/shared/io.zig", text)
+        self.assertIn("  src/protocol/jsonrpc.zig:1 imports src/protocol/libfx/fx_messages.zig", text)
+        self.assertIn("src/libfx/lib.zig never reaches src/protocol/libfx/, even through other files:", text)
+        self.assertIn("  src/libfx/lib.zig:1 imports src/protocol/libfx/fx_messages.zig", text)
+
     def test_this_repository_keeps_the_protocol_to_itself(self) -> None:
         self.assertEqual([], check_protocol_boundary.reaches(REPO_ROOT))
+
+    def test_this_repository_keeps_the_front_door_out_of_the_libfx_folder(self) -> None:
+        self.assertEqual([], check_protocol_boundary.front_door_reaches(REPO_ROOT))
 
 
 if __name__ == "__main__":
