@@ -149,24 +149,25 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
 
 /// The agent a finished hook check is for (`Change.owner`). A screen change is the screen agent's. A pick and the
 /// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
-/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`), and null once that agent or
-/// its instance closed: the close forgot it (`forgetAgent`), so its answer is dropped. One exception: main's model
-/// choice is the screen's selection, so main's pick applies only while main is on screen, and is dropped otherwise. A
-/// subagent keeps its own choice in its session, and a switch's notices and context need no screen, so those reach
-/// their agent wherever the screen is.
+/// or showed while its hooks ran, and null once that agent is gone. One exception: main's model choice is the screen's
+/// selection, so main's pick applies only while main is on screen, and is dropped otherwise. A subagent keeps its own
+/// choice in its session, and a switch's notices and context need no screen, so those reach their agent wherever the
+/// screen is.
 pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
     const App = @TypeOf(app.*);
     const owner = taken.change.owner();
     const screen = agents.screenAgentOf(app);
     if (owner == .screen) return screen;
-    // The agent the check started for, while it is open: an agent or an instance that closed took its check with it.
-    const agent = if (comptime @hasDecl(App, "openAgentAt"))
-        app.openAgentAt(taken.agent_key) orelse return null
-    else if (@intFromPtr(screen) == taken.agent_key) screen else return null;
-    if (comptime @hasField(App, "main_agent")) {
-        if (owner == .pick and agent == &app.main_agent and agent != screen) return null;
+    if (@intFromPtr(screen) == taken.agent_key) return screen;
+    if (comptime @hasField(App, "child_agents")) {
+        for (app.child_agents.items) |child| {
+            if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
+        }
     }
-    return agent;
+    if (comptime @hasField(App, "main_agent")) {
+        if (owner == .switched and @intFromPtr(&app.main_agent) == taken.agent_key) return &app.main_agent;
+    }
+    return null;
 }
 
 /// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
