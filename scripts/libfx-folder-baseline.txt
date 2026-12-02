@@ -1,0 +1,32 @@
+# Host files that a file under src/libfx/ still imports (plan row L17), one
+# `source -> target` line each. The list only shrinks: each cut goes through
+# a socket. Write it again with python3 -m scripts.check_libfx_folder --write-baseline.
+src/libfx/lib.zig -> src/builtins/gateway.zig
+src/libfx/lib.zig -> src/builtins/modes.zig
+src/libfx/lib.zig -> src/core/agents/agents.zig
+src/libfx/lib.zig -> src/core/auth/auth_runtime.zig
+src/libfx/lib.zig -> src/core/auth/oauth_transport.zig
+src/libfx/lib.zig -> src/core/auth/provider_catalog.zig
+src/libfx/lib.zig -> src/core/auth/secret.zig
+src/libfx/lib.zig -> src/core/config/agent_steps.zig
+src/libfx/lib.zig -> src/core/config/configured_provider.zig
+src/libfx/lib.zig -> src/core/config/context_limits.zig
+src/libfx/lib.zig -> src/core/config/model_capabilities.zig
+src/libfx/lib.zig -> src/core/config/model_provider.zig
+src/libfx/lib.zig -> src/core/execution/command_contract.zig
+src/libfx/lib.zig -> src/core/gateway/gateway_provider.zig
+src/libfx/lib.zig -> src/core/gateway/model_catalog.zig
+src/libfx/lib.zig -> src/core/gateway/provider_set.zig
+src/libfx/lib.zig -> src/core/hosts/host.zig
+src/libfx/lib.zig -> src/core/hosts/host_attachments.zig
+src/libfx/lib.zig -> src/core/hosts/runtime_profile.zig
+src/libfx/lib.zig -> src/core/hosts/target.zig
+src/libfx/lib.zig -> src/core/hosts/wasm_panic.zig
+src/libfx/lib.zig -> src/core/output/activity_status.zig
+src/libfx/lib.zig -> src/core/output/compaction_activity.zig
+src/libfx/lib.zig -> src/core/output/output_contracts.zig
+src/libfx/lib.zig -> src/core/tooling/file_mutation_contract.zig
+src/libfx/lib.zig -> src/core/workspace/context_contract.zig
+src/libfx/lib.zig -> src/gateway/google_gemini.zig
+src/libfx/lib.zig -> src/gateway/openai_codex.zig
+src/libfx/lib.zig -> src/gateway/vercel_model_policy.zig
