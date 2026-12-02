@@ -5139,6 +5139,65 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a PostModelSwitch result of a first instance closed while its hook runs is dropped, not shown on the instance left",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-closed-first-switch-"));
+    const workspace = join(home, "ws");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(join(workspace, ".fx"), { recursive: true });
+    // No session store, so the first instance has no session id and a session
+    // check alone cannot tell the two instances apart.
+    writeFileSync(join(home, ".fx", "sessions"), "blocked");
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    writeFileSync(
+      join(workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PostModelSwitch: [{
+            hooks: [{ type: "command", id: "first-close-post", command: `sleep 1.2; printf '%s' '{"systemMessage":"FIRST_CLOSED_SWITCH"}'` }],
+          }],
+        },
+      }),
+    );
+    const trusted = await runFx(["hook", "trust", "first-close-post"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    expect(trusted.code).toBe(0);
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    gateway = startDynamicFakeGateway(
+      async () => fakeGatewaySse([
+        { type: "text-delta", id: "ok", delta: "OK" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]),
+      {
+        models: [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+        ],
+      },
+    );
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, { FX_TRACE_SCOPES: "hooks,host" }, workspace, undefined, ["--instances", "2"]);
+    await session.waitForText("fx 1/2", TIMEOUT);
+    await session.sendText("/model openai/gpt-5-mini");
+    await session.waitForText("Running the model switch hooks", TIMEOUT);
+    // The first instance closes while its PostModelSwitch hook still runs.
+    await session.sendText("/close");
+    await session.waitForPane((pane) => !pane.includes("fx 1/2"), TIMEOUT);
+
+    // The result belongs to the closed instance, so it is dropped with a
+    // trace and never shown on the instance that is left.
+    const deadline = Date.now() + TIMEOUT;
+    while (!readFileSync(tracePath, "utf8").includes("dropped the PostModelSwitch result")) {
+      if (Date.now() > deadline) throw new Error("the PostModelSwitch result was not dropped");
+      await Bun.sleep(25);
+    }
+    await Bun.sleep(1_500);
+    expect(await session.captureFullScrollback()).not.toContain("FIRST_CLOSED_SWITCH");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a rejected Grok refresh retires the session without using Gateway credentials",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-grok-rejected-refresh-"));
