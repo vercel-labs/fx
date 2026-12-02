@@ -119,11 +119,11 @@ const skill_runtime = @import("libfx/lib.zig").skill_runtime;
 const cli_surface = @import("core/cli/cli_surface.zig");
 const hooks = @import("core/hooks/hooks.zig");
 const github_publish = @import("core/github/github_publish.zig");
-const subagent_domain = @import("core/subagent/domain.zig");
-const subagent_execution = @import("core/subagent/execution.zig");
-const subagent_reports = @import("core/subagent/reports.zig");
+const subagent_domain = @import("libfx/lib.zig").subagent_domain;
+const subagent_execution = @import("libfx/lib.zig").subagent_execution;
+const subagent_reports = @import("libfx/lib.zig").subagent_reports;
 const agent_frame = @import("core/shared/agent_frame.zig");
-const subagent_tool_host = @import("core/subagent/tool_host.zig");
+const subagent_tool_host = @import("libfx/lib.zig").subagent_tool_host;
 const types = @import("core/shared/types.zig");
 const text_utils = @import("core/shared/text_utils.zig");
 const image_attachments = @import("core/images/image_attachments.zig");
@@ -6308,15 +6308,15 @@ test {
     _ = @import("core/app/prompt_history_runtime.zig");
     _ = @import("core/session/web_fetch_artifacts.zig");
     _ = @import("libfx/lib.zig").skill_runtime;
-    _ = @import("core/subagent/domain.zig");
-    _ = @import("core/subagent/child_state.zig");
-    _ = @import("core/subagent/managed_owner.zig");
-    _ = @import("core/subagent/execution.zig");
-    _ = @import("core/subagent/agent_adapter.zig");
-    _ = @import("core/subagent/tool_host.zig");
-    _ = @import("core/subagent/authority.zig");
-    _ = @import("core/subagent/approval_registry.zig");
-    _ = @import("core/subagent/reports.zig");
+    _ = @import("libfx/lib.zig").subagent_domain;
+    _ = @import("libfx/lib.zig").subagent_child_state;
+    _ = @import("libfx/lib.zig").subagent_managed_owner;
+    _ = @import("libfx/lib.zig").subagent_execution;
+    _ = @import("libfx/lib.zig").subagent_agent_adapter;
+    _ = @import("libfx/lib.zig").subagent_tool_host;
+    _ = @import("libfx/lib.zig").subagent_authority;
+    _ = @import("libfx/lib.zig").subagent_approval_registry;
+    _ = @import("libfx/lib.zig").subagent_reports;
     _ = @import("core/shared/agent_frame.zig");
     _ = @import("core/terminal/contracts.zig");
     _ = @import("core/terminal/operation.zig");
@@ -7122,7 +7122,7 @@ test "one catalog adapter: a subagent whose MCP view the servers changed under h
     defer app.mcp.host = null;
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     var view = try mcp.catalog.snapshotAccessView(alloc, "child-1", "main-session");
     view.runtime_generation +%= 1;
@@ -8136,7 +8136,7 @@ test "a run handed to a hidden agent waits while a scrollback handoff is pending
     turn.child_name = null;
     turn.begin_context = null;
     turn.begin_fn = null;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var post: app_agents_runtime.Post = .{ .turn = &turn, .run = try testChildRun(alloc, &resolver, false, null) };
     // A held run stays the post's own.
     defer if (post.run) |*run| run.deinit(alloc);
@@ -8373,7 +8373,7 @@ test "runs handed to hidden agents during a pending handoff stay held in their o
     defer app.child_handoffs.posts.clearAndFree(std.heap.c_allocator);
     const first = try addTestChildAgent(&app, "first");
     const second = try addTestChildAgent(&app, "second");
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
 
     var turns: [2]subagent_execution.TurnContext = undefined;
     turns[0].child_id = first.id;
@@ -8418,7 +8418,7 @@ test "slot threads that cancel runs held by a pending handoff get them back" {
     var children: [count]*app_agents_runtime.ChildAgent = undefined;
     var name: [32]u8 = undefined;
     for (&children, 0..) |*slot, index| slot.* = try addTestChildAgent(&app, try std.mem.print(&name, "child-{d}", .{index}));
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     app.shell.pending_session_scrollback_handoff = test_pending_handoff;
     defer app.shell.pending_session_scrollback_handoff = null;
 
@@ -8505,7 +8505,7 @@ test "a hosted run whose stop came first is refused when the main loop would sta
     defer App.AgentsAppRuntime.deinitChildren(&app);
     defer app.child_handoffs.posts.clearAndFree(std.heap.c_allocator);
     const child = try addTestChildAgent(&app, "child-0");
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const Refused = struct {
         fn begin(_: *anyopaque) bool {
             return false;
@@ -9928,9 +9928,9 @@ const BusySubagentCrash = struct {
 /// A subagent host whose children never run, for tests that use only its
 /// locks.
 const IdleSubagentHost = struct {
-    const authority = @import("core/subagent/authority.zig");
+    const authority = @import("libfx/lib.zig").subagent_authority;
 
-    fn create(alloc: Allocator, parent: *@import("core/subagent/child_state.zig").TestParent) !*subagent_tool_host.Runtime {
+    fn create(alloc: Allocator, parent: *@import("libfx/lib.zig").subagent_child_state.TestParent) !*subagent_tool_host.Runtime {
         return subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = resolve }, .{ .run_fn = run });
     }
 
@@ -9948,7 +9948,7 @@ const IdleSubagentHost = struct {
 /// says what it could not read.
 fn expectCrashReportSkipsBusySubagent(on_screen: bool) !void {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     const testing_event = @import("core/shared/testing_event.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -10261,7 +10261,7 @@ test "a crash report masks the secrets in an always-approved command" {
 
 test "a crash report does not wait on a busy subagent host while the subagent's worker is free" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -10687,7 +10687,7 @@ test "a hidden subagent's question is lent to main's screen and goes back on a s
 
 test "attaching a subagent's session restores only that agent's conversation" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     const session_adapter = @import("core/session/session_adapter.zig");
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
@@ -10726,7 +10726,7 @@ test "attaching a subagent's session restores only that agent's conversation" {
 
 test "closing a subagent whose slot thread does not let go closes its session but keeps its agent whole" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     const session_adapter = @import("core/session/session_adapter.zig");
     var parent: child_state.TestParent = undefined;
     try parent.init(alloc);
@@ -10812,7 +10812,7 @@ test "a child agent's worker thread starts for that agent and stops at shutdown"
 
 fn testChildRun(
     alloc: Allocator,
-    resolver: *@import("core/subagent/authority.zig").Resolver,
+    resolver: *@import("libfx/lib.zig").subagent_authority.Resolver,
     ultrafast_mode: bool,
     credential: ?credentials.Credential,
 ) !agents.ChildRun {
@@ -10845,7 +10845,7 @@ test "a subagent's run ends only once the turn carrying its work id is saved" {
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var completion: agents.ChildRunCompletion = .{};
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
@@ -10882,7 +10882,7 @@ test "a subagent turn a cut reply failed tells its parent output_limit, and a pr
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var completion: agents.ChildRunCompletion = .{};
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.work_id = try alloc.dupe(u8, "work-1");
@@ -10915,7 +10915,7 @@ test "a turn's end gives a subagent's row and its parent's work one outcome, for
     const app = &fixture.app;
     const child = try addTestChildAgent(app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
 
     const Work = agents.ChildRunCompletion.Outcome;
     const LastEnd = @TypeOf(child.last_end);
@@ -10993,7 +10993,7 @@ test "each agent keeps its own fast mode across switches, and a run leaves the s
 
     // A run main sends keeps the subagent's fast mode.
     app.main_agent.worker.agent_turn_settings.fast_mode = false;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     App.AgentsAppRuntime.installChildRun(&app, child, try testChildRun(alloc, &resolver, false, null));
     try std.testing.expect(child.agent.worker.agent_turn_settings.fast_mode);
 }
@@ -11006,7 +11006,7 @@ test "a subagent's tools work under its admission, with no subagent host" {
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     var child_run = try testChildRun(alloc, &resolver, false, null);
     child_run.subagent_id = 7;
     App.AgentsAppRuntime.installChildRun(&app, child, child_run);
@@ -11337,7 +11337,7 @@ test "a subagent's turn is stamped with its run's model, permissions, credential
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const credential = credentials.Credential{
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
@@ -11371,7 +11371,7 @@ test "a report reaches the agent that owns its host as its subagent's message" {
     // A subagent whose own subagent reports to it.
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const credential = credentials.Credential{
         .token = try alloc.dupe(u8, "CHILD_TOKEN"),
         .source = .stored_key,
@@ -11423,7 +11423,7 @@ test "a subagent's message to an agent that stops for fx's restart is refused be
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11443,7 +11443,7 @@ fn addReportTarget(
     app: *App,
     id: []const u8,
     reporter: *subagent_tool_host.Runtime,
-    resolver: *@import("core/subagent/authority.zig").Resolver,
+    resolver: *@import("libfx/lib.zig").subagent_authority.Resolver,
 ) !*app_agents_runtime.ChildAgent {
     const child = try addTestChildAgent(app, id);
     const credential = credentials.Credential{
@@ -11472,7 +11472,7 @@ test "a report or message in the hand-off waits for its own agent until the main
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11504,9 +11504,9 @@ test "a report or message in the hand-off waits for its own agent until the main
 
 test "a subagent's message keeps who started its turn when the turn ends before the main loop delivers it" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
-    const authority = @import("core/subagent/authority.zig");
-    const model_contract = @import("core/subagent/model_contract.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
+    const authority = @import("libfx/lib.zig").subagent_authority;
+    const model_contract = @import("libfx/lib.zig").subagent_model_contract;
     const session_language = @import("core/session/session.zig").ConversationLanguage;
     // A subagent that answers each message at once.
     const Child = struct {
@@ -11595,8 +11595,8 @@ test "a subagent's message keeps who started its turn when the turn ends before 
 /// A subagent named "reviewer" that answers each message at once, on a real
 /// host, for the tests below.
 const AnsweringReviewer = struct {
-    const authority = @import("core/subagent/authority.zig");
-    const model_contract = @import("core/subagent/model_contract.zig");
+    const authority = @import("libfx/lib.zig").subagent_authority;
+    const model_contract = @import("libfx/lib.zig").subagent_model_contract;
     const session_language = @import("core/session/session.zig").ConversationLanguage;
 
     fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
@@ -11645,7 +11645,7 @@ const AnsweringReviewer = struct {
 
 test "the restart's queued-work check names the subagent on screen while its parent's message waits for it" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11692,7 +11692,7 @@ test "the restart's queued-work check names the subagent on screen while its par
 
 test "a message to a persistent subagent not opened in this process is refused while fx waits to restart" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11737,7 +11737,7 @@ test "the hand-off wait waits for a report that can still join the turn, up to i
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11763,7 +11763,7 @@ test "the hand-off wait ends at once, as delivered, for a report that cannot joi
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11787,7 +11787,7 @@ test "the hand-off wait ends at once, as delivered, for a report that cannot joi
 }
 
 /// The lines of a saved session's log that hold `needle`.
-fn countLogLines(alloc: Allocator, tp: *@import("core/subagent/child_state.zig").TestParent, needle: []const u8) !usize {
+fn countLogLines(alloc: Allocator, tp: *@import("libfx/lib.zig").subagent_child_state.TestParent, needle: []const u8) !usize {
     const log_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", tp.parent.id(), "log.jsonl" });
     defer alloc.free(log_path);
     const bytes = try tp.tmp.dir.readFileAlloc(io_mod.getIo(), log_path, alloc, .limited(1 << 20));
@@ -11803,7 +11803,7 @@ fn countLogLines(alloc: Allocator, tp: *@import("core/subagent/child_state.zig")
 /// subagent during turn N.
 fn runReportBetweenFinishAndCommit(
     alloc: Allocator,
-    tp: *@import("core/subagent/child_state.zig").TestParent,
+    tp: *@import("libfx/lib.zig").subagent_child_state.TestParent,
     gated: bool,
     spawn_child: bool,
 ) !void {
@@ -11813,7 +11813,7 @@ fn runReportBetweenFinishAndCommit(
     defer app.pacer.deinit(alloc);
     defer App.AgentsAppRuntime.deinitChildren(&app);
     var reporter: subagent_tool_host.Runtime = undefined;
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     const child = try addReportTarget(&app, "child-1", &reporter, &resolver);
     defer App.AgentsAppRuntime.shutdownChildren(&app);
     defer child.agent.session_persistence.subagent_host = null;
@@ -11862,7 +11862,7 @@ fn runReportBetweenFinishAndCommit(
 
 test "a report that missed a finished turn starts no turn until the loop commits it, and the log shows no superseded turn" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var tp: child_state.TestParent = undefined;
     try tp.init(alloc);
     defer tp.deinit();
@@ -11890,7 +11890,7 @@ test "a report that missed a finished turn starts no turn until the loop commits
 
 test "the same turns written without the gate supersede each other, which the log shows" {
     const alloc = std.testing.allocator;
-    const child_state = @import("core/subagent/child_state.zig");
+    const child_state = @import("libfx/lib.zig").subagent_child_state;
     var tp: child_state.TestParent = undefined;
     try tp.init(alloc);
     defer tp.deinit();
@@ -11907,7 +11907,7 @@ test "installing a subagent's run sets its effort, keeps ultrafast only when mai
     defer App.AgentsAppRuntime.deinitChildren(&app);
     const child = try addTestChildAgent(&app, "child-1");
     defer App.AgentsAppRuntime.shutdownChildren(&app);
-    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+    var resolver: @import("libfx/lib.zig").subagent_authority.Resolver = undefined;
     app.main_agent.worker.agent_turn_settings.effort = types.ReasoningEffort.literal("low");
     app.main_agent.worker.agent_turn_settings.ultrafast_mode = false;
     app.main_agent.worker.agent_turn_settings.max_tool_result_bytes = 4321;

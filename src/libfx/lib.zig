@@ -121,6 +121,18 @@ pub const mcp_tool_lookup = @import("../core/mcp/tool_lookup.zig");
 pub const mcp_tool_result = @import("../core/mcp/tool_result.zig");
 pub const mcp_tool_search = @import("../core/mcp/tool_search.zig");
 pub const mcp_workspace_config = @import("../core/mcp/workspace_config.zig");
+pub const subagent_agent_adapter = @import("../core/subagent/agent_adapter.zig");
+pub const subagent_approval_registry = @import("../core/subagent/approval_registry.zig");
+pub const subagent_authority = @import("../core/subagent/authority.zig");
+pub const subagent_child_state = @import("../core/subagent/child_state.zig");
+pub const subagent_delivery_test_controls = @import("../core/subagent/delivery_test_controls.zig");
+pub const subagent_domain = @import("../core/subagent/domain.zig");
+pub const subagent_execution = @import("../core/subagent/execution.zig");
+pub const subagent_managed_owner = @import("../core/subagent/managed_owner.zig");
+pub const subagent_model_contract = @import("../core/subagent/model_contract.zig");
+pub const subagent_reports = @import("../core/subagent/reports.zig");
+pub const subagent_tool_host = @import("../core/subagent/tool_host.zig");
+pub const subagent_usage_ledger = @import("../core/subagent/usage_ledger.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());
