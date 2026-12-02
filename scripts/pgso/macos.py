@@ -678,12 +678,16 @@ def _link_temporal_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None
     )
 
 
+_ARCHITECTURES = {"ARM64": "arm64", "X86_64": "x86_64"}
+
+
 def _parse_architecture(header: str) -> str:
-    if re.search(r"\bARM64\b", header, re.IGNORECASE):
-        return "arm64"
-    if re.search(r"\bX86_64\b", header, re.IGNORECASE):
-        return "x86_64"
-    raise PgsoError("could not parse candidate architecture")
+    # `otool -hv` prints the binary's path, then one `MH_MAGIC_64 <cputype>`
+    # row for each architecture; a thin binary has exactly one.
+    cputypes = re.findall(r"^[ \t]*MH_MAGIC(?:_64)?[ \t]+(\S+)", header, re.MULTILINE)
+    if len(cputypes) != 1 or cputypes[0] not in _ARCHITECTURES:
+        raise PgsoError("could not parse candidate architecture")
+    return _ARCHITECTURES[cputypes[0]]
 
 
 def _parse_minos(load_commands: str) -> str:
@@ -810,7 +814,7 @@ def validate_candidate_metadata(
         )
     if "libclang_rt.profile" in metadata.dependencies:
         raise PgsoError("candidate has an LLVM profile runtime dependency")
-    if "__llvm_prf_" in metadata.load_commands:
+    if re.search(r"^[ \t]*sectname[ \t]+__llvm_prf_\S*[ \t]*$", metadata.load_commands, re.MULTILINE):
         raise PgsoError("candidate retains an LLVM profile section")
     validate_macos_link_contract(parse_macos_link_contract(metadata.load_commands), expected_contract)
 
