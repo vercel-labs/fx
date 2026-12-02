@@ -303,7 +303,11 @@ pub fn merge(
     for (results) |result| {
         switch (result.result) {
             .changed => changed += 1,
-            .answer, .failure => ran += 1,
+            .answer => ran += 1,
+            .failure => |failure| {
+                ran += 1;
+                if (failure.kind == .cancelled) outcome.cancelled = true;
+            },
         }
     }
     outcome.ran = ran;
@@ -587,6 +591,33 @@ test "merge builds no failure text for a cancelled hook that neither notes nor b
     // A hook that blocks still builds its reason, and a real failure still builds its notice.
     try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .block, .{ .kind = .cancelled })}) > floor);
     try std.testing.expect(try mergeAllocations(.pre_tool_use, &.{failed("A", .proceed, .{ .kind = .timed_out })}) > floor);
+}
+
+test "merge marks a run that fx cancelled, and keeps the deny of a blocking hook" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .block, .{ .kind = .cancelled }),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expect(outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
+    try std.testing.expectEqualStrings("A failed and is set to block on failure: was cancelled", outcome.reason.?);
+    try std.testing.expectEqual(@as(usize, 1), outcome.ran);
+}
+
+test "merge does not mark a run whose hook timed out" {
+    const alloc = std.testing.allocator;
+    const results = [_]answer.HandlerResult{
+        failed("A", .block, .{ .kind = .timed_out }),
+        answered("B", .{}),
+    };
+    var outcome = try merge(alloc, .pre_tool_use, &results);
+    defer outcome.deinit(alloc);
+
+    try std.testing.expect(!outcome.cancelled);
+    try std.testing.expectEqual(answer.Decision.deny, outcome.decision);
 }
 
 test "merge cannot block on an event that does not deny" {
