@@ -82,6 +82,20 @@ class Token:
     line: int
 
 
+# A name is a plain identifier or a quoted name. A quoted name's text is its
+# decoded name, so it is compared only as a name, never as a keyword or a
+# punctuation mark: @"break" and @"." are names.
+NAME_KINDS = ("ident", "quoted")
+
+
+def syntax(toks: list[Token], j: int) -> str | None:
+    """The text of the token at `j` as a keyword or a punctuation mark, or
+    None past the end or for a quoted name."""
+    if j < 0 or j >= len(toks) or toks[j].kind == "quoted":
+        return None
+    return toks[j].text
+
+
 @dataclass(frozen=True)
 class UnusedImport:
     path: str
@@ -103,7 +117,7 @@ def tokens(source: str) -> list[Token]:
         if kind == "quoted":
             # Zig compares a quoted name after decoding its escapes, so
             # @"a\x62" and ab are one name.
-            out.append(Token("ident", string_value(text[2:-1]), line))
+            out.append(Token("quoted", string_value(text[2:-1]), line))
         elif kind in ("ident", "builtin", "punct", "string"):
             out.append(Token(kind, text, line))
         line += text.count("\n")
@@ -116,10 +130,10 @@ def import_end(toks: list[Token], const_index: int) -> int | None:
     that form."""
 
     def text(j: int) -> str | None:
-        return toks[j].text if j < len(toks) else None
+        return syntax(toks, j)
 
     j = const_index + 1
-    if j >= len(toks) or toks[j].kind != "ident":
+    if j >= len(toks) or toks[j].kind not in NAME_KINDS:
         return None
     if text(j + 1) != "=" or text(j + 3) != "(":
         return None
@@ -157,9 +171,9 @@ def top_level_imports(toks: list[Token]) -> list[int]:
         end = import_end(toks, i)
         if end is None:
             continue
-        while end + 1 < len(toks) and toks[end].text == "." and toks[end + 1].kind == "ident":
+        while end + 1 < len(toks) and syntax(toks, end) == "." and toks[end + 1].kind in NAME_KINDS:
             end += 2
-        if end < len(toks) and toks[end].text == ";":
+        if syntax(toks, end) == ";":
             found.append(i + 1)
     return found
 
@@ -171,16 +185,16 @@ BEFORE_FIELD = ("{", ",", ";", "}")
 def is_use(toks: list[Token], i: int) -> bool:
     """Whether the name at `i` refers to a top-level declaration. Every token
     counts unless it surely declares or names something else."""
-    before = toks[i - 1].text if i > 0 else None
+    before = syntax(toks, i - 1)
     if before == ".":
         # `a..name` is a range, so the name is used. `.name` is a member or an
         # enum literal.
-        return i > 1 and toks[i - 2].text == "."
-    if before == ":" and i > 1 and toks[i - 2].text in ("break", "continue"):
+        return syntax(toks, i - 2) == "."
+    if before == ":" and syntax(toks, i - 2) in ("break", "continue"):
         # `break :name` names a label.
         return False
-    if i + 1 < len(toks) and toks[i + 1].text == ":":
-        after = toks[i + 2].text if i + 2 < len(toks) else None
+    if syntax(toks, i + 1) == ":":
+        after = syntax(toks, i + 2)
         if after in LABELED:
             # `name: while` or `name: {` declares a label.
             return False
@@ -188,7 +202,7 @@ def is_use(toks: list[Token], i: int) -> bool:
             # `comptime` comes before a field and before a value alike, as in
             # `{ comptime name: u8 = 1` and `arr[0..comptime name :0]`, so the
             # token before it decides.
-            before = toks[i - 2].text if i > 1 else None
+            before = syntax(toks, i - 2)
         if before in BEFORE_FIELD:
             # `{ name: u8` declares a container field.
             return False
@@ -205,7 +219,7 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
     uses = Counter(
         tok.text
         for j, tok in enumerate(toks)
-        if tok.kind == "ident" and tok.text in names and j not in declared and is_use(toks, j)
+        if tok.kind in NAME_KINDS and tok.text in names and j not in declared and is_use(toks, j)
     )
     return [UnusedImport(path, toks[decl].line, toks[decl].text) for decl in decls if uses[toks[decl].text] == 0]
 

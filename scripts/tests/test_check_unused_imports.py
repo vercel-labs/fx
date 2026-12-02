@@ -236,6 +236,20 @@ class CheckUnusedImportsTests(unittest.TestCase):
                 source = 'fn @"@import"(p: []const u8) u8 {\n    _ = p;\n    return 0;\n}\nconst x = ' + call + '("a.zig");\n'
                 self.assertEqual(unused(source), [])
 
+    def test_a_quoted_name_is_never_a_keyword_or_punctuation(self) -> None:
+        # @"break", @"while" and @"." are names, however they are spelled, so
+        # they do not make the name next to them a label or a member.
+        cases = {
+            "field named break": ('const S = struct {\n    {q}: N.mem.Allocator,\n};\n', ('@"break"', '@"\\x62reak"')),
+            "sentinel named while": ('const {q0} = 0;\nconst T = [N:{q}]u8;\n', ('@"while"', '@"\\x77hile"')),
+            "label named dot": ('fn f() u8 {\n    return {q}: {\n        break :{q} N.v;\n    };\n}\n', ('@"."', '@"\\x2e"')),
+        }
+        for label, (body, spellings) in cases.items():
+            for quoted in spellings:
+                with self.subTest(case=label, spelling=quoted):
+                    source = 'const N = @import("x.zig");\n' + body.replace("{q0}", spellings[0]).replace("{q}", quoted)
+                    self.assertEqual(unused(source), [])
+
     def test_a_closed_quoted_name_is_a_name(self) -> None:
         self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
         self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])
