@@ -1843,9 +1843,17 @@ fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePaylo
     };
 }
 
-/// Writes the part of `text` that fits in `width` as one line.
+/// Writes the part of `text` that fits in `width` as one line. The cut can
+/// drop the closes of the styles and links that part opens, so the line
+/// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
 fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
-    try out.appendSlice(alloc, display_width.prefixByWidthIgnoringAnsi(text, width));
+    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    var style: assistant_pacer.SgrState = .{};
+    var hyperlink: ?[]const u8 = null;
+    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    try out.appendSlice(alloc, prefix);
+    if (styled or style.isActive()) try out.appendSlice(alloc, "\x1b[0m");
+    if (hyperlink != null) try out.appendSlice(alloc, notice_osc8_close);
     try out.append(alloc, '\n');
 }
 
@@ -6196,6 +6204,58 @@ test "renderTableForTranscript keeps an eleven-column numeric table a boxed grid
 
 test "renderTableForTranscript shows the labels of a table with no rows when it stacks" {
     try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 5, "Alpha\nBeta\n");
+}
+
+/// Expects each line of `out` to close the styles and links it opens, so a
+/// line shown alone, or the text after the table, starts plain.
+fn expectLinesClose(out: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        var style: assistant_pacer.SgrState = .{};
+        var hyperlink: ?[]const u8 = null;
+        var index: usize = 0;
+        while (std.mem.findScalarPos(u8, line, index, 0x1b)) |start| {
+            const end = display_width.ansiSequenceEnd(line, start);
+            style.apply(line[start..end]);
+            updateNoticeHyperlinkState(line[start..end], &hyperlink);
+            index = end;
+        }
+        try std.testing.expect(!style.isActive());
+        try std.testing.expect(hyperlink == null);
+    }
+}
+
+const styled_table_sources = [_][]const u8{
+    "| **Alpha** | [Beta](https://example.com/b) |\n|---|---|\n",
+    "| **Alpha** | PlainCol |\n|---|---|\n| [Beta](https://example.com/b) | `code` and *italic* words |\n",
+    "| Name | Link |\n|---|---|\n| **a bold name that wraps** | [a link label that also wraps](https://example.com/a) |\n",
+};
+
+test "renderTableForTranscript closes the styles and links of each line it cuts at one and two columns" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources[0..2]) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for ([_]u16{ 1, 2 }) |cols| {
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesClose(out);
+            try expectLinesWithin(out, cols);
+        }
+    }
+}
+
+test "renderTableForTranscript closes the styles and links of every line at every width" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (1..81) |width| {
+            const out = try renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            try expectLinesClose(out);
+        }
+    }
 }
 
 test "renderTableForTranscript shows the labels of a table with no rows at one and two columns" {
