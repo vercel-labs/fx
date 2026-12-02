@@ -128,6 +128,9 @@ jobs:
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The import rules check reads the first parent, HEAD^1.
+          fetch-depth: 2
 
       - name: Setup Zig
         id: zig
@@ -222,6 +225,14 @@ jobs:
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
 
+      # A pull request's merge commit has the base branch as its first parent,
+      # and a push to main has the main it replaced.
+      - name: Check the import rules along their model
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/import_rules/check.sh --ci --base HEAD^1
+
+      - name: Walk planted changes through the import rules driver
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/import_rules/driver.ts --self-check
+
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
@@ -232,7 +243,7 @@ jobs:
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
 
       - name: Test CI and release scripts
-        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports
+        run: python3 -m unittest scripts.tests.test_macos_signing scripts.tests.test_signed_macos scripts.tests.test_detect_macos_need scripts.tests.test_detect_ci_need scripts.tests.test_dev_channel_forward scripts.tests.test_fuzz_nightly scripts.tests.test_check_cli_shape scripts.tests.test_check_provider_versions scripts.tests.test_publish_libfx scripts.tests.test_workflow_temp_paths scripts.tests.test_dev_release scripts.tests.test_pgso_concurrency scripts.tests.test_cdn_backfill scripts.tests.test_unit_test_shards scripts.tests.test_ci_job_limits scripts.tests.test_shellcheck_list scripts.tests.test_workflow_text scripts.tests.test_sdk_package_sizes scripts.tests.test_sdk_model_check scripts.tests.test_zig_cache scripts.tests.test_zig_imports scripts.tests.test_import_graph
 
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
@@ -1662,6 +1673,7 @@ jobs:
             tests/tla/configured_provider/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/import_rules/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
             tests/tla/mods/check.sh
