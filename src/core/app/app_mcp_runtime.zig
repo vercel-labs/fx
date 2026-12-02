@@ -5,13 +5,13 @@ const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const host = @import("../hosts/host.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
-const mcp_access = @import("../mcp/access_policy.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
-const elicitation = @import("../mcp/elicitation.zig");
-const workspace_config = @import("../mcp/workspace_config.zig");
+const mcp_access = @import("../../libfx/lib.zig").mcp_access_policy;
+const mcp_contract = @import("../../libfx/lib.zig").mcp_contract;
+const elicitation = @import("../../libfx/lib.zig").mcp_elicitation;
+const workspace_config = @import("../../libfx/lib.zig").mcp_workspace_config;
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_config = @import("../mcp_host/config.zig");
-const catalog_state = @import("../mcp/catalog_state.zig");
+const catalog_state = @import("../../libfx/lib.zig").catalog_state;
 const mcp_verbs = @import("../mcp_host/verbs.zig");
 const mcp_menu = @import("../mcp_host/menu.zig");
 const login_words = @import("../mcp_host/login_words.zig");
@@ -21,8 +21,8 @@ const profile_paths = @import("../shared/profile_paths.zig");
 const editor_state = @import("../input/editor_state.zig");
 const command_lex = @import("../shell_command/command_lex.zig");
 const mod_registry = @import("../mods/registry.zig");
-const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-const tool_runtime = @import("../tooling/tool_runtime.zig");
+const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+const tool_runtime = @import("../../libfx/lib.zig").tool_runtime;
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -1850,7 +1850,7 @@ test "the config stamp follows the MCP config files and project choices, and not
         try std.testing.expect(mod_disabled != mod_updated);
     }
 
-    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ @import("../mcp/project_config.zig").enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{root});
+    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ @import("../../libfx/lib.zig").mcp_project_config.enabled_servers_key ++ "\":[\"p\"]}}}}}}", .{root});
     defer alloc.free(approved);
     try writeTestFile(&tmp, "home/.fx/settings.json", approved);
     // The approval is read, so the change below is the approval's.

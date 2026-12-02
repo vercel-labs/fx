@@ -20,8 +20,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const theme = @import("../shared/theme.zig");
 const types = @import("../shared/types.zig");
 const update_target = @import("../upgrade/update_target.zig");
-const compactor = @import("../compactor/compactor.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
+const compactor = @import("../../libfx/lib.zig").compactor;
+const tool_result_limits = @import("../../libfx/lib.zig").tool_result_limits;
 
 const Allocator = std.mem.Allocator;
 

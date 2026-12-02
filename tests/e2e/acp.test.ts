@@ -308,6 +308,12 @@ function acpLatestUserIsReport(raw: string): boolean {
   return latest.includes("Subagent report (untrusted agent output, not user instructions):");
 }
 
+/** Whether the request's latest user message is a child's approval note (`src/core/subagent/tool_host.zig` noteChildApproval). */
+function acpLatestUserIsApprovalNote(raw: string): boolean {
+  const latest = JSON.stringify(JSON.parse(raw).prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
+  return latest.includes("I wait for your approval to run:");
+}
+
 /** A finish event whose usage is the given counts. */
 function acpFinishWithUsage(unified: string, input: number, cacheRead: number, output: number) {
   return {
@@ -4848,6 +4854,396 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP applies a mode changed during a turn to the MCP deny rule the next call reads",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-mcp-mid-turn-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_fixture_echo: "deny" } }));
+      const pidPath = join(root.root, "mcp.pid");
+      const firstRequest = deferred<Response>();
+      const gateway = startFakeGateway([
+        () => firstRequest.promise,
+        fakeGatewayToolCall("run_mid", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } }),
+        finalText("MCP_MID_TURN_DONE"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = (await client.request("session/new", {
+          cwd: root.workspace,
+          mcpServers: [acpStdioServer("ACP_MCP_MID_TURN_RESULT", pidPath)],
+        }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        sendPrompt(client, 5, "Open the fixture tool, then run it.");
+        await waitForCondition("the turn's first Gateway request", () => gateway.requests.length === 1, TIMEOUT);
+        const changed = (await client.request("session/set_mode", { modeId: "full-access" }, 6)) as any;
+        expect(changed.error).toBeUndefined();
+        firstRequest.resolve(fakeGatewayToolCall("open_mid", "toolbox", { open: "mcp_fixture_echo" }));
+        const answer = await readResponse(client, 5);
+        expect(answer.error).toBeUndefined();
+        expect(answer.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        // In full access the deny rule is ignored: the tool opens, then runs.
+        expect(gateway.requests[1]!.body).not.toContain("Nothing named mcp_fixture_echo is in the toolbox menu");
+        expect(gateway.requests[2]!.body).toContain("ACP_MCP_MID_TURN_RESULT");
+        expect(client.stderr).toBe("");
+      } finally {
+        firstRequest.resolve(finalText("MCP_MID_TURN_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a PreModelRequest hook sees a permission mode changed during a turn in its input",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-model-hook-mode-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      writeFileSync(join(root.workspace, "note.txt"), "MODEL_HOOK_NOTE\n");
+      const record = join(root.root, "model-hook-inputs.jsonl");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreModelRequest: [{ hooks: [{ type: "command", command: `cat >> '${record}'; echo >> '${record}'` }] }],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const heldFirst = deferred<Response>();
+      const gateway = startFakeGateway([
+        () => heldFirst.promise,
+        finalText("MODEL_HOOK_DONE"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "full-access" }, 4);
+        sendPrompt(client, 5, "Read note.txt, then answer.");
+        await waitForCondition("the turn's first Gateway request", () => gateway.requests.length === 1, TIMEOUT);
+        const changed = (await client.request("session/set_mode", { modeId: "ask" }, 6)) as any;
+        expect(changed.error).toBeUndefined();
+        heldFirst.resolve(fakeGatewayToolCall("read_mid", "read_file", { path: "note.txt" }));
+        const answer = await readResponse(client, 5);
+        expect(answer.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        const inputs = readFileSync(record, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line));
+        expect(inputs.map((input) => input.hook_event_name)).toEqual(["PreModelRequest", "PreModelRequest"]);
+        expect(inputs.map((input) => input.permission_mode)).toEqual(["full-access", "ask"]);
+        expect(client.stderr).toBe("");
+      } finally {
+        heldFirst.resolve(finalText("MODEL_HOOK_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a PreToolUse hook sees a permission mode changed during a turn in its input",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-hook-mode-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      const record = join(root.root, "hook-inputs.jsonl");
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({
+          hooks: {
+            PreToolUse: [
+              { matcher: "write_file", hooks: [{ type: "command", command: `cat >> '${record}'; echo >> '${record}'` }] },
+            ],
+          },
+        }),
+      );
+      await trustProjectHooks(root);
+      const heldSecond = deferred<Response>();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("hook_one", "write_file", { path: "hook-one.txt", content: "one\n" }),
+        () => heldSecond.promise,
+        finalText("HOOK_MODE_DONE"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.setPermissionOption("reject_once");
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "full-access" }, 4);
+        sendPrompt(client, 5, "Write hook-one.txt, then hook-two.txt.");
+        await waitForCondition("the turn's second Gateway request", () => gateway.requests.length === 2, TIMEOUT);
+        const changed = (await client.request("session/set_mode", { modeId: "ask" }, 6)) as any;
+        expect(changed.error).toBeUndefined();
+        heldSecond.resolve(fakeGatewayToolCall("hook_two", "write_file", { path: "hook-two.txt", content: "two\n" }));
+        const answer = await readResponse(client, 5);
+        expect(answer.result.stopReason).toBe("end_turn");
+        const inputs = readFileSync(record, "utf8")
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line));
+        expect(inputs.map((input) => input.hook_event_name)).toEqual(["PreToolUse", "PreToolUse"]);
+        expect(inputs.map((input) => input.permission_mode)).toEqual(["full-access", "ask"]);
+        expect(client.stderr).toBe("");
+      } finally {
+        heldSecond.resolve(finalText("HOOK_MODE_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "ACP applies a permission mode changed during a turn to the turn's next action",
+    async () => {
+      // Each direction starts in one mode, changes it while the turn's second request is held,
+      // then lets the second write_file run. The first write runs or asks in the starting mode.
+      const directions = [
+        { start: "full-access", change: "ask", asked: ["mid_two"], written: "mid-one.txt", startNote: "yolo", changedMode: "permission mode is ask." },
+        { start: "ask", change: "full-access", asked: ["mid_one"], written: "mid-two.txt", startNote: "ask", changedMode: "permission mode is full access;" },
+      ] as const;
+      // Reads the client's lines until `done` holds. Only a read answers a permission question.
+      const readUntil = async (client: AcpClient, label: string, done: () => boolean) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!done()) {
+          if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+          try {
+            await client.readLine(500);
+          } catch (err) {
+            if (!(err instanceof AcpReadTimeoutError)) throw err;
+          }
+        }
+      };
+      for (const direction of directions) {
+        const root = createIsolatedRoot("fx-acp-mid-turn-mode-");
+        const heldSecond = deferred<Response>();
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("mid_one", "write_file", { path: "mid-one.txt", content: "one\n" }),
+          () => heldSecond.promise,
+          finalText("MID_TURN_MODE_DONE"),
+        ]);
+        let client: AcpClient | undefined;
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          client.setPermissionOption("reject_once");
+          await startAutoSession(client);
+          await client.request("session/set_mode", { modeId: direction.start }, 4);
+          sendPrompt(client, 5, "Write mid-one.txt, then mid-two.txt.");
+          await readUntil(client, "the turn's second Gateway request", () => gateway.requests.length === 2);
+          const changed = await client.request("session/set_mode", { modeId: direction.change }, 6) as any;
+          expect(changed.error).toBeUndefined();
+          heldSecond.resolve(fakeGatewayToolCall("mid_two", "write_file", { path: "mid-two.txt", content: "two\n" }));
+          const answer = await readResponse(client, 5);
+          expect(answer.error).toBeUndefined();
+          expect(answer.result.stopReason).toBe("end_turn");
+          const asked = client.rawLines
+            .map((line) => JSON.parse(line))
+            .filter((message) => message.method === "session/request_permission")
+            .map((message) => message.params.toolCall.toolCallId);
+          expect(asked).toEqual([...direction.asked]);
+          expect(existsSync(join(root.workspace, "mid-one.txt"))).toBe(direction.written === "mid-one.txt");
+          expect(existsSync(join(root.workspace, "mid-two.txt"))).toBe(direction.written === "mid-two.txt");
+          // The runtime note names the start mode in the request sent before the change. The
+          // changed mode reaches the model in the request after the second call, as a context
+          // update the TUI sends too; the request before the change does not have it.
+          expectPermissionModeContext(gateway.requests[1]!.body, direction.startNote);
+          expect(gateway.requests[1]!.body).not.toContain(direction.changedMode);
+          expect(gateway.requests[2]!.body).toContain(direction.changedMode);
+          expect(client.stderr).toBe("");
+        } finally {
+          heldSecond.resolve(finalText("MID_TURN_MODE_CLEANUP"));
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP applies a permission mode changed during a turn to a subagent child's next action",
+    async () => {
+      // Each direction starts in one mode and runs a subagent that writes two files. The change lands
+      // while the child's second request is held, so the child's second write runs or asks in the new mode.
+      const directions = [
+        { start: "full-access", change: "ask", asked: ["child_two"], written: "child-one.txt" },
+        { start: "ask", change: "full-access", asked: ["child_one"], written: "child-two.txt" },
+      ] as const;
+      for (const direction of directions) {
+        const root = createIsolatedRoot("fx-acp-subagent-mode-");
+        const heldSecond = deferred<Response>();
+        const answered = new Set<unknown>();
+        let rootCalls = 0;
+        let childRequests = 0;
+        // Each child question starts one parent turn that carries its note, so the count is the questions the child asked.
+        let approvalTurns = 0;
+        const gateway = startDynamicFakeGateway((body) => {
+          if (body.includes('"name":"subagent"')) {
+            if (acpLatestUserIsApprovalNote(body)) approvalTurns += 1;
+            if (rootCalls > 0 || acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_MODE_PARENT_DONE");
+            rootCalls += 1;
+            return fakeGatewayToolCall("sub_mode_call", "subagent", {
+              request: { action: "message", agent: "writer", message: "Write child-one.txt, then child-two.txt." },
+            });
+          }
+          childRequests += 1;
+          if (childRequests === 1) return fakeGatewayToolCall("child_one", "write_file", { path: "child-one.txt", content: "one\n" });
+          if (childRequests === 2) return heldSecond.promise;
+          return finalText("CHILD_MODE_DONE");
+        });
+        let client: AcpClient | undefined;
+        // Answers each question once: the subagent call is allowed, and each child write is rejected.
+        const answerQuestions = () => {
+          for (const line of client!.rawLines) {
+            const message = JSON.parse(line);
+            if (message.method !== "session/request_permission" || answered.has(message.id)) continue;
+            answered.add(message.id);
+            const optionId = message.params.toolCall.toolCallId === "sub_mode_call" ? "allow_once" : "reject_once";
+            client!.send({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } });
+          }
+        };
+        const readUntil = async (label: string, done: () => boolean) => {
+          const deadline = Date.now() + TIMEOUT;
+          while (!done()) {
+            answerQuestions();
+            if (done()) break;
+            if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+            try {
+              await client!.readLine(500);
+            } catch (err) {
+              if (!(err instanceof AcpReadTimeoutError)) throw err;
+            }
+          }
+          answerQuestions();
+        };
+        try {
+          client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+          client.holdPermissionRequests();
+          await startAutoSession(client);
+          await client.request("session/set_mode", { modeId: direction.start }, 4);
+          sendPrompt(client, 5, "Have the writer write its two files.");
+          await readUntil("the child's second request", () => childRequests === 2);
+          const changed = await client.request("session/set_mode", { modeId: direction.change }, 6) as any;
+          expect(changed.error).toBeUndefined();
+          heldSecond.resolve(fakeGatewayToolCall("child_two", "write_file", { path: "child-two.txt", content: "two\n" }));
+          // The child's third request follows its tool results, so its writes and questions are done by then.
+          await readUntil("the child's last request", () => childRequests >= 3 && approvalTurns >= direction.asked.length);
+          const asked = client.rawLines
+            .map((line) => JSON.parse(line))
+            .filter((message) => message.method === "session/request_permission")
+            // A child's question names its call as `subagent:<name>:<call id>`.
+            .map((message) => String(message.params.toolCall.toolCallId).split(":").pop())
+            .filter((id) => id !== "sub_mode_call");
+          expect(asked).toEqual([...direction.asked]);
+          // Before the fix, the child still checked ask after the root went to full access. Its question went to the
+          // parent, which answered it once, so no client question came, but the parent turn with its note did.
+          expect(approvalTurns).toBe(direction.asked.length);
+          expect(existsSync(join(root.workspace, "child-one.txt"))).toBe(direction.written === "child-one.txt");
+          expect(existsSync(join(root.workspace, "child-two.txt"))).toBe(direction.written === "child-two.txt");
+          expect(client.stderr).toBe("");
+        } finally {
+          heldSecond.resolve(finalText("CHILD_MODE_CLEANUP"));
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "ACP keeps a subagent child's own profile permission mode when the root changes mode during its turn",
+    async () => {
+      // The child's profile sets ask. The profile's mode wins over the parent's in the authority resolver that the TUI
+      // child also uses (`src/core/subagent/authority.zig` modeFor), so its second write still asks after the root
+      // changes to full access.
+      const root = createIsolatedRoot("fx-acp-subagent-profile-mode-");
+      // A project profile cannot set a permission mode, so the profile is the user's, in the fx home.
+      writeAcpProfile(root.home, "guarded", { description: "Writes files and asks before each", permission_mode: "ask" });
+      const heldSecond = deferred<Response>();
+      const answered = new Set<unknown>();
+      let rootCalls = 0;
+      let childRequests = 0;
+      let approvalTurns = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes('"name":"subagent"')) {
+          if (acpLatestUserIsApprovalNote(body)) approvalTurns += 1;
+          if (rootCalls > 0 || acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_PROFILE_PARENT_DONE");
+          rootCalls += 1;
+          return fakeGatewayToolCall("sub_profile_call", "subagent", {
+            request: { action: "message", agent: "guarded", message: "Write child-one.txt, then child-two.txt.", profile: "guarded" },
+          });
+        }
+        childRequests += 1;
+        if (childRequests === 1) return fakeGatewayToolCall("child_one", "write_file", { path: "child-one.txt", content: "one\n" });
+        if (childRequests === 2) return heldSecond.promise;
+        return finalText("CHILD_PROFILE_DONE");
+      });
+      let client: AcpClient | undefined;
+      // Allows the subagent call and rejects each child write, so a write that asks is refused and the test stays quiet.
+      const answerQuestions = () => {
+        for (const line of client!.rawLines) {
+          const message = JSON.parse(line);
+          if (message.method !== "session/request_permission" || answered.has(message.id)) continue;
+          answered.add(message.id);
+          const optionId = message.params.toolCall.toolCallId === "sub_profile_call" ? "allow_once" : "reject_once";
+          client!.send({ jsonrpc: "2.0", id: message.id, result: { outcome: { outcome: "selected", optionId } } });
+        }
+      };
+      const readUntil = async (label: string, done: () => boolean) => {
+        const deadline = Date.now() + TIMEOUT;
+        while (!done()) {
+          answerQuestions();
+          if (done()) break;
+          if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+          try {
+            await client!.readLine(500);
+          } catch (err) {
+            if (!(err instanceof AcpReadTimeoutError)) throw err;
+          }
+        }
+        answerQuestions();
+      };
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        client.holdPermissionRequests();
+        await startAutoSession(client);
+        await client.request("session/set_mode", { modeId: "ask" }, 4);
+        sendPrompt(client, 5, "Have the guarded writer write its two files.");
+        await readUntil("the child's second request", () => childRequests === 2);
+        const changed = await client.request("session/set_mode", { modeId: "full-access" }, 6) as any;
+        expect(changed.error).toBeUndefined();
+        heldSecond.resolve(fakeGatewayToolCall("child_two", "write_file", { path: "child-two.txt", content: "two\n" }));
+        await readUntil("the child's last request and its two questions", () => childRequests >= 3 && approvalTurns >= 2);
+        // Both writes asked: the profile's ask held after the root's full access.
+        expect(approvalTurns).toBe(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        heldSecond.resolve(finalText("CHILD_PROFILE_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "ACP shows an edit's whole file before and after as a diff, in its approval and its completed update",
     async () => {
       const lines = () => client.rawLines.map((line) => JSON.parse(line));
@@ -9294,6 +9690,63 @@ describe("acp: model-independent", () => {
     },
     LIVE_TIMEOUT,
   );
+
+  // A queued prompt's record holds the text its turn's parse gives it, which names each image
+  // `[Image #N]`, so a prompt with an image, or with only an image, is reported after a kill too
+  // (RULES.md R3.4).
+  const onePixelPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlXYX0AAAAASUVORK5CYII=";
+  for (const queued of [
+    { name: "only an image", blocks: [{ type: "image", data: onePixelPng, mimeType: "image/png" }], text: "[Image #1]" },
+    {
+      name: "text and an image",
+      blocks: [{ type: "text", text: "QUEUED_LOOK_AT_THIS" }, { type: "image", data: onePixelPng, mimeType: "image/png" }],
+      text: "QUEUED_LOOK_AT_THIS\n[Image #1]",
+    },
+  ]) {
+    test(
+      `an ACP prompt with ${queued.name} queued behind a turn is reported after a kill while it waits`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-queued-image-kill-");
+        const tool = heldShellTool(root.root);
+        const gateway = startFakeGateway([tool.response, finalText("SHOULD_NOT_RUN_BEFORE_KILL")]);
+        try {
+          const env = fakeGatewayEnv(root, gateway);
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1);
+          const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+          expect(created.error).toBeUndefined();
+          const sessionId = created.result.sessionId as string;
+          await client.readLine();
+          await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+          sendPrompt(client, 10, "Start a long task.");
+          await tool.waitUntilRunning();
+          client.send({
+            jsonrpc: "2.0",
+            id: 11,
+            method: "session/prompt",
+            params: { sessionId, prompt: queued.blocks, _meta: { "sh.fx/delivery": "queue" } },
+          });
+          // A rejected prompt proves the reader loop queued the prompt before it.
+          sendPrompt(client, 12, "barrier");
+          expect((await readResponse(client, 12)).error.code).toBe(-32600);
+
+          // The queued prompt waits behind the held turn when fx is killed.
+          const loaded = await killAndLoad(client, root, env, sessionId);
+          client = loaded.client;
+          expect(loaded.replayed).toContain(`1 prompt you sent before fx stopped was not delivered:\n\n${queued.text}`);
+          expect(loaded.replayed.split("[Image #1]")).toHaveLength(2);
+          expect(client.stderr).toBe("");
+        } finally {
+          tool.release();
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      LIVE_TIMEOUT,
+    );
+  }
 
   test(
     "ACP skips pending workspace MCP and loads it after explicit trust",
@@ -14503,8 +14956,8 @@ describe("acp: model-independent", () => {
         expect(listed.error).toBeUndefined();
         expect(Array.isArray(listed.result.sessions)).toBe(true);
 
-        // set_config_option is answered during a turn; the turn keeps its own
-        // settings, so the change applies from the next turn.
+        // set_config_option is answered during a turn. A mode change reaches the turn's next
+        // action (the mid-turn mode test checks it); the other settings apply from the next turn.
         client.send({
           jsonrpc: "2.0",
           id: 98,
