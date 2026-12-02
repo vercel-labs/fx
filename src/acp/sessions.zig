@@ -15,6 +15,16 @@ const libfx_hooks = @import("../protocol/libfx/libfx_hooks.zig");
 const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
+const session_info = @import("../protocol/libfx/session_info.zig");
+const sessionInfoParams = session_info.sessionInfoParams;
+const usageUpdateParams = session_info.usageUpdateParams;
+const writeModelConfigOption = session_info.writeModelConfigOption;
+const writeProviderConfigOption = session_info.writeProviderConfigOption;
+const writeModeConfigOption = session_info.writeModeConfigOption;
+const writeModesArray = session_info.writeModesArray;
+const writeFastConfigOption = session_info.writeFastConfigOption;
+const writeUltrafastConfigOption = session_info.writeUltrafastConfigOption;
+const writeEffortConfigOption = session_info.writeEffortConfigOption;
 const history_replay = @import("../protocol/libfx/history_replay.zig");
 const ReplayIds = history_replay.ReplayIds;
 const ReplayToolCall = history_replay.ReplayToolCall;
@@ -2447,14 +2457,7 @@ fn sessionInfoUpdate(alloc: Allocator, active: *server.ActiveSessionState, owns_
     const updated_at = (try formatIso8601(alloc, std.math.clamp(updated_at_ms, 0, local_time.max_timestamp_ms))) orelse return error.TimestampOutOfRange;
     defer alloc.free(updated_at);
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(active.session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeSessionInfoUpdate(&out.writer, metadata.title, updated_at);
-    try out.writer.writeAll("}");
-    return try out.toOwnedSlice();
+    return try sessionInfoParams(alloc, active.session_id, metadata.title, updated_at);
 }
 
 /// Sends `active`'s title and time to the connection that loads it, `state`,
@@ -2496,14 +2499,7 @@ fn sessionUsageUpdate(
     };
     const context_window = capabilities.context_window orelse return null;
 
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("{\"sessionId\":");
-    try writeJsonStr(active.session_id, &out.writer);
-    try out.writer.writeAll(",\"update\":");
-    try acp_types.writeUsageUpdate(&out.writer, used, context_window);
-    try out.writer.writeAll("}");
-    return try out.toOwnedSlice();
+    return try usageUpdateParams(alloc, active.session_id, used, context_window);
 }
 
 /// The turn's usage update, to every audience member. The turn passes its own
@@ -2531,105 +2527,6 @@ fn sendToAudience(active: *server.ActiveSessionState, alloc: Allocator, json: []
 }
 
 const formatIso8601 = fx_messages.formatIso8601;
-
-pub fn writeModelConfigOption(
-    w: *std.Io.Writer,
-    current: []const u8,
-    catalog: ?[]const model_catalog.ModelCatalogEntry,
-) !void {
-    try w.writeAll("{\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current, w);
-    try w.writeAll(",\"options\":[");
-    const entries = catalog orelse &.{};
-    var wrote_current = false;
-    for (entries, 0..) |entry, i| {
-        const id = entry.id;
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"value\":");
-        try writeJsonStr(id, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(id, w);
-        try w.writeAll("}");
-        if (std.mem.eql(u8, id, current)) wrote_current = true;
-    }
-    if (!wrote_current) {
-        if (entries.len > 0) try w.writeAll(",");
-        try w.writeAll("{\"value\":");
-        try writeJsonStr(current, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current, w);
-        try w.writeAll("}");
-    }
-    try w.writeAll("]}");
-}
-
-pub fn writeProviderConfigOption(
-    w: *std.Io.Writer,
-    current: model_provider.ProviderId,
-    definitions: []const @import("../core/config/configured_provider.zig").Definition,
-) !void {
-    try w.writeAll("{\"id\":\"provider\",\"name\":\"Provider\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"gateway\",\"name\":\"Vercel AI Gateway\"},{\"value\":\"codex\",\"name\":\"Codex subscription\"}");
-    if (comptime !host_target.is_wasm) {
-        try w.writeAll(",{\"value\":\"grok\",\"name\":\"Grok subscription\"}");
-        for (definitions) |definition| {
-            try w.writeAll(",{\"value\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll(",\"name\":");
-            try writeJsonStr(definition.id, w);
-            try w.writeAll("}");
-        }
-    }
-    try w.writeAll("]}");
-}
-
-/// `permission_mode_key` adds `sh.fx/permissionMode` to each value, for a
-/// client that lists it.
-pub fn writeModeConfigOption(
-    w: *std.Io.Writer,
-    registry: mode_registry.Registry,
-    current: []const u8,
-    permission_mode_key: bool,
-) !void {
-    try w.writeAll("{\"id\":\"mode\",\"name\":\"Session Mode\",\"description\":\"Controls how the agent requests permission\",\"category\":\"mode\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current, w);
-    try w.writeAll(",\"options\":[");
-    for (registry.modes, 0..) |mode, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"value\":");
-        try writeJsonStr(mode.id, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(mode.name, w);
-        try w.writeAll(",\"description\":");
-        try writeJsonStr(mode.description, w);
-        if (permission_mode_key) {
-            // ACP leaves extra value fields to `_meta`. The key keeps the
-            // original names, including `yolo` for full access, which
-            // settings no longer save.
-            try w.writeAll(",\"_meta\":{\"sh.fx/permissionMode\":");
-            try writeJsonStr(@tagName(mode.permission_mode), w);
-            try w.writeAll("}");
-        }
-        try w.writeAll("}");
-    }
-    try w.writeAll("]}");
-}
-
-fn writeModesArray(w: *std.Io.Writer, registry: mode_registry.Registry) !void {
-    try w.writeAll("[");
-    for (registry.modes, 0..) |mode, i| {
-        if (i > 0) try w.writeAll(",");
-        try w.writeAll("{\"id\":");
-        try writeJsonStr(mode.id, w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(mode.name, w);
-        try w.writeAll(",\"description\":");
-        try writeJsonStr(mode.description, w);
-        try w.writeAll("}");
-    }
-    try w.writeAll("]");
-}
 
 pub const EffortConfigState = struct {
     efforts: model_capabilities.ReasoningEffortOptions,
@@ -2663,28 +2560,6 @@ pub fn fastConfigState(state: *server.ServerState, active: *const server.ActiveS
     return active.fast_mode;
 }
 
-pub fn writeFastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"fast\",\"name\":\"Fast Mode\",\"description\":\"Uses the model's fast lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(if (current) "true" else "false", w);
-    try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
-}
-
-test "writeFastConfigOption produces an off/on select with the current value" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeFastConfigOption(&out.writer, true);
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-    const option = parsed.value.object;
-    try std.testing.expectEqualStrings("fast", option.get("id").?.string);
-    try std.testing.expectEqualStrings("true", option.get("currentValue").?.string);
-    const choices = option.get("options").?.array.items;
-    try std.testing.expectEqual(@as(usize, 2), choices.len);
-    try std.testing.expectEqualStrings("false", choices[0].object.get("value").?.string);
-    try std.testing.expectEqualStrings("true", choices[1].object.get("value").?.string);
-}
-
 /// Active-session ultrafast selector state. The option is exposed only where
 /// `model_capabilities.ultrafastSupported` allows Ultrafast.
 /// Call with `catalog_mutex` held.
@@ -2698,68 +2573,12 @@ pub fn ultrafastConfigState(state: *server.ServerState, active: *const server.Ac
     return active.ultrafast_mode;
 }
 
-pub fn writeUltrafastConfigOption(w: *std.Io.Writer, current: bool) !void {
-    try w.writeAll("{\"id\":\"ultrafast\",\"name\":\"Ultrafast Mode\",\"description\":\"Uses the model's ultrafast Gateway lane\",\"category\":\"model_config\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(if (current) "true" else "false", w);
-    try w.writeAll(",\"options\":[{\"value\":\"false\",\"name\":\"off\"},{\"value\":\"true\",\"name\":\"on\"}]}");
-}
-
 pub fn effortSupportedBy(efforts: model_capabilities.ReasoningEffortOptions, effort: types.ReasoningEffort) bool {
     if (effort == .auto) return true;
     for (efforts.slice()) |option| {
         if (option.eql(effort)) return true;
     }
     return false;
-}
-
-pub fn writeEffortConfigOption(
-    w: *std.Io.Writer,
-    efforts: model_capabilities.ReasoningEffortOptions,
-    current: types.ReasoningEffort,
-) !void {
-    try w.writeAll("{\"id\":\"effort\",\"name\":\"Reasoning Effort\",\"description\":\"Controls how much the model thinks before responding\",\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":");
-    try writeJsonStr(current.label(), w);
-    try w.writeAll(",\"options\":[{\"value\":\"auto\",\"name\":\"default\"}");
-    var current_listed = current == .auto;
-    for (efforts.slice()) |effort| {
-        if (effort.eql(current)) current_listed = true;
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(effort.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(effort.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    // A persisted effort the active model does not advertise still renders, so
-    // the select never shows a value outside its own option list.
-    if (!current_listed) {
-        try w.writeAll(",{\"value\":");
-        try writeJsonStr(current.label(), w);
-        try w.writeAll(",\"name\":");
-        try writeJsonStr(current.displayLabel(), w);
-        try w.writeAll("}");
-    }
-    try w.writeAll("]}");
-}
-
-test "writeEffortConfigOption produces thought_level select with auto first" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
-        types.ReasoningEffort.literal("low"),
-        types.ReasoningEffort.literal("high"),
-    });
-    try writeEffortConfigOption(&out.writer, efforts, .literal("high"));
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"id\":\"effort\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"category\":\"thought_level\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"high\"") != null);
-    const auto_index = std.mem.find(u8, items, "\"value\":\"auto\"").?;
-    const low_index = std.mem.find(u8, items, "\"value\":\"low\"").?;
-    try std.testing.expect(auto_index < low_index);
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, items, .{});
-    defer parsed.deinit();
-    try std.testing.expectEqualStrings("select", parsed.value.object.get("type").?.string);
 }
 
 test "effortSupportedBy accepts auto and advertised names only" {
@@ -2770,21 +2589,6 @@ test "effortSupportedBy accepts auto and advertised names only" {
     try std.testing.expect(effortSupportedBy(efforts, .auto));
     try std.testing.expect(effortSupportedBy(efforts, .literal("high")));
     try std.testing.expect(!effortSupportedBy(efforts, .literal("max")));
-}
-
-test "writeEffortConfigOption appends an unadvertised current effort" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    const efforts = model_capabilities.ReasoningEffortOptions.fromSlice(&.{
-        types.ReasoningEffort.literal("low"),
-    });
-    try writeEffortConfigOption(&out.writer, efforts, .literal("max"));
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
-    defer parsed.deinit();
-    const options = parsed.value.object.get("options").?.array;
-    try std.testing.expectEqual(@as(usize, 3), options.items.len);
-    try std.testing.expectEqualStrings("max", options.items[2].object.get("value").?.string);
 }
 
 test "formatIso8601 produces valid format" {
@@ -2815,78 +2619,6 @@ test "formatIso8601 has no value outside 1970 to 9999 and keeps 9999-12-31" {
 
 // ACP clients take the first option with category `model` as the model
 // picker (`tests/tla/acp/AcpConfigCategories.tla` ModelPickerFirst).
-test "only the model option uses the model config category" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll("[");
-    try writeProviderConfigOption(&out.writer, .gateway, &.{});
-    try out.writer.writeAll(",");
-    try writeModelConfigOption(&out.writer, "example/model", null);
-    try out.writer.writeAll(",");
-    try writeFastConfigOption(&out.writer, true);
-    try out.writer.writeAll(",");
-    try writeUltrafastConfigOption(&out.writer, false);
-    try out.writer.writeAll("]");
-    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
-    defer parsed.deinit();
-    const expected = [_]struct { id: []const u8, category: []const u8 }{
-        .{ .id = "provider", .category = "model_config" },
-        .{ .id = "model", .category = "model" },
-        .{ .id = "fast", .category = "model_config" },
-        .{ .id = "ultrafast", .category = "model_config" },
-    };
-    try std.testing.expectEqual(expected.len, parsed.value.array.items.len);
-    for (expected, parsed.value.array.items) |want, item| {
-        try std.testing.expectEqualStrings(want.id, item.object.get("id").?.string);
-        try std.testing.expectEqualStrings(want.category, item.object.get("category").?.string);
-    }
-}
-
-test "writeModelConfigOption produces valid json with single model fallback" {
-    const alloc = std.testing.allocator;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelConfigOption(&out.writer, "gpt-4", null);
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"id\":\"model\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"gpt-4\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "\"value\":\"gpt-4\"") != null);
-}
-
-test "writeModelConfigOption includes all cached model ids" {
-    const alloc = std.testing.allocator;
-    const entries = [_]model_catalog.ModelCatalogEntry{
-        .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language") },
-        .{ .id = @constCast("openai/gpt-4o"), .model_type = @constCast("language") },
-        .{ .id = @constCast("xai/grok-3"), .model_type = @constCast("language") },
-    };
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelConfigOption(&out.writer, "openai/gpt-4o", &entries);
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"openai/gpt-4o\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
-    try std.testing.expect(std.mem.find(u8, items, "openai/gpt-4o") != null);
-    try std.testing.expect(std.mem.find(u8, items, "xai/grok-3") != null);
-}
-
-test "writeModelConfigOption appends current model when not in cached list" {
-    const alloc = std.testing.allocator;
-    const entries = [_]model_catalog.ModelCatalogEntry{
-        .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language") },
-    };
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try writeModelConfigOption(&out.writer, "custom/my-model", &entries);
-    const items = out.writer.buffered();
-    try std.testing.expect(std.mem.find(u8, items, "\"currentValue\":\"custom/my-model\"") != null);
-    try std.testing.expect(std.mem.find(u8, items, "anthropic/claude-opus-4.6") != null);
-    try std.testing.expect(std.mem.find(u8, items, "custom/my-model") != null);
-}
-
 test "writeModeConfigOption produces valid json with all modes" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);

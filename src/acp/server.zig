@@ -19,6 +19,7 @@ pub const has_v2_session_store = runtime_profile.host.durable_sessions;
 const jsonrpc = @import("../protocol/jsonrpc.zig");
 const transport = @import("transport.zig");
 const frame_writer = @import("../protocol/libfx/writer.zig");
+const session_info = @import("../protocol/libfx/session_info.zig");
 const acp_types = @import("../protocol/acp/types.zig");
 const fx_messages = @import("../protocol/libfx/fx_messages.zig");
 const turn_sink = @import("../protocol/libfx/sink.zig");
@@ -8590,31 +8591,31 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
     defer out.deinit();
     try out.writer.writeAll("{\"configOptions\":[");
     if (comptime !host_target.is_wasm) {
-        try sessions.writeProviderConfigOption(
+        try session_info.writeProviderConfigOption(
             &out.writer,
             target_session.provider,
             state.configured_providers.definitions,
         );
         try out.writer.writeAll(",");
     }
-    try sessions.writeModelConfigOption(
+    try session_info.writeModelConfigOption(
         &out.writer,
         target_session.model,
         state.host.capability_resolver.catalogEntries(),
     );
     try out.writer.writeAll(",");
-    try sessions.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
+    try session_info.writeModeConfigOption(&out.writer, state.host.cfg.mode_registry, target_session.mode, own_member.extensions.contains(.permission_mode));
     if (sessions.effortConfigState(state, target_session)) |config| {
         try out.writer.writeAll(",");
-        try sessions.writeEffortConfigOption(&out.writer, config.efforts, config.current);
+        try session_info.writeEffortConfigOption(&out.writer, config.efforts, config.current);
     }
     if (sessions.fastConfigState(state, target_session)) |current| {
         try out.writer.writeAll(",");
-        try sessions.writeFastConfigOption(&out.writer, current);
+        try session_info.writeFastConfigOption(&out.writer, current);
     }
     if (sessions.ultrafastConfigState(state, target_session)) |current| {
         try out.writer.writeAll(",");
-        try sessions.writeUltrafastConfigOption(&out.writer, current);
+        try session_info.writeUltrafastConfigOption(&out.writer, current);
     }
     try out.writer.writeAll("]}");
     try state.writer.writeResponse(alloc, msg.id, out.writer.buffered());
