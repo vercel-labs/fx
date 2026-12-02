@@ -5987,13 +5987,14 @@ fn publishHeldModelCall(deps: *const AgentRuntimeDeps, owned: types.ModelCallRec
 fn settledCallRecord(
     provider: *const model_provider.ProviderId,
     model: []const u8,
+    effort: ?[]const u8,
     started_ms: i64,
     result: *const runtime_gateway_step.StreamResult,
     cancel_flag: *const std.atomic.Value(bool),
     request_cost: ?runtime_prompt_context.RequestCost,
     history: []const HistoryTurn,
 ) types.ModelCallRecord {
-    var record = model_call_record.ofResult(provider.label(), model, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
+    var record = model_call_record.ofResult(provider.label(), model, effort, .turn, started_ms, io_mod.milliTimestamp(), result, cancel_flag.load(.seq_cst));
     if (record.outcome == .completed) if (unansweredReply(streamCompletion(result.*))) |failure| {
         record.outcome = .failed;
         record.failure = failure;
@@ -6706,8 +6707,10 @@ fn holdImagesToBlocks(
     const projection = try request_image_budget.withhold(arena, request.messages, rounded_cut - cut, tool_text_limit);
     var rounded = request.*;
     rounded.messages = projection.messages;
+    const saved_effort = if (request.effort_out) |out| out.* else null;
     const rebuilt = (try provider.buildRequest(arena, rounded)) orelse return body;
     if (rebuilt.len > limits.max_request_bytes) {
+        if (request.effort_out) |out| out.* = saved_effort.?;
         debug_trace.eventf("images", "request_images_block_skipped", trace_ctx, "cut={d} block_cut={d} request_bytes={d} limit_bytes={d}", .{
             cut,
             rounded_cut,
@@ -10690,6 +10693,8 @@ fn processQueuedPromptLoop(
                 request_data.messages = past_limit.messages;
             }
             var prepared_request_body: ?[]const u8 = null;
+            var prepared_effort: agent_stream_provider.RequestEffort = .{};
+            request_data.effort_out = &prepared_effort;
             var request_cost_for_attempt: ?runtime_prompt_context.RequestCost = null;
             var request_images_for_attempt: usize = 0;
             const image_limits: request_image_budget.Limits = .{ .max_request_bytes = request_image_budget.maxRequestBytes(
@@ -10731,6 +10736,7 @@ fn processQueuedPromptLoop(
                 // way: the part compaction cannot shrink.
                 var fixed_request = request_data;
                 fixed_request.messages = &.{};
+                fixed_request.effort_out = null;
                 agent.request_fixed_tokens = if (deps.agent_stream_provider.buildRequest(overlay_arena, fixed_request) catch |err| {
                     if (err == error.Cancelled and config.cancel_flag.load(.seq_cst)) continue;
                     return err;
@@ -11120,7 +11126,7 @@ fn processQueuedPromptLoop(
             // entry for its lifetime from then.
             var request_started_ms = gateway_wait_started_ms;
             var gateway_delivery = runtime_gateway_step.DeliveryCertainty.init();
-            var gateway_attempt_evidence: runtime_gateway_step.AttemptEvidence = .{};
+            var gateway_attempt_evidence: runtime_gateway_step.AttemptEvidence = .{ .effort = prepared_effort };
             var provider_events = ProviderEventContext{
                 .stream = &stream_ctx,
                 .recovery = &request_recovery,
@@ -11174,7 +11180,7 @@ fn processQueuedPromptLoop(
                 const cancel_requested = config.cancel_flag.load(.seq_cst);
                 // A stopped call is noted once its text is out (below).
                 const thrown_at_ms = io_mod.milliTimestamp();
-                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
+                if (!cancel_requested) noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, gateway_attempt_evidence.sentEffort(gateway_delivery.load()), .turn, gateway_wait_started_ms, thrown_at_ms, false, err), &request_recovery));
                 const consumed_attempts = (request_recovery.attempt() - 1) +
                     @as(usize, @intFromBool(gateway_attempt_evidence.provider_admitted));
                 const network_failure = if (gateway_attempt_evidence.network_failure) |evidence| blk: {
@@ -11292,7 +11298,7 @@ fn processQueuedPromptLoop(
                     const interruption_source = try step_cancel.stopRequest(&request_recovery, &stream_ctx);
                     // The stopped call's line goes after what text it wrote.
                     if (cancel_requested) {
-                        var stopped = call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, .turn, gateway_wait_started_ms, thrown_at_ms, true, err), &request_recovery);
+                        var stopped = call_rows.withTries(model_call_record.ofError(job.provider.label(), gateway_model, gateway_attempt_evidence.sentEffort(gateway_delivery.load()), .turn, gateway_wait_started_ms, thrown_at_ms, true, err), &request_recovery);
                         stopped.showed_text = stream_ctx.raw_text.items.len > 0;
                         noteModelCall(deps, finalization, stopped);
                     }
@@ -11374,7 +11380,7 @@ fn processQueuedPromptLoop(
                 return err;
             };
             stream_result_set = true;
-            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+            noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, gateway_attempt_evidence.sentEffort(gateway_delivery.load()), gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
             const first_failure = streamFailure(stream_result);
             const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
             const auth_replay = auth_transition.decideAuthReplay(.{
@@ -11399,7 +11405,7 @@ fn processQueuedPromptLoop(
                 if (renewed) {
                     auth_retry_used = true;
                     var replay_delivery = runtime_gateway_step.DeliveryCertainty.init();
-                    var replay_evidence: runtime_gateway_step.AttemptEvidence = .{};
+                    var replay_evidence: runtime_gateway_step.AttemptEvidence = .{ .effort = prepared_effort };
                     model_request.credential.direct.secret_bytes = active_api_key;
                     model_request.credential.direct.tenant_context = job.gateway_team;
                     model_request.delivery = &replay_delivery;
@@ -11408,7 +11414,7 @@ fn processQueuedPromptLoop(
                     request_started_ms = replay_wait_started_ms;
                     var replay_hooks = modelRequestHooks(&user_hooks, job.permission_mode, deps);
                     stream_result = try streamMainCompletion(deps, arena, model_request, if (replay_hooks) |*turn_hooks| turn_hooks else null);
-                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
+                    noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(&job.provider, gateway_model, replay_evidence.sentEffort(replay_delivery.load()), replay_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history), &request_recovery));
                     debug_trace.eventf(
                         "auth",
                         "authenticated_request_replayed",

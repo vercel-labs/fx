@@ -209,6 +209,9 @@ pub fn buildAgentRequest(
     // An effort update is an OpenAI message: no other model gets one, even
     // when the caller left the anchor's options on (D106).
     if (!vercel_model_policy.effortUpdates(request.model)) provider_options.effort_updates = null;
+    if (request.effort_out) |effort_out| {
+        effort_out.set(vercel_protocol.sentEffort(&provider_options, prompt));
+    }
 
     if (request.verified_images) |images| {
         const response_format = request.response_format orelse
@@ -479,6 +482,40 @@ test "agent request builder sends effort updates only to a model that takes them
         });
         defer alloc.free(body);
         try std.testing.expectEqual(case.updates, std.mem.count(u8, body, "reasoningEffortUpdate"));
+    }
+}
+
+test "agent request builder records the effort update it sends, else the request's reasoning (D106)" {
+    const alloc = std.testing.allocator;
+    const effort = shared_types.ReasoningEffort.literal;
+    const listed = [_]shared_types.ReasoningEffort{ effort("low"), effort("high") };
+    const changed = [_]shared_types.ChatMessage{
+        .{ .role = .user, .content = "earlier" },
+        .{ .role = .assistant, .content = "answer" },
+        .{ .role = .user, .content = "question", .effort_update = effort("low") },
+    };
+    const unchanged = [_]shared_types.ChatMessage{.{ .role = .user, .content = "question" }};
+    for ([_]struct { model: []const u8, messages: []const shared_types.ChatMessage, recorded: []const u8 }{
+        .{ .model = "openai/gpt-6.1-sol", .messages = &changed, .recorded = "low" },
+        .{ .model = "openai/gpt-6.1-sol", .messages = &unchanged, .recorded = "high" },
+        .{ .model = "anthropic/claude-fable-5.2", .messages = &changed, .recorded = "high" },
+    }) |case| {
+        const options: model_capabilities.ResolvedProviderOptions = .{
+            .reasoning = effort("high"),
+            .effort_updates = .{ .listed = .fromSlice(&listed) },
+        };
+        var recorded: agent_stream_provider_contract.RequestEffort = .{};
+        const body = try buildAgentRequest(alloc, .{
+            .model = case.model,
+            .instructions = &.{},
+            .messages = case.messages,
+            .tool_choice = .auto,
+            .provider_options = options,
+            .effort_out = &recorded,
+        });
+        defer alloc.free(body);
+        try std.testing.expectEqualStrings("high", options.reasoning.?.label());
+        try std.testing.expectEqualStrings(case.recorded, recorded.slice().?);
     }
 }
 

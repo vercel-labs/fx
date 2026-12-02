@@ -13581,7 +13581,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   );
 
   // The provider's own default limit ran out before any text: reasoning only.
-  const emptyLengthLimitedReply = () => fakeGatewaySse([
+  const emptyLengthLimitedReply = (generationId?: string) => fakeGatewaySse([
     { type: "reasoning-start", id: "spent_reasoning" },
     { type: "reasoning-delta", id: "spent_reasoning", delta: "thinking until the provider stops" },
     { type: "reasoning-end", id: "spent_reasoning" },
@@ -13589,6 +13589,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       type: "finish",
       finishReason: { unified: "length", raw: "length" },
       usage: { inputTokens: { total: 3 }, outputTokens: { total: 4096 } },
+      ...(generationId ? { providerMetadata: { gateway: { generationId: generationId } } } : {}),
     },
   ]);
 
@@ -13612,11 +13613,38 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     },
   ]);
 
+  type SavedModelCall = {
+    outcome?: string;
+    effort?: string | null;
+    generation_id?: string | null;
+    failure?: string | null;
+  };
+
+  /** Every saved model_call record in a session's log, in log order. */
+  function savedModelCalls(home: string, sessionId: string): SavedModelCall[] {
+    const calls: SavedModelCall[] = [];
+    for (const line of logLines(home, sessionId) as Array<{ kind: string; type?: string; data?: SavedModelCall }>) {
+      if (line.kind === "item" && line.type === "model_call" && line.data) calls.push(line.data);
+    }
+    return calls;
+  }
+
+  /** Each saved model call's record, keyed by its gateway generation id. */
+  function savedCallsByGeneration(home: string, sessionId: string) {
+    const calls = new Map<string, SavedModelCall>();
+    for (const call of savedModelCalls(home, sessionId)) {
+      if (!call.generation_id) continue;
+      calls.set(call.generation_id, call);
+    }
+    return calls;
+  }
+
   async function askWithReplies(
     label: string,
     replies: Array<() => Response>,
     model: Record<string, unknown> = {},
     env: Record<string, string> = {},
+    options: { saved?: boolean; args?: string[] } = {},
   ) {
     const root = createFixtureRoot(label);
     const tracePath = join(root.root, "trace.log");
@@ -13627,17 +13655,21 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     );
     try {
       const result = await runFx(
-        ["ask", "--json", "--auto", "--no-save", "Answer briefly."],
+        ["ask", "--json", "--auto", ...(options.saved ? [] : ["--no-save"]), ...(options.args ?? []), "Answer briefly."],
         { cwd: root.workspace, env: { ...fixtureEnv(root, gateway, tracePath), ...env }, timeoutMs: 30_000 },
       );
+      const json = parseAskJson(result.stdout);
       return {
         result,
-        json: parseAskJson(result.stdout),
+        json,
         bodies: gateway.requests.map((request) =>
           JSON.parse(request.body) as { maxOutputTokens?: number; reasoning?: string; prompt: PromptMessage[] }
         ),
         trace: readFileSync(tracePath, "utf8"),
         cutCallRan: existsSync(join(root.workspace, CUT_CALL_SENTINEL)),
+        calls: options.saved
+          ? savedCallsByGeneration(root.home, json.session_id)
+          : new Map<string, { effort?: string | null }>(),
       };
     } finally {
       gateway.stop();
@@ -13740,6 +13772,84 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(`${result.stdout}\n${result.stderr}`).toContain("Asking the model to take a smaller step, at low effort.");
     expect(trace).toContain("event=output_limit_cut");
   }, 40_000);
+
+  const EFFORT_GEN_A = "gen_01JC7P5XQ2M8VZ000000000101";
+  const EFFORT_GEN_B = "gen_01JC7P5XQ2M8VZ000000000102";
+
+  test("a resent call logs the effort its request body sent, matched by generation id", async () => {
+    // Explicit high is cut short, and the resend goes to low. Both calls keep
+    // their own effort in the saved log, found by generation id.
+    const { result, json, bodies, calls } = await askWithReplies("effort-logged-resend", [
+      () => emptyLengthLimitedReply(EFFORT_GEN_A),
+      () =>
+        fakeGatewaySse([
+          { type: "text-delta", id: "answer_1", delta: "answered at low effort" },
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: { inputTokens: { total: 3 }, outputTokens: { total: 5 } },
+            providerMetadata: { gateway: { generationId: EFFORT_GEN_B } },
+          },
+        ]),
+    ], {
+      context_window: 200_000,
+      max_tokens: 8_000,
+      reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+    }, {}, { saved: true, args: ["--effort", "high"] });
+
+    expect(result.code).toBe(0);
+    expect(json.final_output).toContain("answered at low effort");
+    expect(bodies.map((body) => body.reasoning)).toEqual(["high", "low"]);
+    expect(calls.get(EFFORT_GEN_A)?.effort).toBe(bodies[0]!.reasoning);
+    expect(calls.get(EFFORT_GEN_B)?.effort).toBe(bodies[1]!.reasoning);
+  }, 40_000);
+
+  test("a refused connect before any byte is sent logs null effort and null generation id", async () => {
+    const root = createFixtureRoot("effort-logged-refused");
+    const tracePath = join(root.root, "trace.log");
+    const gateway = startDynamicFakeGateway(() => new Response("unexpected request", { status: 500 }), {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] }],
+    });
+    let proc: ReturnType<typeof Bun.spawn> | undefined;
+    try {
+      const refusedChatUrl = await refusedLoopbackUrl("/v4/ai/language-model");
+      proc = Bun.spawn([FX_BIN, "ask", "--json", "--auto", "--effort", "high", "Answer briefly."], {
+        cwd: root.workspace,
+        env: fxChildEnv({
+          ...fixtureEnv(root, gateway, tracePath),
+          FX_SOUND: "0",
+          FX_GATEWAY_CHAT_URL: refusedChatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: refusedChatUrl,
+        }),
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      const readCalls = () => {
+        try {
+          return savedSessionIds(root.home).flatMap((id) => savedModelCalls(root.home, id));
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException | undefined)?.code === "ENOENT") return [];
+          throw error;
+        }
+      };
+      const recorded = await waitUntil(
+        () => proc!.exitCode !== null || readCalls().some((call) => call.outcome === "failed" && call.failure === "ConnectionRefused"),
+        15_000,
+      );
+      expect(recorded).toBe(true);
+      expect(readCalls()[0]).toMatchObject({ outcome: "failed", failure: "ConnectionRefused", generation_id: null, effort: null });
+      expect(gateway.requests).toHaveLength(0);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("event=provider_admitted");
+      expect(trace).not.toContain("event=before_request_send");
+    } finally {
+      if (proc && proc.exitCode === null) proc.kill("SIGKILL");
+      await proc?.exited;
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
 
   // The reply wrote part of its answer before the limit ran out.
   const cutTextReply = (part: string) => () => fakeGatewaySse([
