@@ -5019,7 +5019,7 @@ test "trace cell piece length reaches the narrowest table column" {
 }
 
 test "trace compaction records events without file tracing" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -5075,7 +5075,7 @@ test "trace compaction records events without file tracing" {
 }
 
 test "trace compaction keeps a failure after later events fill the window" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -5115,7 +5115,7 @@ test "trace compaction keeps a failure after later events fill the window" {
 }
 
 test "trace failed compaction details keep whole characters past the ring's bound" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -6544,7 +6544,7 @@ test "trace network keeps a failed call after later calls fill the window" {
 }
 
 test "trace problems list the newest kept failures the windows no longer hold" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
 
@@ -6661,7 +6661,7 @@ test "trace problems list replies cut off at their output limit and what fx did 
 }
 
 test "trace failures count the session's failures past what is kept" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     const StubApp = struct {};
@@ -6707,7 +6707,7 @@ test "trace failures count the session's failures past what is kept" {
 }
 
 test "trace says when no failure was kept" {
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     const StubApp = struct {};
@@ -8096,7 +8096,7 @@ test "trace records stay one valid JSON line for fuzzed text" {
 
 test "trace stays well formed with every ring full and a long transcript" {
     const alloc = std.testing.allocator;
-    const compactor = @import("../compactor/compactor.zig");
+    const compactor = @import("../../libfx/lib.zig").compactor;
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
     const hostile = "AI_GATEWAY_API_KEY=abcdefghijklmnop \"quoted\" \\ \xff\xc3 \u{2028}\n";

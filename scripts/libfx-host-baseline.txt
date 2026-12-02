@@ -106,7 +106,6 @@ src/core/app/app_permission_runtime.zig -> src/core/agent/worker_runtime.zig
 src/core/app/app_permission_runtime.zig -> src/core/permissions/permissions.zig
 src/core/app/app_permission_runtime.zig -> src/core/session/session_commands.zig
 src/core/app/app_process_runtime.zig -> src/core/agent/worker_runtime.zig
-src/core/app/app_process_runtime.zig -> src/core/compactor/compactor.zig
 src/core/app/app_process_runtime.zig -> src/core/tooling/tool_result_errors.zig
 src/core/app/app_profile_runtime.zig -> src/core/tooling/tool_set.zig
 src/core/app/app_profile_runtime.zig -> src/core/tooling/toolbox.zig
@@ -186,13 +185,6 @@ src/core/app/provider_runtime.zig -> src/core/session/session_codec.zig
 src/core/app/terminal_clipboard_runtime.zig -> src/core/session/session_adapter.zig
 src/core/app/token_pass_runtime.zig -> src/core/session/session_commands.zig
 src/core/app/trace_report.zig -> src/core/agent/worker_runtime.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
-src/core/app/trace_report.zig -> src/core/compactor/compactor.zig
 src/core/app/trace_report.zig -> src/core/mcp/tool_result.zig
 src/core/app/trace_report.zig -> src/core/permissions/permissions.zig
 src/core/app/trace_report.zig -> src/core/skills/skill_runtime.zig
@@ -204,7 +196,6 @@ src/core/cli/cli_ask.zig -> src/core/agent/runtime/assistant_stream.zig
 src/core/cli/cli_ask.zig -> src/core/agent/runtime/user_hooks.zig
 src/core/cli/cli_ask.zig -> src/core/agent/stream_provider.zig
 src/core/cli/cli_ask.zig -> src/core/agent/worker_runtime.zig
-src/core/cli/cli_ask.zig -> src/core/compactor/compactor.zig
 src/core/cli/cli_ask.zig -> src/core/mcp/access_policy.zig
 src/core/cli/cli_ask.zig -> src/core/mcp/elicitation.zig
 src/core/cli/cli_ask.zig -> src/core/mcp/elicitation.zig
@@ -249,7 +240,6 @@ src/core/cli/cli_ask.zig -> src/core/tooling/toolbox.zig
 src/core/cli/cli_ask.zig -> src/core/tooling/web_fetch_runtime.zig
 src/core/cli/cli_ask.zig -> src/core/tooling/web_search_contract.zig
 src/core/cli/cli_ask.zig -> src/core/tooling/web_search_runtime.zig
-src/core/cli/cli_config.zig -> src/core/compactor/compactor.zig
 src/core/cli/cli_config.zig -> src/core/tooling/tool_result_limits.zig
 src/core/cli/cli_surface.zig -> src/core/mcp/health.zig
 src/core/cli/cli_surface.zig -> src/core/mcp/mcp_contract.zig

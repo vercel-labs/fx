@@ -8,7 +8,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
-const compactor = @import("../compactor/compactor.zig");
+const compactor = @import("../../libfx/lib.zig").compactor;
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 
 fn compactionErrorHandled(work: worker_runtime.WorkItem, provenance: ?compaction_activity.ErrorProvenance, err: anyerror) bool {
