@@ -1091,10 +1091,12 @@ pub const max_piece_compare_bytes = 4 * 1024 * 1024;
 
 /// `row` with each piece of a known secret value replaced by `[redacted]`.
 /// A row splits into segments at bytes that are not ASCII, such as box-drawing
-/// borders and CJK text, and at `|`. A wrap cuts a value where a row ends, so
-/// its pieces sit at the edges of a segment: the last run of secret bytes, when
-/// the run's end is the value's start; the first run, when the run's start is
-/// the value's end; and a segment's only run, when a value holds all of it. A
+/// borders and CJK text, at `|`, and at a gap of `column_gap_spaces` or more
+/// spaces, which a borderless table grid puts between its columns. A wrap cuts
+/// a value where a line of a segment ends, so its pieces sit at the edges of a
+/// segment: the last run of secret bytes, when the run's end is the value's
+/// start; the first run, when the run's start is the value's end; and a
+/// segment's only run, when a value holds all of it. A
 /// whole value in the middle of a segment is left to `maskSecrets`. A start or
 /// end piece must be at least `min_secret_piece_bytes` long, and a lone run at
 /// least `min_secret_cell_piece_bytes`. A lone run is a piece only where
@@ -1111,13 +1113,10 @@ pub const max_piece_compare_bytes = 4 * 1024 * 1024;
 pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []const []const u8, budget: *usize) ![]const u8 {
     if (values.len == 0) return row;
     var marks: ?[]bool = null;
-    var segment_start: usize = 0;
-    for (row, 0..) |byte, at| {
-        if (!isSegmentBreak(byte)) continue;
-        try markSegmentPieces(arena, row, segment_start, at, values, &marks, budget);
-        segment_start = at + 1;
+    var segments: RowSegments = .{ .row = row };
+    while (segments.next()) |segment| {
+        try markSegmentPieces(arena, row, segment.start, segment.end, values, &marks, budget);
     }
-    try markSegmentPieces(arena, row, segment_start, row.len, values, &marks, budget);
 
     const masked = marks orelse return row;
     var out: std.ArrayList(u8) = .empty;
@@ -1143,10 +1142,52 @@ fn isSegmentBreak(byte: u8) bool {
     return byte >= 0x80 or byte == '|';
 }
 
+/// The fewest spaces in a row that end a segment for `maskSecretPieces`: the
+/// gap between the columns of a borderless table grid (`renderBorderlessGrid`
+/// in transcript_blocks.zig). Words in prose and in one cell are one space
+/// apart, so they stay in one segment. The trace_report.zig test "trace masks
+/// every piece of a secret that a table wraps, in every layout and width" pins it.
+const column_gap_spaces = 2;
+
 /// A half-open byte range of a row.
 const ByteRange = struct {
     start: usize,
     end: usize,
+};
+
+/// The segments of a row in order, as `maskSecretPieces` describes them. The
+/// bytes that split them belong to no segment. Each byte is read once, so a
+/// long run of spaces costs no more than its length.
+const RowSegments = struct {
+    row: []const u8,
+    /// Where the next segment starts, or past the row's end once the last
+    /// segment is out.
+    at: usize = 0,
+
+    fn next(self: *RowSegments) ?ByteRange {
+        if (self.at > self.row.len) return null;
+        const start = self.at;
+        var index = start;
+        while (index < self.row.len) {
+            if (isSegmentBreak(self.row[index])) {
+                self.at = index + 1;
+                return .{ .start = start, .end = index };
+            }
+            if (self.row[index] != ' ') {
+                index += 1;
+                continue;
+            }
+            var spaces_end = index + 1;
+            while (spaces_end < self.row.len and self.row[spaces_end] == ' ') spaces_end += 1;
+            if (spaces_end - index >= column_gap_spaces) {
+                self.at = spaces_end;
+                return .{ .start = start, .end = index };
+            }
+            index = spaces_end;
+        }
+        self.at = self.row.len + 1;
+        return .{ .start = start, .end = self.row.len };
+    }
 };
 
 /// The first and the last run of secret bytes in a segment.
@@ -3340,6 +3381,33 @@ test "maskSecretPieces masks pieces across table rows with box-drawing and ASCII
     try expectSecretPieces("| [redacted]  |", "| " ++ repeat("A", 20) ++ "  |", &values);
 }
 
+test "maskSecretPieces masks pieces in the columns of a borderless table" {
+    // A borderless grid puts two spaces between columns, so a piece of a value
+    // can sit between other columns' words on the same row.
+    const middle = [_][]const u8{"ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"};
+    try expectSecretPieces("  staging-   ghp_              us-east-", "  staging-   ghp_              us-east-", &middle);
+    try expectSecretPieces("  api-v1-    [redacted]  1-prod-", "  api-v1-    AbCdEfGhIjKlMnOp  1-prod-", &middle);
+    try expectSecretPieces("  alpha-     [redacted]  az1-blue", "  alpha-     QrStUvWxYz012345  az1-blue", &middle);
+    try expectSecretPieces("  beta       [redacted]", "  beta       6789", &middle);
+
+    const two = [_][]const u8{"ghp_TwoColSecret2222222XyZ9876543210abcdEF"};
+    // The value in the first of two columns.
+    try expectSecretPieces("  ghp_                 us-east-1-", "  ghp_                 us-east-1-", &two);
+    try expectSecretPieces("  [redacted]  prod-alpha-", "  TwoColSecret2222222  prod-alpha-", &two);
+    try expectSecretPieces("  [redacted]  beta", "  XyZ9876543210abcdEF  beta", &two);
+    // The value in the second of two columns.
+    try expectSecretPieces("  us-east-1-   ghp_", "  us-east-1-   ghp_", &two);
+    try expectSecretPieces("  prod-alpha-  [redacted]", "  prod-alpha-  TwoColSecret2222222", &two);
+    try expectSecretPieces("  beta         [redacted]", "  beta         XyZ9876543210abcdEF", &two);
+}
+
+test "maskSecretPieces leaves the words of a borderless table alone while a value is present" {
+    const values = [_][]const u8{"ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"};
+    const row: []const u8 = "  Rank  Sev  Failure mode     Exact gap  Prior art";
+    const out = try maskPieces(std.testing.allocator, row, &values);
+    try std.testing.expect(out.ptr == row.ptr);
+}
+
 test "maskSecretPieces leaves ordinary words alone while a value is present" {
     const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
     const row: []const u8 = "the quick brown fox jumps over the lazy dog";
@@ -3538,7 +3606,7 @@ test "maskSecretPieces stops with an error once its compare budget is spent" {
     defer arena_state.deinit();
     const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
     var budget: usize = 8;
-    // The first run is compared with the value's tail, which costs more than 8 bytes.
+    // The run between the gaps is compared with the value, which costs more than 8 bytes.
     try std.testing.expectError(
         error.SecretPieceBudgetSpent,
         maskSecretPieces(arena_state.allocator(), "  " ++ repeat("A", 20) ++ "  Q9", &values, &budget),
@@ -3589,6 +3657,14 @@ const piece_arena_bytes = 64 * 1024;
 const piece_gutters = [_][]const u8{ "", "  ", "  │ ", "│ ", "| " };
 const piece_words = [_][]const u8{ "", "see " };
 const piece_tails = [_][]const u8{ " here.", " │", "" };
+/// The columns that a borderless table grid puts beside a piece, before it and
+/// after it. Each 3-byte slice of `x.y.z` holds a `.`, which `piece_alphabet`
+/// lacks, so no value holds a piece of it.
+const piece_columns = [_]struct { left: []const u8, right: []const u8 }{
+    .{ .left = "", .right = "" },
+    .{ .left = "x.y.z  ", .right = "  x.y.z" },
+    .{ .left = "x.y.z     ", .right = "     x.y.z" },
+};
 /// The bytes a wrapped value is built from. Each is a secret-run byte.
 const piece_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
 
@@ -3669,6 +3745,29 @@ fn fuzzMaskSecretPieces(_: void, smith: *std.testing.Smith) !void {
             middle_out,
         );
     }
+
+    // In a borderless table grid, other columns sit beside each piece on its
+    // row, at least two spaces away. This choice is read last, so a saved input
+    // that ends before it keeps its meaning: a read past the end picks no column.
+    const columns = piece_columns[input.pick(piece_columns.len)];
+    if (columns.right.len == 0) return;
+    const start_beside = try std.mem.concat(arena, u8, &.{ gutter, word, value[0..split], columns.right });
+    const start_beside_out = try maskPieces(arena, start_beside, one);
+    if (split > publicPrefixLen(value)) {
+        try std.testing.expect(std.mem.endsWith(u8, start_beside_out, try std.mem.concat(arena, u8, &.{ "[redacted]", columns.right })));
+    }
+    const end_beside = try std.mem.concat(arena, u8, &.{ gutter_after, columns.left, value[split_end..], tail });
+    try std.testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ gutter_after, columns.left, "[redacted]", tail }),
+        try maskPieces(arena, end_beside, one),
+    );
+    if (three and split_end > publicPrefixLen(value)) {
+        const middle_beside = try std.mem.concat(arena, u8, &.{ gutter_middle, columns.left, value[split..split_end], columns.right });
+        try std.testing.expectEqualStrings(
+            try std.mem.concat(arena, u8, &.{ gutter_middle, columns.left, "[redacted]", columns.right }),
+            try maskPieces(arena, middle_beside, one),
+        );
+    }
 }
 
 /// Expects the bytes of `row` at or above 0x80 to be the bytes of `out` at or
@@ -3713,6 +3812,9 @@ test "maskSecretPieces masks every piece of a wrapped value and keeps other byte
             pieceSeed(2, 0, 2),
             pieceSeed(3, 1, 0),
             pieceSeed(4, 0, 1),
+            // The same values with a borderless grid's columns beside each piece.
+            pieceSeed(0, 0, 0) ++ "\x01",
+            pieceSeed(3, 1, 2) ++ "\x02",
         }) ++ @import("fuzz_corpus").secret_pieces.*),
     });
 }
