@@ -1372,8 +1372,10 @@ const catalog_model_tests = struct {
         fault.next_write = .{ .keep = 0, .then = .fail };
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        // The listing still answers from the log it read.
+        // The listing still answers from the log it read, for the session it
+        // is about: a row count alone would let a wrong one pass.
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         try testing.expectEqual(truth.updated, page.items[0].updated_ms);
         try testing.expectEqual(truth.turns, page.items[0].turns);
         // The write failed, so the file still holds the stale line: the
@@ -1509,6 +1511,7 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         // The damaged line is still there: the rewrite did not land.
         const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(after);
@@ -1518,6 +1521,7 @@ const catalog_model_tests = struct {
         var healed = try m.list(gpa, .all, null, 10);
         defer healed.deinit();
         try testing.expectEqual(@as(usize, 1), healed.items.len);
+        try testing.expectEqualStrings(id, healed.items[0].id);
         const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(rewritten);
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);
