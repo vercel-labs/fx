@@ -164,6 +164,16 @@ pub const Line = struct {
         return null;
     }
 
+    /// The session log record of the late steer that connection `from` sent with
+    /// request `id`. Null when the line holds no such steer or the log never
+    /// accepted it.
+    pub fn lateInputIdLocked(self: *const Line, from: connection.ConnectionId, id: RequestId) ?u64 {
+        for (self.late.items) |steer| {
+            if (connection.sameConnection(steer.from, from) and jsonrpc.requestIdsEqual(steer.request_id, id)) return steer.v2_input_id;
+        }
+        return null;
+    }
+
     /// Removes the late steer or queued prompt that connection `from` sent with
     /// request `id`. False when the line holds no such request from that connection.
     pub fn withdrawLocked(self: *Line, alloc: Allocator, from: connection.ConnectionId, id: RequestId) bool {

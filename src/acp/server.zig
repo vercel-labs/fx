@@ -615,6 +615,10 @@ const ActivePrompt = struct {
     /// Owned by `alloc`. The worker replaces `msg` and these between turns
     /// while it holds the session's `waiting_prompts` mutex.
     group_ids: []libfx_steering.Sender = &.{},
+    /// The session log record that accepted the next turn's input, which that turn takes
+    /// over (`prompt_handler.handlePromptWithInputId`): its save delivers it with the user
+    /// item. Null for input the log never accepted. Set by the worker between turns.
+    input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
     usage: types.Usage = .{},
@@ -2567,6 +2571,8 @@ fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: Fo
             debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
         };
     }
+    // The audience lock is held, and no section that holds `session_write_mutex` takes it.
+    withdrawLeavingSteers(session, taken.late.items);
     for (taken.late.items) |steer| {
         traceWaitingInputDropped(session, steer.request_id, leave);
         if (leave == .closed) writeCancelledAnswer(state, steer.request_id);
@@ -4265,7 +4271,7 @@ fn withdrawSessionRequest(
             }
         }
         if (withdrawQueuedSteer(state, session, own_member.connection_id, requested) or
-            session.waiting_prompts.withdrawLocked(state.alloc, own_member.connection_id, requested)) break :outcome .withdrawn;
+            withdrawWaitingLocked(state, session, own_member.connection_id, requested)) break :outcome .withdrawn;
         break :outcome .none;
     };
     switch (outcome) {
@@ -4304,6 +4310,25 @@ fn withdrawQueuedSteer(state: *ServerState, session: *ActiveSessionState, from: 
         }
     }
     return session.steering.withdrawRequest(state.alloc, from, requested);
+}
+
+/// Withdraws the late steer or queued prompt that `from` sent as `requested` from the line, and
+/// first marks withdrawn the session log record a late steer carries, as `withdrawQueuedSteer`
+/// does: a log write that fails keeps it waiting. The caller holds the line lock.
+fn withdrawWaitingLocked(state: *ServerState, session: *ActiveSessionState, from: ConnectionId, requested: jsonrpc.RequestId) bool {
+    if (comptime has_v2_session_store) {
+        if (session.waiting_prompts.lateInputIdLocked(from, requested)) |input_id| {
+            if (session.v2) |v2| {
+                session.session_write_mutex.lockUncancelable(io_mod.getIo());
+                defer session.session_write_mutex.unlock(io_mod.getIo());
+                v2.recordInputWithdrawn(input_id) catch |err| {
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
+                    return false;
+                };
+            }
+        }
+    }
+    return session.waiting_prompts.withdrawLocked(state.alloc, from, requested);
 }
 
 fn libfxSessionId(alloc: Allocator, msg: *const jsonrpc.Message) !std.json.Parsed(std.json.Value) {
@@ -4694,6 +4719,7 @@ fn startClaimedTurn(session: *ActiveSessionState, active: *ActivePrompt) !void {
         freeActivePrompt(active);
         if (collected) |finished| {
             defer finished.deinit(alloc);
+            withdrawLeavingSteers(session, finished.untaken);
             answerSpawnFailedSteers(session, alloc, finished.untaken, err);
         }
         return err;
@@ -5692,7 +5718,11 @@ fn promptWorkerMain(active: *ActivePrompt) void {
     var permission_mode = active.permission_mode;
     while (true) {
         awaitTokenPassForPrompt(host, &session.cancel_flag);
-        const outcome: prompt_handler.TerminalOutcome = prompt_handler.handlePrompt(
+        // The turn takes over the input's log record, delivering it or, if it fails before it
+        // starts, withdrawing it.
+        const input_id = active.input_id;
+        active.input_id = null;
+        const outcome: prompt_handler.TerminalOutcome = prompt_handler.handlePromptWithInputId(
             host,
             session,
             active.alloc,
@@ -5701,6 +5731,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             mode,
             permission_mode,
             &active.usage,
+            input_id,
         ) catch |err| .{
             .rpc_error = .{
                 .code = ErrorCode.internal_error,
@@ -5715,9 +5746,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         releaseRunningCopy(session, .turn_ended);
         var finished: ?libfx_steering.Finished = finished: {
             // Under the write lock that an enqueue holds, so no steer is accepted between the two.
+            // The steers it never took keep their accepted records: they run next, and that
+            // turn's save delivers them (`tests/tla/session/AcceptedInput.tla` HandBack).
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
-            withdrawLeftoverAcceptedLocked(session);
             break :finished session.steering.finishTurn(host.alloc, host.alloc, "turn_finished") catch |err| {
                 debug_trace.logf("acp", "failed to collect steering prompts at turn end err={s}", .{@errorName(err)});
                 break :finished null;
@@ -5781,8 +5813,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         };
 
         publishTurnOutcome(active, ended_from, ended_msg.id, ended_group, outcome, finished);
+        withdrawLeavingSteers(session, cancelled_steers);
         for (cancelled_steers) |steer| answerCancelled(host, session, steer.from, steer.request_id);
         if (dropped_waiting) |*dropped| {
+            if (dropped.input == .steers) withdrawLeavingSteers(session, dropped.input.steers.items);
             answerDroppedWaiting(session, host.alloc, dropped);
             dropped.input.deinit(host.alloc);
         }
@@ -5796,7 +5830,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             }
             var waiting = taken;
             defer waiting.deinit(host.alloc);
-            if (waiting == .steers) publishStartingSteers(session, active.alloc, waiting.steers.items);
+            if (waiting == .steers) {
+                active.input_id = acceptedInputForNextTurn(active.alloc, session, waiting.steers.items);
+                publishStartingSteers(session, active.alloc, waiting.steers.items);
+            }
             // The ended turn's answer carried its usage; the next one sums its own.
             active.usage = .{};
             continue;
@@ -5813,21 +5850,60 @@ fn clearYieldRequest(session: *ActiveSessionState) void {
     }
 }
 
-/// Marks withdrawn, in the session log, the accepted steers the ended turn never took. A steer
-/// the turn hands back runs as the next turn, which records it as that turn's prompt. The caller
-/// holds `session_write_mutex`.
-fn withdrawLeftoverAcceptedLocked(session: *ActiveSessionState) void {
+/// Marks withdrawn, in the session log, the accepted records of `steers`, which leave without
+/// running: a closing session's, ones dropped for lack of memory, and ones whose turn could not
+/// start or whose sender left. A failed write is traced; the steer's answer still says it never
+/// ran, and a later load at worst reports it again. Writes in chunks, so it allocates nothing.
+/// The caller holds neither the line lock nor `session_write_mutex`.
+fn withdrawLeavingSteers(session: *ActiveSessionState, steers: []const libfx_steering.Steer) void {
     if (comptime !has_v2_session_store) return;
     const v2 = session.v2 orelse return;
     var chunk_buf: [32]u64 = undefined;
-    var cursor: usize = 0;
-    while (true) {
-        const ids = session.steering.collectV2InputIdsChunk(&cursor, &chunk_buf);
-        if (ids.len == 0) break;
-        v2.recordInputsWithdrawn(ids) catch |err| {
-            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ ids.len, @errorName(err) });
+    var count: usize = 0;
+    for (steers, 0..) |steer, index| {
+        if (steer.v2_input_id) |id| {
+            chunk_buf[count] = id;
+            count += 1;
+        }
+        if (count == 0 or (count < chunk_buf.len and index + 1 < steers.len)) continue;
+        session.session_write_mutex.lockUncancelable(io_mod.getIo());
+        defer session.session_write_mutex.unlock(io_mod.getIo());
+        v2.recordInputsWithdrawn(chunk_buf[0..count]) catch |err| {
+            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ count, @errorName(err) });
         };
+        count = 0;
     }
+}
+
+/// The session log record that the turn the waiting `steers` start runs as: one steer's own,
+/// or, for several, one new record for their joined text (text blocks join with a newline, as a
+/// prompt's do) that replaces theirs in one write (`session_adapter.Session.replaceAcceptedInputs`,
+/// `tests/tla/session/AcceptedInput.tla` MergeGroup). Null when the log accepted none of them,
+/// as for steers that arrived after the turn stopped taking input. When the replacement cannot be
+/// written, the old records stay accepted and the failure is traced: a crash then reports those
+/// steers, and nothing is lost.
+fn acceptedInputForNextTurn(alloc: Allocator, session: *ActiveSessionState, steers: []const libfx_steering.Steer) ?u64 {
+    if (comptime !has_v2_session_store) return null;
+    const v2 = session.v2 orelse return null;
+    if (steers.len == 1) return steers[0].v2_input_id;
+    var old_ids: std.ArrayList(u64) = .empty;
+    defer old_ids.deinit(alloc);
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    for (steers, 0..) |steer, index| {
+        if (steer.v2_input_id) |id| old_ids.append(alloc, id) catch return traceNoReplacement(steers.len, error.OutOfMemory);
+        if (index > 0) joined.append(alloc, '\n') catch return traceNoReplacement(steers.len, error.OutOfMemory);
+        joined.appendSlice(alloc, steer.text) catch return traceNoReplacement(steers.len, error.OutOfMemory);
+    }
+    if (old_ids.items.len == 0) return null;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    return v2.replaceAcceptedInputs(joined.items, old_ids.items) catch |err| traceNoReplacement(steers.len, err);
+}
+
+fn traceNoReplacement(steer_count: usize, err: anyerror) ?u64 {
+    debug_trace.logf("session", "event=input_replace_failed surface=acp steers={d} err={s} kept=accepted", .{ steer_count, @errorName(err) });
+    return null;
 }
 
 /// Makes what waits the running prompt's next turn: a queued prompt as the
@@ -7743,6 +7819,7 @@ pub fn cancelAndReapPrompt(state: *ServerState, session: *ActiveSessionState) vo
             break :drained session.waiting_prompts.drainLocked();
         };
         defer drained.deinit(state.alloc);
+        withdrawLeavingSteers(session, drained.late.items);
         for (drained.late.items) |steer| answerCancelled(state.host, session, steer.from, steer.request_id);
         for (drained.queue.items) |queued| if (queued.msg.id) |id| answerCancelled(state.host, session, queued.from, id);
     }
@@ -13454,7 +13531,7 @@ test "eb03: $/cancel_request withdraws queued steer, records input_withdrawn, an
     try std.testing.expect(std.mem.find(u8, wire.bytes.items, "-32800") != null);
 }
 
-test "eb03: turn end withdraws queued v2 steering ids in chunks without allocating" {
+test "a turn's end keeps the accepted records of the steers it hands back, and their next turn runs as one record" {
     if (comptime host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -13488,7 +13565,7 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks without allocati
     try v2.beginTurn();
     session.steering.open(alloc);
 
-    // More steers than one chunk of `withdrawLeftoverAcceptedLocked` holds.
+    // More steers than one chunk of `withdrawLeavingSteers` holds.
     const queued_count: usize = 40;
     for (0..queued_count) |i| {
         var text_buf: [24]u8 = undefined;
@@ -13496,16 +13573,40 @@ test "eb03: turn end withdraws queued v2 steering ids in chunks without allocati
         _ = try deliverSteerForTest(&state, session, @intCast(i + 100), text);
     }
 
-    // The turn's end marks every steer it never took withdrawn, and allocates nothing to do it.
-    {
+    // The turn's end hands every steer back with its record still accepted
+    // (`tests/tla/session/AcceptedInput.tla` HandBack).
+    const finished = finished: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
-        withdrawLeftoverAcceptedLocked(session);
+        break :finished try session.steering.finishTurn(alloc, alloc, "turn_finished");
+    };
+    defer finished.deinit(alloc);
+    try std.testing.expectEqual(queued_count, finished.untaken.len);
+    {
+        var pending = try v2.pendingAcceptedInputs(alloc);
+        defer pending.deinit(alloc);
+        try std.testing.expectEqual(queued_count, pending.ids.len);
     }
 
+    // One steer runs as its own record.
+    try std.testing.expectEqual(finished.untaken[0].v2_input_id, acceptedInputForNextTurn(alloc, session, finished.untaken[0..1]));
+
+    // Several run as one new record for their joined text, which replaces theirs.
+    const group = finished.untaken[0..3];
+    const joined = acceptedInputForNextTurn(alloc, session, group).?;
+    {
+        var pending = try v2.pendingAcceptedInputs(alloc);
+        defer pending.deinit(alloc);
+        try std.testing.expectEqual(queued_count - 2, pending.ids.len);
+        try std.testing.expectEqual(joined, pending.ids[pending.ids.len - 1]);
+        try std.testing.expectEqualStrings("steer-0\nsteer-1\nsteer-2", pending.texts[pending.texts.len - 1]);
+    }
+
+    // Steers that leave without running are withdrawn, in chunks, with no allocation.
+    withdrawLeavingSteers(session, finished.untaken[3..]);
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 0), pending.ids.len);
+    try std.testing.expectEqualSlices(u64, &.{joined}, pending.ids);
 }
 
 test "eb03: $/cancel_request traces unqueued steering cancellation" {
