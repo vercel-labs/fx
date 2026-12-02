@@ -8974,6 +8974,80 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "an untaken ACP steer that runs as the next turn survives a kill before that turn is saved",
+    async () => {
+      // A stop hands the steer it never took to the next turn (src/protocol/spec/sh-fx.md,
+      // "Steers"). That turn opens on disk, then a UserPromptSubmit hook holds it before its
+      // prompt is saved, and fx is killed there. A crash never loses submitted input (RULES.md
+      // R3.4): the load must show the steer, as a saved turn or as a prompt not delivered.
+      const root = createIsolatedRoot("fx-acp-steer-handback-kill-");
+      const steerText = "UNTAKEN_STEER_RUNS_NEXT";
+      const hookStarted = join(root.root, "hook.started");
+      const hookGo = join(root.root, "hook.go");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+      mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+      // The hook holds only the turn whose prompt is the steer.
+      const hold = `if grep -q ${steerText}; then touch '${hookStarted}'; while [ ! -f '${hookGo}' ]; do sleep 0.05; done; fi; exit 0`;
+      writeFileSync(
+        join(root.workspace, ".fx", "hooks.json"),
+        JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: hold, timeout: 60 }] }] } }),
+      );
+      await trustProjectHooks(root);
+      const tool = heldShellTool(root.root);
+      const gateway = startFakeGateway([tool.response, finalText("SHOULD_NOT_RUN_BEFORE_KILL")]);
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(client, 10, "Start a long task.");
+        // A shell tool runs, so the steer waits, and the stop below leaves it untaken.
+        await tool.waitUntilRunning();
+        sendSteeringPrompt(client, 11, steerText);
+        sendPrompt(client, 12, "barrier");
+        expect((await readResponse(client, 12)).error.code).toBe(-32600);
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        expect((await readResponse(client, 10)).result.stopReason).toBe("cancelled");
+
+        // The steer's turn has started, and its hook holds it before the turn's prompt is saved.
+        await waitForPath(hookStarted, TIMEOUT);
+        expect(gateway.requests).toHaveLength(1);
+
+        const exited = client.waitForExit();
+        client.kill("SIGKILL");
+        await exited;
+        expect(client.signalCode).toBe("SIGKILL");
+        client = null;
+        writeFileSync(hookGo, "");
+
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 20);
+        client.send({ jsonrpc: "2.0", id: 21, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+        const loaded = await readUntilResponses(client, [21]);
+        expect(loaded.responses.get(21)!.error).toBeUndefined();
+        const replayed = loaded.messages
+          .filter((message) => message.method === "session/update")
+          .map((message) => String(message.params.update?.content?.text ?? ""))
+          .join("\n");
+        expect(replayed).toContain(steerText);
+        expect(client.stderr).toBe("");
+      } finally {
+        writeFileSync(hookGo, "");
+        tool.release();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "ACP skips pending workspace MCP and loads it after explicit trust",
     async () => {
       const root = createIsolatedRoot("fx-acp-project-mcp-");
