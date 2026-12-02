@@ -4492,17 +4492,26 @@ pub const Session = struct {
     /// What this session's log says about its subagents' reports, oldest
     /// first: every work spawned and finished, with fx's data, and every
     /// report it took (`child_report`). Read from the start, past any
-    /// compaction, since a report can stay owed across one. Strings live in
-    /// `arena`.
+    /// compaction, since a report can stay owed across one. A fork's lines up
+    /// to its fork point are its source's, and so are the subagents and
+    /// reports they name, so they are left out, as the session manager does
+    /// (`Identity.forkSeq`). Strings live in `arena`.
     pub fn reportLines(self: *Session, arena: Allocator) ![]ReportLine {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
         var from: sm.From = .start;
+        // Set from the first line, the session's `session_created`.
+        var fork_seq: ?u64 = null;
         while (true) {
             var page = try src.read(arena, from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
+                if (fork_seq == null) fork_seq = switch (body) {
+                    .session_created => |created| if (created.forked_from) |origin| origin.seq else 0,
+                    else => 0,
+                };
+                if (entry.seq <= fork_seq.?) continue;
                 switch (body) {
                     .child_spawned => |line| try lines.append(arena, .{ .spawned = .{
                         .child = try arena.dupe(u8, line.child),
@@ -18681,6 +18690,56 @@ test "forkSession copies copyable subagents and skips closed ones (D97)" {
     const source_children = try parent.children(alloc);
     defer freeChildren(alloc, source_children);
     try testing.expectEqual(@as(usize, 2), source_children.len);
+}
+
+test "a fork's report lines leave out its source's subagents from before the fork point" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    try parent.beginTurn();
+    const kept_id = "1786460757753-kept";
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = kept_id, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+    {
+        const child = try Session.openChild(alloc, &t.store, parent.id(), kept_id, "/w", childSeed(&model, "Be brief."));
+        defer child.close();
+        try child.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
+    }
+    // Finished with its report not yet taken, so the source still owes it.
+    try parent.appendChildLines(&.{.{ .finished = .{ .child = kept_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
+    try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+
+    var forked = try forkSession(&t.store, alloc, parent.id());
+    defer forked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), forked.copied_agents);
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    const owned = try fork.children(alloc);
+    defer freeChildren(alloc, owned);
+    try testing.expectEqual(@as(usize, 1), owned.len);
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // The fork's log keeps the source's lines about `kept_id`, but only the copy is the fork's.
+    const lines = (try fork.pendingReportLines(a)) orelse return error.TestExpectedReportLines;
+    try testing.expect(lines.len > 0);
+    for (lines) |line| {
+        const named = switch (line) {
+            .spawned => |l| l.child,
+            .finished => |l| l.child,
+            .taken => |l| l.child,
+        };
+        try testing.expectEqualStrings(owned[0].id, named);
+    }
+    // The source still reads its own subagent.
+    const source_lines = try parent.reportLines(a);
+    try testing.expectEqual(@as(usize, 2), source_lines.len);
+    try testing.expectEqualStrings(kept_id, source_lines[0].spawned.child);
+    try testing.expectEqualStrings(kept_id, source_lines[1].finished.child);
 }
 
 test "forkSession refuses missing, invalid, child, and corrupt sessions" {
