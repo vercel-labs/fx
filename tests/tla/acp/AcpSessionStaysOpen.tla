@@ -39,8 +39,12 @@ Rules the model checks, in plain words:
   disconnect"): it stops the running turn, whoever started it, saved as
   interrupted, on a close, and on an input end unless the leaver or the turn's
   sender kept (handleCloseSession and closeSession, and runServer's end loop
-  with runningTurnKeeps and releaseMembershipAt, in src/acp/server.zig)
-  (LastLeaveStopsUnkeptTurn). A close ends all work in the session: it also
+  with runningTurnKeeps and releaseMembershipAt, in src/acp/server.zig): a
+  turn that goes on past the last leave, when its sender has no queued prompt
+  that could start in that step, was kept, on an input end
+  (LastLeaveStopsUnkeptTurn). The other half: an input end where the leaver or
+  the turn's sender kept leaves a turn of that sender running
+  (LastInputEndKeepsKeptTurn). A close ends all work in the session: it also
   ends every queued prompt, the leaver's and those that an earlier last leave
   left to run, as closeSession drains the whole line (LastCloseEndsQueuedWork).
   After an input end, the queued prompts still run, and a kept turn finishes
@@ -178,7 +182,9 @@ CurrentOwnerLeave(c, kind) ==
 \* prompt starts. The mutant leftTurnRuns is the model before the turn rule:
 \* the last leave cancels only the leaver's own turn. The mutant closeCancelsOthers cancels a
 \* running turn of another client on a close that leaves a member behind. The mutant
-\* leaveKeepsQueue keeps a leaver's queue on an input end while another member remains.
+\* leaveKeepsQueue keeps a leaver's queue on an input end while another member remains. The
+\* mutant lastStopsKept stops the running turn at the last input end even when it was kept.
+\* The mutant stopKeptQueued stops it there only while the turn's sender has a prompt queued.
 LeaveOwn(c, kind) ==
   LET rest == Without(s.members, c)
       \* The mutant staleFollows is fx before the last leave decided by the members at that
@@ -188,7 +194,9 @@ LeaveOwn(c, kind) ==
       staleOthers == Mutant = "staleFollows" /\ kind = "input" /\ s.saw[c] = "others"
       lastLeave == rest = <<>> /\ ~staleOthers
       cancelLast == lastLeave /\ s.turn = "running"
-                    /\ (kind = "close" \/ (~(s.keep[c] \/ s.keep[s.turnSender]) /\ Mutant # "lastNoCancel"))
+                    /\ (kind = "close" \/ Mutant = "lastStopsKept"
+                        \/ (Mutant = "stopKeptQueued" /\ Queued(s, s.turnSender))
+                        \/ (~(s.keep[c] \/ s.keep[s.turnSender]) /\ Mutant # "lastNoCancel"))
                     /\ (Mutant # "leftTurnRuns" \/ s.turnSender = c)
       cancelOther == Mutant = "closeCancelsOthers" /\ kind = "close" /\ ~lastLeave
                      /\ s.turn = "running" /\ s.turnSender # c
@@ -415,7 +423,8 @@ LeaveAffectsOnlyOwnInput ==
 \* after a disconnect" in src/protocol/spec/sh-fx.md; handleCloseSession and closeSession, and
 \* runServer's end loop with runningTurnKeeps and releaseMembershipAt, in src/acp/server.zig).
 \* A close keeps the leaver's connection and an input end drops it. The same turn goes on only
-\* when its sender has no queued prompt that could start in the step.
+\* when its sender has no queued prompt that could start in the step. Its other half is
+\* LastInputEndKeepsKeptTurn.
 LastLeaveStopsUnkeptTurn ==
   [][ \A c \in Clients :
         (s.members = <<c>> /\ s'.members = <<>> /\ s'.procAlive
@@ -442,10 +451,26 @@ LastCloseEndsQueuedWork ==
         (s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ s'.conn[c] /\ s'.procAlive)
           => (s'.queue = <<>> /\ (s'.turn = "running" => s'.turnSender = s.turnSender)) ]_s
 
+\* The last member's input end, when the leaver or the turn's sender kept the running turn,
+\* leaves that same turn running ("Keeping turns after a disconnect"; runServer's end loop with
+\* runningTurnKeeps and releaseMembershipAt in src/acp/server.zig). An input end drops the
+\* leaver's connection, and a close keeps it. The model has no turn id, so a turn of the same
+\* sender after the step stands for the kept turn; a stop that the sender's own next queued prompt
+\* follows in the same step is not told apart. This is the other half of LastLeaveStopsUnkeptTurn.
+\* The mutant lastStopsKept breaks it, and so does stopKeptQueued, which stops the kept turn only
+\* while its sender has a prompt queued.
+LastInputEndKeepsKeptTurn ==
+  [][ \A c \in Clients :
+        (s.members = <<c>> /\ s'.members = <<>> /\ s'.procAlive /\ s.conn[c] /\ ~s'.conn[c]
+         /\ s.turn = "running"
+         /\ (s.keep[c] \/ s.keep[s.turnSender]))
+          => (s'.turn = "running" /\ s'.turnSender = s.turnSender) ]_s
+
 \* The last member's leave: its own running turn stays running after its input ends only when
 \* the member kept it ("Keeping turns after a disconnect"). The queue must not move in that
 \* step, so a queued prompt that starts in the step is not counted. The rule is an action
-\* because the keep flag and the leave are both part of the step.
+\* because the keep flag and the leave are both part of the step. Its converse is part of
+\* LastInputEndKeepsKeptTurn.
 LastLeaverRule ==
   [][ \A c \in Clients :
         (s.members = <<c>> /\ s'.members = <<>> /\ s.turn = "running" /\ s.turnSender = c

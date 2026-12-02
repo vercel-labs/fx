@@ -4832,7 +4832,7 @@ fn decideLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Messa
     defer if (delivery == .steer) alloc.free(text);
     var queued: ?jsonrpc.Message = if (delivery == .queue) try cloneMessage(state.alloc, msg) else null;
     defer if (queued) |*copy| jsonrpc.freeMessage(state.alloc, copy);
-    const queued_text: []u8 = if (delivery == .queue) try queuedPromptText(alloc, parsed.value.object) else &.{};
+    const queued_text: []u8 = if (delivery == .queue) try prompt_handler.queuedPromptText(alloc, parsed.value.object) else &.{};
     defer if (delivery == .queue) alloc.free(queued_text);
     // AcpSessionReaders ClaimReap: a finished turn is reaped first, then the prompt is decided again.
     if (!line.worker_running) return null;
@@ -5083,24 +5083,6 @@ fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued:
     };
     queued.* = null;
     return .queued;
-}
-
-/// The text a queued prompt's accepted record keeps: its text blocks, joined with a newline as a
-/// turn joins them. Other blocks, such as images and resources, are not kept. Caller owns it.
-fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(alloc);
-    const prompt = params.get("prompt") orelse return text.toOwnedSlice(alloc);
-    if (prompt != .array) return text.toOwnedSlice(alloc);
-    for (prompt.array.items) |block| {
-        if (block != .object) continue;
-        const kind = block.object.get("type") orelse continue;
-        const value = block.object.get("text") orelse continue;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) continue;
-        if (text.items.len > 0) try text.append(alloc, '\n');
-        try text.appendSlice(alloc, value.string);
-    }
-    return text.toOwnedSlice(alloc);
 }
 
 /// Joins the text blocks of a steering prompt. Caller owns the result.
@@ -14227,15 +14209,15 @@ test "a late steer and a queued prompt get accepted records as they arrive, and 
     try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
 }
 
-test "a queued prompt's accepted record keeps its text blocks only" {
+test "a queued prompt's accepted record keeps its turn's text, with its image" {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
         \\{"prompt":[{"type":"text","text":"one"},{"type":"image","data":"AA==","mimeType":"image/png"},{"type":"text","text":"two"}]}
     , .{});
     defer parsed.deinit();
-    const text = try queuedPromptText(alloc, parsed.value.object);
+    const text = try prompt_handler.queuedPromptText(alloc, parsed.value.object);
     defer alloc.free(text);
-    try std.testing.expectEqualStrings("one\ntwo", text);
+    try std.testing.expectEqualStrings("one\n[Image #1]\ntwo", text);
 }
 
 /// A session with an owner and a follower that lists the clients and whose writes fail once

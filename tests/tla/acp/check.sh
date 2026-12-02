@@ -94,6 +94,11 @@
 # mutant-b-wait-no-recheck is fx's last holder before it looked at the members
 # again after waiting for kept work: it closes on a client that joined during the
 # wait (StaysOpenWhileMember).
+# An input end where the leaver or the turn's sender kept leaves a turn of that
+# sender running (LastInputEndKeepsKeptTurn): mutant-b-last-stops-kept stops a
+# kept turn at the last input end, mutant-b-stop-kept-queued stops it there only
+# while its sender has a prompt queued, and each -others config shows that its
+# mutant breaks no other rule.
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -341,6 +346,10 @@ AcpSessionStaysOpen mutant-b-last-close-keeps-left-work-others -
 AcpSessionStaysOpen mutant-b-stale-follows LastInputEndKeepsQueue
 AcpSessionStaysOpen mutant-b-stale-follows-others -
 AcpSessionStaysOpen mutant-b-wait-no-recheck StaysOpenWhileMember
+AcpSessionStaysOpen mutant-b-last-stops-kept LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-last-stops-kept-others -
+AcpSessionStaysOpen mutant-b-stop-kept-queued LastInputEndKeepsKeptTurn
+AcpSessionStaysOpen mutant-b-stop-kept-queued-others -
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1
