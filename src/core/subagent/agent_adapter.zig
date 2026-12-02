@@ -548,6 +548,12 @@ fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
             .live_tool_authority = context.turn.liveToolAuthorityProvider(),
             .tool_activity_recorder = context.turn.toolActivityRecorder(),
         },
+        // A parent's stop ends the commands that its message moved to the
+        // background, as the terminal app's stop does.
+        .steering = .{
+            .turn_ends_by_explicit_cancel = turnEndsByExplicitCancel,
+            .stop_steering_detached_commands = stopSteeringDetachedCommands,
+        },
         .terminals = releaseAgentTerminalLease,
         .presentation = .{
             // A child has no terminal: its text reaches its parent and its log
@@ -713,8 +719,9 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
 }
 
 /// A subagent's socket as `runtimeDeps` built it by hand before the shared
-/// builder, with the fixes since: the parent's catalog failure (X96) and
-/// assistant text left unrendered (X97).
+/// builder, with the fixes since: the parent's catalog failure (X96),
+/// assistant text left unrendered (X97), and the stop of commands that
+/// steering moved to the background (X98).
 fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
@@ -729,6 +736,8 @@ fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
         .finalize_turn = finalizeTurn,
         .take_steering_boundary = takeChildSteeringBoundary,
         .release_agent_terminal_lease = releaseAgentTerminalLease,
+        .turn_ends_by_explicit_cancel = turnEndsByExplicitCancel,
+        .stop_steering_detached_commands = stopSteeringDetachedCommands,
         .live_tool_authority = context.turn.liveToolAuthorityProvider(),
         .tool_activity_recorder = context.turn.toolActivityRecorder(),
         .append_runtime_context = appendRuntimeContext,
@@ -948,6 +957,16 @@ fn takeChildSteeringBoundary(
 fn releaseAgentTerminalLease(raw: *anyopaque, session_id: []const u8) !void {
     const context: *Context = @ptrCast(@alignCast(raw));
     return tool_runtime.release_agent_terminal_lease(context.toolContext(), session_id);
+}
+
+fn turnEndsByExplicitCancel(raw: *anyopaque, turn_id: u64) bool {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return context.turn.workerRuntime().turnEndsByExplicitCancel(turn_id);
+}
+
+fn stopSteeringDetachedCommands(raw: *anyopaque, turn_id: u64) !void {
+    const context: *Context = @ptrCast(@alignCast(raw));
+    return tool_runtime.stop_steering_detached_commands(context.toolContext(), turn_id);
 }
 
 fn refreshGatewayCredential(
