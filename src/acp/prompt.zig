@@ -2474,16 +2474,34 @@ pub fn handlePromptWithInputId(
     // the prompt's now, however it ended. The agent's own count stays as it
     // is: a checkpoint saves it.
     usage_total.add(session.session_rt.agent.turn_usage);
-    // The continued turn now holds the stopped turn's work in the history. A
-    // yielded turn stays open in the log, where its resume reads it. Any other
-    // end leaves the taken copy for the deferred return to put back.
+    return endPrompt(state, session, alloc, &ctx, &deps, agent_config, job, usage_total, &prompt_input, &native_taken, first_turn);
+}
+
+/// Ends a prompt once its first turn returned `first_turn`. A native resume's
+/// stopped turn goes back first, unless the continued turn holds it: a
+/// dropped turn's close, a report turn, and the session info all read the
+/// history after it. A yielded turn stays open in the log, where its resume
+/// reads it, so its copy is freed.
+fn endPrompt(
+    state: *server.ServerState,
+    session: *server.ActiveSessionState,
+    alloc: Allocator,
+    ctx: *AcpContext,
+    deps: *const agent_runtime.AgentRuntimeDeps,
+    agent_config: agent_runtime.Config,
+    job: worker_runtime.QueuedPrompt,
+    usage_total: *types.Usage,
+    prompt_input: *ParsedPromptInput,
+    native_taken: *?session_runtime.SessionRuntime.TakenTurn,
+    first_turn: anyerror!void,
+) !TerminalOutcome {
     if (comptime server.has_v2_session_store) {
-        if (native_taken) |taken| {
+        if (native_taken.*) |taken| {
             const yielded = if (first_turn) |_| false else |err| err == error.TurnYielded;
             if (ctx.history_committed or yielded) {
                 types.freeHistoryTurn(state.alloc, taken.turn);
-                native_taken = null;
-            }
+            } else returnStoppedTurn(state.alloc, session, taken);
+            native_taken.* = null;
         }
     }
     first_turn catch |err| {
@@ -2498,7 +2516,7 @@ pub fn handlePromptWithInputId(
             // the turn as interrupted, as a cancel anywhere else does.
             ctx.stop_reason = .cancelled;
             // If the commit fails, the turn still ends below.
-            commitCancelledJournalTurn(alloc, state.alloc, session, &prompt_input) catch |commit_err| {
+            commitCancelledJournalTurn(alloc, state.alloc, session, prompt_input) catch |commit_err| {
                 debug_trace.logf("session", "event=libfx_journal_interrupted_commit_failed err={s}", .{@errorName(commit_err)});
             };
         } else if (refusesAfterContentFilter(err, ctx.content_filter_blocked, state.cfg.minimalKernel())) {
@@ -2524,7 +2542,7 @@ pub fn handlePromptWithInputId(
     try endJournalTurn(alloc, state.alloc, session);
     var report_base = job;
     report_base.grants = &.{};
-    if (try runReportTurns(state, session, alloc, &ctx, &deps, agent_config, report_base, usage_total)) |outcome| {
+    if (try runReportTurns(state, session, alloc, ctx, deps, agent_config, report_base, usage_total)) |outcome| {
         prompt_input.retainImageSnapshots();
         return outcome;
     }
@@ -8976,6 +8994,110 @@ test "a report turn that yields stops as yielded and leaves its journal turn ope
     try std.testing.expect(StandIn.saw_report_text);
     // The journal keeps the yielded turn open for the host to resume.
     try std.testing.expect(state.active_session.?.journal.?.progress_open);
+}
+
+test "a continued turn that fx leaves out gives its stopped turn back before a report turn or the session info reads the history" {
+    if (comptime host_target.is_wasm or !server.has_v2_session_store) return error.SkipZigTest;
+    const Case = enum { report_turn, session_info };
+    for ([_]Case{ .report_turn, .session_info }) |case| {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+        const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+        defer alloc.free(workspace);
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+
+        // Declared before the state, so the state closes its session before the store ends.
+        var store = try session_adapter.Store.open(alloc, home);
+        defer store.deinit(alloc);
+        var state = try initTestAcpState(alloc, workspace, .auto);
+        defer state.deinit();
+        // What fx sends the client, which test runs keep off stdout.
+        const Sent = struct {
+            fn write(raw: ?*anyopaque, bytes: []const u8) !void {
+                const out: *std.ArrayList(u8) = @ptrCast(@alignCast(raw.?));
+                try out.appendSlice(std.testing.allocator, bytes);
+            }
+        };
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(alloc);
+        state.writer = jsonrpc.Writer.initCallback(&sent, Sent.write);
+        const session = &state.active_session.?;
+        session.v2 = try session_adapter.Session.create(alloc, &store, home, .acp, .{
+            .preferences = .{ .model = @constCast("test-model"), .effort = .auto, .fast_mode = false },
+            .language = types.ConversationLanguage.default(),
+            .permission_state = .{},
+        });
+
+        // A native resume took the stopped turn out of the history to continue it.
+        try session.session_rt.appendAssistantHistoryTurn(state.alloc, "Stopped prompt", "partial");
+        var native_taken: ?session_runtime.SessionRuntime.TakenTurn = session.session_rt.takeNewestTurn().?;
+        defer if (native_taken) |taken| types.freeHistoryTurn(state.alloc, taken.turn);
+
+        if (case == .report_turn) {
+            server.enableSubagentHost(&state);
+            const subagents = state.subagent_host.?;
+            try subagents.report_sink.?.post(subagents, .{ .report = .{ .agent = "reviewer", .child_id = "child-1", .work_id = "work-1", .call_id = "call-1", .outcome = .completed, .output = "done" } });
+        }
+        // Stands in for the report turn's first request save: it reads the
+        // history the report turn starts from, then yields before any send.
+        const StandIn = struct {
+            var report_saw_stopped = false;
+
+            fn set(raw_ctx: *anyopaque, _: session_codec.RecoveryCheckpoint) anyerror!void {
+                const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+                for (ctx.state.active_session.?.session_rt.agent.history.items) |turn| {
+                    if (turn == .assistant and std.mem.eql(u8, turn.assistant.user.text, "Stopped prompt")) report_saw_stopped = true;
+                }
+                return error.TurnYielded;
+            }
+            fn clear(_: *anyopaque) anyerror!void {}
+            fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+                return .{ .context_window = 1_000_000, .image_input_support = .non_native };
+            }
+            fn resolveCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8) anyerror!model_capabilities.Capabilities {
+                return capabilities(raw_ctx, model);
+            }
+        };
+        StandIn.report_saw_stopped = false;
+        var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
+        var deps = agentRuntimeDeps(&ctx);
+        deps.recovery_checkpoint = .{ .set = StandIn.set, .clear = StandIn.clear };
+        deps.available_model_capabilities = StandIn.capabilities;
+        deps.resolve_model_capabilities = StandIn.resolveCapabilities;
+        // The continued turn ended failed with nothing saved, as a turn fx
+        // leaves out ends: no error, no commit, and a refusal for the client.
+        try deps.finalize_turn(deps.ctx, 8, .failed, null);
+
+        const agent_config = buildAgentConfig(&state, session, .{ .custom_tool_guidance = "" });
+        const job: worker_runtime.QueuedPrompt = .{
+            .author = .user,
+            .prompt = &.{},
+            .images = &.{},
+            .model = @constCast("test-model"),
+            .api_key = &.{},
+            .permission_mode = .auto,
+            .history = &.{},
+            .grants = &.{},
+        };
+        var prompt_input: ParsedPromptInput = .{ .text = @constCast("") };
+        var usage_total: types.Usage = .{};
+        const outcome = try endPrompt(&state, session, alloc, &ctx, &deps, agent_config, job, &usage_total, &prompt_input, &native_taken, {});
+        try std.testing.expect(native_taken == null);
+        switch (case) {
+            .report_turn => {
+                try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .yielded }, outcome);
+                try std.testing.expect(StandIn.report_saw_stopped);
+            },
+            .session_info => {
+                try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .refused }, outcome);
+                // The title comes from the history's first prompt, the stopped turn's.
+                try std.testing.expect(std.mem.find(u8, sent.items, "\"sessionUpdate\":\"session_info_update\",\"title\":\"Stopped prompt\"") != null);
+            },
+        }
+    }
 }
 
 test "ACP unanswered approval, approve path, direct call, and nested toolbox keep identical session grants" {
