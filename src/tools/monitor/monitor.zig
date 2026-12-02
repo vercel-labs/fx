@@ -8,6 +8,7 @@
 const std = @import("std");
 const monitor = @import("../../core/monitor/monitor.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
@@ -42,7 +43,7 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .tool = "monitor" };
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "monitor" };
     var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
     const args = parsed.value.object;
@@ -378,6 +379,18 @@ fn expectRefused(args: []const u8, needle: []const u8) !void {
             try std.testing.expect(std.mem.find(u8, text, needle) != null);
         },
     }
+}
+
+test "monitor decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"action\":\"list\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(Action.list, input.action);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "start reads its command and label, and a missing label is the command" {

@@ -24,6 +24,7 @@ const provider_runtime = @import("provider_runtime.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
+const oauth_transport = @import("../auth/oauth_transport.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
@@ -149,25 +150,24 @@ pub fn announceModelSwitch(app: anytype, agent: anytype, old_model: []const u8, 
 
 /// The agent a finished hook check is for (`Change.owner`). A screen change is the screen agent's. A pick and the
 /// PostModelSwitch check of a switch are the agent the check started for (`Taken.agent_key`), whatever opened, closed,
-/// or showed while its hooks ran, and null once that agent is gone. One exception: main's model choice is the screen's
-/// selection, so main's pick applies only while main is on screen, and is dropped otherwise. A subagent keeps its own
-/// choice in its session, and a switch's notices and context need no screen, so those reach their agent wherever the
-/// screen is.
+/// or showed while its hooks ran, found by the one lookup of open agents (`openAgentAt`), and null once that agent or
+/// its instance closed: the close forgot it (`forgetAgent`), so its answer is dropped. One exception: main's model
+/// choice is the screen's selection, so main's pick applies only while main is on screen, and is dropped otherwise. A
+/// subagent keeps its own choice in its session, and a switch's notices and context need no screen, so those reach
+/// their agent wherever the screen is.
 pub fn gatedAgent(app: anytype, taken: *const app_hook_gate_runtime.Taken) ?@TypeOf(agents.screenAgentOf(app)) {
     const App = @TypeOf(app.*);
     const owner = taken.change.owner();
     const screen = agents.screenAgentOf(app);
     if (owner == .screen) return screen;
-    if (@intFromPtr(screen) == taken.agent_key) return screen;
-    if (comptime @hasField(App, "child_agents")) {
-        for (app.child_agents.items) |child| {
-            if (@intFromPtr(&child.agent) == taken.agent_key) return &child.agent;
-        }
-    }
+    // The agent the check started for, while it is open: an agent or an instance that closed took its check with it.
+    const agent = if (comptime @hasDecl(App, "openAgentAt"))
+        app.openAgentAt(taken.agent_key) orelse return null
+    else if (@intFromPtr(screen) == taken.agent_key) screen else return null;
     if (comptime @hasField(App, "main_agent")) {
-        if (owner == .switched and @intFromPtr(&app.main_agent) == taken.agent_key) return &app.main_agent;
+        if (owner == .pick and agent == &app.main_agent and agent != screen) return null;
     }
-    return null;
+    return agent;
 }
 
 /// Whether a finished hook check still targets the agent it was made for (`gatedAgent`) and that agent's session.
@@ -1690,7 +1690,7 @@ pub fn Runtime(comptime App: type) type {
         ) subagent_execution.ServiceError!subagent_execution.RunOutcome {
             const app: *App = @ptrCast(@alignCast(raw.?));
             if (turn.hosted_worker == null) return error.ProviderFailed;
-            var run = try prepareChildRun(app, turn, message, admission);
+            var run = try prepareChildRun(app, turn, message, admission, cancel);
             var completion: agents.ChildRunCompletion = .{};
             run.completion = &completion;
             var post = app_agents_runtime.Post{
@@ -1734,6 +1734,7 @@ pub fn Runtime(comptime App: type) type {
             overlay: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
             turn: ?*subagent_execution.TurnContext,
+            cancel: ?*std.atomic.Value(bool),
         ) subagent_execution.ServiceError!ChildRunBase {
             const alloc = app.alloc;
             // The tool context and prompt are those of the instance at the
@@ -1746,9 +1747,16 @@ pub fn Runtime(comptime App: type) type {
             if (admission.provider == .configured or
                 !model_provider.authorizesCredential(admission.provider, base_context.credential_source))
             {
+                // A child run's cancel ends its refresh before the refresh sends.
+                // The own-turn path has no cancel in reach, so it keeps the raw transport.
+                var refresh_transport: oauth_transport.Cancellable = undefined;
+                const transport: oauth_transport.Provider = if (cancel) |flag| blk: {
+                    refresh_transport = .{ .inner = base_context.oauth_transport, .cancel_flag = flag, .cancel_until_sent = true };
+                    break :blk refresh_transport.provider();
+                } else base_context.oauth_transport;
                 credential = auth_runtime.prepareCredential(
                     alloc,
-                    base_context.oauth_transport,
+                    transport,
                     base_context.secret_store,
                     admission.provider,
                     base_context.credential_source,
@@ -1835,12 +1843,13 @@ pub fn Runtime(comptime App: type) type {
             turn: *subagent_execution.TurnContext,
             message: subagent_domain.QueuedMessage,
             admission: subagent_domain.AdmissionSnapshot,
+            cancel: *std.atomic.Value(bool),
         ) subagent_execution.ServiceError!agents.ChildRun {
             const alloc = app.alloc;
             const child_id = turn.child_id orelse return error.AdmissionFailed;
             const work_id = turn.active_work_id orelse return error.AdmissionFailed;
             const resolver = turn.live_authority orelse return error.AdmissionFailed;
-            var base = try prepareChildRunBase(app, child_id, resolver, message.system_prompt_overlay, admission, turn);
+            var base = try prepareChildRunBase(app, child_id, resolver, message.system_prompt_overlay, admission, turn, cancel);
             errdefer freeChildRunBase(alloc, &base);
             const owned_child_id = try alloc.dupe(u8, child_id);
             errdefer alloc.free(owned_child_id);
@@ -1883,7 +1892,7 @@ pub fn Runtime(comptime App: type) type {
             instructions: []const u8,
             admission: subagent_domain.AdmissionSnapshot,
         ) subagent_execution.ServiceError!agents.ChildRun {
-            var base = try prepareChildRunBase(app, child_id, resolver, instructions, admission, null);
+            var base = try prepareChildRunBase(app, child_id, resolver, instructions, admission, null, null);
             errdefer freeChildRunBase(app.alloc, &base);
             return .{
                 .child_id = try app.alloc.dupe(u8, child_id),
@@ -4332,6 +4341,57 @@ test "subagent tool context uses immutable admission authority" {
         "run_command",
         ctx.permission_grants[0].tool_name,
     );
+}
+
+test "a cancel during a child's expired Codex login refresh ends the child's run as a cancel" {
+    const alloc = std.testing.allocator;
+    const authority = @import("../subagent/authority.zig");
+    const child_state = @import("../subagent/child_state.zig");
+    const profile_paths = @import("../shared/profile_paths.zig");
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const Host = struct {
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+    };
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = ".fx/" ++ profile_paths.chatgpt_auth_file_name,
+        .data = "{\"version\":1,\"access_token\":\"expired-access\",\"refresh_token\":\"saved-refresh\",\"expires_at_ms\":1,\"account_id\":\"acct_fixture\"}",
+        .flags = .{ .permissions = std.Io.File.Permissions.fromMode(0o600) },
+    });
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var resolver = authority.Resolver{
+        .children = &parent.children,
+        .root_id = parent.parent.id(),
+        .host = .{ .resolve_fn = Host.resolve },
+    };
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "gpt-5.4-mini",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .provider = .codex,
+    });
+    defer admission.deinit(alloc);
+    var cancel = std.atomic.Value(bool).init(true);
+
+    try std.testing.expectError(error.Cancelled, Runtime(FakeApp).prepareChildRunBase(
+        &app,
+        "cancelled-refresh-child",
+        &resolver,
+        "",
+        admission,
+        null,
+        &cancel,
+    ));
 }
 
 test "app agent runtime settles queued snapshot ownership when prompt admission fails" {

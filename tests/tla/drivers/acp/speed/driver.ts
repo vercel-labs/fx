@@ -121,6 +121,21 @@ type Helpers = {
   fakeGatewayFinalText: (text: string) => Response;
 };
 
+/** One request the fake gateway answered: its number, lane, and the model its header named. */
+type GatewayRequest = { n: number; lane: string; model: string | null };
+
+/**
+ * A line for each request a prompt sent that names another model than the
+ * session shows. `priorSteps` is the number of observations before the
+ * prompt; steps count from 1, as in trace.ts, explain.ts, and
+ * AcpSpeedTrace.tla. An empty header names no model, as a missing one does.
+ */
+function promptModelMismatches(priorSteps: number, requests: GatewayRequest[], shownModel: string | null): string[] {
+  return requests
+    .filter((request) => request.model !== shownModel)
+    .map((request) => `step ${priorSteps + 1}: request ${request.n} named ${request.model || "no model"}, the session shows ${shownModel}`);
+}
+
 async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: string) {
   mkdirSync(dir, { recursive: true });
   writeJson(join(dir, "plan.json"), plan);
@@ -137,7 +152,7 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   );
 
   const acpLog: object[] = [];
-  const gatewayLog: Array<{ n: number; lane: string; model: string | null }> = [];
+  const gatewayLog: GatewayRequest[] = [];
   // Each request a prompt sends must name the model the session shows.
   const modelMismatches: string[] = [];
   let completions: string[] = [];
@@ -217,11 +232,7 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
           const shownModel = observations.findLast((observation) => observation.hasView)?.view.model ?? null;
           const firstRequest = gatewayLog.length;
           const response = await acp.call("session/prompt", { sessionId, prompt: [{ type: "text", text: "speed check" }] });
-          for (const entry of gatewayLog.slice(firstRequest)) {
-            if (entry.model !== shownModel) {
-              modelMismatches.push(`step ${observations.length}: request ${entry.n} named ${entry.model ?? "no model"}, the session shows ${shownModel}`);
-            }
-          }
+          modelMismatches.push(...promptModelMismatches(observations.length, gatewayLog.slice(firstRequest), shownModel));
           const ok = !response.error && response.result?.stopReason === "end_turn";
           const lanes = completions.map(laneOf);
           const speed = !ok ? "none" : lanes.length === 1 ? lanes[0]! : `requests:${lanes.join(",") || "0"}`;
@@ -273,6 +284,26 @@ function syntheticTrace(): Observation[] {
     { op: "ultrafast", arg: "true", ok: true, speed: "none", hasView: true, view: v("false", "true") },
     { op: "prompt", arg: "none", ok: true, speed: "ultrafast", hasView: false, view: NO_VIEW },
   ];
+}
+
+/**
+ * Controls for the mismatch lines, which a conforming run never prints: the
+ * step number, a missing, empty, or other model, and a prompt that sent
+ * several requests.
+ */
+function mismatchControls(): Array<{ name: string; expect: string; got: string }> {
+  const shown = "anthropic/claude-plain";
+  const request = (n: number, model: string | null): GatewayRequest => ({ n, lane: "standard", model });
+  const cases = [
+    // `session/new` is step 1, so the first prompt after it is step 2.
+    { name: "mismatch-first-prompt", prior: 1, requests: [request(1, null)], expect: `step 2: request 1 named no model, the session shows ${shown}` },
+    { name: "mismatch-empty-header", prior: 3, requests: [request(1, "")], expect: `step 4: request 1 named no model, the session shows ${shown}` },
+    { name: "mismatch-model-0", prior: 3, requests: [request(1, "0")], expect: `step 4: request 1 named 0, the session shows ${shown}` },
+    { name: "mismatch-other-model", prior: 3, requests: [request(1, "openai/gpt-6-astra")], expect: `step 4: request 1 named openai/gpt-6-astra, the session shows ${shown}` },
+    { name: "mismatch-second-request", prior: 5, requests: [request(2, shown), request(3, "openai/gpt-6-astra")], expect: `step 6: request 3 named openai/gpt-6-astra, the session shows ${shown}` },
+    { name: "mismatch-none", prior: 3, requests: [request(1, shown), request(2, shown)], expect: "" },
+  ];
+  return cases.map((test) => ({ name: test.name, expect: test.expect, got: promptModelMismatches(test.prior, test.requests, shown).join("\n") }));
 }
 
 function tamper(observations: Observation[]): Observation[] | null {
@@ -359,6 +390,7 @@ async function main() {
   controls.push({ name: "synthetic-conforming", expect: "ACCEPTED", got: (await validate(synthetic, join(reportDir, "controls", "synthetic-conforming"), TRACE_CATALOG)).verdict });
   controls.push({ name: "synthetic-tampered", expect: "REJECTED", got: (await validate(tamper(synthetic)!, join(reportDir, "controls", "synthetic-tampered"), TRACE_CATALOG)).verdict });
   controls.push({ name: "empty-trace", expect: "TOOL_ERROR", got: (await validate([], join(reportDir, "controls", "empty-trace"), TRACE_CATALOG)).verdict });
+  controls.push(...mismatchControls());
   const firstAccepted = results.find((result) => result.verdict === "ACCEPTED");
   if (firstAccepted) {
     const observed = (await Bun.file(join(reportDir, "traces", firstAccepted.name, "observations.json")).json()) as Observation[];

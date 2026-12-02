@@ -461,12 +461,12 @@ const WorkerRead = union(enum) {
 };
 
 /// Whether a request that waits for `need` is one a subagent's parent may
-/// send again: a refused or a day-old one. A sign-in, credits, the content
-/// filter, a request too long, or one that crashed fx twice is the user's.
+/// send again: a refused one. A sign-in, credits, the content filter, or a
+/// request too long is the user's.
 fn parentMayResend(need: @FieldType(types.RouteRecoveryStatus, "need")) bool {
     return switch (need orelse return false) {
-        .rejected, .stale => true,
-        .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop => false,
+        .rejected => true,
+        .sign_in, .quota, .daily_limit, .content_filter, .too_long => false,
     };
 }
 
@@ -500,10 +500,9 @@ test "the notice for a message dropped while fx waits to restart never says fx r
     try std.testing.expect(std.mem.find(u8, app.body.items, "restarts without") == null);
 }
 
-test "a subagent's parent may send again only a refused or a day-old request" {
+test "a subagent's parent may send again only a refused request" {
     try std.testing.expect(parentMayResend(.rejected));
-    try std.testing.expect(parentMayResend(.stale));
-    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long, .crash_loop }) |need| {
+    for ([_]@FieldType(types.RouteRecoveryStatus, "need"){ null, .sign_in, .quota, .daily_limit, .content_filter, .too_long }) |need| {
         try std.testing.expect(!parentMayResend(need));
     }
 }
@@ -1607,11 +1606,10 @@ pub fn Runtime(comptime App: type) type {
         fn viewHookHoldsPick(app: *App, borrower: *const AppAgent) bool {
             if (comptime !@hasField(App, "hook_gate")) return false;
             const key = app.hook_gate.heldPickAgent() orelse return false;
-            if (key == @intFromPtr(borrower)) return true;
-            for (app.child_agents.items) |child| {
-                if (@intFromPtr(&child.agent) == key) return lendsTo(app, child, borrower);
-            }
-            return false;
+            const agent = openAgentAt(app, key) orelse return false;
+            if (agent == borrower) return true;
+            const child = hostedOf(app, agent) orelse return false;
+            return lendsTo(app, child, borrower);
         }
 
         /// Whether the `/model` picker the view opened for `child`'s wait is
@@ -1736,8 +1734,8 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForSignIn();
             }
-            const child = hostedOf(app, agent) orelse return false;
-            return screenOf(app, child).transcript.notebook.worker_status.waitsForSignIn();
+            const slot = hiddenSlotOf(app, agent) orelse return false;
+            return slot.transcript.notebook.worker_status.waitsForSignIn();
         }
 
         /// `agent`'s fast mode: the app's for the agent in context, else the
@@ -1745,8 +1743,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "fast_mode")) return false;
             if (agent == agents.screenAgentOf(app)) return app.fast_mode;
-            const child = hostedOf(app, agent) orelse return app.fast_mode;
-            return child.screen.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse return app.fast_mode;
+            return slot.fast_mode;
         }
 
         pub fn setFastModeFor(app: *App, agent: *AppAgent, enabled: bool) void {
@@ -1755,7 +1753,19 @@ pub fn Runtime(comptime App: type) type {
                 app.fast_mode = enabled;
                 return;
             }
-            if (hostedOf(app, agent)) |child| child.screen.fast_mode = enabled;
+            if (hiddenSlotOf(app, agent)) |slot| slot.fast_mode = enabled;
+        }
+
+        /// The slot that keeps a hidden `agent`'s screen state: the first
+        /// instance's own slot while another instance is on show, or a
+        /// hosted child's. Null for a closed first instance, whose slot
+        /// holds nothing, and for an agent the app does not host.
+        fn hiddenSlotOf(app: *App, agent: *const AppAgent) ?*ScreenSlot {
+            if (comptime @hasField(App, "main_screen")) {
+                if (agent == &app.main_agent) return if (firstOpen(app)) &app.main_screen else null;
+            }
+            const child = hostedOf(app, agent) orelse return null;
+            return screenOf(app, child);
         }
 
         /// Runs the choice the person pressed on a view's card in the context
@@ -4204,8 +4214,7 @@ pub fn Runtime(comptime App: type) type {
             app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             app.instances.first_open = false;
             app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            // A clipboard read it started finishes without it, as `dropHosted` forgets a launched one.
-            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(first);
+            forgetAgent(app, first);
         }
 
         /// An instance closed while fx keeps running is not the one to resume:
@@ -4337,6 +4346,29 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
+        /// What an agent that leaves takes with it, in the one step both
+        /// closes run (`dropHosted`, `closeFirstInstance`), before a new agent
+        /// can take its address: a clipboard read it started finishes without
+        /// it, and a hook check it started stops, so its answer is dropped and
+        /// no view waits on it any more (`tests/tla/subagent/ViewWaits.tla`
+        /// HeldOnlyWhileOpen).
+        fn forgetAgent(app: *App, agent: *AppAgent) void {
+            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(agent);
+            if (comptime @hasField(App, "hook_gate")) app.hook_gate.forgetAgent(@intFromPtr(agent));
+        }
+
+        /// The open agent at address `key`: the first instance's while it is
+        /// open, or a subagent's or another instance's in the list. Null once
+        /// it closed. The one lookup of the agent a hook check belongs to
+        /// (`app_agent_runtime.gatedAgent`, `viewHookHoldsPick`).
+        pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
+            if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
+            for (app.child_agents.items) |child| {
+                if (@intFromPtr(&child.agent) == key) return &child.agent;
+            }
+            return null;
+        }
+
         /// Tears down hosted agent `child`, which no one else holds once its
         /// run's slot thread lets go, and drops it from the list. The slot
         /// thread still reads the agent's worker while it detaches from it, so
@@ -4371,9 +4403,7 @@ pub fn Runtime(comptime App: type) type {
                 if (menu.highlight == .agent and menu.highlight.agent == child) menu.highlight = .on_screen;
                 if (menu.origin == .agent and menu.origin.agent == child) menu.origin = .on_screen;
             }
-            // A clipboard read it started finishes without it, before a new
-            // agent can take its address.
-            if (comptime @hasField(App, "clipboard_read")) app.clipboard_read.forget(&child.agent);
+            forgetAgent(app, &child.agent);
             if (!released) return;
             child.screen.deinit(app.alloc);
             if (child.name.len > 0) app.alloc.free(child.name);

@@ -3,7 +3,7 @@
 //! and std.base64.standard.decoderWithIgnore(" \t\r\n") error and output semantics.
 const std = @import("std");
 
-pub const Error = std.base64.Error;
+const Error = std.base64.Error;
 
 const Variant = enum {
     standard,
@@ -39,7 +39,7 @@ pub const url_safe_no_pad = struct {
     pub const decode = decodeUrlSafeNoPad;
 };
 
-pub fn calcSizeStandard(source: []const u8) Error!usize {
+fn calcSizeStandard(source: []const u8) Error!usize {
     const base_len = source.len;
     if (base_len == 0) return 0;
     if (base_len % 4 != 0) return error.InvalidPadding;
@@ -55,7 +55,7 @@ pub fn calcSizeForSliceUrlSafeNoPad(source: []const u8) Error!usize {
     return (source.len / 4) * 3 + (rem * 3) / 4;
 }
 
-pub fn decodeStandard(dest: []u8, source: []const u8) Error!void {
+fn decodeStandard(dest: []u8, source: []const u8) Error!void {
     _ = try decodeCore(dest, source, .standard);
 }
 
@@ -89,7 +89,12 @@ noinline fn decodeCore(dest: []u8, source: []const u8, variant: Variant) Error!u
     for (source, 0..) |c, src_idx| {
         if (ignore_ws and isIgnoredWs(c)) continue;
         const d = decodeChar(c, url_safe) orelse {
-            if (!padded or c != '=') return error.InvalidCharacter;
+            // Match std.base64.Base64Decoder.decode: its 4-byte fast loop rejects '='
+            // in any non-final 4-byte block as InvalidCharacter; Base64DecoderWithIgnore
+            // has no fast loop and treats the first '=' anywhere as padding.
+            if (!padded or c != '=' or (!ignore_ws and src_idx + 4 < source.len)) {
+                return error.InvalidCharacter;
+            }
             leftover_idx = src_idx;
             break;
         };
@@ -117,7 +122,10 @@ noinline fn decodeCore(dest: []u8, source: []const u8, variant: Variant) Error!u
     var padding_chars: usize = 0;
     for (leftover) |c| {
         if (ignore_ws and isIgnoredWs(c)) continue;
-        if (c != '=') return error.InvalidPadding;
+        if (c != '=') {
+            // Match std.base64's leftover check (`c == Base64Decoder.invalid_char`, i.e. 0xff).
+            return if (c == 0xff) error.InvalidCharacter else error.InvalidPadding;
+        }
         padding_chars += 1;
     }
     if (padding_chars != padding_len) return error.InvalidPadding;
@@ -163,6 +171,34 @@ test "compact base64_decode matches std.base64 on standard, url_safe_no_pad, and
     try std.testing.expectError(error.InvalidPadding, decodeUrlSafeNoPad(&dec_buf, "A"));
 }
 
+test "base64_decode matches std.base64 exact error on 0xff after padding and mid-input padding" {
+    var dec_buf: [64]u8 = undefined;
+    var std_buf: [64]u8 = undefined;
+    const ws_decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+
+    // 0xff after '=' returns InvalidCharacter in std.base64 (strict and ignore-ws);
+    // other non-'=' bytes after '=' return InvalidPadding.
+    const pad_0xff = "AA=\xff";
+    try std.testing.expectError(error.InvalidCharacter, std.base64.standard.Decoder.decode(&std_buf, pad_0xff));
+    try std.testing.expectError(error.InvalidCharacter, decodeStandard(&dec_buf, pad_0xff));
+    try std.testing.expectError(error.InvalidCharacter, ws_decoder.decode(&std_buf, " AA= \xff "));
+    try std.testing.expectError(error.InvalidCharacter, decodeIgnoringWs(&dec_buf, " AA= \xff "));
+
+    const pad_bang = "AA=!";
+    try std.testing.expectError(error.InvalidPadding, std.base64.standard.Decoder.decode(&std_buf, pad_bang));
+    try std.testing.expectError(error.InvalidPadding, decodeStandard(&dec_buf, pad_bang));
+    try std.testing.expectError(error.InvalidPadding, ws_decoder.decode(&std_buf, " AA= ! "));
+    try std.testing.expectError(error.InvalidPadding, decodeIgnoringWs(&dec_buf, " AA= ! "));
+
+    // Strict Base64Decoder rejects '=' in any non-final 4-byte block as InvalidCharacter,
+    // while Base64DecoderWithIgnore enters its leftover loop and returns InvalidPadding.
+    const mid_pad = "AA==AAAA";
+    try std.testing.expectError(error.InvalidCharacter, std.base64.standard.Decoder.decode(&std_buf, mid_pad));
+    try std.testing.expectError(error.InvalidCharacter, decodeStandard(&dec_buf, mid_pad));
+    try std.testing.expectError(error.InvalidPadding, ws_decoder.decode(&std_buf, mid_pad));
+    try std.testing.expectError(error.InvalidPadding, decodeIgnoringWs(&dec_buf, mid_pad));
+}
+
 test "saved-session image blob encoded by std.base64.standard.Encoder round-trips through base64_decode" {
     const alloc = std.testing.allocator;
     // Realistic saved-session image payload: PNG signature, IHDR chunk, and non-ASCII bytes.
@@ -199,21 +235,6 @@ test "every saved input of the base64_decode fuzz target starts with the length 
     try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").base64_decode);
 }
 
-fn isMalformedError(err: Error) bool {
-    return err == error.InvalidCharacter or err == error.InvalidPadding;
-}
-
-fn expectSameErrorClass(expected: Error, actual: Error!void) !void {
-    if (actual) |_| return error.TestUnexpectedResult else |got| {
-        if (expected == error.NoSpaceLeft) {
-            try std.testing.expectEqual(error.NoSpaceLeft, got);
-        } else {
-            try std.testing.expect(isMalformedError(expected));
-            try std.testing.expect(isMalformedError(got));
-        }
-    }
-}
-
 fn fuzzBase64Decode(_: void, smith: *std.testing.Smith) anyerror!void {
     var input_buf: [512]u8 = undefined;
     const input = input_buf[0..@intCast(smith.slice(&input_buf))];
@@ -237,11 +258,11 @@ fn fuzzBase64Decode(_: void, smith: *std.testing.Smith) anyerror!void {
                 try std.testing.expectError(error.NoSpaceLeft, standard.decode(ours_buf[0 .. got_len - 1], input));
             }
         } else |std_err| {
-            try expectSameErrorClass(std_err, our_dec);
+            try std.testing.expectError(std_err, our_dec);
         }
     } else |std_err| {
         try std.testing.expectError(std_err, our_sz);
-        try expectSameErrorClass(std_err, standard.decode(&ours_buf, input));
+        try std.testing.expectError(std_err, standard.decode(&ours_buf, input));
     }
 
     // 2. URL-safe unpadded decoder + calcSizeForSlice
@@ -260,11 +281,11 @@ fn fuzzBase64Decode(_: void, smith: *std.testing.Smith) anyerror!void {
                 try std.testing.expectError(error.NoSpaceLeft, url_safe_no_pad.decode(ours_buf[0 .. got_len - 1], input));
             }
         } else |std_err| {
-            try expectSameErrorClass(std_err, our_dec);
+            try std.testing.expectError(std_err, our_dec);
         }
     } else |std_err| {
         try std.testing.expectError(std_err, our_url_sz);
-        try expectSameErrorClass(std_err, url_safe_no_pad.decode(&ours_buf, input));
+        try std.testing.expectError(std_err, url_safe_no_pad.decode(&ours_buf, input));
     }
 
     // 3. Standard ignore-whitespace decoder (" \t\r\n") + upper bound
@@ -280,8 +301,7 @@ fn fuzzBase64Decode(_: void, smith: *std.testing.Smith) anyerror!void {
             try std.testing.expectError(error.NoSpaceLeft, decodeIgnoringWs(ours_buf[0 .. got_len - 1], input));
         }
     } else |std_err| {
-        const as_void: Error!void = if (our_ws) |_| {} else |e| e;
-        try expectSameErrorClass(std_err, as_void);
+        try std.testing.expectError(std_err, our_ws);
     }
 
     // 4. Round-trip arbitrary raw bytes through standard and url-safe encoders.

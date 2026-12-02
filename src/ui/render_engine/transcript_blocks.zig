@@ -1428,33 +1428,59 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
     try appendTableBorder(alloc, out, "└", "┴", "┘", widths);
 }
 
-/// Cells between two borderless columns.
-const borderless_gap = "  ";
+/// The space between two borderless columns.
+const borderless_gap = text_utils.repeat(" ", table_layout.borderless_gap_cells);
 
-/// A grid without a frame: columns two cells apart and a dim rule under the
-/// header. Body rows are a blank line apart when any of them wraps, so the
-/// lines of one row stay together.
+/// A grid without a frame: columns `borderless_gap` apart and a dim rule
+/// under the header. Body rows are a blank line apart when any of them wraps,
+/// so the lines of one row stay together. Whether one wraps is known only
+/// after the last row, so the body is drawn first, each row wrapped once, and
+/// the blank lines go in as it is copied out.
 fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
     const cell_lines = try allocCellLines(alloc, widths.len);
     defer freeCellLines(alloc, cell_lines);
 
+    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines);
+    try appendBorderlessRule(alloc, out, widths);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    // Where each body row ends in `body`.
+    const row_ends = try alloc.alloc(usize, table.rows.len - 1);
+    defer alloc.free(row_ends);
     var body_wraps = false;
-    for (table.rows[1..]) |row| {
-        if (try wrapTableRow(alloc, row, widths, cell_lines) > 1) body_wraps = true;
+    for (row_ends, 1..) |*row_end, row_index| {
+        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines) > 1) body_wraps = true;
+        row_end.* = body.items.len;
     }
-    for (table.rows, 0..) |row, row_index| {
-        if (row_index > 1 and body_wraps) try out.append(alloc, '\n');
-        const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
-        for (0..row_height) |line_index| {
-            for (widths, cell_lines, 0..) |width, lines, col| {
-                if (col > 0) try out.appendSlice(alloc, borderless_gap);
-                const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
-                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding);
-            }
-            try out.append(alloc, '\n');
+    if (!body_wraps) return out.appendSlice(alloc, body.items);
+    var row_start: usize = 0;
+    for (row_ends, 0..) |row_end, index| {
+        if (index > 0) try out.append(alloc, '\n');
+        try out.appendSlice(alloc, body.items[row_start..row_end]);
+        row_start = row_end;
+    }
+}
+
+/// Writes row `row_index` of a borderless grid and returns its height in lines.
+fn appendBorderlessRow(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    table: assistant_presentation.TablePayload,
+    row_index: usize,
+    widths: []const usize,
+    cell_lines: []std.ArrayList(TableCellLine),
+) !usize {
+    const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines);
+    for (0..row_height) |line_index| {
+        for (widths, cell_lines, 0..) |width, lines, col| {
+            if (col > 0) try out.appendSlice(alloc, borderless_gap);
+            const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
+            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding);
         }
-        if (row_index == 0) try appendBorderlessRule(alloc, out, widths);
+        try out.append(alloc, '\n');
     }
+    return row_height;
 }
 
 fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize) !void {
@@ -1797,20 +1823,38 @@ fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void
     try out.appendSlice(alloc, "\x1b[22m\n");
 }
 
+/// A screen of one or two columns: each field as `Label: value` cut to the
+/// width, one line each. Like cards, a table with no body rows shows its labels.
 fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
     const width: usize = cols;
-    for (table.rows[1..]) |row| for (table.alignments, 0..) |_, col| {
-        const header: []const u8 = if (col < table.rows[0].cells.len) table.rows[0].cells[col] else "";
-        const value: []const u8 = if (col < row.cells.len) row.cells[col] else "";
-        var field: std.ArrayList(u8) = .empty;
-        defer field.deinit(alloc);
-        try field.appendSlice(alloc, header);
+    const header = table.rows[0];
+    if (table.rows.len == 1) {
+        for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width);
+        return;
+    }
+    var field: std.ArrayList(u8) = .empty;
+    defer field.deinit(alloc);
+    for (table.rows[1..]) |row| for (0..table.column_count) |col| {
+        field.clearRetainingCapacity();
+        try field.appendSlice(alloc, cellAt(header, col));
         try field.appendSlice(alloc, ": ");
-        try field.appendSlice(alloc, value);
-        const prefix = display_width.prefixByWidthIgnoringAnsi(field.items, width);
-        try out.appendSlice(alloc, prefix);
-        try out.append(alloc, '\n');
+        try field.appendSlice(alloc, cellAt(row, col));
+        try appendCutLine(alloc, out, field.items, width);
     };
+}
+
+/// Writes the part of `text` that fits in `width` as one line. The cut can
+/// drop the closes of the styles and links that part opens, so the line
+/// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
+fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
+    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    var style: assistant_pacer.SgrState = .{};
+    var hyperlink: ?[]const u8 = null;
+    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    try out.appendSlice(alloc, prefix);
+    if (styled or style.isActive()) try out.appendSlice(alloc, "\x1b[0m");
+    if (hyperlink != null) try out.appendSlice(alloc, notice_osc8_close);
+    try out.append(alloc, '\n');
 }
 
 const NoticeLine = struct {
@@ -2945,7 +2989,9 @@ fn renderEntries(
     styles: Styles,
     options: RenderEntriesOptions,
 ) !RenderedEntries {
-    return renderEntriesInterruptible(alloc, entries, cols, styles, options, null) catch |err| switch (err) {
+    // Keep this wrapper out of line so constant `checkpoint = null` does not
+    // specialize and inline the full entry renderer into a second copy.
+    return @call(.never_inline, renderEntriesInterruptible, .{ alloc, entries, cols, styles, options, null }) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -6005,7 +6051,7 @@ const token_breaks_table_source =
     "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" ++
     "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
 
-test "Unicode display units stay whole when a table stacks at three columns" {
+test "Unicode display units stay whole in a one-column table at three columns" {
     const alloc = std.testing.allocator;
     const sequences = [_][]const u8{
         "\u{2600}\u{FE0F}",
@@ -6160,13 +6206,96 @@ test "renderTableForTranscript shows the labels of a table with no rows when it 
     try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 5, "Alpha\nBeta\n");
 }
 
+/// Expects each line of `out` to close the styles and links it opens, so a
+/// line shown alone, or the text after the table, starts plain.
+fn expectLinesClose(out: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        var style: assistant_pacer.SgrState = .{};
+        var hyperlink: ?[]const u8 = null;
+        var index: usize = 0;
+        while (std.mem.findScalarPos(u8, line, index, 0x1b)) |start| {
+            const end = display_width.ansiSequenceEnd(line, start);
+            style.apply(line[start..end]);
+            updateNoticeHyperlinkState(line[start..end], &hyperlink);
+            index = end;
+        }
+        try std.testing.expect(!style.isActive());
+        try std.testing.expect(hyperlink == null);
+    }
+}
+
+const styled_table_sources = [_][]const u8{
+    "| **Alpha** | [Beta](https://example.com/b) |\n|---|---|\n",
+    "| **Alpha** | PlainCol |\n|---|---|\n| [Beta](https://example.com/b) | `code` and *italic* words |\n",
+    "| Name | Link |\n|---|---|\n| **a bold name that wraps** | [a link label that also wraps](https://example.com/a) |\n",
+};
+
+test "renderTableForTranscript closes the styles and links of each line it cuts at one and two columns" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources[0..2]) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for ([_]u16{ 1, 2 }) |cols| {
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesClose(out);
+            try expectLinesWithin(out, cols);
+        }
+    }
+}
+
+test "renderTableForTranscript closes the styles and links of every line at every width" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (1..81) |width| {
+            const out = try renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            try expectLinesClose(out);
+        }
+    }
+}
+
+test "renderTableForTranscript shows the labels of a table with no rows at one and two columns" {
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 2, "Al\nBe\n");
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 1, "A\nB\n");
+}
+
+const wrapped_steps_table_source =
+    "| Step | Status | Notes |\n" ++
+    "|---|---|---|\n" ++
+    "| build | pass | ok |\n" ++
+    "| unit tests | pass | 710 of 710 passed in release safe mode |\n" ++
+    "| e2e | fail | two shards timed out |\n";
+
+test "renderTableForTranscript puts a blank line between borderless rows once any row wraps" {
+    // The first body row fits on one line; a later one wraps, so every body
+    // row is a blank line apart, and the header rule is not.
+    try expectPlainTable(wrapped_steps_table_source, 26,
+        \\Step   Status  Notes
+        \\─────  ──────  ───────────
+        \\build  pass    ok
+        \\
+        \\unit   pass    710 of 710
+        \\tests          passed in
+        \\               release
+        \\               safe mode
+        \\
+        \\e2e    fail    two shards
+        \\               timed out
+        \\
+    );
+}
+
 /// The runs of `word` that may not break: it splits after a path mark that
 /// is not its first character and has more than closing punctuation after it.
 fn expectPiecesWhole(word: []const u8, shown: []const u8) !void {
     var start: usize = 0;
     for (word, 0..) |byte, index| {
-        if (index == 0 or std.mem.findScalar(u8, "/-_,", byte) == null) continue;
-        if (std.mem.trim(u8, word[index + 1 ..], ",.;:)]}!?").len == 0) continue;
+        if (index == 0 or std.mem.findScalar(u8, table_layout.token_break_marks, byte) == null) continue;
+        if (std.mem.trim(u8, word[index + 1 ..], table_layout.closing_punctuation).len == 0) continue;
         try expectShownWhole(word[start .. index + 1], shown);
         start = index + 1;
     }

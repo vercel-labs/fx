@@ -8,6 +8,37 @@ pub fn freeStringList(alloc: std.mem.Allocator, list: *std.ArrayList([]u8)) void
     list.deinit(alloc);
 }
 
+/// Mirrors Zig 0.17.1 `std.array_hash_map.IndexHeader`'s `max_capacity`
+/// (`(1 << @min(32, @bitSizeOf(usize) - 4)) - 1`), which std checks only after
+/// growing `entries` with unchecked `MultiArrayList.capacityInBytes`.
+const max_index_capacity: usize = (@as(usize, 1) << @min(32, @bitSizeOf(usize) - 4)) - 1;
+const index_entry_bytes: usize = @sizeOf([]const u8) + @sizeOf(u32);
+
+fn growRawCapacity(cap: usize, new_cap: usize) usize {
+    var better = cap;
+    while (better < new_cap) {
+        better = better +| (better / 2 + 8);
+    }
+    return better;
+}
+
+noinline fn validateGrowth(
+    index_cap: usize,
+    vals_cap: usize,
+    elem_size: usize,
+    new_cap: usize,
+) Allocator.Error!void {
+    if (new_cap > index_cap) {
+        if (new_cap > max_index_capacity) return error.OutOfMemory;
+        const grown_index = std.array_hash_map.String(void).DataList.growCapacity(new_cap);
+        _ = std.math.mul(usize, grown_index, index_entry_bytes) catch return error.OutOfMemory;
+    }
+    if (elem_size > 0 and new_cap > vals_cap) {
+        const better = growRawCapacity(vals_cap, new_cap);
+        _ = std.math.mul(usize, better, elem_size) catch return error.OutOfMemory;
+    }
+}
+
 noinline fn ensureRawCapacity(
     ptr: *?[*]u8,
     cap: *usize,
@@ -22,12 +53,9 @@ noinline fn ensureRawCapacity(
         cap.* = new_cap;
         return;
     }
-    var better = cap.*;
-    while (better < new_cap) {
-        better = better +| (better / 2 + 8);
-    }
+    const better = growRawCapacity(cap.*, new_cap);
     const old_bytes = cap.* * elem_size;
-    const new_bytes = better * elem_size;
+    const new_bytes = std.math.mul(usize, better, elem_size) catch return error.OutOfMemory;
     if (ptr.*) |old_ptr| {
         const old_slice = old_ptr[0..old_bytes];
         if (gpa.rawRemap(old_slice, alignment, new_bytes, @returnAddress())) |remapped| {
@@ -150,13 +178,6 @@ pub fn StringArrayMap(comptime V: type) type {
             self.index.clearRetainingCapacity();
         }
 
-        pub fn clearAndFree(self: *Self, gpa: Allocator) void {
-            self.index.clearAndFree(gpa);
-            if (comptime !is_zero_sized) {
-                freeRawBuf(&self.vals_ptr, &self.vals_cap, @sizeOf(V), elem_align, gpa);
-            }
-        }
-
         pub fn count(self: Self) usize {
             return self.index.count();
         }
@@ -171,10 +192,6 @@ pub fn StringArrayMap(comptime V: type) type {
 
         pub fn contains(self: Self, key: []const u8) bool {
             return self.index.contains(key);
-        }
-
-        pub fn getIndex(self: Self, key: []const u8) ?usize {
-            return self.index.getIndex(key);
         }
 
         pub fn get(self: Self, key: []const u8) ?V {
@@ -203,6 +220,12 @@ pub fn StringArrayMap(comptime V: type) type {
         }
 
         pub fn ensureTotalCapacity(self: *Self, gpa: Allocator, new_capacity: usize) Allocator.Error!void {
+            try validateGrowth(
+                self.index.capacity(),
+                if (comptime is_zero_sized) 0 else self.vals_cap,
+                @sizeOf(V),
+                new_capacity,
+            );
             try self.index.ensureTotalCapacity(gpa, new_capacity);
             if (comptime !is_zero_sized) {
                 try ensureRawCapacity(&self.vals_ptr, &self.vals_cap, self.index.count(), @sizeOf(V), elem_align, gpa, new_capacity);
@@ -210,7 +233,8 @@ pub fn StringArrayMap(comptime V: type) type {
         }
 
         pub fn ensureUnusedCapacity(self: *Self, gpa: Allocator, additional_count: usize) Allocator.Error!void {
-            try self.ensureTotalCapacity(gpa, self.index.count() + additional_count);
+            const total = std.math.add(usize, self.index.count(), additional_count) catch return error.OutOfMemory;
+            try self.ensureTotalCapacity(gpa, total);
         }
 
         pub fn getOrPut(self: *Self, gpa: Allocator, key: []const u8) Allocator.Error!GetOrPutResult {
@@ -240,14 +264,6 @@ pub fn StringArrayMap(comptime V: type) type {
             };
         }
 
-        pub fn getOrPutValue(self: *Self, gpa: Allocator, key: []const u8, value: V) Allocator.Error!Entry {
-            const gop = try self.getOrPut(gpa, key);
-            if (!gop.found_existing) {
-                if (comptime !is_zero_sized) gop.value_ptr.* = value;
-            }
-            return .{ .key_ptr = gop.key_ptr, .value_ptr = gop.value_ptr };
-        }
-
         pub fn put(self: *Self, gpa: Allocator, key: []const u8, value: V) Allocator.Error!void {
             const gop = try self.getOrPut(gpa, key);
             if (comptime !is_zero_sized) gop.value_ptr.* = value;
@@ -262,12 +278,6 @@ pub fn StringArrayMap(comptime V: type) type {
             const gop = self.index.getOrPutAssumeCapacity(key);
             std.debug.assert(!gop.found_existing);
             if (comptime !is_zero_sized) self.valsBase()[gop.index] = value;
-        }
-
-        pub fn putNoClobber(self: *Self, gpa: Allocator, key: []const u8, value: V) Allocator.Error!void {
-            const gop = try self.getOrPut(gpa, key);
-            std.debug.assert(!gop.found_existing);
-            if (comptime !is_zero_sized) gop.value_ptr.* = value;
         }
 
         pub fn swapRemoveAt(self: *Self, idx: usize) void {
@@ -311,10 +321,6 @@ pub fn StringArrayMap(comptime V: type) type {
 
         pub fn fetchRemove(self: *Self, key: []const u8) ?KV {
             return self.fetchSwapRemove(key);
-        }
-
-        pub fn orderedRemove(self: *Self, key: []const u8) bool {
-            return self.fetchOrderedRemove(key) != null;
         }
 
         pub fn fetchOrderedRemove(self: *Self, key: []const u8) ?KV {
@@ -466,24 +472,209 @@ test "StringArrayMap grows cleanly across reallocations and supports void values
 }
 
 test "StringArrayMap rolls back key insertion on value-buffer OOM" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const alloc = testing_allocator.no_resize;
+
+    var key_storage: [20][16]u8 = undefined;
+    var keys: [20][]const u8 = undefined;
+    for (0..keys.len) |i| {
+        keys[i] = std.mem.print(&key_storage[i], "k{d}", .{i}) catch unreachable;
+    }
+
+    // Exhaust every allocation point cleanly with FailingAllocator backed by no_resize.
+    var fail_index: usize = 0;
+    while (fail_index < 32) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var probe: StringArrayMap(u64) = .empty;
+        defer probe.deinit(failing.allocator());
+
+        var inserted: usize = 0;
+        for (keys, 0..) |k, i| {
+            probe.put(failing.allocator(), k, i * 10 + 1) catch break;
+            inserted += 1;
+        }
+        try std.testing.expectEqual(inserted, probe.count());
+        try std.testing.expectEqual(probe.keys().len, probe.values().len);
+        for (0..inserted) |j| {
+            try std.testing.expectEqualStrings(keys[j], probe.keys()[j]);
+            try std.testing.expectEqual(@as(?u64, j * 10 + 1), probe.get(keys[j]));
+        }
+        if (inserted < keys.len) {
+            try std.testing.expect(!probe.contains(keys[inserted]));
+        }
+    }
+}
+
+test "StringArrayMap.jsonStringify matches std.json.ArrayHashMap" {
+    const alloc = std.testing.allocator;
+    const Payload = struct {
+        count: u32,
+        label: ?[]const u8,
+    };
+
+    var map: StringArrayMap(Payload) = .empty;
+    defer map.deinit(alloc);
+    var ref: std.json.ArrayHashMap(Payload) = .{};
+    defer ref.deinit(alloc);
+
+    const expectSameJson = struct {
+        fn check(a: Allocator, actual_map: StringArrayMap(Payload), expected_map: std.json.ArrayHashMap(Payload)) !void {
+            var actual_out: std.Io.Writer.Allocating = .init(a);
+            defer actual_out.deinit();
+            var expected_out: std.Io.Writer.Allocating = .init(a);
+            defer expected_out.deinit();
+            try std.json.Stringify.value(actual_map, .{}, &actual_out.writer);
+            try std.json.Stringify.value(expected_map, .{}, &expected_out.writer);
+            try std.testing.expectEqualStrings(expected_out.written(), actual_out.written());
+        }
+    }.check;
+
+    try expectSameJson(alloc, map, ref);
+
+    const entries = [_]struct { []const u8, Payload }{
+        .{ "plain", .{ .count = 1, .label = "ok" } },
+        .{ "quote\"and\\slash\nctrl\x01", .{ .count = 2, .label = null } },
+        .{ "utf8-Ω-界", .{ .count = 3, .label = "line1\tline2" } },
+    };
+    for (entries) |entry| {
+        try map.put(alloc, entry[0], entry[1]);
+        try ref.map.put(alloc, entry[0], entry[1]);
+    }
+    try expectSameJson(alloc, map, ref);
+}
+
+test "StringArrayMap supports over-aligned value types" {
+    const testing_allocator = @import("testing_allocator.zig");
+    const alloc = testing_allocator.no_resize;
+    const Aligned = struct {
+        value: u64 align(64),
+    };
+
+    var map: StringArrayMap(Aligned) = .empty;
+    defer map.deinit(alloc);
+
+    var key_storage: [40][16]u8 = undefined;
+    var keys: [40][]const u8 = undefined;
+    for (0..keys.len) |i| {
+        keys[i] = std.mem.print(&key_storage[i], "a{d}", .{i}) catch unreachable;
+        try map.put(alloc, keys[i], .{ .value = i * 7 });
+        const ptr = map.getPtr(keys[i]).?;
+        try std.testing.expectEqual(@as(usize, 0), @intFromPtr(ptr) % 64);
+    }
+    for (keys, 0..) |k, i| {
+        try std.testing.expectEqual(@as(u64, i * 7), map.get(k).?.value);
+    }
+
+    const removed_ordered = map.fetchOrderedRemove(keys[5]).?;
+    try std.testing.expectEqual(@as(u64, 35), removed_ordered.value.value);
+    try std.testing.expectEqualStrings(keys[6], map.keys()[5]);
+
+    const removed_swap = map.fetchSwapRemove(keys[0]).?;
+    try std.testing.expectEqual(@as(u64, 0), removed_swap.value.value);
+    try std.testing.expectEqual(@as(usize, keys.len - 2), map.count());
+
+    map.clearRetainingCapacity();
+    try std.testing.expectEqual(@as(usize, 0), map.count());
+}
+
+test "StringArrayMap capacity arithmetic returns OutOfMemory on overflow" {
     const alloc = std.testing.allocator;
     var map: StringArrayMap(u64) = .empty;
     defer map.deinit(alloc);
 
-    try map.ensureTotalCapacity(alloc, 1);
-    map.putAssumeCapacity("first", 1);
+    try map.put(alloc, "one", 1);
+    try std.testing.expectError(error.OutOfMemory, map.ensureUnusedCapacity(alloc, std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    try std.testing.expectEqual(@as(?u64, 1), map.get("one"));
 
-    // Exhaust every allocation point cleanly with FailingAllocator.
-    var fail_index: usize = 0;
-    while (fail_index < 16) : (fail_index += 1) {
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
-        var probe: StringArrayMap(u64) = .empty;
-        defer probe.deinit(failing.allocator());
-        for (0..20) |i| {
-            var buf: [16]u8 = undefined;
-            const k = std.mem.print(&buf, "k{d}", .{i}) catch unreachable;
-            probe.put(failing.allocator(), k, i) catch break;
-        }
-        try std.testing.expectEqual(probe.keys().len, probe.values().len);
-    }
+    var ptr: ?[*]u8 = null;
+    var cap: usize = 0;
+    const elem_size = @sizeOf(u64);
+    const overflow_cap = std.math.maxInt(usize) / elem_size + 1;
+    try std.testing.expectError(
+        error.OutOfMemory,
+        ensureRawCapacity(&ptr, &cap, 0, elem_size, .fromByteUnits(@alignOf(u64)), alloc, overflow_cap),
+    );
+    try std.testing.expectEqual(@as(?[*]u8, null), ptr);
+    try std.testing.expectEqual(@as(usize, 0), cap);
+}
+
+test "StringArrayMap rejects overflowing empty ensureUnusedCapacity without corrupting map" {
+    const alloc = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(alloc, .{});
+    var map: StringArrayMap(u64) = .empty;
+    defer map.deinit(alloc);
+
+    try std.testing.expectError(error.OutOfMemory, map.ensureUnusedCapacity(counting.allocator(), std.math.maxInt(usize)));
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+    try std.testing.expectEqual(@as(usize, 0), map.count());
+
+    try map.put(alloc, "first", 10);
+    try map.put(alloc, "second", 20);
+    try std.testing.expectEqual(@as(usize, 2), map.count());
+    try std.testing.expectEqual(@as(?u64, 10), map.get("first"));
+    try std.testing.expectEqual(@as(?u64, 20), map.get("second"));
+    try std.testing.expectEqualStrings("first", map.keys()[0]);
+    try std.testing.expectEqualStrings("second", map.keys()[1]);
+}
+
+test "StringArrayMap rejects overflowing ensureTotalCapacity without corrupting map" {
+    const alloc = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(alloc, .{});
+    var map: StringArrayMap(u64) = .empty;
+    defer map.deinit(alloc);
+
+    try map.put(alloc, "alpha", 1);
+    try map.put(alloc, "beta", 2);
+
+    const elem_overflow = std.math.maxInt(usize) / @sizeOf(u64) + 1;
+    try std.testing.expectError(error.OutOfMemory, map.ensureTotalCapacity(counting.allocator(), elem_overflow));
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+
+    try map.put(alloc, "gamma", 3);
+    try std.testing.expectEqual(@as(usize, 3), map.count());
+    try std.testing.expectEqual(@as(?u64, 1), map.get("alpha"));
+    try std.testing.expectEqual(@as(?u64, 2), map.get("beta"));
+    try std.testing.expectEqual(@as(?u64, 3), map.get("gamma"));
+    try std.testing.expectEqualStrings("alpha", map.keys()[0]);
+    try std.testing.expectEqualStrings("beta", map.keys()[1]);
+    try std.testing.expectEqualStrings("gamma", map.keys()[2]);
+}
+
+test "StringArrayMap rejects index wrap-around capacity in ReleaseFast without corrupting map" {
+    const alloc = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(alloc, .{});
+    var map: StringArrayMap(u64) = .empty;
+    defer map.deinit(alloc);
+
+    const wrap_cap: usize = if (@bitSizeOf(usize) == 64) 614891469123651716 else std.math.maxInt(usize) / 12 + 1;
+    try std.testing.expectError(error.OutOfMemory, map.ensureTotalCapacity(counting.allocator(), wrap_cap));
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+    try std.testing.expectEqual(@as(usize, 0), map.count());
+
+    try map.put(alloc, "after", 1);
+    try map.put(alloc, "next", 2);
+    try std.testing.expectEqual(@as(usize, 2), map.count());
+    try std.testing.expectEqual(@as(?u64, 1), map.get("after"));
+    try std.testing.expectEqual(@as(?u64, 2), map.get("next"));
+    try std.testing.expectEqualStrings("after", map.keys()[0]);
+    try std.testing.expectEqualStrings("next", map.keys()[1]);
+}
+
+test "StringArrayMap rejects capacities above std index limit or value-buffer overflow without allocating" {
+    const alloc = std.testing.allocator;
+    var counting = std.testing.FailingAllocator.init(alloc, .{});
+    var map: StringArrayMap(u64) = .empty;
+    defer map.deinit(alloc);
+
+    try map.put(alloc, "kept", 42);
+    try std.testing.expectError(error.OutOfMemory, map.ensureTotalCapacity(counting.allocator(), max_index_capacity + 1));
+    try std.testing.expectEqual(@as(usize, 0), counting.alloc_index);
+    try std.testing.expectEqual(@as(usize, 1), map.count());
+    try std.testing.expectEqual(@as(?u64, 42), map.get("kept"));
+    try std.testing.expectEqualStrings("kept", map.keys()[0]);
+
+    // Value-buffer byte overflow for a capacity within std's index limit must fail before std allocates.
+    const huge_elem_size = std.math.maxInt(usize) / 16 + 1;
+    try std.testing.expectError(error.OutOfMemory, validateGrowth(0, 0, huge_elem_size, 16));
 }

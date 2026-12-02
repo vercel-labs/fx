@@ -17,8 +17,6 @@ pub const Kind = enum {
     rejected,
     too_long,
     content_filter,
-    crash_loop,
-    stale,
 
     pub fn of(need: ?recovery.Status.Need) Kind {
         return switch (need orelse return .rejected) {
@@ -28,8 +26,6 @@ pub const Kind = enum {
             .rejected => .rejected,
             .too_long => .too_long,
             .content_filter => .content_filter,
-            .crash_loop => .crash_loop,
-            .stale => .stale,
         };
     }
 };
@@ -94,7 +90,7 @@ pub const WaitCardPrompt = struct {
         return switch (self.kind) {
             .sign_in, .rejected => &retry_and_sign_in,
             .quota, .too_long => &retry_and_model,
-            .content_filter, .crash_loop, .stale => &retry_only,
+            .content_filter => &retry_only,
             .daily_limit => &model_only,
         };
     }
@@ -141,7 +137,7 @@ pub const WaitCardPrompt = struct {
     /// One choice's label, with `buf` backing the name it carries.
     pub fn labelFor(self: *const WaitCardPrompt, choice: Choice, buf: []u8) []const u8 {
         return switch (choice) {
-            .retry => if (self.kind == .stale) "Resume" else "Retry",
+            .retry => "Retry",
             .sign_in => "Sign in",
             .change_model => "Change model",
             .open_screen => std.mem.print(buf, "Open {s}'s screen", .{self.nameText()}) catch "Open its screen",
@@ -234,8 +230,6 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
         .{ .kind = .quota, .choices = &.{ .retry, .change_model, .open_screen, .stop } },
         .{ .kind = .too_long, .choices = &.{ .retry, .change_model, .open_screen, .stop } },
         .{ .kind = .content_filter, .choices = &.{ .retry, .open_screen, .stop } },
-        .{ .kind = .crash_loop, .choices = &.{ .retry, .open_screen, .stop } },
-        .{ .kind = .stale, .choices = &.{ .retry, .open_screen, .stop } },
     };
     var label_buf: [96]u8 = undefined;
     for (cases) |case| {
@@ -261,8 +255,6 @@ test "wait card: the choices follow the kind, and the number a digit picks is th
     try std.testing.expectEqualStrings("Open worker's screen", card.labelFor(.open_screen, &label_buf));
     try std.testing.expectEqualStrings("Stop worker", card.labelFor(.stop, &label_buf));
     try std.testing.expectEqualStrings("Cancel this turn", card.labelFor(.cancel, &label_buf));
-    card.kind = .stale;
-    try std.testing.expectEqualStrings("Resume", card.labelFor(.retry, &label_buf));
 
     // Arrows wrap, and the highlight is always one of the drawn choices.
     card.kind = .content_filter;

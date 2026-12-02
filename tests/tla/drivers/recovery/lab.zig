@@ -26,6 +26,7 @@ const Op = struct {
     op: []const u8,
     @"resume": bool = false,
     continues: bool = false,
+    crashes: u8 = 0,
     budgeted: bool = false,
     name: []const u8 = "",
     kind: []const u8 = "",
@@ -50,7 +51,6 @@ const StateOut = struct {
     phase: []const u8,
     need: ?[]const u8,
     attempt: u16,
-    deaths: u8,
     clean: bool,
     flowing: bool,
     streak: u8,
@@ -130,7 +130,6 @@ fn stateOut(state: *const recovery.State) StateOut {
         .phase = @tagName(state.phase),
         .need = if (state.need) |need| @tagName(need) else null,
         .attempt = state.attempt,
-        .deaths = state.abrupt_deaths,
         .clean = state.flags.clean_exit,
         .flowing = state.flowing,
         .streak = state.streak,
@@ -195,7 +194,12 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "start")) {
         const resume_from = if (op.@"resume") lab.disk else null;
         const budget: ?u64 = if (op.budgeted) lab_budget_ms else null;
-        result.plan = planOut(lab.step(.{ .start = .{ .resume_from = resume_from, .continues = op.continues, .retry_budget_ms = budget } }));
+        result.plan = planOut(lab.step(.{ .start = .{
+            .resume_from = resume_from,
+            .continues = op.continues,
+            .crashes = op.crashes,
+            .retry_budget_ms = budget,
+        } }));
     } else if (is(op.op, "event")) {
         const event = eventNamed(op.name) orelse {
             result.@"error" = "unknown event";

@@ -341,6 +341,7 @@ const ActivePrompt = struct {
     /// Mid-turn mode changes apply to the next prompt, never the running one.
     mode: []const u8,
     permission_mode: types.PermissionMode,
+    accepts_steering: bool = true,
     v2_input_id: ?u64 = null,
     /// The usage of every turn the prompt ran, its own and each report turn
     /// after it. The response reports it. Written by the prompt's own thread.
@@ -2173,6 +2174,9 @@ fn sessionInputsDurable(session: *const ActiveSessionState) bool {
 fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Message) !void {
     // libfx kernel hosts steer through `libfx/steer`.
     if (state.cfg.minimalKernel()) return writePromptInProgress(state, alloc, msg.id);
+    if (state.active_prompt) |active| if (!active.accepts_steering) {
+        return writePromptInProgress(state, alloc, msg.id);
+    };
     const params = msg.params_raw orelse return writePromptInProgress(state, alloc, msg.id);
     const parsed = std.json.parseFromSlice(std.json.Value, alloc, params, .{}) catch
         return writePromptInProgress(state, alloc, msg.id);
@@ -2200,6 +2204,12 @@ fn handleSteeringPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonr
         },
         else => return writeSteeringEnqueueError(state, alloc, msg.id, err),
     };
+    if (std.mem.eql(u8, std.mem.trim(u8, text, " \t\r\n"), "/compact")) {
+        return state.writer.writeError(alloc, msg.id, .{
+            .code = ErrorCode.invalid_request,
+            .message = "Compaction cannot steer a running turn",
+        });
+    }
 
     const enqueue_result: struct { err: ?libfx_steering.EnqueueError, accepted_id: ?u64 } = blk: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -2728,9 +2738,9 @@ fn handleKernelSnapshot(
     var open_turn_names_images = false;
     if (yielded) {
         if (stored) |names| {
-            open_turn_names_images = try journal_events.writeOpenTurnNamingImages(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, names);
+            open_turn_names_images = try journal_events.writeOpenTurnNamingImages(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, names, journal.open_crashes);
         } else {
-            try journal_events.writeOpenTurn(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?);
+            try journal_events.writeOpenTurn(&open_turn.writer, journal.open_turn_id.slice(), journal.pending_resume.?, journal.open_crashes);
             // An image the session dropped is written by name even here.
             open_turn_names_images = session_codec.checkpointNamesImages(journal.pending_resume.?, null, null);
         }
@@ -2889,6 +2899,7 @@ fn startPromptWithInputId(
     };
     if (!try requireActiveSessionTarget(state, alloc, msg)) return;
     const session = if (state.active_session) |*active| active else unreachable;
+    const accepts_steering = !try prompt_handler.isManualCompactParams(state, session, alloc, msg.params_raw);
     const active = try alloc.create(ActivePrompt);
     errdefer alloc.destroy(active);
     active.* = .{
@@ -2897,6 +2908,7 @@ fn startPromptWithInputId(
         .msg = try cloneMessage(alloc, msg),
         .mode = session.mode,
         .permission_mode = session.permission_mode,
+        .accepts_steering = accepts_steering,
         .v2_input_id = if (comptime has_v2_session_store) unused_v2_input_id else null,
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
@@ -2906,7 +2918,9 @@ fn startPromptWithInputId(
     if (session.yield_requested.swap(false, .seq_cst)) {
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
-    session.steering.open(state.alloc);
+    if (accepts_steering) {
+        session.steering.open(state.alloc);
+    }
     if (comptime host_target.is_wasm) {
         unused_v2_input_id = null;
         promptWorkerMain(active);
@@ -3004,6 +3018,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         active.permission_mode,
         &active.usage,
         if (comptime has_v2_session_store) active.v2_input_id else null,
+        !active.accepts_steering,
     ) catch |err| .{
         .rpc_error = .{
             .code = ErrorCode.internal_error,

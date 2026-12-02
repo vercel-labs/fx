@@ -91,6 +91,26 @@ pub fn innerParse(
     return value;
 }
 
+/// Text that parses only from a JSON string, and writes as one. A typed
+/// parse of `[]const u8` also takes an array of numbers as its bytes, which
+/// can be invalid UTF-8 or a terminal's escape sequence; a JSON string's text
+/// is valid UTF-8. Use it for text that fx wrote as a JSON string and reads
+/// back from a file or a host another writer can reach.
+pub const Text = struct {
+    text: []const u8,
+
+    pub fn jsonParse(allocator: Allocator, source: anytype, options: json.ParseOptions) !Text {
+        return switch (try source.nextAllocMax(allocator, options.allocate.?, options.max_value_len.?)) {
+            inline .string, .allocated_string => |text| .{ .text = text },
+            else => error.UnexpectedToken,
+        };
+    }
+
+    pub fn jsonStringify(self: Text, writer: anytype) !void {
+        try writer.write(self.text);
+    }
+};
+
 /// Field-presence bits for one object; structs with more fields are rejected
 /// at compile time.
 const max_fields = 256;
@@ -1030,6 +1050,28 @@ fn expectSameParse(comptime T: type, input: []const u8, options: json.ParseOptio
             try testing.expectEqual(@as(anyerror, expected_err), @as(anyerror, actual_err));
         }
     }
+}
+
+test "Text reads only a JSON string, at any depth, and writes one" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try std.testing.expectEqualStrings("a\"b", (try parseFromSliceLeaky(Text, a, " \"a\\\"b\" ", .{})).text);
+    // Bytes that are not UTF-8, a terminal's escape sequence, and values
+    // that are no text at all.
+    for ([_][]const u8{ "[255]", "[27,91,50,74]", "7", "null", "{}" }) |raw| {
+        try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Text, a, raw, .{}));
+        try std.testing.expectError(error.UnexpectedToken, json.parseFromSliceLeaky(Text, a, raw, .{}));
+    }
+    // In a list, an object's field, and a map's value.
+    const Wire = struct { names: []const Text, map: json.ArrayHashMap(Text) };
+    try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Wire, a, "{\"names\":[[72,105]],\"map\":{}}", .{}));
+    try std.testing.expectError(error.UnexpectedToken, parseFromSliceLeaky(Wire, a, "{\"names\":[],\"map\":{\"k\":[72,105]}}", .{}));
+    const wire = try parseFromSliceLeaky(Wire, a, "{\"names\":[\"x\"],\"map\":{\"k\":\"v\"}}", .{});
+    try std.testing.expectEqualStrings("v", wire.map.map.get("k").?.text);
+    var out: std.Io.Writer.Allocating = .init(a);
+    try json.Stringify.value(wire, .{}, &out.writer);
+    try std.testing.expectEqualStrings("{\"names\":[\"x\"],\"map\":{\"k\":\"v\"}}", out.written());
 }
 
 test "every document parses to the same value or error as std.json" {

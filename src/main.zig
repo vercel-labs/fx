@@ -3900,6 +3900,11 @@ const App = struct {
         return self.wait_card_lender != null;
     }
 
+    /// The open agent at address `key`, or null once it closed.
+    pub fn openAgentAt(self: *App, key: usize) ?*agents.Agent {
+        return AgentsAppRuntime.openAgentAt(self, key);
+    }
+
     /// Whether `agent`'s request waits for the person right now, which is when
     /// a picker's choice for it continues that request.
     pub fn requestWaitsForUser(self: *App, agent: *agents.Agent) bool {
@@ -6178,6 +6183,7 @@ test {
     _ = @import("core/cli/hook_verbs.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/workspace/change_tracker.zig");
+    _ = @import("core/shared/base64_decode.zig");
     _ = @import("core/shared/collections.zig");
     _ = @import("core/slash_commands/command_router.zig");
     _ = @import("core/slash_commands/command_specs.zig");
@@ -12696,6 +12702,63 @@ test "wait card: the sign-in wait is read for the subagent, not the screen" {
     try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
 }
 
+test "a hidden first instance reads and sets its own fast mode while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    // As a switch to the second instance leaves them: the first instance's
+    // mode waits in its slot, and the app holds the mode of the one on show.
+    app.main_screen.fast_mode = true;
+    app.fast_mode = false;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    try std.testing.expect(app.fastModeOf(&app.main_agent));
+    app.setFastModeFor(&app.main_agent, false);
+    try std.testing.expect(!app.main_screen.fast_mode);
+    try std.testing.expect(!app.fastModeOf(&app.main_agent));
+    // The instance on show keeps its own mode.
+    app.fast_mode = true;
+    app.setFastModeFor(&app.main_agent, false);
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expect(app.fastModeOf(&second.agent));
+}
+
+test "wait card: a hidden first instance's sign-in wait is read from its own slot" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    const second = try addTestChildAgent(&app, "second");
+    second.agent.role = .instance;
+    app.agent_on_screen = second;
+    app.screen_owner = &second.agent;
+    defer {
+        app.agent_on_screen = null;
+        app.screen_owner = null;
+    }
+
+    // The first instance waits for a sign-in in its own slot; the instance on show waits for nothing.
+    app.main_screen.transcript.notebook.worker_status.set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+    try std.testing.expect(App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &second.agent));
+    _ = app.main_screen.transcript.notebook.worker_status.clear();
+    try std.testing.expect(!App.AgentsAppRuntime.agentWaitsForSignIn(&app, &app.main_agent));
+}
+
 test "wait card: a model change from the card targets the subagent and keeps the screen's mode" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -14764,10 +14827,19 @@ const HookHeldFixture = struct {
     /// Lets the waiting hook check answer, Esc stopping it for `.abort`, and
     /// runs the tick that takes the answer.
     fn answer(self: *HookHeldFixture, outcome: HookHeldOutcome) !void {
-        if (outcome == .abort) try std.testing.expect(self.app.hook_gate.cancel());
+        // Esc twice; a close may already have stopped the check.
+        if (outcome == .abort) _ = self.app.hook_gate.cancel();
         const job = self.app.hook_gate.gate.current orelse return error.HookGateNotStarted;
         try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 10_000));
         try app_commands.Handlers(App).collectHookGateFacts(&self.app);
+    }
+
+    /// Closes `payer` as the agent list or its parent does (`dropHosted`),
+    /// which frees it and its own state: the test must not read `payer` after
+    /// this.
+    fn closePayer(self: *HookHeldFixture) void {
+        App.AgentsAppRuntime.dropHosted(&self.app, self.payer);
+        self.payer = undefined;
     }
 
     fn payerModel(self: *const HookHeldFixture) []const u8 {
@@ -14781,6 +14853,7 @@ fn deinitTestAgentParts(alloc: Allocator, agent: *agents.Agent) void {
     agent.approval_prompt.deinit(alloc);
     agent.question_prompt.deinit(alloc);
     if (agent.session_persistence.session_preferences) |*preferences| preferences.deinit(alloc);
+    agent.session_persistence.session_preferences = null;
 }
 
 /// Adds `id` to the model catalog with low and high effort, and marks the
@@ -14825,9 +14898,6 @@ fn runHookHeldCardPick(alloc: Allocator, outcome: HookHeldOutcome, meanwhile: Ho
     try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() == null);
     try std.testing.expectEqualStrings("keep my draft", app.input_runtime.edit_state.input.items);
 
-    // A closed subagent leaves the list; the test keeps it to free it later.
-    var closed: ?*app_agents_runtime.ChildAgent = null;
-    defer if (closed) |child| app.child_agents.append(alloc, child) catch unreachable;
     switch (meanwhile) {
         .sign_in_opens => app.auth.openOnboardingPicker(alloc),
         .newer_card_picker => {
@@ -14839,20 +14909,18 @@ fn runHookHeldCardPick(alloc: Allocator, outcome: HookHeldOutcome, meanwhile: Ho
             app.model_cache.menu.active = true;
             try app.input_runtime.textReplacementState().replace(alloc, "gp");
         },
-        .subagent_closes => {
-            for (app.child_agents.items, 0..) |child, index| {
-                if (child == fixture.payer) closed = app.child_agents.orderedRemove(index);
-            }
-            try std.testing.expect(closed != null);
-        },
+        // The close a person or a parent makes: `payer` leaves the list and is
+        // freed, and its hook check goes with it.
+        .subagent_closes => fixture.closePayer(),
     }
     App.AgentsAppRuntime.settleModelChoiceTarget(app);
     try fixture.answer(outcome);
     try std.testing.expect(app.hook_gate.pending == null);
 
     // Only the hook's answer decides the pick, and a gone subagent drops it.
-    const applies = outcome == .allow and meanwhile != .subagent_closes;
-    try std.testing.expectEqualStrings(if (applies) "openai/gpt-5-mini" else "openai/gpt-5", fixture.payerModel());
+    if (meanwhile != .subagent_closes) {
+        try std.testing.expectEqualStrings(if (outcome == .allow) "openai/gpt-5-mini" else "openai/gpt-5", fixture.payerModel());
+    }
     try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
     // Its end touches no picker that opened after it.
     switch (meanwhile) {
@@ -15019,6 +15087,61 @@ test "a card lent when main's own pick starts its hook check goes back until the
         try fixture.answer(outcome);
         App.AgentsAppRuntime.lendPrompt(app);
         try std.testing.expect(app.wait_card_lender == fixture.other);
+    }
+}
+
+test "closing a subagent while a hook checks its card pick ends the check, and the next wait is lent" {
+    const alloc = std.testing.allocator;
+    var fixture: HookHeldFixture = undefined;
+    // The hook would run for 30 seconds: only the close can end it sooner.
+    try fixture.init(alloc, hookHeldConfigChange(.abort));
+    defer fixture.deinit();
+    const app = &fixture.app;
+    testLiveWait(app, fixture.payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == fixture.payer);
+    try std.testing.expect(try app.answerWaitCard(.change_model));
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    try fixture.submitPick();
+    const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == null);
+
+    // The check belongs to `payer`, so its close ends the check: no view
+    // waits on it, and the next wait is lent where Esc reaches it.
+    fixture.closePayer();
+    try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 5_000));
+    App.AgentsAppRuntime.lendPrompt(app);
+    try std.testing.expect(app.wait_card_lender == fixture.other);
+    try app_commands.Handlers(App).collectHookGateFacts(app);
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
+    try std.testing.expect(app.wait_card_lender == fixture.other);
+}
+
+test "a PostModelSwitch result of a first instance that closed is dropped, not shown on the instance left" {
+    const alloc = std.testing.allocator;
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(alloc, "{\"hooks\":{\"PostModelSwitch\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"post\",\"command\":\"sleep 0.3; printf '%s' '{\\\"systemMessage\\\":\\\"first closed switch\\\"}'\"}]}]}}");
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const second = try addTestInstanceAgent(app, "second");
+    // Main has no saved session, as when the session store cannot open, so a
+    // session check alone cannot tell the instances apart.
+    try std.testing.expect(app_session_runtime.Runtime(App).activeSessionId(&app.main_agent) == null);
+
+    try fixture.submitPick();
+    const pending = app.hook_gate.pending orelse return error.PostModelSwitchNotStarted;
+    try std.testing.expect(pending.change == .model_switched);
+    try App.AgentsAppRuntime.closeFirstInstance(app);
+    try std.testing.expect(app.screenAgent() == &second.agent);
+    try fixture.answer(.allow);
+    try std.testing.expect(app.hook_gate.pending == null);
+
+    for (app.shell.notebook.entries.items) |entry| {
+        if (entry != .semantic_notice) continue;
+        try std.testing.expect(std.mem.find(u8, entry.semantic_notice.body, "first closed switch") == null);
     }
 }
 

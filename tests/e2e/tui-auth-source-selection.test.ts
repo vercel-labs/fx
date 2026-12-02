@@ -14,7 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -2036,6 +2036,93 @@ test("Vercel CLI keeps an issuer authorization denial distinct from persistence 
   expect(result.stderr).not.toContain("Credential could not be saved");
   expect(existsSync(join(home, ".fx", "auth.json"))).toBe(false);
   expect(oauth.requests.filter((request) => request.path === "/oauth/token")).toHaveLength(0);
+}, TIMEOUT);
+
+/**
+ * A raw TCP listener for a test that must see the bytes fx writes. It counts
+ * each connection and keeps what it reads, so a request line that fx built
+ * from a CR, LF, space, or DEL shows up exactly as written.
+ */
+async function startRawTcpListener() {
+  let connections = 0;
+  let received = "";
+  const sockets = new Set<Socket>();
+  const server = createServer((socket) => {
+    connections += 1;
+    sockets.add(socket);
+    socket.on("data", (chunk) => {
+      received += chunk.toString("latin1");
+      socket.end("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+    });
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => sockets.delete(socket));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address() as AddressInfo;
+  return {
+    port: address.port,
+    connections: () => connections,
+    received: () => received,
+    stop: () => {
+      for (const socket of sockets) socket.destroy();
+      server.close();
+    },
+  };
+}
+
+test("fx login vercel refuses a loopback device endpoint with a CR LF, space, or DEL and sends it no request", async () => {
+  const rows = [
+    { label: "CR LF", path: "/oauth/device\r\nX-Injected: 1" },
+    { label: "space", path: "/oauth/de vice" },
+    { label: "DEL", path: "/oauth/de\x7fvice" },
+  ];
+  const outcomes: Array<{ row: string; refused: boolean; requests: number; injectedHeader: boolean }> = [];
+  for (const row of rows) {
+    const testHome = mkdtempSync(join(tmpdir(), "fx-vercel-device-endpoint-"));
+    const listener = await startRawTcpListener();
+    const discovery = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        if (url.pathname !== "/.well-known/openid-configuration") return new Response("not found", { status: 404 });
+        return Response.json({
+          issuer: url.origin,
+          device_authorization_endpoint: `http://127.0.0.1:${listener.port}${row.path}`,
+          token_endpoint: `http://127.0.0.1:${listener.port}/oauth/token`,
+        });
+      },
+    });
+    try {
+      const result = await runFx(["login", "vercel"], {
+        env: fxChildEnv({
+          HOME: testHome,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: `http://127.0.0.1:${discovery.port}`,
+        }),
+        timeoutMs: TIMEOUT,
+      });
+      outcomes.push({
+        row: row.label,
+        refused: result.code !== 0 && !result.timedOut,
+        requests: listener.connections(),
+        injectedHeader: listener.received().includes("X-Injected"),
+      });
+    } finally {
+      discovery.stop(true);
+      listener.stop();
+      rmSync(testHome, { recursive: true, force: true });
+    }
+  }
+  expect(outcomes).toEqual(rows.map((row) => ({ row: row.label, refused: true, requests: 0, injectedHeader: false })));
 }, TIMEOUT);
 
 test("Vercel CLI reports a post-authorization save failure without claiming authorization was denied", async () => {
@@ -5139,6 +5226,65 @@ tmuxTest(
 );
 
 tmuxTest(
+  "a PostModelSwitch result of a first instance closed while its hook runs is dropped, not shown on the instance left",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-closed-first-switch-"));
+    const workspace = join(home, "ws");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(join(workspace, ".fx"), { recursive: true });
+    // No session store, so the first instance has no session id and a session
+    // check alone cannot tell the two instances apart.
+    writeFileSync(join(home, ".fx", "sessions"), "blocked");
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+    writeFileSync(
+      join(workspace, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PostModelSwitch: [{
+            hooks: [{ type: "command", id: "first-close-post", command: `sleep 1.2; printf '%s' '{"systemMessage":"FIRST_CLOSED_SWITCH"}'` }],
+          }],
+        },
+      }),
+    );
+    const trusted = await runFx(["hook", "trust", "first-close-post"], { cwd: workspace, env: { HOME: home, AI_AGENT: undefined }, timeoutMs: TIMEOUT });
+    expect(trusted.code).toBe(0);
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    gateway = startDynamicFakeGateway(
+      async () => fakeGatewaySse([
+        { type: "text-delta", id: "ok", delta: "OK" },
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]),
+      {
+        models: [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+        ],
+      },
+    );
+    session = await startFx(home, stderrPath, gateway, undefined, tracePath, { FX_TRACE_SCOPES: "hooks,host" }, workspace, undefined, ["--instances", "2"]);
+    await session.waitForText("fx 1/2", TIMEOUT);
+    await session.sendText("/model openai/gpt-5-mini");
+    await session.waitForText("Running the model switch hooks", TIMEOUT);
+    // The first instance closes while its PostModelSwitch hook still runs.
+    await session.sendText("/close");
+    await session.waitForPane((pane) => !pane.includes("fx 1/2"), TIMEOUT);
+
+    // The result belongs to the closed instance, so it is dropped with a
+    // trace and never shown on the instance that is left.
+    const deadline = Date.now() + TIMEOUT;
+    while (!readFileSync(tracePath, "utf8").includes("dropped the PostModelSwitch result")) {
+      if (Date.now() > deadline) throw new Error("the PostModelSwitch result was not dropped");
+      await Bun.sleep(25);
+    }
+    await Bun.sleep(1_500);
+    expect(await session.captureFullScrollback()).not.toContain("FIRST_CLOSED_SWITCH");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a rejected Grok refresh retires the session without using Gateway credentials",
   async () => {
     home = mkdtempSync(join(tmpdir(), "fx-tui-grok-rejected-refresh-"));
@@ -7317,6 +7463,49 @@ test("Codex logout revokes the saved login at OpenAI", async () => {
     codex.stop();
   }
 });
+
+test("fx logout codex refuses a loopback revocation override with a CR LF, space, or DEL and sends it no request", async () => {
+  const rows = [
+    { label: "CR LF", path: "/oauth/revoke\r\nX-Injected: 1" },
+    { label: "space", path: "/oauth/re voke" },
+    { label: "DEL", path: "/oauth/re\x7fvoke" },
+  ];
+  const outcomes: Array<{
+    row: string;
+    timedOut: boolean;
+    revocationNotConfirmed: boolean;
+    requests: number;
+    injectedHeader: boolean;
+  }> = [];
+  for (const row of rows) {
+    const testHome = mkdtempSync(join(tmpdir(), "fx-codex-logout-revoke-endpoint-"));
+    const listener = await startRawTcpListener();
+    try {
+      writeSeededChatGptLogin(testHome);
+      const result = await runFx(["logout", "codex"], {
+        env: codexLogoutEnv(testHome, `http://127.0.0.1:${listener.port}${row.path}`),
+        timeoutMs: TIMEOUT,
+      });
+      outcomes.push({
+        row: row.label,
+        timedOut: result.timedOut,
+        revocationNotConfirmed: result.stderr.includes(CODEX_REVOCATION_WARNING),
+        requests: listener.connections(),
+        injectedHeader: listener.received().includes("X-Injected"),
+      });
+    } finally {
+      listener.stop();
+      rmSync(testHome, { recursive: true, force: true });
+    }
+  }
+  expect(outcomes).toEqual(rows.map((row) => ({
+    row: row.label,
+    timedOut: false,
+    revocationNotConfirmed: true,
+    requests: 0,
+    injectedHeader: false,
+  })));
+}, TIMEOUT);
 
 test("Codex logout keeps a sign-out OpenAI refuses and finishes it at the next logout", async () => {
   home = mkdtempSync(join(tmpdir(), "fx-codex-logout-retry-"));

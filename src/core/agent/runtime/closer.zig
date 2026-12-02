@@ -6,7 +6,8 @@
 //!
 //! The signal handler only takes the signal and wakes the closer thread.
 //! Outside signal context, that thread saves every request in flight marked
-//! clean (`RequestRecovery.closeActive`), so the next launch resumes each
+//! clean (`RequestRecovery.closeActive`) and marks every open session turn as
+//! closed (`session_adapter.closeOpenTurns`), so the next launch resumes each
 //! without counting a crash, and from then on every turn holds before its
 //! next send or tool start. It then stops fx's process groups and calls the
 //! host's `Finish`, which ends fx by the signal.
@@ -17,6 +18,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const request_recovery = @import("request_recovery.zig");
+const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
@@ -89,11 +91,15 @@ fn claimOrHold(claim: i32) void {
     while (end_claim.load(.seq_cst) > open) io_mod.sleep(hold_poll_ms * std.time.ns_per_ms);
 }
 
-/// Saves every request in flight marked clean, then stops fx's process
+/// Saves every request in flight marked clean and marks every open session
+/// turn as closed, so a close during a tool is not read as a crash
+/// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops fx's process
 /// groups. Returns how many records it saved. A terminal that hangs up
 /// closes through this on the main thread.
 pub fn saveAndStop() usize {
     const saved = request_recovery.RequestRecovery.closeActive();
+    const marked = session_adapter.closeOpenTurns();
+    debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
     // After the save, so a helper killed here cannot change the saved
     // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
     process_group.stopAll();

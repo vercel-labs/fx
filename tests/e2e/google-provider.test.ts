@@ -150,7 +150,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) cleanupIsolatedTestHome(root);
 });
 
-function createGeminiFixture(handler: FakeGeminiHandler) {
+function createGeminiFixture(handler: FakeGeminiHandler, options: { modelList?: object } = {}) {
   const root = realpathSync(createIsolatedTestHome());
   roots.push(root);
   const home = join(root, "home");
@@ -191,7 +191,7 @@ function createGeminiFixture(handler: FakeGeminiHandler) {
       allRequests.push(recorded);
       if (request.method === "GET" && url.pathname === "/v1beta/models") {
         modelListRequests.push(recorded);
-        return Response.json(FAKE_MODEL_LIST);
+        return Response.json(options.modelList ?? FAKE_MODEL_LIST);
       }
       if (isTitleGenerationRequest(body)) {
         titleRequests.push(recorded);
@@ -315,6 +315,24 @@ describe("Google provider (Gemini API key)", () => {
     expect(f.requests).toHaveLength(1);
     expect(f.requests[0]!.body.model).toBe("gemini-3.8-flash");
     expect(f.requests[0]!.body.generation_config?.thinking_level).toBeUndefined();
+  }, TIMEOUT);
+
+  test("lists a 300-byte Gemini model ID from the live model list", async () => {
+    const id = `gemini-${"a".repeat(293)}`;
+    expect(Buffer.byteLength(id)).toBe(300);
+    const f = createGeminiFixture(() => textTurnResponse("unused"), {
+      modelList: {
+        models: [{ name: `models/${id}`, displayName: "Long Id", supportedGenerationMethods: ["generateContent"], thinking: true }],
+      },
+    });
+
+    const models = await runFx(
+      ["models", "--json"],
+      { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT },
+    );
+    expect(models.code).toBe(0);
+    expect(f.modelListRequests.length).toBeGreaterThan(0);
+    expect(JSON.parse(models.stdout).ids).toContain(id);
   }, TIMEOUT);
 
   test("streams text to stdout with required /v1beta/interactions headers and body shape", async () => {

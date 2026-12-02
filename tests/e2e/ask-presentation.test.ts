@@ -334,6 +334,30 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  // A `://` later in a password or a query is no scheme: the warning still hides everything up to the last `@`.
+  test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "user:SECRET_ALPHA@example.com/v1?cb=https://other.com"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted]@example.com/v1?[redacted] is ignored:");
+    expect(result.stderr).not.toContain("SECRET_ALPHA");
+    expect(result.stderr).not.toContain("other.com");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
   // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
   // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
   for (const [name, path] of [
@@ -1463,6 +1487,63 @@ describe("fx ask presentation", () => {
       expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
       expect(Math.max(...scrollback.split("\n").map((line) => line.trimEnd().length))).toBeLessThanOrEqual(44);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TTY tables on a four-column pane keep their styles and links out of the text after them",
+    async () => {
+      const root = createRoot();
+      // At four columns a table gets two cells, so each field is cut to fit.
+      // A cut that drops a close would carry the bold or the link into the
+      // paragraph after the table.
+      const answer = [
+        "| **Alpha** | PlainCol |",
+        "|---|---|",
+        "",
+        "After1",
+        "",
+        "| [Alpha](https://example.com) | PlainCol |",
+        "|---|---|",
+        "",
+        "After2",
+        "",
+        "| **Gamma** | x |",
+        "|---|---|",
+        "| [Delta](https://example.com/d) | y |",
+        "",
+        "After3",
+      ].join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(answer)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the narrow styled tables."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 4,
+        height: 8,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      // The exit marker wraps across rows on a four-column pane.
+      await session.waitForPane((pane) => pane.replace(/\n/g, "").includes("__FX_EXIT_0__"), TIMEOUT);
+      const lines = (await session.captureFullScrollbackEscapes()).split("\n");
+      const visible = (line: string) =>
+        line.replace(/\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)/g, "").trim();
+      // The paragraphs wrap two cells a row ("Af", "te", "r1"), and the plain
+      // fields are cut to "Pl" and "x:". tmux may start a row with a reset;
+      // any other escape on these rows is a style or link carried over.
+      const plain = lines.filter((line) => ["Af", "te", "r1", "r2", "r3", "Pl", "x:"].includes(visible(line)));
+      expect(plain).toHaveLength(12);
+      expect(plain.filter((line) => line.replace(/\x1b\[0?m/g, "").includes("\x1b"))).toEqual([]);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,

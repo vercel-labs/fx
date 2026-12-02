@@ -1649,7 +1649,7 @@ pub fn Commands(comptime App: type) type {
             const model_changed = !std.mem.eql(u8, provider_runtime.modelOf(app, agent), change.to);
             try applyResolvedModel(app, agent, change.to);
             if (model_changed) app_agent_runtime.announceModelSwitch(app, agent, previous, change.to);
-            settleStartModel(app);
+            settleStartModel(app, agent);
             if (change.picker) |choice| return finishPickerChoiceFrom(app, agent, change.to, choice, picked orelse model_capabilities.resolveForApp(App, app, change.to));
             if (model_changed and fastModeOf(app, agent)) {
                 try applyFastMode(app, agent, false, false, false);
@@ -1775,10 +1775,16 @@ pub fn Commands(comptime App: type) type {
             app_session_runtime.Runtime(App).syncTerminalTitle(app, agent);
         }
 
-        /// A model the user chose keeps its place: the Token Pass check no
-        /// longer picks the start model (`src/core/gateway/token_pass_check.zig`).
-        fn settleStartModel(app: *App) void {
-            if (comptime @hasField(App, "token_pass_check")) app.token_pass_check.settle("model_choice");
+        /// A model the user chose for the first instance keeps its place: the
+        /// Token Pass check no longer picks its start model
+        /// (`src/core/gateway/token_pass_check.zig`). A choice for another
+        /// instance or a subagent leaves that start model to the check.
+        fn settleStartModel(app: *App, agent: *const AppAgent) void {
+            if (comptime !@hasField(App, "token_pass_check")) return;
+            if (comptime @hasField(App, "main_agent")) {
+                if (agent != &app.main_agent) return;
+            }
+            app.token_pass_check.settle("model_choice");
         }
 
         /// Puts `agent` on `model` at `fast_mode` for this run, without a
@@ -4490,4 +4496,19 @@ test "wait card: a model change for a subagent is told in its name and its own s
     const screen_line = try Commands(ModelNoticeFakeApp).modelChangeLine(&app, &app.main_agent, model, model_capabilities.resolveForApp(ModelNoticeFakeApp, &app, model));
     defer alloc.free(screen_line);
     try std.testing.expectEqualStrings("Switched to openai/gpt-5-mini (effort: default, speed: fast)", screen_line);
+}
+
+test "a model choice for another instance or a subagent leaves the first instance's start model to the Token Pass check" {
+    const SettleFakeApp = struct {
+        main_agent: agents.Agent = .{},
+        token_pass_check: @import("../gateway/token_pass_check.zig").State = .{},
+    };
+    var app: SettleFakeApp = .{};
+    defer app.token_pass_check.deinit();
+    var other: agents.Agent = .{};
+
+    Commands(SettleFakeApp).settleStartModel(&app, &other);
+    try std.testing.expect(!app.token_pass_check.start_settled);
+    Commands(SettleFakeApp).settleStartModel(&app, &app.main_agent);
+    try std.testing.expect(app.token_pass_check.start_settled);
 }

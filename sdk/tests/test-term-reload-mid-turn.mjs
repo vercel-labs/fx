@@ -48,10 +48,7 @@ function createStore(name, initial = new Map()) {
       return commits;
     },
     sessionId() {
-      if (records.size !== 1) {
-        throw new Error(`${name}: expected 1 session record, found ${records.size}`);
-      }
-      return [...records.keys()][0];
+      return records.size === 1 ? [...records.keys()][0] : null;
     },
     load(id) {
       const record = records.get(id);
@@ -120,15 +117,12 @@ function createHeaderTracker(store, label) {
   const mismatches = [];
   let checked = 0;
   return {
-    get checked() {
-      return checked;
-    },
     record(init) {
       checked += 1;
       const expected = store.sessionId();
       const sessionId = init?.headers?.get("x-session-id") ?? null;
       const affinity = init?.headers?.get("x-session-affinity") ?? null;
-      if (sessionId !== expected || affinity !== expected) {
+      if (expected === null || sessionId !== expected || affinity !== expected) {
         mismatches.push({ label, request: checked, expected, sessionId, affinity });
       }
     },
