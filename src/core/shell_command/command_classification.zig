@@ -8,6 +8,17 @@ const whitespace = " \t\n";
 /// the shell's blanks and its operators.
 const word_start_delimiters = whitespace ++ ";&|()<>";
 
+/// The operators that end a top-level word and the command in it. A
+/// redirection, `<` or `>`, also ends a word, but it does not change which
+/// command runs, so `word_end` keeps it in the word: `CI=a>out rm` still names `rm`.
+const control_operators = ";&|()";
+
+/// Whether the word that `word_end` ended at `cursor` stops at a control
+/// operator, so a command follows that the analysis cannot skip to.
+fn endsAtControlOperator(command: []const u8, cursor: usize) bool {
+    return cursor < command.len and std.mem.findScalar(u8, control_operators, command[cursor]) != null;
+}
+
 /// Whether the backslash at `i` is followed by a newline: the shell removes
 /// both before it reads words, so they join two lines into one.
 fn joinsLines(input: []const u8, i: usize) bool {
@@ -109,10 +120,14 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
     var cursor = skip_whitespace(command, 0);
     var peeled = false;
 
+    // A skipped word that holds or ends at a control operator, as in
+    // `CI=a;rm -rf /tmp/x`, is followed by another command, so the whole
+    // command stays for the analysis, which splits it at its operators.
     while (next_token(command, cursor)) |token| {
         if (is_env_assignment(token.text)) {
             if (!is_safe_env_assignment(token.text)) return original;
             cursor = word_end(command, token.start) orelse return original;
+            if (endsAtControlOperator(command, cursor)) return original;
             peeled = true;
             continue;
         }
@@ -121,17 +136,22 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
             const env_arg = next_token(command, token.end) orelse return original;
             if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
             cursor = word_end(command, env_arg.start) orelse return original;
+            if (endsAtControlOperator(command, cursor)) return original;
             peeled = true;
             continue;
         }
 
         if (is_safe_priority_prefix(token.text)) {
-            cursor = skip_nice_args(command, token.end);
+            const after = skip_nice_args(command, token.end);
+            if (std.mem.findAny(u8, command[token.end..after], control_operators) != null) return original;
+            cursor = after;
             peeled = true;
             continue;
         }
         if (is_safe_stdio_prefix(token.text)) {
-            cursor = skip_stdbuf_args(command, token.end);
+            const after = skip_stdbuf_args(command, token.end);
+            if (std.mem.findAny(u8, command[token.end..after], control_operators) != null) return original;
+            cursor = after;
             peeled = true;
             continue;
         }
@@ -225,8 +245,10 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// Where the shell word that starts at `start` ends, reading quotes,
 /// backslash escapes, and `$(...)`, `${...}`, and backquoted substitutions
 /// as the shell does, or null when one is never closed or the input ends in
-/// a backslash. `next_token` splits only on whitespace, so for `CI='x ls' rm`
-/// or `X=$(date +%s) rm` it would stop inside the value.
+/// a backslash. The word ends at a blank or at an unquoted control operator
+/// (`control_operators`). `next_token` splits only on whitespace, so for
+/// `CI='x ls' rm` or `X=$(date +%s) rm` it would stop inside the value, and
+/// for `CI=a;rm` it would run past the `;`.
 pub fn word_end(input: []const u8, start: usize) ?usize {
     return shellTextEnd(input, start, .word, 0);
 }
@@ -260,7 +282,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         }
         switch (text) {
-            .word => if (is_whitespace(ch)) return i,
+            .word => if (is_whitespace(ch) or std.mem.findScalar(u8, control_operators, ch) != null) return i,
             .double_quote => if (ch == '"') return i + 1,
             .parameter => if (ch == '}') return i + 1,
             .backquote => if (ch == '`') return i + 1,
@@ -687,6 +709,29 @@ test "a carriage return stays inside a top-level shell word" {
     // `CI=x\rrm` is one assignment, so `-rf` is the command the shell runs.
     try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("CI=x\rrm -rf /tmp/x"));
     try std.testing.expect(base_command_token("CI=1\rls") == null);
+}
+
+test "a skipped word ends at an unquoted control operator" {
+    // The shell ends a word at `;`, `&`, `|`, `(`, and `)`, so the command
+    // after the operator runs. The analysis keeps the whole command, and the
+    // risk note splits it at its operators.
+    for ([_][]const u8{
+        "CI=a;rm -rf /tmp/x",
+        "CI=a\r;rm -rf /tmp/x",
+        "CI=a\r&&rm -rf /tmp/x",
+        "CI=a\r|rm -rf /tmp/x",
+        "env CI=a\r;rm -rf /tmp/x",
+        "nice -n 5\r;rm -rf /tmp/x",
+        "stdbuf -oL\r;rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    }
+    try std.testing.expectEqual(@as(?usize, 4), word_end("CI=a;rm", 0));
+    // Quoted or escaped, an operator stays in the word.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI='a;b' rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a\\;b rm -rf /tmp/x"));
+    // A redirection does not change which command runs, so it stays in the word.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a>out rm -rf /tmp/x"));
 }
 
 /// Pieces of generated commands: the wrappers and environment assignments

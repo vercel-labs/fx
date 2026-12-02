@@ -1126,6 +1126,7 @@ test "direct git push branch proof accepts only explicit literal operands" {
         // The `#` starts a comment, so the last word is not the pushed branch.
         "git push origin feature/media-ui # other-branch",
         "git push origin #feature/media-ui",
+        "git push origin other # feature/media-ui",
     }) |command| {
         try std.testing.expect(try directGitPushBranch(arena, command) == null);
     }
