@@ -550,8 +550,9 @@ fn getFollowingRedirects(
         };
         req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| {
             // The socket is published only after the open returns, so a cancel
-            // during the connect shows only as a failed open; if the user is
-            // canceling, that is the user's cancel, not a failed fetch.
+            // during the connect shows only as a failed open. An open that
+            // fails for a reason other than a cancel is the user's cancel
+            // while the user is canceling.
             if (controlCancelled(control)) return error.Cancelled;
             return openFailure(err);
         };
@@ -1571,8 +1572,9 @@ test "a cancel outranks the idle mark, whatever a read saw" {
     try std.testing.expectEqual(Stop.cancelled, stopReason(control, false));
     // Both at once: the shutdown was the user's, so the answer is a cancel.
     try std.testing.expectEqual(Stop.cancelled, stopReason(control, true));
-    // No cancel at all is no stop.
+    // No cancel and no mark is no stop; a mark alone is a stall.
     try std.testing.expectEqual(Stop.none, stopReason(.{}, false));
+    try std.testing.expectEqual(Stop.stalled, stopReason(.{}, true));
 }
 
 test "a transfer canceled while it reads answers as a cancel, not as a short answer" {
@@ -1589,8 +1591,9 @@ test "a transfer canceled while it reads answers as a cancel, not as a short ans
     var slot: TransferInterrupt = .{};
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
     var task = try io_mod.getIo().concurrent(fetchTextCancelable, .{ &client, alloc, stalled.url, control });
-    // A test that fails before the answer leaves nothing running on its stack.
-    errdefer _ = task.cancel(io_mod.getIo()) catch {};
+    // A test that fails before the answer leaves nothing running on its stack,
+    // and a slice the transfer did return is freed rather than leaked.
+    errdefer if (task.cancel(io_mod.getIo())) |text| alloc.free(text) else |_| {};
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     stopping.store(true, .release);
     _ = slot.interrupt();
@@ -1625,8 +1628,9 @@ test "a transfer the caller left unguarded is still stopped when it stalls" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     // The call waits for the answer to arrive, so nothing here races its head.
     var task = try io_mod.getIo().concurrent(fetchTextCall, .{ &client, alloc, stalled.url });
-    // A test that fails before the answer leaves nothing running on its stack.
-    errdefer _ = task.cancel(io_mod.getIo()) catch {};
+    // A test that fails before the answer leaves nothing running on its stack,
+    // and a slice the transfer did return is freed rather than leaked.
+    errdefer if (task.cancel(io_mod.getIo())) |text| alloc.free(text) else |_| {};
     // The answer is on the wire, so what follows is the stall, not the request.
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     // It fails, rather than a stall being read as the answer's end.
