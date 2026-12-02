@@ -902,6 +902,16 @@ test "semantic annotation ignores quoted pipe" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep 'foo|bar' baz", 1, "").?);
 }
 
+test "semantic annotation reads the command a comment leaves" {
+    // The `; grep foo` is in a comment, so `ls` ran last and its exit means nothing here.
+    try std.testing.expect(semantic_exit_annotation("ls # ; grep foo", 1, "") == null);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b # | grep x", 1, "").?);
+}
+
+test "semantic annotation sees past operators inside substitutions" {
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep $(echo a; echo b) file", 1, "").?);
+}
+
 test "semantic annotation ignores unknown base command" {
     try std.testing.expect(semantic_exit_annotation("python3 myscript.py", 1, "") == null);
 }
