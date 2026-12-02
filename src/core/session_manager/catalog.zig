@@ -12,11 +12,10 @@
 
 const std = @import("std");
 const schema = @import("schema.zig");
-const storage = @import("storage.zig");
+const storage = @import("storage_socket.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
-const lock_wait = @import("lock_wait.zig");
 
 const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
@@ -604,17 +603,8 @@ pub const Catalog = struct {
             cat.lock.file = opened_file;
             break :blk opened_file;
         };
-        const wait: lock_wait.Wait = .{ .budget_ms = env.options.lock_wait_ms, .retry_ms = index_lock_retry_ms };
-        const started = std.Io.Timestamp.now(s.io, .awake);
-        var sleeps: u64 = 0;
-        // flock has no timed wait, so the wait polls a non-blocking try between short sleeps.
-        while (!(s.tryLock(file) catch |io_err| return storage.ioFault(io_err))) : (sleeps += 1) {
-            const elapsed_ms = lock_wait.elapsedMs(started, std.Io.Timestamp.now(s.io, .awake));
-            switch (lock_wait.afterFailedTry(wait, elapsed_ms, sleeps)) {
-                .give_up => return error.Busy,
-                .sleep_ms => |ms| s.io.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch return error.Busy,
-            }
-        }
+        const wait: storage.LockWait = .{ .budget_ms = env.options.lock_wait_ms, .retry_ms = index_lock_retry_ms };
+        if (!(s.lock(file, wait) catch |io_err| return storage.ioFault(io_err))) return error.Busy;
         return file;
     }
 
@@ -1017,7 +1007,8 @@ const catalog_model_tests = struct {
     const api = @import("api.zig");
     const catalog_mod = @import("catalog.zig");
     const trace = @import("trace.zig");
-    const Fault = @import("storage_fault.zig").Fault;
+    const host = @import("session_storage");
+    const Fault = host.Fault;
 
     const gpa = testing.allocator;
     const io = testing.io;
@@ -1232,7 +1223,7 @@ const catalog_model_tests = struct {
         const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
         defer gpa.free(root_path);
         try tmp.dir.createDirPath(io, "sessions/v2");
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
         const id = try publish(m);
         defer gpa.free(id);
@@ -1260,9 +1251,9 @@ const catalog_model_tests = struct {
         // The fault outlives the manager, which reports every close to it.
         var fault = Fault.init(gpa, io, 1);
         defer fault.deinit();
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
-        m.setFault(&fault);
+        m.env.s = host.faultySocket(io, &fault);
         const id = try publish(m);
         defer gpa.free(id);
         const truth = (try listedFacts(m, id)).?;
@@ -1320,9 +1311,9 @@ const catalog_model_tests = struct {
         try tmp.dir.createDirPath(io, "sessions/v2");
         var fault = Fault.init(gpa, io, 1);
         defer fault.deinit();
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
-        m.setFault(&fault);
+        m.env.s = host.faultySocket(io, &fault);
 
         var ids: [3][]u8 = undefined;
         for (&ids) |*id| id.* = try publish(m);
@@ -1356,9 +1347,9 @@ const catalog_model_tests = struct {
         try tmp.dir.createDirPath(io, "sessions/v2");
         var fault = Fault.init(gpa, io, 1);
         defer fault.deinit();
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
-        m.setFault(&fault);
+        m.env.s = host.faultySocket(io, &fault);
         const id = try publish(m);
         defer gpa.free(id);
 
@@ -1392,9 +1383,9 @@ const catalog_model_tests = struct {
         try tmp.dir.createDirPath(io, "sessions/v2");
         var fault = Fault.init(gpa, io, 1);
         defer fault.deinit();
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
-        m.setFault(&fault);
+        m.env.s = host.faultySocket(io, &fault);
         const kept = try publish(m);
         defer gpa.free(kept);
         const gone = try publish(m);
@@ -1419,7 +1410,7 @@ const catalog_model_tests = struct {
         const root_path = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
         defer gpa.free(root_path);
         try tmp.dir.createDirPath(io, "sessions/v2");
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
         const id = try publish(m);
         defer gpa.free(id);
@@ -1470,9 +1461,9 @@ const catalog_model_tests = struct {
         defer gpa.free(root_path);
         var fault = Fault.init(gpa, io, 1);
         defer fault.deinit();
-        const m = try api.Manager.init(gpa, io, .{ .root = root_path, .lock_wait_ms = 50 });
+        const m = try api.Manager.init(gpa, host.socket(io), .{ .root = root_path, .lock_wait_ms = 50 });
         defer m.deinit();
-        m.setFault(&fault);
+        m.env.s = host.faultySocket(io, &fault);
         try tmp.dir.createDirPath(io, "sessions/v2");
         var root = try tmp.dir.openDir(io, "sessions/v2", .{});
         defer root.close(io);
@@ -1524,5 +1515,5 @@ const catalog_model_tests = struct {
 };
 
 test {
-    if (@import("storage.zig").hooks) _ = catalog_model_tests;
+    if (storage.hooks) _ = catalog_model_tests;
 }

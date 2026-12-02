@@ -1,5 +1,7 @@
-//! L0 (posix storage): the only code in the session manager that touches the
-//! file system. It knows nothing about sessions.
+//! The session storage socket on a real file system: fx's host of
+//! `src/core/session_manager/storage_socket.zig`, and the only code that
+//! touches the file system for the session manager. It knows nothing about
+//! sessions.
 //!
 //! Policy owned here:
 //! - every folder is created `0700` and every file `0600`;
@@ -8,93 +10,99 @@
 //!   exclusively, which fails on any existing name, a symlink included;
 //! - writes and reads loop until done, so callers never see partial I/O.
 //!
-//! With `-Dhooks=true`, every call first consults the fault injector in
-//! `storage_fault.zig`, which models process and machine crashes for tests
-//! and the driver. Without hooks that code does not exist in the binary.
+//! With `-Dhooks=true`, a socket from `faultySocket` first consults the fault
+//! injector in `storage_fault.zig`, which models process and machine crashes
+//! for tests and the driver. Without hooks that code does not exist in the
+//! binary.
 
 const std = @import("std");
-const build_options = @import("build_options");
 const Io = std.Io;
+const socket_mod = @import("session_manager").storage_socket;
+const lock_wait = @import("lock_wait.zig");
 
-pub const hooks = build_options.hooks;
+pub const hooks = socket_mod.hooks;
 pub const Fault = if (hooks) @import("storage_fault.zig").Fault else void;
 
-pub const folder_mode: std.posix.mode_t = 0o700;
-pub const file_mode: std.posix.mode_t = 0o600;
-/// A blob never changes once written, and a tool may open it by path (D49).
-pub const blob_mode: std.posix.mode_t = 0o400;
+pub const Storage = socket_mod.Storage;
+pub const Error = socket_mod.Error;
+pub const IoFault = socket_mod.IoFault;
+pub const ioFault = socket_mod.ioFault;
+pub const Dir = socket_mod.Dir;
+pub const File = socket_mod.File;
+pub const Access = socket_mod.Access;
+pub const Kind = socket_mod.Kind;
+pub const Stat = socket_mod.Stat;
+pub const Entry = socket_mod.Entry;
+pub const Listing = socket_mod.Listing;
+pub const LockWait = socket_mod.LockWait;
+pub const folder_mode = socket_mod.folder_mode;
+pub const file_mode = socket_mod.file_mode;
+pub const blob_mode = socket_mod.blob_mode;
 
-pub const Error = error{
-    /// No file or folder by that name.
-    NotFound,
-    /// An exclusive create or a folder rename hit an existing name.
-    AlreadyExists,
-    /// A symlink, a name of the wrong kind, or a permission denial.
-    Refused,
-    /// Disk full or quota exhausted.
-    NoSpace,
-    /// The file system is mounted read-only.
-    ReadOnly,
-    /// A file-size limit (RLIMIT_FSIZE) was reached.
-    TooBig,
-    /// Any other failure. After a failed write or sync, durability is unknown.
-    Io,
-    /// The calling task was canceled; the operation may be partly done.
-    Canceled,
-};
-
-/// I/O failures as the API reports them (D29): the OS cause when it is
-/// known, `Io` otherwise. After a failed write or sync, durability is
-/// unknown whichever it is.
-pub const IoFault = error{ Io, NoSpaceLeft, AccessDenied, ReadOnlyFileSystem, FileTooBig };
-
-/// Keeps the cause of a storage failure, and of one already classified;
-/// anything else is `Io`.
-pub fn ioFault(err: anyerror) IoFault {
-    return switch (err) {
-        error.NoSpace, error.NoSpaceLeft => error.NoSpaceLeft,
-        error.Refused, error.AccessDenied => error.AccessDenied,
-        error.ReadOnly, error.ReadOnlyFileSystem => error.ReadOnlyFileSystem,
-        error.TooBig, error.FileTooBig => error.FileTooBig,
-        else => error.Io,
-    };
+/// The socket on the file system that `io` reaches.
+pub fn socket(io: Io) Storage {
+    return .{ .io = io, .ops = &ops };
 }
 
-/// A folder opened for listing (`openDir`, `openRoot`). Linux opens any
-/// other folder with `O_PATH`, which `syncDir` cannot sync (EBADF).
-pub const Dir = struct { handle: Io.Dir };
-pub const File = struct { handle: Io.File };
+/// Test and driver builds only: the socket, with every call routed through
+/// `fault`, which the caller keeps alive while the socket is in use.
+pub fn faultySocket(io: Io, fault: *Fault) Storage {
+    if (!hooks) @compileError("a fault injector exists only with -Dhooks=true");
+    return .{ .io = io, .host = fault, .ops = &ops };
+}
 
-pub const Access = enum { read_only, read_write };
+/// The file system's operations, for a host that wraps them, such as the
+/// storage socket driver's planted defects.
+pub const tryLock = FileSystem.tryLock;
 
-pub const Kind = enum { file, directory, other };
-
-pub const Stat = struct {
-    size: u64,
-    kind: Kind,
-    /// Permission bits only (`0o777` mask).
-    mode: std.posix.mode_t,
-    /// Last modification, milliseconds since the epoch.
-    mtime_ms: i64,
+pub const ops: Storage.Ops = .{
+    .openRoot = FileSystem.openRoot,
+    .rootExists = FileSystem.rootExists,
+    .ensureDir = FileSystem.ensureDir,
+    .openDir = FileSystem.openDir,
+    .closeDir = FileSystem.closeDir,
+    .makeDir = FileSystem.makeDir,
+    .createFile = FileSystem.createFile,
+    .createReadOnlyFile = FileSystem.createReadOnlyFile,
+    .openFile = FileSystem.openFile,
+    .closeFile = FileSystem.closeFile,
+    .closeDerived = FileSystem.closeDerived,
+    .length = FileSystem.length,
+    .statFile = FileSystem.statFile,
+    .readAt = FileSystem.readAt,
+    .writeAt = FileSystem.writeAt,
+    .sync = FileSystem.sync,
+    .syncDir = FileSystem.syncDir,
+    .setLength = FileSystem.setLength,
+    .tryLock = FileSystem.tryLock,
+    .lock = FileSystem.lock,
+    .unlock = FileSystem.unlock,
+    .writeLockRecord = FileSystem.writeLockRecord,
+    .clearLockRecord = FileSystem.clearLockRecord,
+    .readLockRecord = FileSystem.readLockRecord,
+    .rename = FileSystem.rename,
+    .link = FileSystem.link,
+    .deleteFile = FileSystem.deleteFile,
+    .deleteTree = FileSystem.deleteTree,
+    .stat = FileSystem.stat,
+    .list = FileSystem.list,
+    .listNext = FileSystem.listNext,
 };
 
-pub const Entry = struct {
-    /// Borrowed; valid until the next call to `Listing.next`.
-    name: []const u8,
-    kind: Kind,
-};
+fn faultOf(s: Storage) ?*Fault {
+    if (!hooks) return null;
+    const host = s.host orelse return null;
+    return @ptrCast(@alignCast(host));
+}
 
-/// A handle to the file system. Small and copied by value; it owns nothing.
-pub const Storage = struct {
-    io: Io,
-    /// Test-only fault injector, borrowed. Null means real behavior.
-    fault: if (hooks) ?*Fault else void = if (hooks) null else {},
-
+/// The operations of the socket on the file system. Each one first
+/// consults the socket's fault injector, if it has one.
+const FileSystem = struct {
     /// Opens the sessions root, creating missing parents with default
     /// permissions and the root itself `0700`. The root may not be a symlink;
     /// its parents may.
-    pub fn openRoot(s: Storage, path: []const u8) Error!Dir {
-        try s.alive();
+    fn openRoot(s: Storage, path: []const u8) Error!Dir {
+        try alive(s);
         const parent_path = std.Io.Dir.path.dirname(path) orelse ".";
         const name = std.Io.Dir.path.basename(path);
         const cwd = Io.Dir.cwd();
@@ -108,8 +116,8 @@ pub const Storage = struct {
     }
 
     /// Whether the sessions root exists, creating neither it nor its parents.
-    pub fn rootExists(s: Storage, path: []const u8) Error!bool {
-        try s.alive();
+    fn rootExists(s: Storage, path: []const u8) Error!bool {
+        try alive(s);
         const parent_path = std.Io.Dir.path.dirname(path) orelse ".";
         var parent = Io.Dir.cwd().openDir(s.io, parent_path, .{}) catch |err| return switch (translate(err)) {
             error.NotFound => false,
@@ -124,7 +132,7 @@ pub const Storage = struct {
     }
 
     /// Opens `name` inside `parent`, creating it `0700` if it is missing.
-    pub fn ensureDir(s: Storage, parent: Dir, name: []const u8) Error!Dir {
+    fn ensureDir(s: Storage, parent: Dir, name: []const u8) Error!Dir {
         s.makeDir(parent, name) catch |err| switch (err) {
             error.AlreadyExists => {},
             else => return err,
@@ -132,8 +140,8 @@ pub const Storage = struct {
         return s.openDir(parent, name);
     }
 
-    pub fn openDir(s: Storage, parent: Dir, name: []const u8) Error!Dir {
-        try s.alive();
+    fn openDir(s: Storage, parent: Dir, name: []const u8) Error!Dir {
+        try alive(s);
         assertComponent(name);
         const handle = parent.handle.openDir(s.io, name, .{
             .iterate = true,
@@ -142,35 +150,35 @@ pub const Storage = struct {
         return .{ .handle = handle };
     }
 
-    pub fn closeDir(s: Storage, dir: Dir) void {
+    fn closeDir(s: Storage, dir: Dir) void {
         dir.handle.close(s.io);
     }
 
     /// Creates a folder `0700`. Fails with AlreadyExists if the name exists.
-    pub fn makeDir(s: Storage, parent: Dir, name: []const u8) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn makeDir(s: Storage, parent: Dir, name: []const u8) Error!void {
+        try alive(s);
+        try mutate(s);
         assertComponent(name);
         parent.handle.createDir(s.io, name, .fromMode(folder_mode)) catch |err|
             return translate(err);
-        if (hooks) if (s.fault) |f| try f.noteCreate(s, parent, name);
+        if (hooks) if (faultOf(s)) |f| try f.noteCreate(s, parent, name);
     }
 
     /// Creates a new file `0600`, opened for reading and writing. Fails with
     /// AlreadyExists if the name exists, including as a symlink.
-    pub fn createFile(s: Storage, dir: Dir, name: []const u8) Error!File {
-        return s.createFileMode(dir, name, file_mode);
+    fn createFile(s: Storage, dir: Dir, name: []const u8) Error!File {
+        return createFileMode(s, dir, name, file_mode);
     }
 
     /// As `createFile`, but `0400`: the returned handle still writes the new
     /// file, and nothing can open it for writing afterwards (D49).
-    pub fn createReadOnlyFile(s: Storage, dir: Dir, name: []const u8) Error!File {
-        return s.createFileMode(dir, name, blob_mode);
+    fn createReadOnlyFile(s: Storage, dir: Dir, name: []const u8) Error!File {
+        return createFileMode(s, dir, name, blob_mode);
     }
 
     fn createFileMode(s: Storage, dir: Dir, name: []const u8, mode: std.posix.mode_t) Error!File {
-        try s.alive();
-        try s.mutate();
+        try alive(s);
+        try mutate(s);
         assertComponent(name);
         const handle = dir.handle.createFile(s.io, name, .{
             .read = true,
@@ -179,7 +187,7 @@ pub const Storage = struct {
             .permissions = .fromMode(mode),
             .resolve_beneath = true,
         }) catch |err| return translate(err);
-        if (hooks) if (s.fault) |f| {
+        if (hooks) if (faultOf(s)) |f| {
             f.noteCreate(s, dir, name) catch |err| {
                 handle.close(s.io);
                 return err;
@@ -189,8 +197,8 @@ pub const Storage = struct {
     }
 
     /// Opens an existing regular file. A symlink or a folder is Refused.
-    pub fn openFile(s: Storage, dir: Dir, name: []const u8, access: Access) Error!File {
-        try s.alive();
+    fn openFile(s: Storage, dir: Dir, name: []const u8, access: Access) Error!File {
+        try alive(s);
         assertComponent(name);
         const handle = dir.handle.openFile(s.io, name, .{
             .mode = switch (access) {
@@ -204,20 +212,20 @@ pub const Storage = struct {
         return .{ .handle = handle };
     }
 
-    pub fn closeFile(s: Storage, file: File) void {
-        if (hooks) if (s.fault) |f| f.noteClose(s, file);
+    fn closeFile(s: Storage, file: File) void {
+        if (hooks) if (faultOf(s)) |f| f.noteClose(s, file);
         file.handle.close(s.io);
     }
 
     /// Closes a derived file that is written without a sync on purpose (the
     /// index): a crash may lose its tail, and rebuild re-derives it.
-    pub fn closeDerived(s: Storage, file: File) void {
-        if (hooks) if (s.fault) |f| f.forgetWriter(file);
+    fn closeDerived(s: Storage, file: File) void {
+        if (hooks) if (faultOf(s)) |f| f.forgetWriter(file);
         file.handle.close(s.io);
     }
 
-    pub fn length(s: Storage, file: File) Error!u64 {
-        try s.alive();
+    fn length(s: Storage, file: File) Error!u64 {
+        try alive(s);
         return file.handle.length(s.io) catch |err| translate(err);
     }
 
@@ -225,8 +233,8 @@ pub const Storage = struct {
     /// appends to cannot be swapped under the read. Size and modification
     /// time together are what a reader uses to tell whether what it cached
     /// from this file is still current.
-    pub fn statFile(s: Storage, file: File) Error!Stat {
-        try s.alive();
+    fn statFile(s: Storage, file: File) Error!Stat {
+        try alive(s);
         const st = file.handle.stat(s.io) catch |err| return translate(err);
         return .{
             .size = st.size,
@@ -242,9 +250,9 @@ pub const Storage = struct {
 
     /// Reads into `buffer` from `offset` until it is full or the file ends.
     /// Returns the number of bytes read.
-    pub fn readAt(s: Storage, file: File, buffer: []u8, offset: u64) Error!usize {
-        try s.alive();
-        if (hooks) if (s.fault) |f| if (f.takeReadFailure()) return f.fail_error;
+    fn readAt(s: Storage, file: File, buffer: []u8, offset: u64) Error!usize {
+        try alive(s);
+        if (hooks) if (faultOf(s)) |f| if (f.takeReadFailure()) return f.fail_error;
         var done: usize = 0;
         while (done < buffer.len) {
             const n = file.handle.readPositional(s.io, &.{buffer[done..]}, offset + done) catch |err|
@@ -256,12 +264,12 @@ pub const Storage = struct {
     }
 
     /// Writes all of `bytes` at `offset`.
-    pub fn writeAt(s: Storage, file: File, bytes: []const u8, offset: u64) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn writeAt(s: Storage, file: File, bytes: []const u8, offset: u64) Error!void {
+        try alive(s);
+        try mutate(s);
         var allowed = bytes.len;
         var outcome: WriteOutcome = .complete;
-        if (hooks) if (s.fault) |f| {
+        if (hooks) if (faultOf(s)) |f| {
             try f.noteBeforeWrite(s, file);
             const plan = f.planWrite(bytes.len);
             allowed = plan.allowed;
@@ -272,125 +280,136 @@ pub const Storage = struct {
         switch (outcome) {
             .complete => {},
             .fail => {
-                if (hooks) if (s.fault) |f| return f.fail_error;
+                if (hooks) if (faultOf(s)) |f| return f.fail_error;
                 return error.Io;
             },
             .die => {
-                if (hooks) if (s.fault) |f| f.kill();
+                if (hooks) if (faultOf(s)) |f| f.kill();
                 return error.Io;
             },
         }
     }
 
     /// Durability point for one file: a plain `fsync` (D3).
-    pub fn sync(s: Storage, file: File) Error!void {
-        try s.alive();
-        try s.mutate();
-        if (hooks) if (s.fault) |f| if (f.takeSyncFailure()) return f.fail_error;
+    fn sync(s: Storage, file: File) Error!void {
+        try alive(s);
+        try mutate(s);
+        if (hooks) if (faultOf(s)) |f| if (f.takeSyncFailure()) return f.fail_error;
         file.handle.sync(s.io) catch |err| return translate(err);
-        if (hooks) if (s.fault) |f| try f.noteSync(s, file);
+        if (hooks) if (faultOf(s)) |f| try f.noteSync(s, file);
     }
 
     /// Makes created, renamed and removed names inside `dir` durable.
-    pub fn syncDir(s: Storage, dir: Dir) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn syncDir(s: Storage, dir: Dir) Error!void {
+        try alive(s);
+        try mutate(s);
         const as_file: Io.File = .{ .handle = dir.handle.handle, .flags = .{ .nonblocking = false } };
         as_file.sync(s.io) catch |err| return translate(err);
-        if (hooks) if (s.fault) |f| try f.noteDirSync(s, dir);
+        if (hooks) if (faultOf(s)) |f| try f.noteDirSync(s, dir);
     }
 
     /// Cuts the file to `new_length` bytes.
-    pub fn setLength(s: Storage, file: File, new_length: u64) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn setLength(s: Storage, file: File, new_length: u64) Error!void {
+        try alive(s);
+        try mutate(s);
         file.handle.setLength(s.io, new_length) catch |err| return translate(err);
-        if (hooks) if (s.fault) |f| f.noteSetLength(file, new_length);
+        if (hooks) if (faultOf(s)) |f| f.noteSetLength(file, new_length);
     }
 
     /// Takes an exclusive `flock` without waiting. Returns false if another
     /// open file description holds it. The kernel releases it on process exit.
     pub fn tryLock(s: Storage, file: File) Error!bool {
-        try s.alive();
+        try alive(s);
         return file.handle.tryLock(s.io, .exclusive) catch |err| translate(err);
     }
 
-    pub fn unlock(s: Storage, file: File) void {
+    /// `tryLock` until it succeeds or the wait's budget has passed on the
+    /// monotonic clock (`lock_wait.zig`, D38). A canceled sleep ends the wait.
+    fn lock(s: Storage, file: File, wait: LockWait) Error!bool {
+        const policy: lock_wait.Wait = .{ .budget_ms = wait.budget_ms, .retry_ms = wait.retry_ms };
+        const started = std.Io.Timestamp.now(s.io, .awake);
+        var sleeps: u64 = 0;
+        // flock has no timed wait, so the wait polls a non-blocking try between short sleeps.
+        while (true) : (sleeps += 1) {
+            if (try FileSystem.tryLock(s, file)) return true;
+            const elapsed_ms = lock_wait.elapsedMs(started, std.Io.Timestamp.now(s.io, .awake));
+            switch (lock_wait.afterFailedTry(policy, elapsed_ms, sleeps)) {
+                .give_up => return false,
+                .sleep_ms => |ms| s.io.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch return false,
+            }
+        }
+    }
+
+    fn unlock(s: Storage, file: File) void {
         file.handle.unlock(s.io);
     }
 
-    /// Records the writer's PID in the lock file the caller holds. Best
-    /// effort: a failed write leaves the file as it was, and `readLockPid`
-    /// then reports no PID. It skips `mutate`, so fault schedules see only
-    /// the session's own writes.
-    pub fn writeLockPid(s: Storage, file: File, pid: i64) void {
-        if (pid <= 0) return;
-        var buf: [lock_pid_max_bytes]u8 = undefined;
-        const text = std.mem.print(&buf, "{d}\n", .{pid}) catch return;
-        file.handle.writePositionalAll(s.io, text, 0) catch return;
-        file.handle.setLength(s.io, text.len) catch return;
+    /// Replaces the lock file's record. Best effort: a failed write leaves
+    /// the file as it was. It skips `mutate`, so fault schedules see only the
+    /// session's own writes.
+    fn writeLockRecord(s: Storage, file: File, bytes: []const u8) void {
+        file.handle.writePositionalAll(s.io, bytes, 0) catch return;
+        file.handle.setLength(s.io, bytes.len) catch return;
     }
 
-    /// Empties the PID record on a clean close, so a free lock file reads as
-    /// empty. Best effort, like `writeLockPid`.
-    pub fn clearLockPid(s: Storage, file: File) void {
+    /// Empties the lock file's record. Best effort, like `writeLockRecord`.
+    fn clearLockRecord(s: Storage, file: File) void {
         file.handle.setLength(s.io, 0) catch return;
     }
 
-    /// The PID the lock file's writer recorded, or null when none is readable.
-    pub fn readLockPid(s: Storage, file: File) ?i64 {
-        var buf: [lock_read_max_bytes]u8 = undefined;
+    /// Reads the lock file's record into `buffer`, or null when it cannot.
+    fn readLockRecord(s: Storage, file: File, buffer: []u8) ?usize {
         var done: usize = 0;
-        while (done < buf.len) {
-            const n = file.handle.readPositional(s.io, &.{buf[done..]}, done) catch return null;
+        while (done < buffer.len) {
+            const n = file.handle.readPositional(s.io, &.{buffer[done..]}, done) catch return null;
             if (n == 0) break;
             done += n;
         }
-        return parseLockPid(buf[0..done]);
+        return done;
     }
 
     /// Renames within the root. A file rename replaces an existing file; a
     /// folder rename never replaces a non-empty folder (AlreadyExists).
-    pub fn rename(s: Storage, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn rename(s: Storage, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Error!void {
+        try alive(s);
+        try mutate(s);
         assertComponent(old_name);
         assertComponent(new_name);
         Io.Dir.rename(old_dir.handle, old_name, new_dir.handle, new_name, s.io) catch |err|
             return translate(err);
-        if (hooks) if (s.fault) |f| try f.noteRename(s, old_dir, old_name, new_dir, new_name);
+        if (hooks) if (faultOf(s)) |f| try f.noteRename(s, old_dir, old_name, new_dir, new_name);
     }
 
     /// Hard link (fork blobs). Fails if the new name exists.
-    pub fn link(s: Storage, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn link(s: Storage, old_dir: Dir, old_name: []const u8, new_dir: Dir, new_name: []const u8) Error!void {
+        try alive(s);
+        try mutate(s);
         assertComponent(old_name);
         assertComponent(new_name);
         Io.Dir.hardLink(old_dir.handle, old_name, new_dir.handle, new_name, s.io, .{
             .follow_symlinks = false,
         }) catch |err| return translate(err);
-        if (hooks) if (s.fault) |f| try f.noteCreate(s, new_dir, new_name);
+        if (hooks) if (faultOf(s)) |f| try f.noteCreate(s, new_dir, new_name);
     }
 
-    pub fn deleteFile(s: Storage, dir: Dir, name: []const u8) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn deleteFile(s: Storage, dir: Dir, name: []const u8) Error!void {
+        try alive(s);
+        try mutate(s);
         assertComponent(name);
         dir.handle.deleteFile(s.io, name) catch |err| return translate(err);
     }
 
     /// Removes a folder and everything in it. A missing name is not an error.
-    pub fn deleteTree(s: Storage, dir: Dir, name: []const u8) Error!void {
-        try s.alive();
-        try s.mutate();
+    fn deleteTree(s: Storage, dir: Dir, name: []const u8) Error!void {
+        try alive(s);
+        try mutate(s);
         assertComponent(name);
         dir.handle.deleteTree(s.io, name) catch |err| return translate(err);
     }
 
     /// Stats a name without following a symlink.
-    pub fn stat(s: Storage, dir: Dir, name: []const u8) Error!Stat {
-        try s.alive();
+    fn stat(s: Storage, dir: Dir, name: []const u8) Error!Stat {
+        try alive(s);
         assertComponent(name);
         const st = dir.handle.statFile(s.io, name, .{ .follow_symlinks = false }) catch |err|
             return translate(err);
@@ -407,57 +426,12 @@ pub const Storage = struct {
     }
 
     /// Lists a folder opened by this Storage.
-    pub fn list(s: Storage, dir: Dir) Listing {
-        return .{ .io = s.io, .iterator = dir.handle.iterate() };
+    fn list(s: Storage, dir: Dir) Listing {
+        return .{ .s = s, .iterator = dir.handle.iterate() };
     }
 
-    fn mutate(s: Storage) Error!void {
-        if (hooks) if (s.fault) |f| if (f.mutate()) return error.Io;
-    }
-
-    fn alive(s: Storage) Error!void {
-        if (hooks) if (s.fault) |f| if (f.dead) return error.Io;
-    }
-};
-
-/// Bytes of a PID line a lock writer writes. A signed 64-bit number has at
-/// most 19 digits, so this leaves room for the newline.
-const lock_pid_max_bytes: usize = 32;
-/// Bytes read from a lock file to find its writer's PID. They hold a PID line
-/// or the leader record an `fx acp` leader writes in its place, whose socket
-/// path takes at most 1,024 bytes of the lock line (`src/acp/takeover.zig`).
-const lock_read_max_bytes: usize = 2048;
-/// Bytes the decoder of a leader record may allocate.
-const lock_record_decode_bytes: usize = 4096;
-
-/// The PID a lock file's writer recorded, naming a positive process: digits
-/// only, with surrounding whitespace allowed, or the `pid` of a leader record
-/// (`{"socket":...,"pid":N}`). Anything else is null.
-pub fn parseLockPid(bytes: []const u8) ?i64 {
-    const trimmed = std.mem.trim(u8, bytes, " \t\r\n");
-    if (trimmed.len == 0) return null;
-    if (trimmed[0] == '{') return parseLeaderRecordPid(trimmed);
-    for (trimmed) |byte| if (!std.ascii.isDigit(byte)) return null;
-    const pid = std.fmt.parseInt(i64, trimmed, 10) catch return null;
-    if (pid <= 0) return null;
-    return pid;
-}
-
-fn parseLeaderRecordPid(text: []const u8) ?i64 {
-    var buffer: [lock_record_decode_bytes]u8 = undefined;
-    var fixed: std.heap.FixedBufferAllocator = .init(&buffer);
-    const Record = struct { pid: i64 };
-    const record = std.json.parseFromSliceLeaky(Record, fixed.allocator(), text, .{ .ignore_unknown_fields = true }) catch return null;
-    if (record.pid <= 0) return null;
-    return record.pid;
-}
-
-pub const Listing = struct {
-    io: Io,
-    iterator: Io.Dir.Iterator,
-
-    pub fn next(l: *Listing) Error!?Entry {
-        const entry = (l.iterator.next(l.io) catch |err| return translate(err)) orelse return null;
+    fn listNext(l: *Listing) Error!?Entry {
+        const entry = (l.iterator.next(l.s.io) catch |err| return translate(err)) orelse return null;
         return .{
             .name = entry.name,
             .kind = switch (entry.kind) {
@@ -466,6 +440,14 @@ pub const Listing = struct {
                 else => .other,
             },
         };
+    }
+
+    fn mutate(s: Storage) Error!void {
+        if (hooks) if (faultOf(s)) |f| if (f.mutate()) return error.Io;
+    }
+
+    fn alive(s: Storage) Error!void {
+        if (hooks) if (faultOf(s)) |f| if (f.dead) return error.Io;
     }
 };
 
@@ -524,7 +506,7 @@ test "an I/O failure keeps its OS cause, and only unknown ones become Io (D29)" 
 test "folders are 0700 and files are 0600" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
     const sub = try s.ensureDir(root, "session");
     defer s.closeDir(sub);
@@ -538,7 +520,7 @@ test "folders are 0700 and files are 0600" {
 test "a read-only file is written through its own handle and opens read-only only" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
     const file = try s.createReadOnlyFile(root, "blob");
     try s.writeAt(file, "body", 0);
@@ -557,7 +539,7 @@ test "openRoot creates the root 0700 and refuses a symlinked root" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = testing.io;
-    const s: Storage = .{ .io = io };
+    const s = socket(io);
     const base = try tmp.dir.realPathFileAlloc(io, ".", testing.allocator);
     defer testing.allocator.free(base);
     // Like `~/.fx/sessions/v2` where neither parent exists yet: all three
@@ -586,7 +568,7 @@ test "symlinks under the root are refused" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     const io = testing.io;
-    const s: Storage = .{ .io = io };
+    const s = socket(io);
     const root = testRoot(&tmp);
     try tmp.dir.createDir(io, "elsewhere", .default_dir);
     try tmp.dir.writeFile(io, .{ .sub_path = "secret", .data = "keep" });
@@ -607,22 +589,22 @@ test "symlinks under the root are refused" {
 test "a second exclusive lock on the same file is refused" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
     const first = try s.createFile(root, "lock");
     defer s.closeFile(first);
     const second = try s.openFile(root, "lock", .read_only);
     defer s.closeFile(second);
-    try testing.expect(try s.tryLock(first));
-    try testing.expect(!try s.tryLock(second));
+    try testing.expect(try FileSystem.tryLock(s, first));
+    try testing.expect(!try FileSystem.tryLock(s, second));
     s.unlock(first);
-    try testing.expect(try s.tryLock(second));
+    try testing.expect(try FileSystem.tryLock(s, second));
 }
 
 test "write, read, cut, rename and link round trip" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
     const file = try s.createFile(root, "a");
     try s.writeAt(file, "hello\n", 0);
@@ -649,7 +631,7 @@ test "write, read, cut, rename and link round trip" {
 test "a folder rename never replaces a non-empty folder" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
     const staged = try s.ensureDir(root, "staged");
     s.closeFile(try s.createFile(staged, "log.jsonl"));
@@ -664,7 +646,7 @@ test "a folder rename never replaces a non-empty folder" {
 test "listing names every entry" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
     s.closeFile(try s.createFile(root, "one"));
     s.closeDir(try s.ensureDir(root, "two"));
@@ -680,79 +662,38 @@ test "listing names every entry" {
     try testing.expectEqual(@as(usize, 1), dirs);
 }
 
-test "parseLockPid reads a positive PID and refuses every other shape" {
-    try testing.expectEqual(@as(?i64, 12345), parseLockPid("12345\n"));
-    try testing.expectEqual(@as(?i64, 42), parseLockPid("42"));
-    try testing.expectEqual(@as(?i64, 7), parseLockPid(" \t7\r\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid(""));
-    try testing.expectEqual(@as(?i64, null), parseLockPid(" \r\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("0\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("-1\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("+12\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("12abc\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("1_2\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("99999999999999999999999\n"));
-}
-
-test "parseLockPid reads the PID of an fx acp leader record and refuses a record without a positive one" {
-    try testing.expectEqual(@as(?i64, 3), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":3}\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\"}\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":0}\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"socket\":\"/tmp/fx-leader/t/s\",\"pid\":-3}\n"));
-    try testing.expectEqual(@as(?i64, null), parseLockPid("{\"pid\":3"));
-}
-
 test "a lock file records its writer's PID, a shorter one replaces it, and a clear empties it" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
-    const lock = try s.createFile(root, "lock");
-    defer s.closeFile(lock);
-    try testing.expect(try s.tryLock(lock));
-    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
+    const lock_file = try s.createFile(root, "lock");
+    defer s.closeFile(lock_file);
+    try testing.expect(try FileSystem.tryLock(s, lock_file));
+    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock_file));
 
-    s.writeLockPid(lock, 1234567);
-    try testing.expectEqual(@as(?i64, 1234567), s.readLockPid(lock));
-    s.writeLockPid(lock, 42);
-    try testing.expectEqual(@as(u64, 3), try s.length(lock));
-    try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock));
+    s.writeLockPid(lock_file, 1234567);
+    try testing.expectEqual(@as(?i64, 1234567), s.readLockPid(lock_file));
+    s.writeLockPid(lock_file, 42);
+    try testing.expectEqual(@as(u64, 3), try s.length(lock_file));
+    try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock_file));
 
-    s.writeLockPid(lock, 0);
-    try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock));
-    s.clearLockPid(lock);
-    try testing.expectEqual(@as(u64, 0), try s.length(lock));
-    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
-    s.unlock(lock);
+    s.writeLockPid(lock_file, 0);
+    try testing.expectEqual(@as(?i64, 42), s.readLockPid(lock_file));
+    s.clearLockPid(lock_file);
+    try testing.expectEqual(@as(u64, 0), try s.length(lock_file));
+    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock_file));
+    s.unlock(lock_file);
 }
 
 test "a lock file with bytes that are not a PID reads as no PID" {
     var tmp = testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    const s: Storage = .{ .io = testing.io };
+    const s = socket(testing.io);
     const root = testRoot(&tmp);
-    const lock = try s.createFile(root, "lock");
-    defer s.closeFile(lock);
-    try s.writeAt(lock, "not-a-pid\n", 0);
-    try s.sync(lock);
-    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock));
-}
-
-test "lock pid parsing never panics on arbitrary bytes" {
-    try testing.fuzz({}, fuzzLockPid, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_lock_pid.*) });
-}
-
-test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds" {
-    // The session manager imports nothing from fx, so this is `fuzz_seed.expectSavedSlices` in its own form.
-    for (@import("build_options").fuzz_corpus_session_lock_pid) |input| {
-        try testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4);
-    }
-}
-
-fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {
-    var buffer: [64]u8 = undefined;
-    const len = smith.slice(&buffer);
-    if (parseLockPid(buffer[0..len])) |pid| {
-        try testing.expect(pid > 0);
-    }
+    const lock_file = try s.createFile(root, "lock");
+    defer s.closeFile(lock_file);
+    try s.writeAt(lock_file, "not-a-pid\n", 0);
+    try s.sync(lock_file);
+    try testing.expectEqual(@as(?i64, null), s.readLockPid(lock_file));
 }

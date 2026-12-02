@@ -21,11 +21,9 @@ src/core/session/
 !src/core/session/prompt_history_provider.zig
 !src/core/session/prompt_history_store.zig
 
-# The log format moves; storage stays with the host, behind a storage socket.
+# The log format moves; its storage is the host's, behind its storage socket
+# (src/core/session_storage/).
 src/core/session_manager/
-!src/core/session_manager/storage.zig
-!src/core/session_manager/storage_fault.zig
-!src/core/session_manager/lock_wait.zig
 
 src/core/compactor/
 

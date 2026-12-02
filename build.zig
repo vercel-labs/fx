@@ -153,15 +153,22 @@ pub fn build(b: *std.Build) void {
     const install_pgso_tests = b.addInstallArtifact(pgso_tests, .{ .dest_sub_path = "fx-test" });
     b.step("install-test", "Install the unit test executable without running it").dependOn(&install_pgso_tests.step);
 
-    // The session manager's own tests, as fx compiles it (no hooks).
-    const session_manager_tests = b.addTest(.{ .root_module = session_manager });
+    // The session manager's own tests, as fx compiles it (no hooks), and the
+    // tests of the file system that fills its storage socket.
+    const session_manager_test_modules = sessionManagerTestModules(b, target, optimize, null, false, fuzz_corpora);
+    const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });
+    session_manager_tests.root_module.sanitize_thread = sanitize_thread;
+    const session_storage_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_storage });
+    session_storage_tests.root_module.sanitize_thread = sanitize_thread;
 
     const run_session_manager_tests = b.addRunArtifact(session_manager_tests);
+    const run_session_storage_tests = b.addRunArtifact(session_storage_tests);
     // And with its fault and trace hooks, whose tests fx's build leaves out.
-    const session_manager_hook_tests = b.addTest(.{
-        .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),
-    });
+    const session_manager_hook_test_modules = sessionManagerTestModules(b, target, optimize, null, true, fuzz_corpora);
+    const session_manager_hook_tests = b.addTest(.{ .root_module = session_manager_hook_test_modules.session_manager });
     session_manager_hook_tests.root_module.sanitize_thread = sanitize_thread;
+    const session_storage_hook_tests = b.addTest(.{ .root_module = session_manager_hook_test_modules.session_storage });
+    session_storage_hook_tests.root_module.sanitize_thread = sanitize_thread;
     if (sanitize_thread and target.result.os.tag == .linux and
         (target.result.cpu.arch == .x86_64 or target.result.cpu.arch == .aarch64))
     {
@@ -178,12 +185,18 @@ pub fn build(b: *std.Build) void {
             }),
         });
         session_manager.addObject(tsan_mremap);
+        session_manager_tests.root_module.addObject(tsan_mremap);
+        session_storage_tests.root_module.addObject(tsan_mremap);
         session_manager_hook_tests.root_module.addObject(tsan_mremap);
+        session_storage_hook_tests.root_module.addObject(tsan_mremap);
     }
     const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);
+    const run_session_storage_hook_tests = b.addRunArtifact(session_storage_hook_tests);
     const session_manager_test_step = b.step("test-session-manager", "Run the session manager's tests");
     session_manager_test_step.dependOn(&run_session_manager_tests.step);
+    session_manager_test_step.dependOn(&run_session_storage_tests.step);
     session_manager_test_step.dependOn(&run_session_manager_hook_tests.step);
+    session_manager_test_step.dependOn(&run_session_storage_hook_tests.step);
 
     const test_fx_step = b.step("test-fx", "Run fx's own unit tests, without the session manager and fuzz seed tests");
     test_fx_step.dependOn(&run_exe_tests.step);
@@ -191,7 +204,9 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run tests");
     test_step.dependOn(&run_exe_tests.step);
     test_step.dependOn(&run_session_manager_tests.step);
+    test_step.dependOn(&run_session_storage_tests.step);
     test_step.dependOn(&run_session_manager_hook_tests.step);
+    test_step.dependOn(&run_session_storage_hook_tests.step);
     test_step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = fuzz_seed })).step);
 
     const fuzz_step = b.step(
@@ -213,10 +228,11 @@ pub fn build(b: *std.Build) void {
     fuzz_root.addImport("fuzz_corpus", fuzz_corpus);
     fuzz_root.addImport("fuzz_seed", fuzz_seed);
     fuzz_root.addImport("session_manager", session_manager);
+    fuzz_root.addImport("session_storage", exe.root_module.import_table.get("session_storage").?);
     fuzz_root.addImport("test_paths", test_paths_module);
     addFuzzStep(b, fuzz_step, fuzz_corpora, fuzz_target, .{
         .fx = fuzz_root,
-        .session_manager = session_manager,
+        .session_manager = session_manager_test_modules.session_manager,
     });
 
     if (wasm_surface != .none) {
@@ -639,7 +655,9 @@ fn readBuildNumber(b: *std.Build) u32 {
 /// The session manager as its own module, rooted at its API. It imports
 /// nothing but its own options, and a file cannot belong to two modules, so
 /// fx reaches it only through `@import("session_manager")`. Its fuzz targets'
-/// saved inputs travel in those options as `fuzz_corpus_<target>`.
+/// saved inputs travel in those options as `fuzz_corpus_<target>`. The
+/// importer also gets `session_storage`, the file system that fills the
+/// session manager's storage socket.
 fn addSessionManager(
     b: *std.Build,
     importer: *std.Build.Module,
@@ -650,7 +668,54 @@ fn addSessionManager(
 ) *std.Build.Module {
     const module = sessionManagerModule(b, target, optimize, single_threaded, false, fuzz_corpora);
     importer.addImport("session_manager", module);
+    importer.addImport("session_storage", sessionStorageModule(b, module, target, optimize, single_threaded));
     return module;
+}
+
+/// The file system under the session manager's storage socket
+/// (`src/core/session_manager/storage_socket.zig`). It imports the session
+/// manager for the socket's types and shares its options, so both agree on
+/// `hooks`. The session manager itself never imports it outside its own
+/// test builds: it reaches storage only through the socket.
+fn sessionStorageModule(
+    b: *std.Build,
+    session_manager: *std.Build.Module,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    single_threaded: ?bool,
+) *std.Build.Module {
+    const module = b.createModule(.{
+        .root_source_file = b.path("src/core/session_storage/session_storage.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .single_threaded = single_threaded,
+    });
+    module.addImport("session_manager", session_manager);
+    module.addImport("build_options", session_manager.import_table.get("build_options").?);
+    return module;
+}
+
+const SessionManagerTestModules = struct {
+    session_manager: *std.Build.Module,
+    session_storage: *std.Build.Module,
+};
+
+/// The session manager and its file system for their own test builds. Only
+/// here does the session manager import `session_storage`, which its tests
+/// fill the storage socket with.
+fn sessionManagerTestModules(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.lang.Optimize,
+    single_threaded: ?bool,
+    hooks: bool,
+    fuzz_corpora: []const FuzzCorpus,
+) SessionManagerTestModules {
+    const session_manager = sessionManagerModule(b, target, optimize, single_threaded, hooks, fuzz_corpora);
+    const session_storage = sessionStorageModule(b, session_manager, target, optimize, single_threaded);
+    session_manager.addImport("session_storage", session_storage);
+    return .{ .session_manager = session_manager, .session_storage = session_storage };
 }
 
 /// `hooks` compiles in the fault and trace hooks, which only tests use.

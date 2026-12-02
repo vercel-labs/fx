@@ -18,12 +18,17 @@
 
 const std = @import("std");
 const schema = @import("schema.zig");
-const storage = @import("storage.zig");
+const storage = @import("storage_socket.zig");
 const fold = @import("fold.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const catalog_mod = @import("catalog.zig");
 const diag = @import("diag.zig");
+
+/// What the session manager asks of the storage under it; the host fills it
+/// (`tests/tla/session_manager/StorageSocket.tla`).
+pub const storage_socket = storage;
+pub const Storage = storage.Storage;
 
 pub const Role = schema.Role;
 pub const Host = schema.Host;
@@ -178,10 +183,11 @@ pub const Manager = struct {
     root_open: bool = false,
     index_lock: catalog_mod.IndexLock = .{},
 
-    /// No disk I/O happens here; the root opens on first use. `gpa` must be
-    /// thread-safe when Sessions are used from several threads. The Manager
-    /// must outlive every Session.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, options: InitOptions) error{ InvalidArgument, OutOfMemory }!*Manager {
+    /// No disk I/O happens here; the root opens on first use. `s` is the
+    /// host's storage, through which every session file is read and written.
+    /// `gpa` must be thread-safe when Sessions are used from several threads.
+    /// The Manager must outlive every Session.
+    pub fn init(gpa: std.mem.Allocator, s: Storage, options: InitOptions) error{ InvalidArgument, OutOfMemory }!*Manager {
         if (options.root.len == 0 or !std.unicode.utf8ValidateSlice(options.root)) return error.InvalidArgument;
         const m = try gpa.create(Manager);
         errdefer gpa.destroy(m);
@@ -190,7 +196,7 @@ pub const Manager = struct {
             .root_path = try gpa.dupe(u8, options.root),
             .env = .{
                 .gpa = gpa,
-                .s = .{ .io = io },
+                .s = s,
                 .root = undefined,
                 .options = .{
                     .lock_wait_ms = options.lock_wait_ms,
@@ -251,11 +257,6 @@ pub const Manager = struct {
             m.env.observer = observer;
             m.env.planted = planted;
         }
-    }
-
-    /// Test and driver builds only: route storage through a fault injector.
-    pub fn setFault(m: *Manager, fault: if (storage.hooks) *storage.Fault else void) void {
-        if (storage.hooks) m.env.s.fault = fault;
     }
 
     fn ready(m: *Manager) storage.IoFault!void {
@@ -735,8 +736,6 @@ pub const Session = struct {
 /// Test and driver builds only (`-Dhooks=true`): fault injection, the trace
 /// writer and the internals a tracer reads. Empty in the build fx uses.
 pub const hooks = if (storage.hooks) struct {
-    pub const Fault = storage.Fault;
-    pub const flipBit = @import("storage_fault.zig").flipBit;
     pub const Dir = storage.Dir;
     pub const Recorder = diag.Recorder;
     pub const trace = @import("trace.zig");
@@ -870,18 +869,15 @@ fn checkWorkId(work_id: []const u8) error{InvalidArgument}!void {
 }
 
 test {
-    _ = @import("storage.zig");
+    _ = @import("storage_socket.zig");
+    _ = @import("lock_record.zig");
     _ = @import("schema.zig");
     _ = @import("log.zig");
     _ = @import("fold.zig");
     _ = @import("session.zig");
     _ = @import("catalog.zig");
-    _ = @import("lock_wait.zig");
-    // Fault injection and traces exist only with -Dhooks=true.
-    if (storage.hooks) {
-        _ = @import("storage_fault.zig");
-        _ = @import("trace.zig");
-    }
+    // Traces exist only with -Dhooks=true.
+    if (storage.hooks) _ = @import("trace.zig");
 }
 
 const boundary_tests = struct {
@@ -911,7 +907,10 @@ const boundary_tests = struct {
     }
 
     fn allowed(name: []const u8) bool {
-        const packages = [_][]const u8{ "std", "builtin", "build_options" };
+        // `session_storage` is the host's file system, which only the test
+        // builds give this module: the code reaches storage through its
+        // socket, and only tests fill the socket themselves.
+        const packages = [_][]const u8{ "std", "builtin", "build_options", "session_storage" };
         for (packages) |package| {
             if (std.mem.eql(u8, name, package)) return true;
         }
@@ -967,6 +966,7 @@ const api_tests = struct {
     //! The API as fx will use it: this file imports only `api.zig`.
 
     const api = @import("api.zig");
+    const host = @import("session_storage");
 
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -1012,7 +1012,7 @@ const api_tests = struct {
             defer gpa.free(base);
             f.root = try std.Io.Dir.path.join(gpa, &.{ base, "sessions", "v2" });
             f.recorder = .{};
-            f.manager = try api.Manager.init(gpa, io, .{
+            f.manager = try api.Manager.init(gpa, host.socket(io), .{
                 .root = f.root,
                 .diagnostics = f.recorder.sink(),
                 .lock_wait_ms = 50,
@@ -1243,7 +1243,7 @@ const api_tests = struct {
         r.release();
         try testing.expectEqualStrings("", try lockRecord(m, id, &buf));
 
-        const plain = try api.Manager.init(gpa, io, .{ .root = f.root, .lock_wait_ms = 50 });
+        const plain = try api.Manager.init(gpa, host.socket(io), .{ .root = f.root, .lock_wait_ms = 50 });
         defer plain.deinit();
         const p = try plain.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask });
         var pid_buf: [32]u8 = undefined;
@@ -1339,13 +1339,13 @@ const api_tests = struct {
 
     test "a lock the next holder cannot read is traced as leader_lock_not_read, and the lock hook is not called" {
         if (!storage.hooks) return error.SkipZigTest;
-        var fault: storage.Fault = .init(gpa, io, 1);
+        var fault: host.Fault = .init(gpa, io, 1);
         defer fault.deinit();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        m.setFault(&fault);
+        m.env.s = host.faultySocket(io, &fault);
         const s = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try s.append(&.{ .turn_started, piece });
         const id = try gpa.dupe(u8, s.id());
@@ -1373,7 +1373,7 @@ const api_tests = struct {
         const id = try gpa.dupe(u8, s.id());
         defer gpa.free(id);
 
-        const other = try api.Manager.init(gpa, io, .{ .root = f.root, .lock_wait_ms = 50 });
+        const other = try api.Manager.init(gpa, host.socket(io), .{ .root = f.root, .lock_wait_ms = 50 });
         defer other.deinit();
         try other.setLeaderRecord(leader_record_b);
         try testing.expectError(error.Busy, other.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .ask }));
@@ -2773,7 +2773,7 @@ const api_tests = struct {
         defer held.release();
         _ = try held.append(&.{ .turn_started, piece, .turn_committed });
 
-        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(3), .{ .root = f.root, .lock_wait_ms = 2000 });
+        const contender = try api.Manager.init(gpa, host.socket(SlowSleeps.wrap(3)), .{ .root = f.root, .lock_wait_ms = 2000 });
         defer contender.deinit();
         try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
         // Each 10 ms retry sleep lasts 30 ms, which 2000 ms is no multiple of.
@@ -2786,7 +2786,7 @@ const api_tests = struct {
         defer f.deinit();
         var recorder: Recorder = .{};
         defer recorder.kinds.deinit(gpa);
-        const writer = try api.Manager.init(gpa, SlowSleeps.wrap(3), .{ .root = f.root, .lock_wait_ms = 2000, .diagnostics = recorder.sink() });
+        const writer = try api.Manager.init(gpa, host.socket(SlowSleeps.wrap(3)), .{ .root = f.root, .lock_wait_ms = 2000, .diagnostics = recorder.sink() });
         defer writer.deinit();
         const s = try writer.openNew(.{ .workspace = "/w", .host = .app });
         defer s.release();
@@ -2814,7 +2814,7 @@ const api_tests = struct {
         defer held.release();
         _ = try held.append(&.{ .turn_started, piece, .turn_committed });
 
-        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(0), .{ .root = f.root, .lock_wait_ms = 2000 });
+        const contender = try api.Manager.init(gpa, host.socket(SlowSleeps.wrap(0)), .{ .root = f.root, .lock_wait_ms = 2000 });
         defer contender.deinit();
         try testing.expectError(error.Busy, contender.openResume(.{ .target = .{ .id = held.id() }, .workspace = "/w", .host = .app }));
         // As many 10 ms sleeps as fit in 2000 ms, as before the clock counted.

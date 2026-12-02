@@ -17,11 +17,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
-const storage = @import("storage.zig");
+const storage = @import("storage_socket.zig");
 const log_mod = @import("log.zig");
 const fold = @import("fold.zig");
 const diag = @import("diag.zig");
-const lock_wait = @import("lock_wait.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -1585,19 +1584,8 @@ fn notifyLockWon(env: *const Env, lock: storage.File, id: []const u8) void {
 }
 
 fn acquireLock(env: *const Env, lock: storage.File, wait_ms: u64) OpenError!void {
-    const io = env.s.io;
-    const wait: lock_wait.Wait = .{ .budget_ms = wait_ms, .retry_ms = session_lock_retry_ms };
-    const started = std.Io.Timestamp.now(io, .awake);
-    var sleeps: u64 = 0;
-    // flock has no timed wait, so the wait polls a non-blocking try between short sleeps.
-    while (true) : (sleeps += 1) {
-        if (env.s.tryLock(lock) catch |io_err| return storage.ioFault(io_err)) return;
-        const elapsed_ms = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
-        switch (lock_wait.afterFailedTry(wait, elapsed_ms, sleeps)) {
-            .give_up => return error.Busy,
-            .sleep_ms => |ms| io.sleep(.fromMilliseconds(@intCast(ms)), .awake) catch return error.Busy,
-        }
-    }
+    const wait: storage.LockWait = .{ .budget_ms = wait_ms, .retry_ms = session_lock_retry_ms };
+    if (!(env.s.lock(lock, wait) catch |io_err| return storage.ioFault(io_err))) return error.Busy;
 }
 
 const Loaded = struct {
@@ -2924,7 +2912,8 @@ const session_tests = struct {
     const testing = std.testing;
     const gpa = testing.allocator;
     const io = testing.io;
-    const Fault = storage.Fault;
+    const host = @import("session_storage");
+    const Fault = host.Fault;
 
     pub const TestEnv = struct {
         tmp: testing.TmpDir,
@@ -2944,7 +2933,7 @@ const session_tests = struct {
             t.leading = .{};
             t.env = .{
                 .gpa = gpa,
-                .s = if (hooks) .{ .io = io, .fault = &t.fault } else .{ .io = io },
+                .s = if (hooks) host.faultySocket(io, &t.fault) else host.socket(io),
                 .root = .{ .handle = t.tmp.dir },
                 .options = options,
                 .diagnostics = t.recorder.sink(),
@@ -3434,7 +3423,7 @@ const session_tests = struct {
         const bytes = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
         defer gpa.free(bytes);
         const line2 = std.mem.findScalar(u8, bytes, '\n').? + 1;
-        try @import("storage_fault.zig").flipBit(io, dir, "log.jsonl", line2 + 4, 1);
+        try host.flipBit(io, dir, "log.jsonl", line2 + 4, 1);
         try testing.expectError(error.Corrupt, resumeRoot(&t, id));
         try testing.expectEqual(@as(usize, 1), t.recorder.count(.opened_read_only));
         // Reading still works up to the damage.
@@ -3552,7 +3541,7 @@ const session_tests = struct {
             defer t.env.s.closeDir(dir);
             const blobs = try t.env.s.openDir(dir, "blobs");
             defer t.env.s.closeDir(blobs);
-            try @import("storage_fault.zig").flipBit(io, blobs, &hash, 3, 0);
+            try host.flipBit(io, blobs, &hash, 3, 0);
             try testing.expectError(error.Corrupt, session_mod.readBlob(&t.env, gpa, s.id(), &hash));
         }
     }
@@ -3687,7 +3676,7 @@ const session_tests = struct {
         for (0..8) |_| line_start = std.mem.findScalarPos(u8, bytes, line_start, '\n').? + 1;
         const dir = try t.env.s.openDir(t.env.root, source.id);
         defer t.env.s.closeDir(dir);
-        try @import("storage_fault.zig").flipBit(io, dir, "log.jsonl", line_start + 10, 2);
+        try host.flipBit(io, dir, "log.jsonl", line_start + 10, 2);
         const damaged = try t.tmp.dir.readFileAlloc(io, path, gpa, .limited(1 << 20));
         defer gpa.free(damaged);
 
@@ -4452,7 +4441,8 @@ const session_model_tests = struct {
     //! files (never through the session), and writes one trace line.
 
     const session_mod = @import("session.zig");
-    const Fault = @import("storage_fault.zig").Fault;
+    const host = @import("session_storage");
+    const Fault = host.Fault;
 
     const testing = std.testing;
     const gpa = testing.allocator;
@@ -4500,7 +4490,7 @@ const session_model_tests = struct {
     fn testEnv(tmp: *testing.TmpDir, fault: *Fault, options: session_mod.Options) session_mod.Env {
         return .{
             .gpa = gpa,
-            .s = .{ .io = io, .fault = fault },
+            .s = host.faultySocket(io, fault),
             .root = .{ .handle = tmp.dir },
             .options = options,
         };
@@ -5605,5 +5595,5 @@ const session_model_tests = struct {
 };
 
 test {
-    if (@import("storage.zig").hooks) _ = session_model_tests;
+    if (storage.hooks) _ = session_model_tests;
 }

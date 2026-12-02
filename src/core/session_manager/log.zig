@@ -11,7 +11,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
-const storage = @import("storage.zig");
+const storage = @import("storage_socket.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -660,7 +660,8 @@ pub const BackwardReader = struct {
 // Tests
 
 const testing = std.testing;
-const Fault = storage.Fault;
+const host = @import("session_storage");
+const Fault = host.Fault;
 
 fn frameOne(out: *std.ArrayList(u8), seq: u64, kind: schema.Kind, body: []const u8) !void {
     try appendLine(testing.allocator, out, seq, 1000 + seq, kind, body);
@@ -798,7 +799,7 @@ const TestLog = struct {
 
     /// Borrows `t.fault`; `t` must not move while the Storage is in use.
     fn storageFor(t: *TestLog) storage.Storage {
-        return if (hooks) .{ .io = testing.io, .fault = &t.fault } else .{ .io = testing.io };
+        return if (hooks) host.faultySocket(testing.io, &t.fault) else host.socket(testing.io);
     }
 
     fn dir(t: *TestLog) storage.Dir {
@@ -868,7 +869,7 @@ test "a bad middle line opens read-only and keeps every byte" {
     const bytes = try t.tmp.dir.readFileAlloc(testing.io, "log.jsonl", testing.allocator, .limited(1 << 16));
     defer testing.allocator.free(bytes);
     const line2_end = std.mem.findScalarPos(u8, bytes, std.mem.findScalar(u8, bytes, '\n').? + 1, '\n').? + 1;
-    try @import("storage_fault.zig").flipBit(testing.io, t.dir(), "log.jsonl", line2_end + 5, 2);
+    try host.flipBit(testing.io, t.dir(), "log.jsonl", line2_end + 5, 2);
     var opened = try Log.open(testing.allocator, s, t.dir(), "log.jsonl", .read_write, .{});
     defer opened.log.close();
     try testing.expect(opened.verdict == .corrupt);
@@ -914,7 +915,7 @@ test "readers report a damaged middle line" {
     defer log.close();
     try appendItems(&log, 3);
     try log.sync();
-    try @import("storage_fault.zig").flipBit(testing.io, t.dir(), "log.jsonl", 10, 0);
+    try host.flipBit(testing.io, t.dir(), "log.jsonl", 10, 0);
     var forward = ForwardReader.init(testing.allocator, s, log.file, 0, log.end, 1);
     defer forward.deinit();
     try testing.expectError(error.Corrupt, forward.next());
@@ -980,7 +981,7 @@ const log_model_tests = struct {
         }
 
         fn storageFor(h: *Harness) storage.Storage {
-            return .{ .io = io, .fault = &h.fault };
+            return host.faultySocket(io, &h.fault);
         }
 
         fn dir(h: *Harness) storage.Dir {
@@ -1244,5 +1245,5 @@ const log_model_tests = struct {
 };
 
 test {
-    if (@import("storage.zig").hooks) _ = log_model_tests;
+    if (storage.hooks) _ = log_model_tests;
 }

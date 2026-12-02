@@ -62,7 +62,7 @@ CI_SHARD_ZERO = 'if [ "$UNIT_SHARD" = 0 ]; then\n  step="test"\nfi\nzig build "$
 SESSION_BUILD_ZIG = "\n".join(
     (
         'root_source_file = b.path("src/core/session_manager/api.zig")',
-        "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+        "const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });",
         "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
         "test_step.dependOn(&run_session_manager_tests.step);",
     )
@@ -71,7 +71,7 @@ HOOK_BUILD_ZIG = "\n".join(
     (
         'root_source_file = b.path("src/core/session_manager/api.zig")',
         "const session_manager_hook_tests = b.addTest(.{",
-        "    .root_module = sessionManagerModule(b, target, optimize, null, true, fuzz_corpora),",
+        "    .root_module = session_manager_hook_test_modules.session_manager",
         "});",
         "const run_session_manager_hook_tests = b.addRunArtifact(session_manager_hook_tests);",
         "test_step.dependOn(&run_session_manager_hook_tests.step);",
@@ -451,7 +451,7 @@ class UnitTestShardTests(unittest.TestCase):
             build_zig = "\n".join(
                 [
                     'root_source_file = b.path("src/core/session_manager/api.zig")',
-                    "const session_manager_tests = b.addTest(.{ .root_module = session_manager });",
+                    "const session_manager_tests = b.addTest(.{ .root_module = session_manager_test_modules.session_manager });",
                     "const run_session_manager_tests = b.addRunArtifact(session_manager_tests);",
                     "test_step.dependOn(&run_session_manager_tests.step);",
                 ]
@@ -666,7 +666,8 @@ class UnitTestShardTests(unittest.TestCase):
         for label, text in changed.items():
             with self.subTest(label):
                 found = shards.outside_problems(build_zig_text=text)
-                self.assertEqual(2, len(found), found)
+                hook_only = [name for name, build in shards.OUTSIDE_FX_TESTS.items() if build == HOOK_BUILD]
+                self.assertEqual(len(hook_only), len(found), found)
                 for message in found:
                     self.assertIn(f"does not wire '{HOOK_BUILD}' into test_step", message)
 

@@ -1,4 +1,5 @@
-//! Test-only fault injection for L0, compiled only with `-Dhooks=true`.
+//! Test-only fault injection for the session storage socket on a real file
+//! system (`storage.zig`), compiled only with `-Dhooks=true`.
 //!
 //! It models what the kernel and the disk may do when things go wrong:
 //! - an injected short or failed write, and a failed sync;
@@ -369,7 +370,7 @@ test "a power loss never loses a synced byte" {
         defer tmp.cleanup();
         var fault = Fault.init(testing.allocator, io, seed);
         defer fault.deinit();
-        const s: storage.Storage = .{ .io = io, .fault = &fault };
+        const s = storage.faultySocket(io, &fault);
         const root: storage.Dir = .{ .handle = tmp.dir };
 
         var written: std.ArrayList(u8) = .empty;
@@ -411,7 +412,7 @@ test "an injected short write keeps only the planned bytes, then fails" {
     defer tmp.cleanup();
     var fault = Fault.init(testing.allocator, testing.io, 1);
     defer fault.deinit();
-    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const s = storage.faultySocket(testing.io, &fault);
     const root: storage.Dir = .{ .handle = tmp.dir };
     const file = try s.createFile(root, "log");
     defer s.closeFile(file);
@@ -427,7 +428,7 @@ test "a killed process does no more I/O until restart" {
     defer tmp.cleanup();
     var fault = Fault.init(testing.allocator, testing.io, 2);
     defer fault.deinit();
-    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const s = storage.faultySocket(testing.io, &fault);
     const root: storage.Dir = .{ .handle = tmp.dir };
     const file = try s.createFile(root, "log");
     defer s.closeFile(file);
@@ -444,7 +445,7 @@ test "a failed sync is reported and changes nothing on disk" {
     defer tmp.cleanup();
     var fault = Fault.init(testing.allocator, testing.io, 3);
     defer fault.deinit();
-    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const s = storage.faultySocket(testing.io, &fault);
     const root: storage.Dir = .{ .handle = tmp.dir };
     const file = try s.createFile(root, "log");
     defer s.closeFile(file);
@@ -464,7 +465,7 @@ test "names are undone by a power loss only until their folder is synced" {
         defer tmp.cleanup();
         var fault = Fault.init(testing.allocator, io, seed);
         defer fault.deinit();
-        const s: storage.Storage = .{ .io = io, .fault = &fault };
+        const s = storage.faultySocket(io, &fault);
         const root: storage.Dir = .{ .handle = tmp.dir };
         const durable = try s.createFile(root, "durable");
         s.closeFile(durable);
@@ -488,7 +489,7 @@ test "a written file closed without a sync is counted" {
     defer tmp.cleanup();
     var fault = Fault.init(testing.allocator, testing.io, 4);
     defer fault.deinit();
-    const s: storage.Storage = .{ .io = testing.io, .fault = &fault };
+    const s = storage.faultySocket(testing.io, &fault);
     const root: storage.Dir = .{ .handle = tmp.dir };
     const synced = try s.createFile(root, "a");
     try s.writeAt(synced, "x", 0);
