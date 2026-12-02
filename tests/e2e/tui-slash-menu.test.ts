@@ -3791,7 +3791,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // The session starts on the built-in default.
       await session.sendText("Hello.");
       await session.waitForReplyAndTurnEnd("PLAIN_REPLY", 10_000);
-      expect(gateway.requests.map(chatModelOf)).toEqual(["spacexai/grok-4.7"]);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
 
       // The catalog's order, no headings, no tags, and Fast mode.
       await session.sendKeys("C-p");
@@ -4024,10 +4024,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       // The team's pass has ended: the check's answer moves the session back
       // to the built-in default before the first prompt.
       await waitForTokenPassAnswer(tracePath, "no_pass");
-      await session.waitForPane((pane) => pane.includes("grok-4.7"), 10_000);
+      await session.waitForPane((pane) => pane.includes("gemini-4-neon"), 10_000);
       await session.sendText("Use the built-in default.");
       await session.waitForReplyAndTurnEnd("ENDED_PASS_REPLY", 10_000);
-      expect(gateway.requests.map(chatModelOf)).toEqual(["spacexai/grok-4.7"]);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
       expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("no_pass");
       expect(await session.captureFullScrollback()).not.toContain("Token Pass is active");
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -4116,7 +4116,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(creditsRequestedAt).toBeGreaterThan(0);
       expect(chatRequestAt - creditsRequestedAt).toBeGreaterThanOrEqual(1_500);
       expect(chatRequestAt - creditsRequestedAt).toBeLessThan(4_000);
-      expect(gateway.requests.map(chatModelOf)).toEqual(["spacexai/grok-4.7"]);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
       expect(readFileSync(tracePath, "utf8")).toContain("first prompt sent before the check answered");
 
       // The late answer still counts for the next session. This catalog

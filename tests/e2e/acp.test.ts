@@ -2306,7 +2306,7 @@ describe("acp: model-independent", () => {
           const result = await runPrompt(client, "Which model answers?", TIMEOUT);
           expect(result.promptResult.result.stopReason).toBe("end_turn");
           expect(gateway.requests.map((request) => request.headers.get("ai-language-model-id")))
-            .toEqual([hasPass ? "deepseek/deepseek-v4.1-flash" : "spacexai/grok-4.7"]);
+            .toEqual([hasPass ? "deepseek/deepseek-v4.1-flash" : "google/gemini-4-neon"]);
           expect(gateway.titleRequests.map((request) => request.headers.get("ai-language-model-id")))
             .toEqual([hasPass ? "zai/glm-5.3-flash" : "openai/gpt-5.6-luna"]);
           // The answer is saved for the next run, and the model is not.
@@ -2699,7 +2699,7 @@ describe("acp: model-independent", () => {
       const gateway = startDynamicFakeGateway(_raw => finalText("ACP_TOKEN_PASS_CHECKS_OK"), {
         models: [
           {
-            id: "spacexai/grok-4.7",
+            id: "google/gemini-4-neon",
             type: "language",
             tags: ["tool-use"],
             pricing: { fast: { input: "0.1", output: "0.2" } },
