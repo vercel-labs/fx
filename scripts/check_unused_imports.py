@@ -259,7 +259,6 @@ def unused_imports(root: Path, files: list[str]) -> tuple[list[UnusedImport], li
     return found, unreadable
 
 
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.parse_args(argv)

@@ -149,6 +149,14 @@ class ZigImportsTests(unittest.TestCase):
         self.assertNotIn("\x1b", result.stderr)
         self.assertIn("zig-imports: cannot read src/a\\x07\\x1b[2J.zig", result.stderr)
 
+    def test_a_file_that_is_not_utf8_is_named_safely(self) -> None:
+        (self.repo / "src" / "b\x07\x1b[2J.zig").write_bytes(b"const a = \xff;\n")
+        result = self.imports("src/b\x07\x1b[2J.zig")
+        self.assertEqual(2, result.returncode)
+        self.assertNotIn("\x07", result.stderr)
+        self.assertNotIn("\x1b", result.stderr)
+        self.assertIn("zig-imports: cannot read src/b\\x07\\x1b[2J.zig: it is not UTF-8", result.stderr)
+
     def test_a_file_that_is_not_utf8_fails(self) -> None:
         (self.repo / "src" / "bytes.zig").write_bytes(b"const a = \xff;" + b"\n")
         result = self.imports("src/bytes.zig")
