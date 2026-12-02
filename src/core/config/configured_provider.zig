@@ -297,6 +297,10 @@ fn leave(at: ?*FailurePath) void {
     if (at) |path| path.pop();
 }
 
+// `model_provider.zig` imports this file, so the advice spells the providers
+// out; a test keeps them in the catalog's order.
+const reserved_provider_advice = "gateway, google, codex, and grok are fx's own providers; give the connection another name";
+
 /// What the person does about a setting fx refused with `err`, or null when
 /// `err` is not one the settings parser returns.
 pub fn failure_advice(err: anyerror) ?[]const u8 {
@@ -317,7 +321,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]} where program is a bare name or an absolute path",
         error.InvalidEnvironmentName => "a variable's name uses letters, digits, and _, and does not start with a digit",
         error.InvalidProviderId => "a connection's name starts with a letter and uses letters, digits, _, and -",
-        error.ReservedProviderId => "gateway, codex, and grok are fx's own providers; give the connection another name",
+        error.ReservedProviderId => reserved_provider_advice,
         error.InvalidToolChoiceMode => "tool_choice_mode is omit or send",
         error.InvalidConnectionOption => "this is true or false",
         error.InvalidModelId => "a model id is text with no control characters and no spaces at either end",
@@ -331,7 +335,6 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
 pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]}; a mod's program must stay inside the mod",
-        error.ReservedProviderId => "gateway, google, codex, and grok are fx's own providers; give the connection another name",
         else => failure_advice(err),
     };
 }
@@ -1805,13 +1808,14 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
     try std.testing.expect(!std.mem.eql(u8, &rel.binding_identity(), &changed.binding_identity()));
 }
 
-// `model_provider.zig` imports this file, so the advice spells the providers
-// out; the test keeps them in the catalog's order.
-test "the mod reserved-name advice names fx's providers in catalog order" {
+test "the reserved-name advice names fx's providers in catalog order, for settings and for mods" {
     const provider_catalog = @import("../auth/provider_catalog.zig");
-    const advice = mod_failure_advice(error.ReservedProviderId).?;
-    var at: usize = 0;
-    for (provider_catalog.provider_names) |name| {
-        at = (std.mem.findPos(u8, advice, at, name) orelse return error.TestUnexpectedResult) + name.len;
+    const settings_advice = failure_advice(error.ReservedProviderId).?;
+    const mod_advice = mod_failure_advice(error.ReservedProviderId).?;
+    for ([_][]const u8{ settings_advice, mod_advice }) |advice| {
+        var at: usize = 0;
+        for (provider_catalog.provider_names) |name| {
+            at = (std.mem.findPos(u8, advice, at, name) orelse return error.TestUnexpectedResult) + name.len;
+        }
     }
 }
