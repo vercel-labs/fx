@@ -1313,15 +1313,24 @@ fn reuseOpenSession(
 /// Sets the hooks the session's next turn reports to. Turns read them as
 /// they start, under the same lock, and subagents under the authority lock.
 fn setObserverHooks(session: *server.ActiveSessionState, observer_hooks: ?libfx_hooks.Config) void {
-    session.waiting_prompts.lock();
-    defer session.waiting_prompts.unlock();
-    // The session's subagents read them under the authority lock.
+    // The main record is held first: its hold takes the audience lock, and its unlock may send the
+    // list of clients, which is no work for the line lock to wait on (see `session_write_mutex`
+    // in server.zig for the order).
     const main_record = server.holdMain(session);
     defer main_record.drop();
+    server.lockLine(session);
+    defer session.waiting_prompts.unlock();
+    // The session's subagents read them under the authority lock.
     const state = main_record;
     state.host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
     defer state.host.subagent_authority_mutex.unlock(io_mod.getIo());
     session.observer_hooks = observer_hooks;
+}
+
+/// Test only: `setObserverHooks`, for the lock order tests in server.zig.
+pub fn setObserverHooksForTest(session: *server.ActiveSessionState, observer_hooks: ?libfx_hooks.Config) void {
+    if (comptime !builtin.is_test) return;
+    setObserverHooks(session, observer_hooks);
 }
 
 /// Adds the project's MCP servers after the request's own, and the user's profile servers too when the client sets
@@ -1982,14 +1991,15 @@ fn parseListCursor(raw: []const u8) !session_store.ResumableSessionContinuation 
 /// also waits for the replay. Returns false, without replaying, when a turn holds the
 /// slot.
 fn replayHistoryIfIdle(session: *server.ActiveSessionState, alloc: Allocator, sources: *runtime_tool_presentation.ReplayedSavedOutputSources) !bool {
-    // The hold is taken before the line lock: the audience lock must not be taken under it.
+    // The hold is taken before the line lock, so the list of clients its unlock may send is not
+    // written under the line lock (see `session_write_mutex` in server.zig for the order).
     const main = server.holdMain(session);
     defer main.drop();
     if (session.v2 != null) {
         try sendActiveHistoryUpdates(main, session, alloc, sources);
         return true;
     }
-    session.waiting_prompts.lock();
+    server.lockLine(session);
     defer session.waiting_prompts.unlock();
     if (session.prompt != null) return false;
     try sendActiveHistoryUpdates(main, session, alloc, sources);

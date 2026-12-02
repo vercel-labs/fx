@@ -100,8 +100,10 @@
 # AgentRuntimeDeps.emit: in order, every event, and its lent payload freed
 # once, by the loop; and what the client sees of the turn: one turn at a
 # time, one end, each ask resolved once, each tool result after its call,
-# nothing after the end, a cancel that ends the turn, and, in libfx mode, a
-# cancel that hands the queued steers back. turn-events.cfg is fx acp and fx
+# nothing after the end, a cancel that ends the turn as cancelled, a loop that
+# emits nothing after a cancel but the end and its open call's end, a
+# cancelled turn that ends (a temporal property, under LiveSpec's fairness),
+# and, in libfx mode, a cancel that hands the queued steers back. turn-events.cfg is fx acp and fx
 # ask, turn-events-queued.cfg the TUI, and turn-events-libfx.cfg the Node
 # addon and fx-core.wasm. turn-events-today.cfg is fx before emit, whose
 # push_event and push_diff_block took the loop's payload (LoopFrees). Each
@@ -118,11 +120,17 @@
 #   answer-twice      a cancel resolves the ask, and its answer counts    AskResolvedOnce
 #   result-first      the first call's result comes before the call       ResultAfterCall
 #   late-event        text comes after the end                            NothingAfterEnd
-#   cancel-ignored    the loop runs on after a cancel                     CancelEnds
+#   cancel-as-done    the end of a cancelled turn says it is done         CancelEnds
 #   drop-steers       a cancelled libfx turn drops its queued steers      CancelHandsBack
+#   cancel-late       the loop runs the rest of the turn after a cancel   StopsAfterCancel
+#   cancel-hang       the loop emits nothing after a cancel, not the end  CancelledTurnEnds
+#   no-end            the loop never emits the end                        CancelledTurnEnds
+#   result-twice      the loop emits each tool_end twice                  ResultAfterCall
 #
-# Each of the last seven also has a turn-events-mutation-<name>-others.cfg,
-# which must pass: the defect breaks only the rule it names.
+# Each of the last eleven also has a turn-events-mutation-<name>-others.cfg,
+# which must pass: the defect breaks only the rule it names. cancel-hang and
+# no-end break a temporal property, so their configs check it alone and
+# expect "temporal".
 #
 # TurnEventsTrace.tla checks turns of the built fx binary against that model,
 # after TurnEventsRules.tla checks each turn against the rules of
@@ -211,8 +219,16 @@ MCTurnEvents turn-events-mutation-result-first ResultAfterCall
 MCTurnEvents turn-events-mutation-result-first-others -
 MCTurnEvents turn-events-mutation-late-event NothingAfterEnd
 MCTurnEvents turn-events-mutation-late-event-others -
-MCTurnEvents turn-events-mutation-cancel-ignored CancelEnds
-MCTurnEvents turn-events-mutation-cancel-ignored-others -
+MCTurnEvents turn-events-mutation-cancel-as-done CancelEnds
+MCTurnEvents turn-events-mutation-cancel-as-done-others -
 MCTurnEvents turn-events-mutation-drop-steers CancelHandsBack
 MCTurnEvents turn-events-mutation-drop-steers-others -
+MCTurnEvents turn-events-mutation-cancel-late StopsAfterCancel
+MCTurnEvents turn-events-mutation-cancel-late-others -
+MCTurnEvents turn-events-mutation-cancel-hang temporal
+MCTurnEvents turn-events-mutation-cancel-hang-others -
+MCTurnEvents turn-events-mutation-no-end temporal
+MCTurnEvents turn-events-mutation-no-end-others -
+MCTurnEvents turn-events-mutation-result-twice ResultAfterCall
+MCTurnEvents turn-events-mutation-result-twice-others -
 VERDICTS
