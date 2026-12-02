@@ -13,7 +13,7 @@
 (* Rules (Rules = TRUE):                                                   *)
 (*  - fx sends a prompt that starts a turn to every other client that has *)
 (*    the session open, and never back to its sender. Steers, which every *)
-(*    client sees, are in AcpPromptDelivery.                              *)
+(*    client sees, are not modeled here.                                   *)
 (*  - fx sends a permission request to every client that has the session  *)
 (*    open, and to one that opens it while the request waits. The first   *)
 (*    answer decides; fx cancels the request on the others and ignores    *)
@@ -228,4 +228,9 @@ ClosedQuiet == \A c \in Conns : ~open[c] => chan[c] = <<>>
 
 \* A session/cancel that comes from a client with the session open stops the turn.
 StopEffect == [][ (\E c \in Conns : open[c] /\ turn # None /\ Cancel(c)) => turn' = None ]_vars
+
+\* A session/cancel from a client that has closed the session does not change
+\* the turn: the client doesn't have the session open, so fx ignores its stop.
+\* (An action property: it is checked on every step.)
+ClosedNoStop == [][ (\E c \in Conns : ~open[c] /\ Cancel(c)) => UNCHANGED turn ]_vars
 =============================================================================
