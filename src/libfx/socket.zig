@@ -154,10 +154,9 @@ pub const HostOptions = struct {
     presentation: Presentation,
 };
 
-/// The host's socket. It reads only its arguments. Two fields stay unset:
-/// `confirm_session_writer`, which no host sets since the v1 session store
-/// went, and `recovery_checkpoint`, which only ACP's libfx journal sets and
-/// which comes with ACP's move onto the builder.
+/// The host's socket. It reads only its arguments. One field stays unset:
+/// `recovery_checkpoint`, which only ACP's libfx journal sets and which comes
+/// with ACP's move onto the builder.
 pub fn build(core: Core, cfg: SocketConfig, opts: HostOptions) Socket {
     var socket: Socket = .{
         .ctx = core.ctx,

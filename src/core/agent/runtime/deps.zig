@@ -380,10 +380,6 @@ pub const AgentRuntimeDeps = struct {
     /// turn had not reached yet before the action runs (D98). Never fails
     /// the call.
     reach_workspace: ?*const fn (ctx: *anyopaque, dir: []const u8, tool_name: []const u8) void = null,
-    /// Confirms, without writing, that this process still owns the saved
-    /// session after a main-model completion and before its tool calls run.
-    /// Another process may have taken the session over.
-    confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
     /// The front end's one sink for every `TurnEvent`. The event is lent to
     /// it for the call, so it copies what it keeps

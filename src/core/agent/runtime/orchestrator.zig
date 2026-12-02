@@ -4962,7 +4962,7 @@ fn streamMainCompletion(
     user_hooks: ?*runtime_user_hooks.TurnHooks,
 ) !runtime_gateway_step.StreamResult {
     if (user_hooks) |turn_hooks| turn_hooks.preModelRequest(arena, request.model, request.messages.len);
-    var result = runtime_gateway_step.streamModelCompletion(deps.agent_stream_provider, arena, request) catch |err| {
+    const result = runtime_gateway_step.streamModelCompletion(deps.agent_stream_provider, arena, request) catch |err| {
         if (user_hooks) |turn_hooks| turn_hooks.postModelRequest(arena, request.model, @errorName(err), null, null);
         return err;
     };
@@ -4976,19 +4976,6 @@ fn streamMainCompletion(
             .failed => "failed",
         }, usage.input_tokens, usage.output_tokens);
     }
-    if (result != .completed) return result;
-    const confirm = deps.confirm_session_writer orelse return result;
-    confirm(deps.ctx) catch |err| switch (err) {
-        error.SessionPersistenceUncertain,
-        error.SessionWriterChanged,
-        error.SessionWriterParked,
-        error.SessionCommitFailed,
-        => {
-            result.deinit(arena);
-            return err;
-        },
-        else => debug_trace.logf("agent", "session writer check failed err={s}", .{@errorName(err)}),
-    };
     return result;
 }
 
