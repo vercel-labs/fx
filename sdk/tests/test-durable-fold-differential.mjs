@@ -134,10 +134,37 @@ async function settledLog(agent, sessionId, ready) {
   }
   const entries = await logOf(agent, sessionId);
   const fold = foldSessionLog(entries);
-  throw new Error(`the log never reached the state this scenario waits for: kinds=${JSON.stringify(entries.map(({ entry }) => entry.k))} openTurn=${JSON.stringify(fold.openTurn)} lastTurnId=${fold.lastTurnId} failed=${fold.failed.size}`);
+  throw new Error(`the log never reached the state this scenario waits for: kinds=${JSON.stringify(entries.map(({ entry }) => entry.k))} openTurn=${JSON.stringify(fold.openTurn)} lastTurnId=${fold.lastTurnId} failed=${JSON.stringify([...fold.failed.values()])}`);
 }
 
 const logged = (turn) => { turn.result.catch((error) => console.error(`turn: ${error?.message ?? error}`)); return turn; };
+
+// Waits until the log folds into an open turn, and returns that fold.
+async function awaitOpen(agent, sessionId) {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    const fold = foldSessionLog(await logOf(agent, sessionId));
+    if (fold.openTurn !== null) return fold;
+    await new Promise((done) => setTimeout(done, 25));
+  }
+  throw new Error("the turn never opened");
+}
+
+// A deadline cutting off the open turn's step writes a release that names the
+// turn. Each release continues the chain at the log's head, as a worker's own
+// writes do.
+async function cutOff(agent, sessionId, times) {
+  const log = await agent[durableInternals].openLog(sessionId);
+  for (let index = 0; index < times; index++) {
+    const fold = foldSessionLog(await log.read());
+    await log.append({ k: "release", holder: "deadline", cutoff: fold.openTurn.id, a: fold.head });
+  }
+}
+
+// What a scenario's prepare step means the fold must say: the cut-offs its
+// releases name, and the steers sent into the open turn, in order. A steer is
+// held once the turn took it, or waiting in `steers` until then.
+const noExpectations = { cuts: 0, steers: [] };
+
 const scenarios = [
   {
     name: "one completed turn",
@@ -176,9 +203,46 @@ const scenarios = [
     ready: (_entries, fold) => hung && fold.openTurn !== null,
   },
   {
-    name: "an open turn with a steer stored",
-    start: (session) => { const open = logged(session.prompt("hold")); void session.steer("more context").catch(() => {}); return open; },
-    ready: (entries, fold) => fold.openTurn !== null && entries.some(({ entry }) => entry.k === "input" && entry.type === "steer"),
+    name: "an open turn cut off once",
+    start: (session) => logged(session.prompt("hold")),
+    prepare: async (agent, _session, sessionId) => {
+      await awaitOpen(agent, sessionId);
+      await cutOff(agent, sessionId, 1);
+      return { cuts: 1, steers: [] };
+    },
+    ready: (_entries, fold) => fold.openTurn !== null,
+  },
+  {
+    name: "an open turn cut off twice",
+    start: (session) => logged(session.prompt("hold")),
+    prepare: async (agent, _session, sessionId) => {
+      await awaitOpen(agent, sessionId);
+      await cutOff(agent, sessionId, 2);
+      return { cuts: 2, steers: [] };
+    },
+    ready: (_entries, fold) => fold.openTurn !== null,
+  },
+  {
+    name: "an open turn with two steers stored",
+    start: (session) => logged(session.prompt("hold")),
+    prepare: async (agent, session, sessionId) => {
+      await awaitOpen(agent, sessionId);
+      await session.steer("first steer", { messageId: "steer-1" });
+      await session.steer("second steer", { messageId: "steer-2" });
+      return { cuts: 0, steers: ["steer-1", "steer-2"] };
+    },
+    ready: (_entries, fold) => fold.openTurn !== null && fold.held.length + fold.steers.length === 2,
+  },
+  {
+    name: "an open turn with a steer, then cut off once",
+    start: (session) => logged(session.prompt("hold")),
+    prepare: async (agent, session, sessionId) => {
+      await awaitOpen(agent, sessionId);
+      await session.steer("a steer before the cut", { messageId: "steer-3" });
+      await cutOff(agent, sessionId, 1);
+      return { cuts: 1, steers: ["steer-3"] };
+    },
+    ready: (_entries, fold) => fold.openTurn !== null && fold.held.length + fold.steers.length === 1,
   },
 ];
 
@@ -189,6 +253,7 @@ for (const scenario of scenarios) {
   const session = agent.session();
   const first = scenario.start(session);
   const { sessionId } = await first.accepted;
+  const expect = scenario.prepare ? await scenario.prepare(agent, session, sessionId) : noExpectations;
   const entries = await settledLog(agent, sessionId, scenario.ready).catch((error) => { throw new Error(`${scenario.name}: ${error.message}`); });
   const fold = foldSessionLog(entries);
   const core = await coreOpenAnswer(sessionId, entries);
@@ -198,12 +263,17 @@ for (const scenario of scenarios) {
     lastTurnId: { core: core.lastTurnId ?? null, fold: fold.lastTurnId ?? null },
     turns: { core: core.turns, log: turnEnds(entries) },
     runningCalls: { core: core.runningCalls?.length ?? 0 },
+    cutoffs: { fold: fold.cutoffs, expected: expect.cuts },
+    steers: { fold: [...fold.held, ...fold.steers].sort((a, b) => a.cursor - b.cursor).map((input) => input.messageId), expected: expect.steers },
   };
   results.push({ name: scenario.name, seen });
   assert.equal(seen.resumable.core, seen.resumable.fold, `${scenario.name}: resumable`);
   assert.equal(seen.openTurnId.core, seen.openTurnId.fold, `${scenario.name}: openTurnId`);
   assert.equal(seen.lastTurnId.core, seen.lastTurnId.fold, `${scenario.name}: lastTurnId`);
   assert.equal(seen.turns.core, seen.turns.log, `${scenario.name}: turns`);
+  assert.equal(seen.cutoffs.fold, seen.cutoffs.expected, `${scenario.name}: cutoffs`);
+  // DurableSteer.tla: AtMostOnce and NothingLost. Each steer is taken (held) or waiting, once; the order is the log's.
+  assert.deepEqual(seen.steers.fold, seen.steers.expected, `${scenario.name}: steers`);
 }
 
 for (const result of results) console.log(JSON.stringify(result));
