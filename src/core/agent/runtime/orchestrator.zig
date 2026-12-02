@@ -2,9 +2,9 @@ const std = @import("std");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
-const skill_runtime = @import("../../skills/skills.zig").skill_runtime;
-const skill_contract = @import("../../skills/skills.zig").skill_contract;
-const skill_invocation = @import("../../skills/skills.zig").skill_invocation;
+const skill_runtime = @import("../../../libfx/skills/skills.zig").skill_runtime;
+const skill_contract = @import("../../../libfx/skills/skills.zig").skill_contract;
+const skill_invocation = @import("../../../libfx/skills/skills.zig").skill_invocation;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 // libfx's kernel loads no skills; its hosts send skills as instructions and host tools.

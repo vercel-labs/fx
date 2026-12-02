@@ -20,7 +20,7 @@ const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const read_tool_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
 const mcp_tool_names = @import("../../core/mcp/tool_names.zig");
-const skill_invocation = @import("../../core/skills/skills.zig").skill_invocation;
+const skill_invocation = @import("../../libfx/skills/skills.zig").skill_invocation;
 const session_adapter = @import("../../core/session/session_adapter.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 

@@ -1,17 +1,17 @@
 const std = @import("std");
-const profile_paths = @import("../shared/profile_paths.zig");
-const testing_allocator = @import("../shared/testing_allocator.zig");
-const file_picker_path = @import("../input/file_picker_path.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
-const fuzzy_match = @import("../shared/fuzzy_match.zig");
-const io_mod = @import("../shared/io.zig");
-const list_window = @import("../shared/list_window.zig");
-const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const pathing = @import("../workspace/pathing.zig");
+const profile_paths = @import("../../core/shared/profile_paths.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const file_picker_path = @import("../../core/input/file_picker_path.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
+const fuzzy_match = @import("../../core/shared/fuzzy_match.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const list_window = @import("../../core/shared/list_window.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const pathing = @import("../../core/workspace/pathing.zig");
 const skill_contract = @import("skill_contract.zig");
-const context_limits = @import("../config/context_limits.zig");
+const context_limits = @import("../../core/config/context_limits.zig");
 const build_options = @import("build_options");
-const mods = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
+const mods = if (build_options.libfx) struct {} else @import("../../core/mods/mods.zig");
 
 /// The pins one loader holds (`mods/mod_pins.zig`). Empty in libfx, which has no mods.
 pub const ModPinsSet = if (build_options.libfx) struct {} else mods.ModPins;
@@ -26,10 +26,10 @@ pub const ModSkillRoots = if (build_options.libfx) struct {
         self.* = .{};
     }
 } else mods.ModRoots;
-const sort_utils = @import("../shared/sort_utils.zig");
-const tool_result_limits = @import("../tooling/tool_result_limits.zig");
-const text_utils = @import("../shared/text_utils.zig");
-const testing_fifo = @import("../shared/testing_fifo.zig");
+const sort_utils = @import("../../core/shared/sort_utils.zig");
+const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
+const testing_fifo = @import("../../core/shared/testing_fifo.zig");
 
 const Allocator = std.mem.Allocator;
 const catalog_notice_name_count: usize = 8;

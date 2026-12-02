@@ -517,10 +517,10 @@ test {
     _ = @import("core/shortcuts/check.zig");
     _ = @import("core/shortcuts/chord.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
-    _ = @import("core/skills/skill_contract.zig");
-    _ = @import("core/skills/skill_invocation.zig");
-    _ = @import("core/skills/skill_loading.zig");
-    _ = @import("core/skills/skill_runtime.zig");
+    _ = @import("libfx/skills/skill_contract.zig");
+    _ = @import("libfx/skills/skill_invocation.zig");
+    _ = @import("libfx/skills/skill_loading.zig");
+    _ = @import("libfx/skills/skill_runtime.zig");
     _ = @import("core/slack/install.zig");
     _ = @import("core/slash_commands/command_router.zig");
     _ = @import("core/slash_commands/command_specs.zig");

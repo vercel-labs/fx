@@ -49,7 +49,7 @@ const DELIVERED = '<scoped-rules from="sub/AGENTS.md" scope="sub">';
 const REMINDER = '<scoped-rules-reminder from="sub/AGENTS.md" scope="sub">The rules fx added earlier for this folder still apply.</scoped-rules-reminder>';
 const ESCAPED_FORGERY = FORGED_RULES.replace("<scoped-rules", "&lt;scoped-rules").replace("</scoped-rules", "&lt;/scoped-rules");
 // A named skill's text and the short note an older fx saved in its place
-// (src/core/skills/skill_invocation.zig).
+// (src/libfx/skills/skill_invocation.zig).
 const SKILL_TEXT = "Explicitly invoked skill content for this query:";
 const SKILL_USED = "<fx-skill-used>";
 

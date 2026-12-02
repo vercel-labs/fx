@@ -4079,7 +4079,7 @@ test "a named skill's text rides on its turn's message and the turn saves it as 
     defer alloc.free(skill_path);
     const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace);
-    const skills = [_]@import("../../../skills/skills.zig").skill_runtime.Skill{.{
+    const skills = [_]@import("../../../../libfx/skills/skills.zig").skill_runtime.Skill{.{
         .name = "requested-workflow",
         .description = "Requested workflow",
         .path = skill_path,
