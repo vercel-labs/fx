@@ -3214,25 +3214,55 @@ describe("acp: model-independent", () => {
   );
 
   test(
-    "session/new advertises no unsupported slash commands",
+    "session/new, session/load, and session/resume advertise only supported slash commands",
     async () => {
       const root = createIsolatedRoot("fx-acp-available-commands-");
-      const gateway = startFakeGateway([]);
+      const gateway = startFakeGateway([finalText("Saved turn.")]);
       try {
         client = await AcpClient.create({
           cwd: root.workspace,
           env: fakeGatewayEnv(root, gateway),
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
-        await client.request("session/new", {}, 2);
+        const created = await client.request("session/new", {}, 2) as any;
+        const sessionId = created.result.sessionId as string;
         const notification = await client.readLine() as any;
         expect(notification.method).toBe("session/update");
         expect(notification.params.update.sessionUpdate).toBe("available_commands_update");
-        const commandNames = notification.params.update.availableCommands.map(
-          (command: any) => command.name,
-        );
-        expect(commandNames).toEqual([]);
-        expect(client.stderr).toBe("");
+        expect(notification.params.update.availableCommands.map((command: any) => command.name)).toEqual(["compact"]);
+
+        expect((await runPrompt(client, "Save one turn.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        await client.close();
+
+        for (const method of ["session/load", "session/resume"] as const) {
+          client = await AcpClient.create({
+            cwd: root.workspace,
+            env: fakeGatewayEnv(root, gateway),
+          });
+          await client.request("initialize", { protocolVersion: 1 }, 10);
+          client.send({
+            jsonrpc: "2.0",
+            id: 11,
+            method,
+            params: { sessionId, cwd: root.workspace, mcpServers: [] },
+          });
+          const updates: any[] = [];
+          while (true) {
+            const message = await client.readLine() as any;
+            if (message.id === 11) {
+              expect(message.error).toBeUndefined();
+              break;
+            }
+            if (message.method === "session/update") {
+              updates.push(message.params.update);
+            }
+          }
+          const commandsUpdate = updates.find((update) => update.sessionUpdate === "available_commands_update");
+          expect(commandsUpdate, method).toBeDefined();
+          expect(commandsUpdate.availableCommands.map((command: any) => command.name), method).toEqual(["compact"]);
+          expect(client.stderr).toBe("");
+          await client.close();
+        }
       } finally {
         await client?.close();
         gateway.stop();
@@ -3821,6 +3851,263 @@ describe("acp: model-independent", () => {
       }
     },
     TIMEOUT * 2,
+  );
+
+  test(
+    "ACP /compact summarizes history without recording /compact as a turn",
+    async () => {
+      const reply = (text: string, usage?: { inputTokens: number; outputTokens: number }) => fakeGatewaySse([
+        { type: "text-delta", id: "answer_1", delta: text },
+        {
+          type: "finish",
+          finishReason: { unified: "stop", raw: "stop" },
+          ...(usage ? { usage: { inputTokens: { total: usage.inputTokens }, outputTokens: { total: usage.outputTokens } } } : {}),
+        },
+      ]);
+      const root = createIsolatedRoot("fx-acp-manual-compact-");
+      writeFileSync(join(root.workspace, "notes.txt"), "ACP_MANUAL_COMPACT_FILE_LINE\n".repeat(3_500));
+      // Turn 1 reads a large file (below the default 80% auto-compact point of
+      // 128,000, so automatic compaction does not fire), requiring model notes
+      // when manual /compact runs while keeping turn 2 unchanged.
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("compact_read_ok", "read_file", { path: "notes.txt" }),
+        reply("Read notes.txt."),
+        reply("Second reply."),
+        reply("Condensed notes from reading notes.txt.", { inputTokens: 120, outputTokens: 35 }),
+        reply("ACP_AFTER_MANUAL_COMPACT"),
+      ], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const sessionId = await startAutoSession(client);
+        expect((await runPrompt(client, "Read notes.txt.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect((await runPrompt(client, "Short follow-up.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+
+        const compact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(compact.promptResult.error).toBeUndefined();
+        expect(compact.promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(4);
+        expect(compact.promptResult.result.usage?.inputTokens).toBe(120);
+        expect(compact.promptResult.result.usage?.outputTokens).toBe(35);
+
+        expect((await runPrompt(client, "Continue after compact.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(5);
+        const postCompactBody = JSON.parse(gateway.requests[4]!.body) as {
+          prompt?: Array<Record<string, unknown>>;
+          input?: Array<Record<string, unknown>>;
+          messages?: Array<Record<string, unknown>>;
+        };
+        const wireMessages = (postCompactBody.prompt ?? postCompactBody.input ?? postCompactBody.messages ?? []).map((entry) => JSON.stringify(entry));
+        const compactIndex = wireMessages.findIndex((text) => text.includes("compacted_conversation"));
+        const keptTurnIndex = wireMessages.findIndex(
+          (text, index) => index > compactIndex && text.includes("Short follow-up.") && !text.includes("compacted_conversation"),
+        );
+        expect(compactIndex).toBeGreaterThanOrEqual(0);
+        expect(keptTurnIndex).toBeGreaterThan(compactIndex);
+        expect(gateway.requests[4]!.body).not.toContain("\"/compact\"");
+        await client.close();
+
+        // Reloading the session replays saved turns without any /compact turn.
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 20);
+        client.send({
+          jsonrpc: "2.0",
+          id: 21,
+          method: "session/load",
+          params: { sessionId, cwd: root.workspace, mcpServers: [] },
+        });
+        const replayedUserTexts: string[] = [];
+        while (true) {
+          const message = await client.readLine() as any;
+          if (message.id === 21) {
+            expect(message.error).toBeUndefined();
+            break;
+          }
+          const update = message.params?.update;
+          if (update?.sessionUpdate === "user_message_chunk" && update.content?.type === "text") {
+            replayedUserTexts.push(update.content.text);
+          }
+        }
+        expect(replayedUserTexts).toEqual([
+          "Read notes.txt.",
+          "Short follow-up.",
+          "Continue after compact.",
+        ]);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP /compact rejects empty or uncompactable sessions without modifying history",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-manual-compact-empty-");
+      const gateway = startFakeGateway([finalText("Short reply."), finalText("Follow-up reply.")], {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        await startAutoSession(client);
+
+        const emptyCompact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(emptyCompact.promptResult.error?.code).toBe(-32600);
+        expect(emptyCompact.promptResult.error?.message).toBe("No context to compact.");
+        expect(gateway.requests).toHaveLength(0);
+
+        expect((await runPrompt(client, "Hello.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        const tinyCompact = await runPrompt(client, "/compact", TIMEOUT);
+        expect(tinyCompact.promptResult.error?.code).toBe(-32600);
+        expect(tinyCompact.promptResult.error?.message).toBe("No context to compact.");
+        expect(gateway.requests).toHaveLength(1);
+
+        // Next turn still sends the untouched first turn without compaction or /compact.
+        expect((await runPrompt(client, "Still here?", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.requests[1]!.body).toContain("Short reply.");
+        expect(gateway.requests[1]!.body).not.toContain("compacted_conversation");
+        expect(gateway.requests[1]!.body).not.toContain("\"/compact\"");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/cancel stops an in-flight /compact cleanly and rejects steered /compact",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-manual-compact-cancel-");
+      writeFileSync(join(root.workspace, "big.txt"), "ACP_CANCEL_COMPACT_LINE\n".repeat(4_000));
+      let requestCount = 0;
+      const firstArrived = Promise.withResolvers<void>();
+      const releaseFirst = Promise.withResolvers<void>();
+      const compactArrived = Promise.withResolvers<void>();
+      const releaseCompact = Promise.withResolvers<void>();
+      const gateway = startDynamicFakeGateway(async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          firstArrived.resolve();
+          await releaseFirst.promise;
+          return fakeGatewayToolCall("compact_read_1", "read_file", { path: "big.txt" });
+        }
+        if (requestCount === 2) {
+          return finalText("Read big.txt successfully.");
+        }
+        if (requestCount === 3) {
+          return finalText("Second turn complete.");
+        }
+        if (requestCount === 4) {
+          compactArrived.resolve();
+          await releaseCompact.promise;
+          return finalText("Summary should be cancelled.");
+        }
+        return finalText("Post-cancel follow-up.");
+      }, {
+        models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000 }],
+      });
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: fakeGatewayEnv(root, gateway),
+        });
+        const sessionId = await startAutoSession(client);
+
+        // Start a turn, hold its gateway response, and verify steering /compact is rejected.
+        client.send({
+          jsonrpc: "2.0",
+          id: 30,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text: "Read big.txt." }] },
+        });
+        await firstArrived.promise;
+        client.send({
+          jsonrpc: "2.0",
+          id: 31,
+          method: "session/prompt",
+          params: {
+            sessionId,
+            prompt: [{ type: "text", text: "/compact" }],
+            _meta: { fx: { steer: true } },
+          },
+        });
+        const steerResp = await readUntilResponses(client, [31], TIMEOUT);
+        expect(steerResp.responses.get(31)?.error?.code).toBe(-32600);
+        expect(steerResp.responses.get(31)?.error?.message).toBe("Compaction cannot steer a running turn");
+
+        releaseFirst.resolve();
+        const firstDone = await readUntilResponses(client, [30], TIMEOUT);
+        expect(firstDone.responses.get(30)?.result?.stopReason).toBe("end_turn");
+
+        // Add a second turn so turn 1 (with its large read_file tool call) is compacted.
+        expect((await runPrompt(client, "Keep going.", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+
+        // Now run /compact; once the summary model request hits the gateway,
+        // verify steering is rejected promptly, then cancel the compaction.
+        client.send({
+          jsonrpc: "2.0",
+          id: 32,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text: "/compact" }] },
+        });
+        await compactArrived.promise;
+        client.send({
+          jsonrpc: "2.0",
+          id: 34,
+          method: "session/prompt",
+          params: {
+            sessionId,
+            prompt: [{ type: "text", text: "Steer during compact" }],
+            _meta: { fx: { steer: true } },
+          },
+        });
+        const steerDuringCompact = await readUntilResponses(client, [34], TIMEOUT);
+        expect(steerDuringCompact.responses.get(34)?.error?.code).toBe(-32600);
+        expect(steerDuringCompact.responses.get(34)?.error?.message).toBe("Prompt already in progress");
+
+        client.send({ jsonrpc: "2.0", id: 33, method: "session/cancel", params: { sessionId } });
+        const cancelDone = await readUntilResponses(client, [32, 33], TIMEOUT);
+        releaseCompact.resolve();
+        expect(cancelDone.responses.get(32)?.result?.stopReason).toBe("cancelled");
+
+        // Session stays healthy after cancelled compaction and keeps uncompacted history.
+        const followUp = await runPrompt(client, "Still working?", TIMEOUT);
+        expect(followUp.promptResult.result.stopReason).toBe("end_turn");
+        const followUpText = followUp.messages
+          .filter((message) => message.params?.update?.sessionUpdate === "agent_message_chunk")
+          .map((message) => message.params.update.content?.text ?? "")
+          .join("");
+        expect(followUpText).toContain("Post-cancel follow-up.");
+        expect(gateway.requests.at(-1)!.body).toContain("Read big.txt successfully.");
+        expect(gateway.requests.at(-1)!.body).not.toContain("compacted_conversation");
+        expect(client.stderr).toBe("");
+      } finally {
+        releaseFirst.resolve();
+        releaseCompact.resolve();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
   );
 
   test(
