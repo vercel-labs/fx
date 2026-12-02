@@ -39,7 +39,7 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded" | "a2_withdraw_unshown"
+    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded" | "a2_withdraw_unshown" | "a2_withdraw_unseen"
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
@@ -56,7 +56,8 @@ ASSUME Mutant \in {
     "a2_handback_withdraws",
     "a2_merge_withdraw_first",
     "a2_waiting_unrecorded",
-    "a2_withdraw_unshown"
+    "a2_withdraw_unshown",
+    "a2_withdraw_unseen"
 }
 
 Prompts == 1..MaxPrompts
@@ -99,14 +100,16 @@ VARIABLES
     pendingRestoreWithdraw, \* Seq(Prompts): Design A2 restored ids awaiting withdrawn batch
     pendingRestoreComposer, \* Seq(Prompts): Mutant a2_withdraw_before_composer awaiting composer fill
     mergedInto,             \* [Prompts -> Prompts \cup {None}]: the record MergeGroup moved each id into
-    unshown                 \* SUBSET Prompts: restored ids whose notice never reached the client
+    unshown,                \* SUBSET Prompts: restored ids whose notice never reached the client
+    seenRestore             \* SUBSET Prompts: restored ids the person has seen (drawn or sent)
 
 vars == <<
     memQueue, composer, log, pendingFile, delivered, screen, everShown,
     withdrawn, restoredToComposer, failedAccept, notices, turnOpen, crashed,
     inSession, afterRestart, submitted, acceptedOrder, crashes, switches,
     ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
-    pendingRestoreWithdraw, pendingRestoreComposer, mergedInto, unshown
+    pendingRestoreWithdraw, pendingRestoreComposer, mergedInto, unshown,
+    seenRestore
 >>
 
 -----------------------------------------------------------------------------
@@ -188,6 +191,7 @@ TypeOK ==
     /\ Len(pendingRestoreComposer) <= MaxPrompts
     /\ mergedInto \in [Prompts -> Prompts \cup {None}]
     /\ unshown \subseteq Prompts
+    /\ seenRestore \subseteq Prompts
 
 Init ==
     /\ memQueue = <<>>
@@ -217,6 +221,7 @@ Init ==
     /\ pendingRestoreComposer = <<>>
     /\ mergedInto = [id \in Prompts |-> None]
     /\ unshown = {}
+    /\ seenRestore = {}
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -729,14 +734,35 @@ ResumeSession ==
     /\ ~inSession
     /\ Reopen(FALSE)
 
-(* Step 2 of Design A2 restore: write input_withdrawn batch after composer   *)
-(* already holds the restored prompts.                                      *)
+(* Step 2 of Design A2 restore: the person sees the restored prompts. The   *)
+(* TUI draws them in the composer, in a frame that it commits               *)
+(* (`src/core/app/app_session_runtime.zig` `finishWithdrawalAfterFrame`),   *)
+(* and fx acp sends its notice (`src/acp/sessions.zig`                      *)
+(* `notifyPendingAcceptedInputs`).                                          *)
+ShowRestored ==
+    /\ ~crashed
+    /\ inSession
+    /\ Design = "a2"
+    /\ pendingRestoreWithdraw # <<>>
+    /\ ~(Range(pendingRestoreWithdraw) \subseteq seenRestore)
+    /\ seenRestore' = seenRestore \cup Range(pendingRestoreWithdraw)
+    /\ UNCHANGED <<memQueue, composer, log, pendingFile, delivered, screen, everShown,
+                   withdrawn, restoredToComposer, failedAccept, notices, turnOpen, crashed,
+                   inSession, afterRestart, submitted, acceptedOrder, crashes, switches,
+                   ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
+                   pendingRestoreWithdraw, pendingRestoreComposer, mergedInto, unshown>>
+
+(* Step 3 of Design A2 restore: write input_withdrawn batch after the       *)
+(* person has seen the restored prompts. The mutant a2_withdraw_unseen      *)
+(* writes it as soon as the composer holds them, as the TUI did before,     *)
+(* so a crash before the next frame lost prompts nobody saw.                *)
 FinishRestoreWithdraw ==
     /\ ~crashed
     /\ inSession
     /\ inFlight.kind = "none"
     /\ Design = "a2"
     /\ pendingRestoreWithdraw # <<>>
+    /\ Mutant = "a2_withdraw_unseen" \/ Range(pendingRestoreWithdraw) \subseteq seenRestore
     /\ log' = log \o [i \in 1..Len(pendingRestoreWithdraw) |->
                         LogRec("withdrawn", "none", pendingRestoreWithdraw[i])]
     /\ restoredToComposer' = restoredToComposer \cup Range(pendingRestoreWithdraw)
@@ -813,9 +839,10 @@ InputNext ==
     \/ FinishRestoreComposer
 
 Next ==
-    \/ InputNext /\ UNCHANGED <<mergedInto, unshown>>
-    \/ \E new \in Prompts : MergeGroup(new) /\ UNCHANGED unshown
-    \/ RestoreShowFails
+    \/ InputNext /\ UNCHANGED <<mergedInto, unshown, seenRestore>>
+    \/ \E new \in Prompts : MergeGroup(new) /\ UNCHANGED <<unshown, seenRestore>>
+    \/ RestoreShowFails /\ UNCHANGED seenRestore
+    \/ ShowRestored
 
 Spec == Init /\ [][Next]_vars
 
@@ -833,7 +860,7 @@ LogPending(id) == HasAccepted(log, id) /\ ~HasDelivered(log, id) /\ ~HasWithdraw
 \* An id MergeGroup replaced lives on in the record it moved into.
 RECURSIVE Covered(_)
 Covered(id) ==
-    \/ Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in restoredToComposer)
+    \/ Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in restoredToComposer /\ id \in seenRestore)
     \/ (id \in unshown /\ LogPending(id))
     \/ (mergedInto[id] # None /\ Covered(mergedInto[id]))
 

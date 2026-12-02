@@ -109,8 +109,9 @@ TraceNext ==
     /\ UNCHANGED <<mergedInto, unshown>>
     /\ k < Len(Observed)
     /\ \E o \in {Observed[k + 1]} :
-         \/ (Precursor(o) /\ UNCHANGED k)
-         \/ (Step(o) /\ Match(o)' /\ k' = k + 1)
+         \/ (Precursor(o) /\ UNCHANGED <<k, seenRestore>>)
+         \/ (o.op \in {"restart", "resume"} /\ ShowRestored /\ UNCHANGED k)
+         \/ (Step(o) /\ UNCHANGED seenRestore /\ Match(o)' /\ k' = k + 1)
 
 TraceSpec == TraceInit /\ [][TraceNext]_traceVars
 

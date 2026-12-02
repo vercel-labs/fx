@@ -303,6 +303,17 @@ async function endFx(session: InstanceType<typeof TmuxSession>, signal: "SIGKILL
   await session.kill();
 }
 
+/// fx withdraws a restored prompt from the log once a frame has drawn it in the composer, a moment after
+/// the pane shows it, so a restart or resume observation waits for that record.
+async function waitForRestoreWithdrawn(home: string, sessionId: string, pane: string, prompts: PromptSpec[]): Promise<void> {
+  const shown = prompts.filter((p) => composerText(pane).includes(p.text)).map((p) => p.id);
+  if (shown.length === 0) return;
+  await waitForCondition(
+    () => shown.every((id) => readLogSnapshot(home, sessionId).withdrawnIds.includes(id)),
+    "restored prompts withdrawn after a frame drew them",
+  );
+}
+
 async function waitForCondition(predicate: () => boolean, description: string, timeout = PANE_WAIT_TIMEOUT): Promise<void> {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline) {
@@ -544,6 +555,7 @@ test.skipIf(!tmuxAvailable())(
         () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "turn_committed"),
         "resumed turn committed on disk",
       );
+      await waitForRestoreWithdrawn(fixture.home, sessionId, resumed.pane, prompts);
       observations.push(
         observe({
           op: "restart",
@@ -658,6 +670,7 @@ test.skipIf(!tmuxAvailable())(
         () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "turn_committed"),
         "resumed turn committed",
       );
+      await waitForRestoreWithdrawn(fixture.home, sessionId, resumed.pane, prompts);
       const restartObs = observe({
         op: "restart",
         id: 0,
@@ -813,6 +826,7 @@ test.skipIf(!tmuxAvailable())(
       active = second.session;
       const resumed = await waitForResumedPaneSettled(active, deliveredReply, null, "UNEXPECTED_RESUME");
       expect(resumeReqCount).toBe(0);
+      await waitForRestoreWithdrawn(fixture.home, sessionId, resumed.pane, prompts);
       observations.push(
         observe({
           op: "restart",
@@ -921,6 +935,7 @@ test.skipIf(!tmuxAvailable())(
         () => (logLines(fixture.home, sessionId) as any[]).some((l) => l.kind === "turn_committed"),
         "resumed turn committed",
       );
+      await waitForRestoreWithdrawn(fixture.home, sessionId, resumed.pane, prompts);
       observations.push(
         observe({
           op: "restart",
@@ -1045,6 +1060,7 @@ test.skipIf(!tmuxAvailable())(
         () => (logLines(fixture.home, firstSessionId) as any[]).some((l) => l.kind === "turn_committed"),
         "resumed session settled on disk",
       );
+      await waitForRestoreWithdrawn(fixture.home, firstSessionId, resumed.pane, prompts);
       observations.push(
         observe({
           op: "resume",
