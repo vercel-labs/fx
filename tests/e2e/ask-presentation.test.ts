@@ -773,6 +773,52 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY stdout names each command by its program, also when the secret mask changes its arguments",
+    async () => {
+      // A message with escaped quotes after a key name the secret mask reads,
+      // and a command with a secret before it: their rows read as the TUI's
+      // and a resumed session's do, not as core's raw status line.
+      const message =
+        "Reviewer: fix the trace mask now. A double-quoted value (for example API_KEY=\\\"...\\\") stays in plain text.";
+      for (const width of [60, 120]) {
+        const root = createRoot();
+        mkdirSync(join(root.workspace, "rexboard"));
+        writeFileSync(join(root.workspace, "rexboard", "send.sh"), 'echo "sent to $1"\n');
+        const gateway = startFakeGateway([
+          fakeGatewayToolCall("send_message", "shell", {
+            action: "run",
+            command: `sh ./rexboard/send.sh 925 "${message}" | tail -1;`,
+          }),
+          fakeGatewayToolCall("send_secret", "shell", {
+            action: "run",
+            command: 'API_KEY=FAKEVALUE1234567890abc sh ./rexboard/send.sh 926 "hi there"',
+          }),
+          fakeGatewayFinalText("Both messages are sent."),
+        ]);
+        gateways.push(gateway);
+        const session = await TmuxSession.create({
+          isolated: true,
+          cmd: terminalCommand(["ask", "--yolo", "--no-save", "Send both messages."]),
+          cwd: root.workspace,
+          env: gatewayEnv(root.home, gateway),
+          width,
+          height: 40,
+          remainOnExit: true,
+        });
+        sessions.push(session);
+        await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+        const rows = (await session.capturePane())
+          .split("\n")
+          .map((line) => line.trimEnd())
+          .filter((line) => /^[●├└] /.test(line));
+        // Both run the same script, so one row counts them.
+        expect({ width, rows }).toEqual({ width, rows: ["● Running sh send.sh · 2 calls"] });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "ask in a terminal stream error after a partial line keeps the committed text once",
     async () => {
       const root = createRoot();
