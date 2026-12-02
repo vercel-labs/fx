@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const credentials = @import("../auth/credentials.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
 const gateway_provider = @import("../gateway/gateway_provider.zig");
 const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_check = @import("../gateway/token_pass_check.zig");
@@ -16,6 +17,7 @@ const config_runtime = @import("../config/config_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const session_commands = @import("../session/session_commands.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 const State = token_pass_check.State;
@@ -246,10 +248,21 @@ pub fn Runtime(comptime App: type) type {
                 // The transcript said Token Pass is active; say what changed.
                 const body = try app.alloc.print("Token Pass is not active, so fx uses {s}. Change it with /model.", .{target});
                 defer app.alloc.free(body);
-                try app.writeDomainNotice(.{ .topic = "", .tone = .neutral, .body = body }, true);
+                try pushFirstInstanceNotice(app, body);
                 state.default_noted = false;
             }
             try noteStartModel(app);
+        }
+
+        /// Queues a start-model notice on the first instance's own worker, so
+        /// it shows in that instance's transcript and never on the screen of
+        /// another instance. The queue holds it while the instance is hidden.
+        fn pushFirstInstanceNotice(app: *App, body: []const u8) !void {
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+                .topic = "",
+                .tone = .neutral,
+                .body = body,
+            });
         }
 
         /// Says in the transcript that the session runs the Token Pass
@@ -260,11 +273,7 @@ pub fn Runtime(comptime App: type) type {
             const state = &app.token_pass_check;
             const model_is_default = std.mem.eql(u8, provider_runtime.modelOf(app, &app.main_agent), token_pass.default_model);
             if (!state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, model_is_default)) return;
-            try app.writeDomainNotice(.{
-                .topic = "",
-                .tone = .neutral,
-                .body = token_pass.default_model_notice,
-            }, true);
+            try pushFirstInstanceNotice(app, token_pass.default_model_notice);
             // Marked only once written: a notice that failed is tried again,
             // and the "not active" line above never follows one the
             // transcript does not show.
@@ -288,8 +297,10 @@ test "token pass check: a Token Pass notice that could not be written counts as 
         fail_notice: bool = true,
         notices: usize = 0,
 
-        pub fn writeDomainNotice(self: *@This(), notice: anytype, _: bool) !void {
+        pub fn pushWorkerEvent(self: *@This(), event: anytype) !void {
             if (self.fail_notice) return error.InjectedNoticeFailure;
+            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+            const notice = event.semantic_notice;
             try std.testing.expectEqualStrings(token_pass.default_model_notice, notice.body);
             self.notices += 1;
         }
@@ -320,6 +331,7 @@ const ClosedFirstStartFakeApp = struct {
     } = .{},
     token_pass_check: State = .{ .heard = true },
     main_agent: @import("../agents/agents.zig").Agent = .{},
+    screen_owner: ?*@import("../agents/agents.zig").Agent = null,
     instances: struct {
         first_open: bool = true,
         seed: struct {
@@ -369,6 +381,35 @@ test "token pass check: a closed first instance writes no start-model notice" {
 
     try std.testing.expectEqual(@as(usize, 0), app.notices);
     try std.testing.expect(!app.token_pass_check.default_noted);
+}
+
+test "token pass check: the start model goes to the first instance while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{ .token_pass_check = .{ .heard = true } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try alloc.dupe(u8, "shown/model"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+
+    // The first instance takes the start model and its notice; the instance on show keeps its own model and writes nothing.
+    try std.testing.expectEqualStrings(token_pass.default_model, app.selected_model.items);
+    try std.testing.expectEqualStrings("shown/model", shown.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings(token_pass.default_model_notice, events.items[0].semantic_notice.body);
 }
 
 test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
