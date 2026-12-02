@@ -7,6 +7,7 @@ const text_utils = @import("../shared/text_utils.zig");
 const tool_args = @import("tool_args.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_presentation = @import("tool_presentation.zig");
+const toolbox = @import("toolbox.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -484,12 +485,12 @@ pub fn openedRecord(arena: Allocator, head: []const u8) Allocator.Error!?types.O
 
 fn namedCall(tool: []const u8, args: std.json.ObjectMap) ?types.OpenedRecord {
     if (types.isMcpToolName(tool)) return withTarget(.mcp, tool);
-    if (std.mem.eql(u8, tool, "toolbox")) {
+    if (toolbox.isCall(tool)) {
         const run = tool_args.optionalStringArg(args, "run") orelse return null;
         if (types.isMcpToolName(run)) return withTarget(.mcp, run);
         // A built-in tool the toolbox ran is named as a direct call of it.
         const inner = args.get("arguments") orelse return null;
-        if (inner != .object or std.mem.eql(u8, run, "toolbox")) return null;
+        if (inner != .object or toolbox.isCall(run)) return null;
         return namedCall(run, inner.object);
     }
     const naming = namingArgument(tool) orelse return null;

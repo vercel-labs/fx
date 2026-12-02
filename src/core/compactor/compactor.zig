@@ -170,6 +170,11 @@ pub const Request = struct {
     /// The toolbox menu the conversation sends. The checkpoint keeps it, so
     /// a resume after the compaction sends it too (D103).
     toolbox_menu: ?ToolboxMenu = null,
+    /// The name a call has when it is fx's toolbox tool, whose calls open and
+    /// run skills and MCP tools (`toolbox.call_name`), or null in a build
+    /// without it, where a host's own tool may have the name: its calls are
+    /// that tool's, and open or run nothing.
+    toolbox_name: ?[]const u8,
     /// The effort the conversation's requests named, for a model that takes
     /// effort changes as messages. A provider block keeps it (D106).
     reasoning_anchor: ?[]const u8 = null,
@@ -298,6 +303,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .conversation_room = if (caller.sends_after_conversation) request.size.roomAfterConversation() else null,
         .max_text_tokens = request.size.compactedTokens(chosen_fx.kept_used),
         .counter = if (counts) &counter else null,
+        .toolbox_name = request.toolbox_name,
         .instructions = request.instructions,
     }, summarizer.model(), request.records) catch |err| {
         if (err == error.Cancelled) trace.log(false, "compaction cancelled; dropping its summary work requests_sent={d}", .{summarizer.summaries});
@@ -415,6 +421,7 @@ fn compactWithProvider(
         .kept = try turnsFrom(out, chosen.kept, request.append_messages),
         .max_text_tokens = request.size.compactedTokens(chosen.kept_used),
         .notes = false,
+        .toolbox_name = request.toolbox_name,
     }, summarizer.model(), request.records);
     defer exact.deinit();
     const older: ?[]const types.ChatMessage = if (chosen.splitsLastTurn()) null else older: {
@@ -669,6 +676,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
     var result = (try compact(std.testing.allocator, std.testing.allocator, .{
         .history = &history,
         .append_messages = Refusing.appendNothing,
+        .toolbox_name = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -689,6 +697,7 @@ test "fx's own summary counts the raw turns it keeps, as a resumed session count
     var everything = (try compact(std.testing.allocator, std.testing.allocator, .{
         .history = &history,
         .append_messages = Refusing.appendNothing,
+        .toolbox_name = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
@@ -733,6 +742,7 @@ test "a provider's block counts the raw turns it keeps, as fx's own summary does
     var result = (try compact(std.testing.allocator, std.testing.allocator, .{
         .history = &history,
         .append_messages = Provider.appendNothing,
+        .toolbox_name = null,
         .size = .{ .compact_at_tokens = 100_000, .usable_tokens = 120_000 },
         .caller = .{
             .context = &unused,
