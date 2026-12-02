@@ -389,10 +389,7 @@ fn fuzzGatewayBaseUrl(_: void, smith: *std.testing.Smith) anyerror!void {
     const text = try warningText(alloc, with_secret, .invalid_url);
     defer alloc.free(text);
     try expectOneSafeLine(text);
-    std.testing.expect(std.mem.find(u8, text, fuzz_secret) == null) catch |err| {
-        std.debug.print("value {f} shown as {f}\n", .{ std.zig.fmtString(with_secret), std.zig.fmtString(text) });
-        return err;
-    };
+    try std.testing.expect(std.mem.find(u8, text, fuzz_secret) == null);
 }
 
 fn expectOneSafeLine(text: []const u8) !void {
