@@ -32,6 +32,7 @@ const TRACE_CFG = [
   "CONSTANTS",
   "    Profiles <- TProfiles",
   "    Values <- TValues",
+  "    ActionFrom = \"live\"",
   "INIT TraceInit",
   "NEXT TraceNext",
   "INVARIANT NotDone",

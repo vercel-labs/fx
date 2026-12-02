@@ -2493,15 +2493,24 @@ pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: Fol
     // answers it, because the client is still there to read the answer; an ended input has no reader.
     // The withdrawal takes the line lock, so it runs before the audience hold. A member that leaves in
     // between makes this leaver the last one, and the close then answers its input the same way.
-    if (othersRemain(session, state.connection_id)) withdrawFollowerInput(ownMember(state, session), session, leave);
-    var audience = lockAudience(session);
-    defer audience.unlock();
-    // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
-    // the record that left last (`mainLocked`), so its input must already say that it has ended.
-    if (leave == .left) {
-        if (findMemberLocked(session, state.connection_id)) |member| markInputEndedLocked(member);
-    }
-    return removeMemberLocked(session, state.connection_id);
+    const others_before = othersRemain(session, state.connection_id);
+    if (others_before) withdrawFollowerInput(ownMember(state, session), session, leave);
+    if (comptime builtin.is_test) if (leave_window_hook) |hook| hook(session);
+    const remains = blk: {
+        var audience = lockAudience(session);
+        defer audience.unlock();
+        // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
+        // the record that left last (`mainLocked`), so its input must already say that it has ended.
+        if (leave == .left) {
+            if (findMemberLocked(session, state.connection_id)) |member| markInputEndedLocked(member);
+        }
+        break :blk removeMemberLocked(session, state.connection_id);
+    };
+    // A client that joined between the check above and the audience hold is a member now, and its turn
+    // would take this leaver's waiting input. The line lock comes before the audience lock, so the
+    // withdrawal runs after the hold, with the leaver's membership still in place.
+    if (remains and !others_before) withdrawFollowerInput(ownMember(state, session), session, leave);
+    return remains;
 }
 
 /// Whether `session` lists `connection_id` and at least one other member. Takes `audience_mutex`.
@@ -2937,7 +2946,7 @@ fn enableSubagentHostV2(active: *ActiveSessionState, v2: *session_adapter.Sessio
     active.subagent_host = subagent_tool_host.Runtime.create(
         alloc,
         children,
-        .{ .context = active, .resolve_fn = resolveSubagentAuthority },
+        .{ .context = active, .resolve_fn = resolveSubagentAuthority, .parent_permission_mode_fn = acpParentPermissionMode },
         .{ .context = active, .run_fn = prompt_handler.runSubagentChild },
     ) catch |err| {
         debug_trace.logf("acp", "subagent host unavailable session={s} err={s}", .{ active.session_id, @errorName(err) });
@@ -3041,6 +3050,31 @@ pub fn takeReportCall(session: *ActiveSessionState) ?ReportCall {
     defer session.report_mutex.unlock(io_mod.getIo());
     if (session.report_calls.items.len == 0) return null;
     return session.report_calls.orderedRemove(0);
+}
+
+/// The permission mode `session` works in now. `applySessionMode` writes it under `subagent_authority_mutex`,
+/// so this read takes that lock and holds nothing else.
+pub fn liveSessionPermissionMode(host: *Host, session: *ActiveSessionState) types.PermissionMode {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return session.permission_mode;
+}
+
+/// The mode id `session` works in now, read under the same lock. The ids are string literals in the built-in
+/// mode table, so the slice stays valid after the lock is released.
+pub fn liveSessionModeId(host: *Host, session: *ActiveSessionState) []const u8 {
+    host.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+    defer host.subagent_authority_mutex.unlock(io_mod.getIo());
+    return session.mode;
+}
+
+/// The authority resolver's parent mode for `parent_id`: the root session's live mode. A child with no mode of
+/// its own or from its profile follows it on each tool call, as a TUI child follows its root
+/// (`src/core/app/app_session_runtime.zig` subagentParentPermissionMode).
+fn acpParentPermissionMode(raw: ?*anyopaque, _: Allocator, parent_id: []const u8) ?types.PermissionMode {
+    const active: *ActiveSessionState = @ptrCast(@alignCast(raw.?));
+    if (!std.mem.eql(u8, active.session_id, parent_id)) return null;
+    return liveSessionPermissionMode(sessionHost(active), active);
 }
 
 fn resolveSubagentAuthority(
@@ -4801,7 +4835,7 @@ fn decideLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Messa
     defer if (delivery == .steer) alloc.free(text);
     var queued: ?jsonrpc.Message = if (delivery == .queue) try cloneMessage(state.alloc, msg) else null;
     defer if (queued) |*copy| jsonrpc.freeMessage(state.alloc, copy);
-    const queued_text: []u8 = if (delivery == .queue) try queuedPromptText(alloc, parsed.value.object) else &.{};
+    const queued_text: []u8 = if (delivery == .queue) try prompt_handler.queuedPromptText(alloc, parsed.value.object) else &.{};
     defer if (delivery == .queue) alloc.free(queued_text);
     // AcpSessionReaders ClaimReap: a finished turn is reaped first, then the prompt is decided again.
     if (!line.worker_running) return null;
@@ -5052,24 +5086,6 @@ fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued:
     };
     queued.* = null;
     return .queued;
-}
-
-/// The text a queued prompt's accepted record keeps: its text blocks, joined with a newline as a
-/// turn joins them. Other blocks, such as images and resources, are not kept. Caller owns it.
-fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
-    var text: std.ArrayList(u8) = .empty;
-    errdefer text.deinit(alloc);
-    const prompt = params.get("prompt") orelse return text.toOwnedSlice(alloc);
-    if (prompt != .array) return text.toOwnedSlice(alloc);
-    for (prompt.array.items) |block| {
-        if (block != .object) continue;
-        const kind = block.object.get("type") orelse continue;
-        const value = block.object.get("text") orelse continue;
-        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) continue;
-        if (text.items.len > 0) try text.append(alloc, '\n');
-        try text.appendSlice(alloc, value.string);
-    }
-    return text.toOwnedSlice(alloc);
 }
 
 /// Joins the text blocks of a steering prompt. Caller owns the result.
@@ -5909,6 +5925,39 @@ fn notificationTargetSession(
     return parsedSessionTarget(state, parsed.value);
 }
 
+/// What the line hold at a turn's end gives back: the steers the line could not keep, which the caller
+/// answers as cancelled once the line unlocks, and the next waiting input, which runs as the next turn.
+const TurnEndHold = struct {
+    cancelled_steers: []const libfx_steering.Steer,
+    taken: ?prompt_line.Next,
+};
+
+/// Hands the turn's untaken steers back to the line, then settles the dropped followers, then takes the
+/// next waiting input. The order is the rule: a follower dropped since the turn ended must lose its steer
+/// here, so its steer never runs as the next turn. The caller holds the line lock. A steer the line takes
+/// back is owned by the line, which clears `finished.untaken`.
+fn handBackAndTakeNextLocked(alloc: Allocator, session: *ActiveSessionState, finished: *?libfx_steering.Finished) TurnEndHold {
+    const line = &session.waiting_prompts;
+    var cancelled_steers: []const libfx_steering.Steer = &.{};
+    if (finished.*) |*value| handBack: {
+        if (line.closing) {
+            cancelled_steers = value.untaken;
+            break :handBack;
+        }
+        line.handBackLocked(alloc, value.untaken) catch {
+            debug_trace.logf("acp", "dropped steers the turn never took count={d} reason=out_of_memory", .{value.untaken.len});
+            cancelled_steers = value.untaken;
+            break :handBack;
+        };
+        // The line owns the steers now.
+        alloc.free(value.untaken);
+        value.untaken = &.{};
+    }
+    if (comptime follow_supported) settleLeftWaitingLocked(session);
+    const taken = if (line.closing) null else line.takeNextLocked();
+    return .{ .cancelled_steers = cancelled_steers, .taken = taken };
+}
+
 /// Runs the session's turns: the prompt it started with, then, each time a
 /// turn ends, what waits for it (`prompt_line.zig`): every late steer together
 /// as one turn, else the first queued prompt. Once nothing waits, it marks
@@ -5972,23 +6021,13 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         var dropped_waiting: ?DroppedWaiting = null;
         const next = next: {
             const line = &session.waiting_prompts;
-            lockLine(session);
+            // Not `lockLine`: that settles the dropped followers before the turn's untaken steers are
+            // handed back. `handBackAndTakeNextLocked` does the hand-back first.
+            line.lock();
             defer line.unlock();
-            if (finished) |*value| handBack: {
-                if (line.closing) {
-                    cancelled_steers = value.untaken;
-                    break :handBack;
-                }
-                line.handBackLocked(host.alloc, value.untaken) catch {
-                    debug_trace.logf("acp", "dropped steers the turn never took count={d} reason=out_of_memory", .{value.untaken.len});
-                    cancelled_steers = value.untaken;
-                    break :handBack;
-                };
-                // The line owns the steers now.
-                host.alloc.free(value.untaken);
-                value.untaken = &.{};
-            }
-            if (!line.closing) if (line.takeNextLocked()) |taken| {
+            const hold = handBackAndTakeNextLocked(host.alloc, session, &finished);
+            cancelled_steers = hold.cancelled_steers;
+            if (hold.taken) |taken| {
                 var waiting = taken;
                 if (startNextTurn(active, session, &waiting)) {
                     session.turn_cancel.store(false, .seq_cst);
@@ -6003,7 +6042,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     // Answered after the line unlocks: answering takes the audience lock.
                     dropped_waiting = .{ .input = waiting, .err = err };
                 }
-            };
+            }
             // The turn that ended owned `active.msg`; a withdrawal reads it
             // under this mutex.
             active.msg = .{};
@@ -14025,15 +14064,15 @@ test "a late steer and a queued prompt get accepted records as they arrive, and 
     try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
 }
 
-test "a queued prompt's accepted record keeps its text blocks only" {
+test "a queued prompt's accepted record keeps its turn's text, with its image" {
     const alloc = std.testing.allocator;
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
         \\{"prompt":[{"type":"text","text":"one"},{"type":"image","data":"AA==","mimeType":"image/png"},{"type":"text","text":"two"}]}
     , .{});
     defer parsed.deinit();
-    const text = try queuedPromptText(alloc, parsed.value.object);
+    const text = try prompt_handler.queuedPromptText(alloc, parsed.value.object);
     defer alloc.free(text);
-    try std.testing.expectEqualStrings("one\ntwo", text);
+    try std.testing.expectEqualStrings("one\n[Image #1]\ntwo", text);
 }
 
 /// A session with an owner and a follower that lists the clients and whose writes fail once
@@ -14180,6 +14219,7 @@ test "a follower dropped during a load's replay does not wait for the line a ste
     const Steer = struct {
         fn run(f: *DropFixture, fl: *LockCycleFlags) void {
             _ = waitFlag(&fl.a_started, lock_cycle_timeout_ms);
+            // The owner's steer is traffic on the line. The test checks that the drop finishes, not this steer's outcome.
             _ = deliverSteerForTest(&f.owner, f.session, 21, "OWNER_STEER") catch {};
             fl.b_done.store(true, .release);
         }
@@ -14219,6 +14259,7 @@ test "a follower dropped by a turn's update does not wait for the line that setO
             _ = waitHeld(&f.session.waiting_prompts.mutex, 300);
             f.fail.store(true, .release);
             if (findMemberLocked(f.session, f.follower.connection_id)) |member| {
+                // The notice goes to the member the drop just failed. The test checks that the drop finishes, not this write.
                 audience.writeNotification(member, f.owner.alloc, "session/update", .none, "{}", null) catch {};
             }
             audience.unlock();
@@ -14380,4 +14421,95 @@ test "ACP missingCredentialMessage returns provider-specific guidance for every 
     try std.testing.expectEqualStrings(credentials.missing_grok_credential_message, missingCredentialMessage(.grok));
     try std.testing.expectEqualStrings(credentials.missing_google_credential_message, missingCredentialMessage(.google));
     try std.testing.expectEqualStrings("Configured provider authentication is unavailable", missingCredentialMessage(.{ .configured = .{ .len = 0 } }));
+}
+
+/// Runs in `leaveMember` between its check for other members and its audience hold, in tests only.
+var leave_window_hook: ?*const fn (*ActiveSessionState) void = null;
+var leave_window_joiner: ?*ServerState = null;
+var leave_window_join_failure: ?anyerror = null;
+
+fn joinInLeaveWindow(session: *ActiveSessionState) void {
+    joinMemberForTest(session, leave_window_joiner.?) catch |err| {
+        leave_window_join_failure = err;
+    };
+}
+
+// A follower whose steer the turn never took is dropped after the turn ends and before the next line
+// hold. That hold hands the steer back and then takes the next turn's input, so the steer must not run.
+test "a follower dropped after a turn ends does not run its untaken steer as the next turn" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const fixture = try DropFixture.create(alloc);
+    defer fixture.destroy(alloc);
+    const session = fixture.session;
+    const io = io_mod.getIo();
+    session.steering.open(alloc);
+    try std.testing.expect(try deliverSteerForTest(&fixture.follower, session, 7, "FOLLOWER_STEER") == .steered);
+    var finished: ?libfx_steering.Finished = blk: {
+        session.session_write_mutex.lockUncancelable(io);
+        defer session.session_write_mutex.unlock(io);
+        break :blk try session.steering.finishTurn(alloc, alloc, "turn_finished");
+    };
+    defer if (finished) |*value| value.deinit(alloc);
+    session.audience_mutex.lockUncancelable(io);
+    fixture.failFollowerLocked();
+    flushClientsListLocked(session);
+    session.audience_mutex.unlock(io);
+    session.waiting_prompts.lock();
+    const hold = handBackAndTakeNextLocked(alloc, session, &finished);
+    session.waiting_prompts.unlock();
+    var next = hold.taken;
+    defer if (next) |*taken| taken.deinit(alloc);
+    var follower_steers: usize = 0;
+    if (next) |taken| switch (taken) {
+        .steers => |steers| for (steers.items) |steer| {
+            if (sameConnection(steer.from, fixture.follower.connection_id)) follower_steers += 1;
+        },
+        .prompt => {},
+    };
+    try std.testing.expectEqual(@as(usize, 0), follower_steers);
+}
+
+// A client joins between `leaveMember`'s check for other members and its audience hold, so the leave
+// finds a member when it ends. The leaver's late steer must not wait on the line for that member's turn.
+test "a late steer of a member that leaves while another client joins does not wait for the joiner's turn" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var log: LockTestLog = undefined;
+    try log.init(alloc);
+    defer log.deinit(alloc);
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var leaver = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 1,
+    };
+    defer leaver.deinit();
+    var joiner = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 3,
+    };
+    defer joiner.deinit();
+    const session = try openSession(&leaver, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
+    try log.v2.beginTurn();
+    try std.testing.expect(try deliverSteerForTest(&leaver, session, 7, "LEAVER_LATE") == .late);
+    leave_window_joiner = &joiner;
+    leave_window_join_failure = null;
+    leave_window_hook = joinInLeaveWindow;
+    const remains = leaveMember(&leaver, session, .left);
+    leave_window_hook = null;
+    leave_window_joiner = null;
+    try std.testing.expectEqual(@as(?anyerror, null), leave_window_join_failure);
+    try std.testing.expect(remains);
+    lockLine(session);
+    var leaver_late: usize = 0;
+    for (session.waiting_prompts.late.items) |steer| {
+        if (sameConnection(steer.from, leaver.connection_id)) leaver_late += 1;
+    }
+    session.waiting_prompts.unlock();
+    try std.testing.expectEqual(@as(usize, 0), leaver_late);
 }
