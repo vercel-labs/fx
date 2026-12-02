@@ -10,9 +10,23 @@ export const SPEC_DIR = join(TLA_ROOT, "mcp_call", "spec");
 export const MODEL_DIR = join(TLA_ROOT, "mcp_call");
 export const CORE_SOURCE = join(REPO_ROOT, "src", "core", "mcp_host", "mcp_call.zig");
 export const HARNESS_SOURCE = join(import.meta.dirname, "harness.zig");
-/// MaxInFlight in MCMcpCall.cfg and TraceMcpCall.cfg; the harness runs the
-/// core with this capacity.
-export const CAPACITY = 2;
+/// The configs TLC checks McpCall.tla with: every safety law and fault with
+/// two entries, the queue with three, and the liveness law.
+export const MODEL_CONFIGS = ["MCMcpCall.cfg", "MCQueue.cfg", "MCDrained.cfg"];
+/// The core's limits for one harness: MaxInFlight and MaxEntries of the
+/// config whose runs the harness takes part in.
+export type Limits = { capacity: number; entries: number };
+
+/// MaxInFlight and MaxEntries as `cfgText` sets them, so a harness always
+/// runs the core with the limits of the config that checks it.
+export function limitsOf(cfgText: string): Limits {
+  const value = (name: string) => {
+    const match = new RegExp(`^\\s+${name} = (\\d+)$`, "m").exec(cfgText);
+    if (!match) throw new Error(`the config sets no ${name}`);
+    return Number(match[1]);
+  };
+  return { capacity: value("MaxInFlight"), entries: value("MaxEntries") };
+}
 
 // TLC 1.7.4 (TLC2 2.19 of 08 August 2024, rev 5a47802), from
 // https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar
@@ -22,28 +36,32 @@ export const PINNED_TLC_VERSION = "TLC2 Version 2.19 of 08 August 2024 (rev: 5a4
 export type Registered = { owner: string; token: string };
 export type Entry = { id: number; owner: string; stage: string };
 export type Effect = { kind: string; id?: number; owner?: string; reason?: string; outcome?: string; what?: string };
-export type CoreState = { open: boolean; next: number; registered: Registered[]; entries: Entry[] };
+export type CoreState = { open: boolean; next: number; registered: Registered[]; followed: string[]; entries: Entry[] };
 export type Shown = CoreState & { out: Effect[] };
 export type Act =
   | { name: "Init" | "Stopped" | "Crash" }
   | { name: "Started"; token: string }
   | { name: "OwnerAdded"; owner: string; token: string }
+  | { name: "Follow"; owner: string }
+  | { name: "Unfollow"; owner: string; cancel: boolean }
   | { name: "OwnerRemoved"; owner: string }
   | { name: "Request"; token: string; version: number }
   | { name: "Authorized"; id: number; allow: boolean }
   | { name: "CallFinished"; id: number; outcome: string }
   | { name: "ReplyDone"; id: number; delivered: boolean }
-  | { name: "ClientGone"; id: number };
+  | { name: "ClientGone" | "QueueTimeout"; id: number };
 export type Event =
   | { event: "stopped" | "crash" }
   | { event: "started"; token: string }
   | { event: "owner_added"; owner: string; token: string }
+  | { event: "owner_followed"; owner: string }
+  | { event: "owner_unfollowed"; owner: string; cancel: boolean }
   | { event: "owner_removed"; owner: string }
   | { event: "request"; token: string; version: number }
   | { event: "authorized"; id: number; allow: boolean }
   | { event: "call_finished"; id: number; outcome: string }
   | { event: "reply_done"; id: number; delivered: boolean }
-  | { event: "client_gone"; id: number };
+  | { event: "client_gone" | "queue_timeout"; id: number };
 
 /// The pinned toolchain, or a reason it is not the pinned one.
 export function pinnedToolchain() {
@@ -74,15 +92,15 @@ const sorted = <T>(items: T[]): T[] => [...items].sort((a, b) => (canonical(a) <
 /// What a state shows, with every set in one order: the model prints sets,
 /// the harness prints lists, and both are compared as sets.
 export function shownOf(state: Record<string, unknown>): Shown {
-  const { open, next, registered, entries, out } = state as Shown;
-  return { open, next, registered: sorted(registered), entries: sorted(entries), out: sorted(out) };
+  const { open, next, registered, followed, entries, out } = state as Shown;
+  return { open, next, registered: sorted(registered), followed: sorted(followed), entries: sorted(entries), out: sorted(out) };
 }
 
 /// The core variables of a state, without the step's effects and event:
 /// what the next step depends on.
 export function coreOf(state: Record<string, unknown>): CoreState {
-  const { open, next, registered, entries } = shownOf(state);
-  return { open, next, registered, entries };
+  const { open, next, registered, followed, entries } = shownOf(state);
+  return { open, next, registered, followed, entries };
 }
 
 /// A JSON value as TLA+: objects are records, arrays are sequences.
@@ -133,8 +151,8 @@ class HarnessProcess {
   private waiters: ((line: string) => void)[] = [];
   private buffered = "";
 
-  constructor(bin: string) {
-    this.proc = Bun.spawn([bin, "--capacity", String(CAPACITY)], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
+  constructor(bin: string, limits: Limits) {
+    this.proc = Bun.spawn([bin, "--capacity", String(limits.capacity), "--entries", String(limits.entries)], { stdin: "pipe", stdout: "pipe", stderr: "inherit" });
     const reader = (this.proc.stdout as ReadableStream<Uint8Array>).getReader();
     const decoder = new TextDecoder();
     (async () => {
@@ -182,24 +200,29 @@ export class Harness {
   crashes = 0;
   last!: Shown;
 
-  private constructor(private readonly bin: string) {}
+  private constructor(private readonly bin: string, private readonly limits: Limits) {}
 
-  static async start(bin: string): Promise<Harness> {
-    const harness = new Harness(bin);
-    harness.spare = new HarnessProcess(bin);
+  static async start(bin: string, limits: Limits): Promise<Harness> {
+    const harness = new Harness(bin, limits);
+    harness.spare = new HarnessProcess(bin, limits);
     await harness.takeSpare();
     return harness;
   }
 
   private async takeSpare() {
     this.current = this.spare;
-    this.spare = new HarnessProcess(this.bin);
+    this.spare = new HarnessProcess(this.bin, this.limits);
     this.last = this.parse(await this.current.nextLine());
   }
 
   private parse(line: string): Shown {
-    const parsed = JSON.parse(line) as { state: CoreState; out: Effect[] };
-    return shownOf({ ...parsed.state, out: parsed.out });
+    const parsed = JSON.parse(line) as {
+      state: { open: boolean; next: number; registered: (Registered & { followed: boolean })[]; entries: Entry[] };
+      out: Effect[];
+    };
+    const followed = parsed.state.registered.filter((r) => r.followed && r.owner !== "main").map((r) => r.owner);
+    const registered = parsed.state.registered.map(({ owner, token }) => ({ owner, token }));
+    return shownOf({ ...parsed.state, registered, followed, out: parsed.out });
   }
 
   async send(event: Event): Promise<Shown> {
@@ -232,12 +255,15 @@ export function eventFor(act: Act): Event {
     case "Started": return { event: "started", token: act.token };
     case "Stopped": return { event: "stopped" };
     case "OwnerAdded": return { event: "owner_added", owner: act.owner, token: act.token };
+    case "Follow": return { event: "owner_followed", owner: act.owner };
+    case "Unfollow": return { event: "owner_unfollowed", owner: act.owner, cancel: act.cancel };
     case "OwnerRemoved": return { event: "owner_removed", owner: act.owner };
     case "Request": return { event: "request", token: act.token, version: act.version };
     case "Authorized": return { event: "authorized", id: act.id, allow: act.allow };
     case "CallFinished": return { event: "call_finished", id: act.id, outcome: act.outcome };
     case "ReplyDone": return { event: "reply_done", id: act.id, delivered: act.delivered };
     case "ClientGone": return { event: "client_gone", id: act.id };
+    case "QueueTimeout": return { event: "queue_timeout", id: act.id };
     case "Crash": return { event: "crash" };
     case "Init": throw new Error("Init is not an event");
   }
@@ -249,12 +275,15 @@ export function actFor(event: Event): Act {
     case "started": return { name: "Started", token: event.token };
     case "stopped": return { name: "Stopped" };
     case "owner_added": return { name: "OwnerAdded", owner: event.owner, token: event.token };
+    case "owner_followed": return { name: "Follow", owner: event.owner };
+    case "owner_unfollowed": return { name: "Unfollow", owner: event.owner, cancel: event.cancel };
     case "owner_removed": return { name: "OwnerRemoved", owner: event.owner };
     case "request": return { name: "Request", token: event.token, version: event.version };
     case "authorized": return { name: "Authorized", id: event.id, allow: event.allow };
     case "call_finished": return { name: "CallFinished", id: event.id, outcome: event.outcome };
     case "reply_done": return { name: "ReplyDone", id: event.id, delivered: event.delivered };
     case "client_gone": return { name: "ClientGone", id: event.id };
+    case "queue_timeout": return { name: "QueueTimeout", id: event.id };
     case "crash": return { name: "Crash" };
   }
 }
@@ -292,7 +321,7 @@ export async function checkTlc(
 export function specFiles(spec = readFileSync(join(SPEC_DIR, "McpCall.tla"), "utf8")): Record<string, string> {
   return {
     "McpCall.tla": spec,
-    "MCMcpCall.cfg": readFileSync(join(SPEC_DIR, "MCMcpCall.cfg"), "utf8"),
+    ...Object.fromEntries(MODEL_CONFIGS.map((name) => [name, readFileSync(join(SPEC_DIR, name), "utf8")])),
     "TraceMcpCall.tla": readFileSync(join(SPEC_DIR, "TraceMcpCall.tla"), "utf8"),
     "TraceMcpCall.cfg": readFileSync(join(SPEC_DIR, "TraceMcpCall.cfg"), "utf8"),
   };
@@ -304,10 +333,12 @@ export function constantsOf(cfgText: string): string {
 }
 
 /// A config that checks only `property` against `specification`, with the
-/// constants of `baseCfg` (MCMcpCall.cfg or TraceMcpCall.cfg).
+/// constants and action constraint of `baseCfg` (a model config or
+/// TraceMcpCall.cfg).
 export function singleConfig(property: string, specification: string, invariants: string[], baseCfg: string): string {
   const kind = invariants.includes(property) ? "INVARIANT" : "PROPERTY";
-  return `${constantsOf(baseCfg)}SPECIFICATION ${specification}\n${specification === "TraceSpec" ? "CHECK_DEADLOCK FALSE\n" : ""}${kind}\n    ${property}\n`;
+  const constraint = /^ACTION_CONSTRAINT .*\n/m.exec(baseCfg)?.[0] ?? "";
+  return `${constantsOf(baseCfg)}SPECIFICATION ${specification}\n${constraint}${specification === "TraceSpec" ? "CHECK_DEADLOCK FALSE\n" : ""}${kind}\n    ${property}\n`;
 }
 
 /// The names a config lists, by section.

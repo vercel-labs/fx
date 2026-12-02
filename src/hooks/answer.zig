@@ -91,6 +91,9 @@ pub const Outcome = struct {
     ran: usize = 0,
     /// How many hooks did not start because they changed since they were trusted.
     changed: usize = 0,
+    /// fx cancelled at least one of the run's hooks, or stopped the run before a matching hook started, so
+    /// the run has no decision of its own.
+    cancelled: bool = false,
 
     /// Frees every owned slice and the notices. The value is undefined afterwards.
     pub fn deinit(self: *Outcome, alloc: std.mem.Allocator) void {
@@ -111,7 +114,8 @@ pub const Outcome = struct {
 
     /// The decision as people and logs read it. A Stop or SubagentStop outcome that asks for another reply
     /// has decision `proceed` and a continue reason, and fx keeps the turn going, so it is named `continue`.
-    /// Every view of an outcome takes its decision name from here.
+    /// Every view of an outcome takes its decision name from here, except the run log, which names a
+    /// `cancelled` run `cancelled`.
     pub fn decisionName(self: *const Outcome) []const u8 {
         if (self.decision == .proceed and self.continue_reason != null) return "continue";
         return @tagName(self.decision);

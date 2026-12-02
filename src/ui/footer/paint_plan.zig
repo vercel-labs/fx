@@ -1,7 +1,6 @@
 const std = @import("std");
 const question_state = @import("../../core/agent/question_prompt.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const display_width = @import("../../core/shared/display_width.zig");
 const permission_request = @import("../../core/permissions/permission_request.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
@@ -9,7 +8,6 @@ const types = @import("../../core/shared/types.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const visual_layout = @import("../input/visual_layout.zig");
-const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
@@ -17,7 +15,6 @@ const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
 const compact_command_menu_presentation = @import("compact_command_menu_presentation.zig");
 const input_presentation = @import("input_presentation.zig");
-const interaction_state = @import("interaction_state.zig");
 const picker_presentation = @import("picker_presentation.zig");
 const model_menu_presentation = @import("model_menu_presentation.zig");
 const skills_menu_presentation = @import("skills_menu_presentation.zig");
@@ -385,6 +382,12 @@ fn initialFooterReservation(
     };
 }
 
+/// The footer's last row on screen. A short terminal can plan the hint row
+/// below the screen when a prompt keeps its minimum rows.
+fn lastFooterRowOnScreen(rows: FooterRows, terminal_rows: u16) u16 {
+    return @min(rows.hint, terminal_rows);
+}
+
 pub noinline fn planFooterPaint(shell: *TranscriptRuntime, input: FooterPlannerInput) FooterFramePlan {
     const cursor_row = plannerCursorRow(shell, input);
     const cursor_col = plannerCursorCol(shell, input);
@@ -437,7 +440,7 @@ pub noinline fn planFooterPaint(shell: *TranscriptRuntime, input: FooterPlannerI
     const activity_band = engine_paint_plan.activityBand(activity);
     const footer_band = engine_paint_plan.FrameBand{
         .top = rows.top,
-        .bottom = @min(rows.hint, shell.layout.rows),
+        .bottom = lastFooterRowOnScreen(rows, shell.layout.rows),
         .owner = .footer,
     };
     const gap_bands = reservedGapBands(shell.owned_top_row, transcript_band, activity_band, footer_band);
@@ -1066,7 +1069,7 @@ pub fn composeFooterFrame(
         // Phone terminal apps scroll the view only far enough to keep the
         // cursor above the on-screen keyboard, so a hidden cursor waits on the
         // footer's last row to keep the whole prompt in view.
-        frame.cursor = .{ .row = rows.hint, .col = 1 };
+        frame.cursor = .{ .row = lastFooterRowOnScreen(rows, shell.layout.rows), .col = 1 };
         frame.cursor_visible = false;
     }
     return frame;

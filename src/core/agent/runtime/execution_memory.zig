@@ -328,6 +328,10 @@ test "rebuilt tool results keep the times their messages carry" {
     });
 }
 
+test "every saved input of the stable_tool_result_stamps fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stable_tool_result_stamps);
+}
+
 /// The fuzz input read as a plan, a byte at a time, and as zeros once it
 /// ends, so every seed of `fuzz_seed.slices` describes a whole turn.
 const FuzzPlan = struct {
@@ -1028,17 +1032,29 @@ pub fn prepareToolExecutionOutput(
     execution: runtime_tool_contracts.ToolExecutionResult,
     capture: ?*command_replay_store.Capture,
 ) !result_store.PreparedResult {
-    if (execution.model_content_kind != .complete_skill or execution.status != .success) {
-        return prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture);
+    var prepared = if (execution.model_content_kind != .complete_skill or execution.status != .success)
+        try prepareCapturedToolModelOutput(arena, config, tool_call, execution.model_output, capture)
+    else blk: {
+        if (capture != null) return error.InvalidSkillContentResult;
+        const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
+        errdefer arena.free(full);
+        if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
+        var skill_prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
+        arena.free(skill_prepared.model_output);
+        skill_prepared.model_output = full;
+        skill_prepared.memory.truncated = false;
+        break :blk skill_prepared;
+    };
+    if (execution.status == .failure and !prepared.memory.truncated) {
+        if (execution.display_output) |display| {
+            const clean = try tool_result_limits.prepareSanitizedOutput(arena, display);
+            if (clean.len > 0 and !std.mem.eql(u8, clean, prepared.model_output)) {
+                prepared.memory.display_output = clean;
+            } else {
+                arena.free(clean);
+            }
+        }
     }
-    if (capture != null) return error.InvalidSkillContentResult;
-    const full = try tool_result_limits.prepareSanitizedOutput(arena, execution.model_output);
-    errdefer arena.free(full);
-    if (full.len > config.max_tool_result_bytes) return error.SkillContentLimitExceeded;
-    var prepared = try prepareCapturedToolModelOutput(arena, config, tool_call, full, null);
-    arena.free(prepared.model_output);
-    prepared.model_output = full;
-    prepared.memory.truncated = false;
     return prepared;
 }
 
@@ -1245,8 +1261,8 @@ fn prependImageNotice(alloc: Allocator, notice: []const u8, content: []const u8,
 }
 
 fn testEncodedToolImage(arena: Allocator, bytes: []const u8, mime_type: []const u8) !types.ToolImage {
-    const encoded = try arena.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    const encoded = try arena.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     return .{ .data = encoded, .mime_type = try arena.dupe(u8, mime_type) };
 }
 
@@ -1355,7 +1371,7 @@ test "request image notices keep clipped source references as JSON text" {
     }
 
     var writer: std.Io.Writer.Allocating = .init(arena);
-    try std.json.Stringify.value(output, .{}, &writer.writer);
+    try text_utils.writeJsonCompact(output, &writer.writer);
     const parsed = try std.json.parseFromSlice(std.json.Value, arena, writer.written(), .{});
     try std.testing.expect(parsed.value == .string);
     try std.testing.expectEqualStrings(output, parsed.value.string);
@@ -1376,6 +1392,9 @@ pub fn applyToolResultMemory(
     prepared.subagent_started = source_memory.subagent_started;
     prepared.opened_record = source_memory.opened_record;
     prepared.command_placement = source_memory.command_placement;
+    if (source_memory.display_output) |display| {
+        if (prepared.display_output == null) prepared.display_output = display;
+    }
     const source_covers_full_file =
         source_memory.model_view_covers_full_file orelse return;
     prepared.model_view_covers_full_file =

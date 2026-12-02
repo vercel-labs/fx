@@ -3,12 +3,13 @@ const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mod_program = @import("../shared/mod_program.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_providers = 32;
 const max_models = 256;
 pub const max_id_bytes = 64;
-pub const max_model_bytes = 1024;
+pub const max_model_bytes = durable_model.max_bytes;
 const max_url_bytes = 2048;
 const max_env_bytes = 128;
 const max_json_bytes = 1024 * 1024;
@@ -297,6 +298,10 @@ fn leave(at: ?*FailurePath) void {
     if (at) |path| path.pop();
 }
 
+// `model_provider.zig` imports this file, so the advice spells the providers
+// out; a test keeps them in the catalog's order.
+const reserved_provider_advice = "gateway, google, codex, and grok are fx's own providers; give the connection another name";
+
 /// What the person does about a setting fx refused with `err`, or null when
 /// `err` is not one the settings parser returns.
 pub fn failure_advice(err: anyerror) ?[]const u8 {
@@ -317,7 +322,7 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]} where program is a bare name or an absolute path",
         error.InvalidEnvironmentName => "a variable's name uses letters, digits, and _, and does not start with a digit",
         error.InvalidProviderId => "a connection's name starts with a letter and uses letters, digits, _, and -",
-        error.ReservedProviderId => "gateway, codex, and grok are fx's own providers; give the connection another name",
+        error.ReservedProviderId => reserved_provider_advice,
         error.InvalidToolChoiceMode => "tool_choice_mode is omit or send",
         error.InvalidConnectionOption => "this is true or false",
         error.InvalidModelId => "a model id is text with no control characters and no spaces at either end",
@@ -331,7 +336,6 @@ pub fn failure_advice(err: anyerror) ?[]const u8 {
 pub fn mod_failure_advice(err: anyerror) ?[]const u8 {
     return switch (err) {
         error.InvalidAuth => "auth is {\"type\": \"none\"}, {\"type\": \"bearer\", \"env\": \"VARIABLE\"}, or {\"type\": \"command\", \"command\": [\"program\", \"argument\"]}; a mod's program must stay inside the mod",
-        error.ReservedProviderId => "gateway, codex, grok, and google are fx's own providers; give the connection another name",
         else => failure_advice(err),
     };
 }
@@ -1567,6 +1571,10 @@ test "configured provider settings parse or are refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the configured_provider_definition fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_provider_definition);
+}
+
 /// Whatever bytes the settings hold, the parser refuses them or returns a
 /// registry that keeps its own limits: no fragment names a field fx writes
 /// for the connection's protocol, and no model offers more levels than fx can.
@@ -1685,6 +1693,10 @@ test "a model's request fields and effort levels reach the body as valid JSON on
     });
 }
 
+test "every saved input of the configured_request_fragments fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").configured_request_fragments);
+}
+
 /// Two fragments from arbitrary bytes, the model's and a level's, split at
 /// the first NUL, written after fx's own fields: the body stays one valid
 /// JSON object, every field fx writes keeps fx's value, and a field both set
@@ -1716,9 +1728,9 @@ fn fuzzFragments(_: void, smith: *std.testing.Smith) anyerror!void {
         var expected = try std.json.parseFromSlice(std.json.Value, arena, field.value_json, .{});
         defer expected.deinit();
         var sent: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(body.get(field.key).?, .{}, &sent.writer);
+        try text_utils.writeJsonCompact(body.get(field.key).?, &sent.writer);
         var wanted: std.Io.Writer.Allocating = .init(arena);
-        try std.json.Stringify.value(expected.value, .{}, &wanted.writer);
+        try text_utils.writeJsonCompact(expected.value, &wanted.writer);
         try std.testing.expectEqualStrings(wanted.written(), sent.written());
     }
 }
@@ -1795,4 +1807,16 @@ test "configured provider mod parsing resolves relative commands, rejects .., an
     var changed = rel.*;
     changed.base_url = "https://other.example.com/v1";
     try std.testing.expect(!std.mem.eql(u8, &rel.binding_identity(), &changed.binding_identity()));
+}
+
+test "the reserved-name advice names fx's providers in catalog order, for settings and for mods" {
+    const provider_catalog = @import("../auth/provider_catalog.zig");
+    const settings_advice = failure_advice(error.ReservedProviderId).?;
+    const mod_advice = mod_failure_advice(error.ReservedProviderId).?;
+    for ([_][]const u8{ settings_advice, mod_advice }) |advice| {
+        var at: usize = 0;
+        for (provider_catalog.provider_names) |name| {
+            at = (std.mem.findPos(u8, advice, at, name) orelse return error.TestUnexpectedResult) + name.len;
+        }
+    }
 }

@@ -113,15 +113,27 @@ fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
 /// is set) was admitted, so its tool went away since, and its result says so
 /// in toolbox's words. A direct call gets the generic text. Either way the
 /// name is the model's, so the result writes it as visible text.
-pub fn unsupportedOutput(alloc: Allocator, name: []const u8, carried_by: ?[]const u8) Allocator.Error![]u8 {
-    if (carried_by != null) return alloc.print("{f} is no longer available. Use toolbox search to find current tools.", .{model_context_encoding.scalar(name)});
-    return tool_dispatch.unsupportedToolOutput(alloc, .{}, name);
+pub fn unsupportedOutputTexts(
+    alloc: Allocator,
+    name: []const u8,
+    carried_by: ?[]const u8,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (carried_by != null) {
+        return model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "{f} is no longer available. Use toolbox search to find current tools.",
+            .{model_context_encoding.scalar(name)},
+        );
+    }
+    return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
 }
 
 fn unsupported(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return .{ .failure = try unsupportedOutput(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by) };
+    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by);
+    tool_dispatch.recordFailureDisplayOutput(ctx, texts.display);
+    return .{ .failure = texts.model };
 }
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -157,9 +169,10 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
         .{ .name = "a\xffb", .shown = "Unsupported tool: a\xffb", .visible = false },
     };
     for (cases) |case| {
-        const shown = try unsupportedOutput(arena, case.name, null);
-        std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
-            std.debug.print("name: {f}\n", .{std.zig.fmtString(case.name)});
+        const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
+        // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
+            std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
             return failure;
         };
         if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
@@ -169,11 +182,11 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     const prefix = "Unsupported tool: ";
     const long = try arena.alloc(u8, 100_000);
     @memset(long, 'a');
-    const long_shown = try unsupportedOutput(arena, long, null);
+    const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
-    try std.testing.expectEqualStrings(long, long_shown[prefix.len..]);
+    try std.testing.expect(std.mem.eql(u8, long, long_shown[prefix.len..]));
     @memset(long, 0x1b);
-    const escaped_shown = try unsupportedOutput(arena, long, null);
+    const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
     try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
     for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
@@ -191,6 +204,10 @@ test "an unsupported tool's name stays one run of visible text whatever bytes th
     });
 }
 
+test "every saved input of the unsupported_tool_name fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").unsupported_tool_name);
+}
+
 /// Whatever the bytes, the name in the result holds no ASCII control and no
 /// delimiter, decodes back to the name, and reads as it was when it needs no
 /// encoding.
@@ -203,14 +220,14 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     const arena = arena_state.allocator();
 
     const prefix = "Unsupported tool: ";
-    const shown = try unsupportedOutput(arena, name, null);
+    const shown = (try unsupportedOutputTexts(arena, name, null)).model;
     try std.testing.expect(std.mem.startsWith(u8, shown, prefix));
     const encoded = shown[prefix.len..];
     for (encoded) |byte| {
         try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != '<' and byte != '>' and byte != '"');
     }
     const decoded = try model_context_encoding.decodeScalarAlloc(arena, encoded);
-    try std.testing.expectEqualStrings(name, decoded);
+    try @import("fuzz_seed").expectEqualEscaped(name, decoded);
 
     var plain = std.mem.find(u8, name, "\xc2\x85") == null and
         std.mem.find(u8, name, "\xe2\x80\xa8") == null and
@@ -218,7 +235,7 @@ fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
     for (name) |byte| {
         if (byte < 0x20 or byte == 0x7f or byte == '&' or byte == '<' or byte == '>' or byte == '"') plain = false;
     }
-    if (plain) try std.testing.expectEqualStrings(name, encoded);
+    if (plain) try @import("fuzz_seed").expectEqualEscaped(name, encoded);
 }
 
 test "dynamic MCP resolution preserves selected and unselected states" {

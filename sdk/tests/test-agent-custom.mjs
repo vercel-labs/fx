@@ -296,7 +296,9 @@ const assertNoGateway = (log) => assert.equal(log.some((entry) => entry.url.incl
 
 // 9. Options are checked before anything starts.
 const base = { ...backendOptions, model: "local-model" };
-await assert.rejects(createFxEngine({ ...base, provider: { ...provider, name: "codex" } }), /provider.name must be/);
+for (const name of ["gateway", "google", "codex", "grok", "Google"]) {
+  await assert.rejects(createFxEngine({ ...base, provider: { ...provider, name } }), /provider\.name must be .* and not gateway, google, codex or grok$/);
+}
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, name: "1local" } }), /provider.name must be/);
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, baseUrl: "http://models.example/v1" } }), /https, or http on localhost/);
 await assert.rejects(createFxEngine({ ...base, provider: { ...provider, baseUrl: "https://models.example/v1?key=1" } }), /credentials, a query or a fragment/);

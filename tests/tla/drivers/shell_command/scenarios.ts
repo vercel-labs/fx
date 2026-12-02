@@ -4,6 +4,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ObservedCall, ObservedTurn } from "./bridge";
+import { targetModule } from "../lib/context";
+
+const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 export interface Emission { intent: string; shape: string }
 export interface TurnSpec { name: string; calls: Emission[] }
@@ -134,14 +137,13 @@ export function interpret(body: string, sid: string | null): Pick<ObservedCall, 
   return { executed: true, decoded, outcome: "ok" };
 }
 
-function sessionResults(home: string): Map<string, string> {
+function sessionResults(home: string, killed: boolean): Map<string, string> {
   const results = new Map<string, string>();
   const root = join(home, ".fx", "sessions", "v2");
   for (const id of existsSync(root) ? readdirSync(root) : []) {
     const log = join(root, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    for (const line of readFileSync(log, "utf8").split("\n").filter(Boolean)) {
-      const record = JSON.parse(line);
+    for (const record of (killed ? parseCompleteJsonlLines : parseEndedJsonlLines)(readFileSync(log, "utf8"))) {
       if (record.type !== "tool_result" || !record.data?.call_id) continue;
       // A v2 session keeps each tool output in blobs/<hash>, named by its
       // artifact_ref "result-<hash>.txt".
@@ -207,7 +209,8 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   clearTimeout(timer);
   gateway.stop();
 
-  const stored = sessionResults(home);
+  // `child.exited` gives 128 plus the signal, never null, so a SIGKILL is read from `signalCode`.
+  const stored = sessionResults(home, expired || child.signalCode === "SIGKILL");
   const calls: ObservedCall[] = sent.map((text, j) => {
     const id = `c${j + 1}`;
     const next = requests[offset + j + 1];
@@ -230,7 +233,7 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
       const events = join(home, ".fx", "sessions", id, "events.jsonl");
       return existsSync(events) && readFileSync(events, "utf8").includes(LOOP_STOP);
     });
-  const ended: ObservedTurn["ended"] = expired || exitCode === null ? "unknown"
+  const ended: ObservedTurn["ended"] = expired || child.signalCode !== null ? "unknown"
     : askedAfterLast ? "final" : guardReported ? "guard" : "unknown";
   const turn: ObservedTurn = { name: spec.name, calls, ended };
   writeFileSync(join(root, "observation.json"), JSON.stringify({

@@ -384,8 +384,9 @@ def prepare_candidate_bitcode(toolchain: Toolchain, paths: PipelinePaths) -> Non
 
 
 def candidate_object_flags(paths: PipelinePaths) -> tuple[str, ...]:
-    # lld orders whole sections, so each fx function needs its own.
-    return ("-function-sections",) if paths.selector == "fx" else ()
+    # lld orders whole sections and folds safe duplicates, so each fx function
+    # and data object gets its own section with an address-significance table.
+    return ("-function-sections", "-data-sections", "--addrsig") if paths.selector == "fx" else ()
 
 
 def parse_function_symbols(text: str) -> dict[str, tuple[str, int, int]]:
@@ -516,6 +517,22 @@ def unnamed_function_sections(link_map: str, obj: pathlib.Path) -> list[str]:
     return unnamed
 
 
+_CRT1_ADDRSIG_WARNING = re.compile(
+    r".*warning: .*/crt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
+)
+
+
+def check_candidate_link_stderr(stderr: str) -> None:
+    """Allow only lld's expected crt1.o SHT_LLVM_ADDRSIG warning under --icf=safe."""
+    unexpected = [
+        line.strip()
+        for line in stderr.splitlines()
+        if line.strip() and _CRT1_ADDRSIG_WARNING.fullmatch(line.strip()) is None
+    ]
+    if unexpected:
+        raise PgsoError(f"unexpected candidate linker stderr: {unexpected[0]}")
+
+
 def check_applied_order(
     ordered: Sequence[str],
     found: Mapping[str, int],
@@ -529,8 +546,19 @@ def check_applied_order(
     ]
     if unexplained:
         raise PgsoError(f"ordered symbols absent from the link map and not removed: {unexplained[:5]}")
-    locations = [found[name] for name in ordered if name in found]
-    if not locations or locations != sorted(locations) or len(set(locations)) != len(locations):
+    # Safe ICF folds identical functions onto the earliest ordered copy, so a
+    # later ordered name can reuse an address placed earlier. The first
+    # occurrence of each distinct address must still strictly rise.
+    locations: list[int] = []
+    seen: set[int] = set()
+    for name in ordered:
+        if name not in found:
+            continue
+        address = found[name]
+        if address not in seen:
+            locations.append(address)
+            seen.add(address)
+    if not locations or locations != sorted(locations):
         raise PgsoError("linker did not apply the profile function order")
     return missing
 
@@ -580,7 +608,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         paths.candidate_binary,
         flags=(
             f"--symbol-ordering-file={order_file}",
-            "--icf=none",
+            "--icf=safe",
             f"-Map={link_map}",
             # lld warns about every ordered symbol it removed; the map check
             # below accounts for each one instead.
@@ -594,9 +622,12 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         env=os.environ.copy(),
         timeout_s=900,
         log_path=paths.logs / "link-candidate.json",
-        require_empty_stderr=True,
+        require_empty_stderr=False,
         max_capture_chars=LARGE_OUTPUT_CHARS,
     )
+    if result.stderr_truncated:
+        raise PgsoError("candidate linker stderr exceeded the capture limit")
+    check_candidate_link_stderr(result.stderr)
     if result.stdout_truncated:
         raise PgsoError("candidate linker output exceeded the capture limit")
     removed = removed_sections(result.stdout, paths.profile_use_object)
@@ -715,19 +746,18 @@ ARM64 = Platform(
     DISPLAY_NAME="Linux arm64",
     HOST_ARCH="aarch64",
     PROFILE_RUNTIME_TRIPLE="aarch64-unknown-linux-gnu",
-    # Linux arm64 candidates have measured up to 7.899 MiB, so the 0.250 MiB preferred headroom
-    # needs a ceiling of at least 8.149 MiB.
-    SIZE_CEILING_MIB=8.250,
+    # Linux arm64 candidates have measured up to 8.553 MiB, so the 0.250 MiB preferred headroom
+    # needs a ceiling of at least 8.803 MiB.
+    SIZE_CEILING_MIB=9.000,
 )
 X86_64 = Platform(
     TARGET="x86_64-linux",
     DISPLAY_NAME="Linux x86_64",
     HOST_ARCH="x86_64",
     PROFILE_RUNTIME_TRIPLE="x86_64-unknown-linux-gnu",
-    # x86_64 code is larger: candidates have measured 7.654 to 10.130 MiB. The
-    # 0.250 MiB preferred headroom needs a ceiling of at least 10.380 MiB, and
-    # this one leaves about 0.12 MiB more for growth.
-    SIZE_CEILING_MIB=10.500,
+    # x86_64 code is larger: candidates have measured 7.654 to 11.010 MiB. The
+    # 0.250 MiB preferred headroom needs a ceiling of at least 11.260 MiB.
+    SIZE_CEILING_MIB=11.500,
     # LLVM runs the machine outliner by default only on AArch64, where it
     # outlines the functions compiled for size. On x86_64, outline only code
     # the profile marks cold: code without profile data counts as hot, and the

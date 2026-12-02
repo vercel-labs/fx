@@ -361,77 +361,85 @@ const logo_shapes = "<rect width=\"180\" height=\"180\" rx=\"37\" fill=\"#000\"/
     "C223.737 1.612 230.127 0 237.892 0ZM273.987 99.084L260.073 120.25H234.541L261.003 82.022L273.987 99.084Z" ++
     "\"/></g>";
 
-/// The fx logo, inline so the page needs no image request under its CSP.
-const callback_logo = "<svg class=\"brand\" width=\"64\" height=\"64\" viewBox=\"0 0 180 180\" fill=\"none\" " ++
-    "xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"fx\">" ++ logo_shapes ++ "</svg>";
+const callback_icon_svg_prefix = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\">";
+const callback_svg_suffix = "</svg>";
 
-/// The same logo as the tab icon, a data URL because the callback server
-/// serves nothing else and the CSP allows only `data:` images.
-const callback_icon = blk: {
-    const svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 180 180\">" ++ logo_shapes ++ "</svg>";
-    const encoder = std.base64.standard.Encoder;
-    var encoded: [encoder.calcSize(svg.len)]u8 = undefined;
-    @setEvalBranchQuota(20_000);
-    _ = encoder.encode(&encoded, svg);
-    const final = encoded;
-    break :blk "data:image/svg+xml;base64," ++ final;
-};
+const callback_page_before_icon = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
+    "<meta name=\"theme-color\" content=\"#000000\">" ++
+    "<link rel=\"icon\" href=\"data:image/svg+xml;base64,";
 
-fn callbackPage(comptime title: []const u8, comptime detail: []const u8) []const u8 {
-    return "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">" ++
-        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" ++
-        "<meta name=\"theme-color\" content=\"#000000\">" ++
-        "<link rel=\"icon\" href=\"" ++ callback_icon ++ "\">" ++
-        "<title>fx</title><style>" ++
-        ":root{color-scheme:dark;font-family:\"Geist Mono\",ui-monospace,SFMono-Regular,Menlo,monospace;" ++
-        "font-size:15px;line-height:1.75}" ++
-        "*{box-sizing:border-box}" ++
-        "::selection{background:#ededed;color:#000}" ++
-        "body{margin:0;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;" ++
-        "background:#000;color:#ededed;-webkit-font-smoothing:antialiased}" ++
-        "main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px;text-align:center}" ++
-        ".brand{display:block;width:56px;height:56px;margin:0 auto 24px}" ++
-        "h1{margin:0 0 2px;font-size:17px;font-weight:700}" ++
-        "p{margin:0;color:#a1a1a1}" ++
-        "footer{display:flex;justify-content:flex-end;padding:32px 32px 40px;font-size:14px;color:#a1a1a1}" ++
-        "footer a{color:inherit;text-decoration:none;transition:color .15s}" ++
-        "footer a:hover,footer a:focus-visible{color:#ededed}" ++
-        "</style></head><body><main>" ++ callback_logo ++
-        "<h1>" ++ title ++ "</h1><p>" ++ detail ++ "</p></main>" ++
-        "<footer><a href=\"https://vercel.com/labs\">Vercel Labs</a></footer></body></html>";
+const callback_page_after_icon = "\">" ++
+    "<title>fx</title><style>" ++
+    ":root{color-scheme:dark;font-family:\"Geist Mono\",ui-monospace,SFMono-Regular,Menlo,monospace;" ++
+    "font-size:15px;line-height:1.75}" ++
+    "*{box-sizing:border-box}" ++
+    "::selection{background:#ededed;color:#000}" ++
+    "body{margin:0;min-height:100vh;min-height:100svh;display:flex;flex-direction:column;" ++
+    "background:#000;color:#ededed;-webkit-font-smoothing:antialiased}" ++
+    "main{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 24px;text-align:center}" ++
+    ".brand{display:block;width:56px;height:56px;margin:0 auto 24px}" ++
+    "h1{margin:0 0 2px;font-size:17px;font-weight:700}" ++
+    "p{margin:0;color:#a1a1a1}" ++
+    "footer{display:flex;justify-content:flex-end;padding:32px 32px 40px;font-size:14px;color:#a1a1a1}" ++
+    "footer a{color:inherit;text-decoration:none;transition:color .15s}" ++
+    "footer a:hover,footer a:focus-visible{color:#ededed}" ++
+    "</style></head><body><main>" ++
+    "<svg class=\"brand\" width=\"64\" height=\"64\" viewBox=\"0 0 180 180\" fill=\"none\" " ++
+    "xmlns=\"http://www.w3.org/2000/svg\" role=\"img\" aria-label=\"fx\">";
+
+const callback_page_after_logo = "</svg><h1>";
+const callback_page_mid_heading = "</h1><p>";
+const callback_page_tail = "</p></main><footer><a href=\"https://vercel.com/labs\">Vercel Labs</a></footer></body></html>";
+
+const callback_icon_raw_len = callback_icon_svg_prefix.len + logo_shapes.len + callback_svg_suffix.len;
+const callback_icon_b64_len = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(callback_icon_raw_len);
+
+fn encodeCallbackIcon(out: *[callback_icon_b64_len]u8) []const u8 {
+    var raw: [callback_icon_raw_len]u8 = undefined;
+    @memcpy(raw[0..callback_icon_svg_prefix.len], callback_icon_svg_prefix);
+    @memcpy(raw[callback_icon_svg_prefix.len..][0..logo_shapes.len], logo_shapes);
+    @memcpy(raw[callback_icon_svg_prefix.len + logo_shapes.len ..], callback_svg_suffix);
+    const encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+    return encoder.encode(out, &raw);
 }
 
 pub fn writeResponse(stream: std.Io.net.Stream, outcome: Response, cors_origin: ?[]const u8) !void {
-    const reply: struct { status: []const u8, body: []const u8 } = switch (outcome) {
-        .ok => .{
-            .status = "200 OK",
-            .body = comptime callbackPage(
-                "Authorization complete",
-                "You can close this tab and return to fx.",
-            ),
-        },
-        .failed => .{
-            .status = "400 Bad Request",
-            .body = comptime callbackPage(
-                "Authorization failed",
-                "Return to fx for details.",
-            ),
-        },
-        .unrelated => .{
-            .status = "404 Not Found",
-            .body = "<!doctype html><title>Not found</title>Not found.",
-        },
+    const status: []const u8 = switch (outcome) {
+        .ok => "200 OK",
+        .failed => "400 Bad Request",
+        .unrelated => "404 Not Found",
     };
     var buffer: [4096]u8 = undefined;
     var writer = stream.writer(io_mod.getIo(), &buffer);
-    try writer.interface.print("HTTP/1.1 {s}\r\n", .{reply.status});
+    try writer.interface.print("HTTP/1.1 {s}\r\n", .{status});
     if (cors_origin) |origin| {
         try writer.interface.print("Access-Control-Allow-Origin: {s}\r\nVary: Origin\r\n", .{origin});
     }
-    try writer.interface.print(
-        "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}",
-        .{ reply.body.len, reply.body },
-    );
+    const headers =
+        "Cache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; img-src data:; style-src 'unsafe-inline'; frame-ancestors 'none'\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n";
+    if (outcome == .unrelated) {
+        const body = "<!doctype html><title>Not found</title>Not found.";
+        try writer.interface.print(headers ++ "{s}", .{ body.len, body });
+    } else {
+        const title: []const u8 = if (outcome == .ok) "Authorization complete" else "Authorization failed";
+        const detail: []const u8 = if (outcome == .ok) "You can close this tab and return to fx." else "Return to fx for details.";
+        var icon_buf: [callback_icon_b64_len]u8 = undefined;
+        const icon = encodeCallbackIcon(&icon_buf);
+        const body_len = callback_page_before_icon.len + icon.len + callback_page_after_icon.len +
+            logo_shapes.len + callback_page_after_logo.len + title.len + callback_page_mid_heading.len +
+            detail.len + callback_page_tail.len;
+        try writer.interface.print(headers, .{body_len});
+        try writer.interface.writeAll(callback_page_before_icon);
+        try writer.interface.writeAll(icon);
+        try writer.interface.writeAll(callback_page_after_icon);
+        try writer.interface.writeAll(logo_shapes);
+        try writer.interface.writeAll(callback_page_after_logo);
+        try writer.interface.writeAll(title);
+        try writer.interface.writeAll(callback_page_mid_heading);
+        try writer.interface.writeAll(detail);
+        try writer.interface.writeAll(callback_page_tail);
+    }
     try writer.interface.flush();
 }
 
@@ -479,9 +487,8 @@ fn setSocketTimeouts(socket: std.posix.socket_t) void {
 }
 
 test "callback tab icon decodes to the fx logo" {
-    const prefix = "data:image/svg+xml;base64,";
-    try std.testing.expect(std.mem.startsWith(u8, callback_icon, prefix));
-    const encoded = callback_icon[prefix.len..];
+    var icon_buf: [callback_icon_b64_len]u8 = undefined;
+    const encoded = encodeCallbackIcon(&icon_buf);
     const decoder = std.base64.standard.Decoder;
     var svg: [4096]u8 = undefined;
     const len = try decoder.calcSizeForSlice(encoded);
@@ -819,13 +826,8 @@ const CorsCallbackProbe = struct {
 
         var read_buffer: [1024]u8 = undefined;
         var reader = stream.reader(io, &read_buffer);
-        var total: usize = 0;
-        while (total < response.len) {
-            const read_len = reader.interface.readSliceShort(response[total..]) catch return null;
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        // `readSliceShort` reads until `response` is full or the stream ends.
+        return reader.interface.readSliceShort(response) catch return null;
     }
 
     fn markFailed(self: *CorsCallbackProbe) void {

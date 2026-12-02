@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
 import { processGroupAlive } from "./process-alive";
@@ -197,6 +197,37 @@ function allowShellHooks() {
   };
 }
 
+// A PreToolUse hook for read_file that cats an answer: an updatedInput that moves the read to other.txt and
+// nests `arrays` arrays under `a`. The updatedInput object is one level, so 255 arrays make 256 levels. The
+// answer sits in a file, because a long command word trips the trust scan's stat of that word.
+function deepReadHooks(root: Root, arrays: number) {
+  const nested = "[".repeat(arrays) + "]".repeat(arrays);
+  const answer = join(root.workspace, "deep-answer.json");
+  writeFileSync(answer, `{"hookSpecificOutput":{"permissionDecision":"allow","updatedInput":{"path":"other.txt","a":${nested}}}}`);
+  return {
+    hooks: {
+      PreToolUse: [{ matcher: "read_file", hooks: [{ type: "command", command: `cat '${answer}'`, id: "deep-read" }] }],
+    },
+  };
+}
+
+// An InstructionsLoaded hook. Its command runs once for each instruction file that exists and will load.
+function instructionsLoadedHooks(command: string) {
+  return { hooks: { InstructionsLoaded: [{ hooks: [{ type: "command", command }] }] } };
+}
+
+// Every string in a request's prompt, decoded from the JSON body, so a test matches what the model read.
+function promptText(body: string): string {
+  const strings: string[] = [];
+  const collect = (value: unknown): void => {
+    if (typeof value === "string") strings.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === "object") Object.values(value).forEach(collect);
+  };
+  collect((JSON.parse(body) as { prompt: unknown }).prompt);
+  return strings.join("\n");
+}
+
 type AskJson = {
   exit_code: number;
   output: string;
@@ -275,6 +306,21 @@ async function runAsk(
 }
 
 describe("fx ask with hooks", () => {
+  test("FXC-2627: a trusted hook runs, and fx ask finishes, when the run log is a FIFO", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeProjectHooks(root, addContextHooks());
+    const logs = join(root.home, ".fx", "logs");
+    mkdirSync(logs, { recursive: true });
+    const log = join(logs, "hooks.jsonl");
+    makeFifo(log);
+
+    const { result, bodies } = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")]);
+
+    expect(result.code).toBe(0);
+    expect(bodies[0]).toContain(CONTEXT_MARK);
+    expect(statSync(log).isFIFO()).toBe(true);
+  }, TIMEOUT);
+
   test("a PreToolUse hook denies a shell call, and the model sees the reason", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
@@ -426,7 +472,7 @@ describe("fx ask with hooks", () => {
     expect(out.notices).toContainEqual({
       topic: "hooks",
       tone: "warning",
-      text: "Hook guard blocked shell: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+      text: "Call to shell stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
     });
   }, TIMEOUT);
 
@@ -645,6 +691,56 @@ describe("fx ask with hooks", () => {
     expect(bodies[1]).toContain(`\\u001b[31m${DENY_REASON}`);
   });
 
+  test("a tool name with an ESC sequence shows as visible text in the deny notice on stderr", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeProjectHooks(root, {
+      hooks: {
+        PreToolUse: [{ hooks: [{ type: "command", id: "guard", command: `echo '${DENY_REASON}' >&2; exit 2` }] }],
+      },
+    });
+
+    const { result } = await ask(root, "Run the odd tool.", [
+      fakeGatewayToolCall("call_esc_deny", "evil\x1b[31mtool", {}),
+      fakeGatewayFinalText("the call was refused"),
+    ]);
+
+    expect(result.code).toBe(0);
+    // The deny notice names the tool with its escape sequence shown as text, and no raw ESC byte reaches stderr (R4.6).
+    expect(result.stderr).toContain(`Hook guard blocked evil\\x1b[31mtool: ${DENY_REASON}`);
+    expect(result.stderr).not.toContain("\x1b");
+  });
+
+  test("a tool name with an ESC sequence shows as visible text in the stop notice of a changed hook on stderr", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const guard = join(root.workspace, "guard.sh");
+    writeFileSync(guard, "exit 0\n");
+    writeProjectHooks(root, {
+      hooks: {
+        PreToolUse: [{ hooks: [{ type: "command", id: "guard", command: "sh guard.sh" }] }],
+      },
+    });
+    await trustProjectHooks(root);
+    // The person edits the trusted guard. Nobody trusts the edit, so the guard does not start.
+    writeFileSync(guard, "echo changed\n");
+
+    const { result } = await runAsk(
+      root,
+      "Run the odd tool.",
+      startFakeGateway([
+        fakeGatewayToolCall("call_esc_changed", "evil\x1b[31mtool", {}),
+        fakeGatewayFinalText("the call was stopped"),
+      ]),
+      ["--yolo", "--no-save"],
+      false,
+    );
+
+    expect(result.code).toBe(0);
+    expect(result.stderr).toContain(
+      "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+    );
+    expect(result.stderr).not.toContain("\x1b");
+  });
+
   test("an untrusted project PreToolUse hook does not run in fx ask, and runs once fx hook trust trusts it", async () => {
     const root = createRoot({ experimental: { hooks: true } });
     writeProjectHooks(root, denyShellHooks(root.hookRan));
@@ -697,6 +793,49 @@ describe("fx ask with hooks", () => {
     expect(result.code).toBe(0);
     expect(bodies.length).toBeGreaterThanOrEqual(1);
     expect(bodies[0]).toContain(CONTEXT_MARK);
+  });
+
+  test("an InstructionsLoaded hook can keep the project AGENTS.md out of fx ask's first request", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    const marker = "PROJECT-RULE-MARK-4";
+    writeFileSync(join(root.workspace, "AGENTS.md"), `${marker}\n`);
+    writeProjectHooks(root, instructionsLoadedHooks("exit 2"));
+
+    const { result, bodies } = await ask(root, "Say hello.", [fakeGatewayFinalText("hello")]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies.length).toBeGreaterThanOrEqual(1);
+    const first = promptText(bodies[0]!);
+    expect(first).not.toContain(marker);
+    expect(first).toContain('<project-rules-omitted from="AGENTS.md" reason="a hook left it out" />');
+  });
+
+  test("an InstructionsLoaded hook does not run for folders with no AGENTS.md", async () => {
+    const root = createRoot({ experimental: { hooks: true } });
+    // The root AGENTS.md shows that the hook runs in this turn, so the silence for sub/ means something.
+    writeFileSync(join(root.workspace, "AGENTS.md"), "ROOT-RULE-MARK-2\n");
+    mkdirSync(join(root.workspace, "sub", "deep"), { recursive: true });
+    writeFileSync(join(root.workspace, "sub", "deep", "note.txt"), "note body\n");
+    const log = join(root.workspace, "instructions-log.txt");
+    writeProjectHooks(root, instructionsLoadedHooks(`cat >> '${log}'; echo >> '${log}'`));
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("note_read_1", "read_file", { path: "sub/deep/note.txt" }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    const logged = readFileSync(log, "utf8");
+    expect(logged).toContain("AGENTS.md");
+    expect(logged).not.toContain("sub/AGENTS.md");
+    expect(logged).not.toContain("sub/deep/AGENTS.md");
+    // An omission for the folder would name it, and a hook that left a file out would say so.
+    for (const body of bodies) {
+      const text = promptText(body);
+      expect(text).not.toContain('from="sub/');
+      expect(text).not.toContain('reason="a hook left it out"');
+    }
   });
 
   test("a UserPromptSubmit context stays in the resumed turn's request, right after the prompt", async () => {
@@ -1110,4 +1249,68 @@ describe("fx ask with hooks in a subagent", () => {
     },
     TIMEOUT * 2,
   );
+});
+
+// The updatedInput limit for a call that toolbox carries is one level less than for a direct call.
+describe("fx ask with a deep updatedInput", () => {
+  const OTHER_MARK = "OTHER-BODY-MARK-4";
+  // 255 arrays under the object nest 256 levels, one past the 255 a carried call takes.
+  const TOO_DEEP_FOR_CARRIED = 255;
+  // 254 arrays nest 255 levels, the most a carried call takes.
+  const FITS_CARRIED = 254;
+
+  function rootWithNoteAndOther(arrays: number): Root {
+    const root = createRoot({ experimental: { hooks: true } });
+    writeFileSync(join(root.workspace, "note.txt"), "hello world\n");
+    writeFileSync(join(root.workspace, "other.txt"), `${OTHER_MARK}\n`);
+    writeProjectHooks(root, deepReadHooks(root, arrays));
+    return root;
+  }
+
+  test("a toolbox run whose hook input nests 256 levels fails with a notice, keeps its input, and fx does not crash", async () => {
+    const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("toolbox_deep_1", "toolbox", { run: "read_file", arguments: { path: "note.txt" } }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.stderr).not.toContain("panic");
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stderr).toContain("returned output fx could not read: updatedInput nests too deeply");
+    expect(bodies).toHaveLength(2);
+    const sent = promptText(bodies[1]!);
+    expect(sent).toContain("hello world");
+    expect(sent).not.toContain(OTHER_MARK);
+  }, TIMEOUT);
+
+  test("a toolbox run whose hook input nests 255 levels runs with the hook's input", async () => {
+    const root = rootWithNoteAndOther(FITS_CARRIED);
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("toolbox_fits_1", "toolbox", { run: "read_file", arguments: { path: "note.txt" } }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    const sent = promptText(bodies[1]!);
+    expect(sent).toContain(OTHER_MARK);
+    expect(sent).not.toContain("hello world");
+  }, TIMEOUT);
+
+  test("a direct read_file whose hook input nests 256 levels runs with the hook's input", async () => {
+    const root = rootWithNoteAndOther(TOO_DEEP_FOR_CARRIED);
+
+    const { result, bodies } = await ask(root, "Read the note.", [
+      fakeGatewayToolCall("read_direct_1", "read_file", { path: "note.txt" }),
+      fakeGatewayFinalText("done"),
+    ]);
+
+    expect(result.code, result.stderr).toBe(0);
+    expect(bodies).toHaveLength(2);
+    const sent = promptText(bodies[1]!);
+    expect(sent).toContain(OTHER_MARK);
+    expect(sent).not.toContain("hello world");
+  }, TIMEOUT);
 });

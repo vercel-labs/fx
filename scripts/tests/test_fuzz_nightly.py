@@ -4,6 +4,7 @@ import contextlib
 import io
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -107,6 +108,16 @@ class RegistryTests(unittest.TestCase):
                 self.assertEqual(target.module == "session_manager", in_session_manager)
                 if target.module == "fx":
                     self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
+
+    def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
+        # `zig build fuzz` keeps each test whose name contains a registered
+        # name, and confirm_reproducer replays raw candidates that way, so any
+        # other test it keeps can fail on a harmless candidate and be blamed.
+        named_test = re.compile(r'^[ \t]*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
+        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
+        for target in load_targets():
+            with self.subTest(target=target.name):
+                self.assertEqual([target.test], [name for name in names if target.test in name])
 
 
 class ClassifyTests(unittest.TestCase):

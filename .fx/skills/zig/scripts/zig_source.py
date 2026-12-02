@@ -73,7 +73,9 @@ def code_mask(text):
         elif c in "\"'":
             j = i + 1
             while j < n and text[j] != c and text[j] != "\n":
-                j += 2 if text[j] == "\\" else 1
+                # An escape takes the next character, but never a line break:
+                # a literal that is not closed ends at its line, as Zig reads it.
+                j += 2 if text[j] == "\\" and j + 1 < n and text[j + 1] != "\n" else 1
             j = min(j + 1, n)
         else:
             i += 1

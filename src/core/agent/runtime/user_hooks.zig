@@ -4,6 +4,7 @@
 const std = @import("std");
 const hooks_engine = @import("../../../hooks/hooks.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_depth = @import("../../shared/json_depth.zig");
 const runtime_lifecycle = @import("lifecycle.zig");
 const deps_mod = @import("deps.zig");
 const types = @import("../../shared/types.zig");
@@ -12,6 +13,7 @@ const host_target = @import("../../hosts/target.zig");
 const old_hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../../shared/io.zig");
 const testing_listener = @import("../../shared/testing_listener.zig");
+const testing_pid = @import("../../shared/testing_pid.zig");
 const profile_paths = @import("../../shared/profile_paths.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const runtime_tool_batch = @import("tool_batch.zig");
@@ -30,6 +32,9 @@ pub const max_denied_retries: u8 = 3;
 pub const PreCompactApplied = struct {
     /// Set when a hook blocked the compaction; the caller skips it and shows this notice.
     blocked_notice: ?[]const u8 = null,
+    /// Set with `blocked_notice` when the hook that stopped it changed since it was trusted. That hook did
+    /// not run, so the caller says fx stopped the compaction rather than that a hook blocked it.
+    stopped_by_changed_hook: bool = false,
     /// Extra instructions for the summary, as the hook wrote them.
     instructions: ?[]const u8 = null,
 };
@@ -126,6 +131,19 @@ pub const TurnHooks = struct {
         fields: []const hooks_engine.Field,
         mode: types.PermissionMode,
     ) std.mem.Allocator.Error!?hooks_engine.Outcome {
+        return self.dispatchWithInputDepth(arena, name, match_value, fields, mode, json_depth.stringify_max_depth);
+    }
+
+    /// `dispatch` for an event whose hooks may answer `updatedInput`, nested at most `updated_input_max_depth` levels.
+    fn dispatchWithInputDepth(
+        self: *const TurnHooks,
+        arena: std.mem.Allocator,
+        name: hooks_engine.EventName,
+        match_value: ?[]const u8,
+        fields: []const hooks_engine.Field,
+        mode: types.PermissionMode,
+        updated_input_max_depth: usize,
+    ) std.mem.Allocator.Error!?hooks_engine.Outcome {
         if (comptime host_target.is_wasm) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
@@ -136,6 +154,7 @@ pub const TurnHooks = struct {
             .scope = self.scope(mode),
             .match_value = match_value,
             .fields = fields,
+            .updated_input_max_depth = updated_input_max_depth,
         };
         const maybe = try runtime.dispatch(arena, event, self.trust_required, self.cancel);
         if (maybe) |held| {
@@ -186,9 +205,13 @@ pub const TurnHooks = struct {
             debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
             return null;
         }) orelse return null;
+        // A cancel wins over every answer: fx never prompts and never allows after a cancel.
+        if (self.cancel) |flag| {
+            if (flag.load(.acquire)) return .cancelled;
+        }
         return switch (outcome.decision) {
             .allow => .allow,
-            .deny => .{ .deny = outcome.reason orelse "no reason given" },
+            .deny => permissionRequestDenial(&outcome),
             .proceed, .ask => null,
         };
     }
@@ -270,7 +293,7 @@ pub const TurnHooks = struct {
             return .{ .output = original };
         };
         if (prepared.truncated) {
-            if (arena.print("Hook output for {s} was cut to {d} bytes, the tool result limit", .{ tool_name, self.max_tool_result_bytes })) |text| {
+            if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
                     debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
                 };
@@ -558,12 +581,7 @@ pub const TurnHooks = struct {
 
         // A block never turns into a proceed: if the notice cannot be built, a fixed notice is used.
         if (outcome.decision == .deny or outcome.stop_reason != null) {
-            const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason.?;
-            const notice = arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this prompt.";
-            };
-            return .{ .blocked_notice = notice };
+            return .{ .blocked_notice = promptBlockNotice(arena, &outcome) };
         }
 
         var applied: PromptSubmitApplied = .{ .prompt = outcome.updated_input };
@@ -592,14 +610,7 @@ pub const TurnHooks = struct {
             return .{};
         }) orelse return .{};
 
-        if (outcome.decision == .deny) {
-            const reason = outcome.reason orelse "no reason given";
-            const notice = arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-                debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
-                break :blk "A hook blocked this compaction.";
-            };
-            return .{ .blocked_notice = notice };
-        }
+        if (outcome.decision == .deny) return preCompactDenied(arena, &outcome);
         return .{ .instructions = outcome.additional_context };
     }
 
@@ -736,7 +747,14 @@ pub const TurnHooks = struct {
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
         };
 
-        const outcome = (try self.dispatch(arena, .pre_tool_use, name, &fields, mode)) orelse return .{};
+        // A toolbox run wraps its input one level deeper, so the input it can take is one level shallower.
+        const carried = subject.* != null and subject.*.?.carried_by != null;
+        const updated_input_depth: usize = if (carried) json_depth.stringify_max_depth - 1 else json_depth.stringify_max_depth;
+        const outcome = (try self.dispatchWithInputDepth(arena, .pre_tool_use, name, &fields, mode, updated_input_depth)) orelse return .{};
+        // The cancel already shows where it happened, and the orchestrator ends the still-ready call as cancelled before it can run.
+        if (self.cancel) |flag| {
+            if (flag.load(.acquire)) return .{};
+        }
 
         if (outcome.stop_reason) |stop_reason| {
             const reason = try arena.print("A hook ended the turn: {s}", .{stop_reason});
@@ -746,7 +764,7 @@ pub const TurnHooks = struct {
         }
 
         if (outcome.decision == .deny) {
-            const notice = try denyNoticeText(arena, outcome.decided_by orelse "?", name, outcome.reason);
+            const notice = try denyNoticeFor(arena, &outcome, name);
             self.deps.pushHookNotice(.warning, notice) catch |err| {
                 debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
             };
@@ -785,13 +803,101 @@ pub const TurnHooks = struct {
 };
 
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
-/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id and reason
-/// are hook text, so they are escaped here, where the person's text is built (R4.6).
+/// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
-        if (text.len > 0) return arena.print("Hook {f} blocked {s}: {f}", .{ text_utils.terminalSafe(hook_id), tool, text_utils.terminalSafe(text) });
+        if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
     }
-    return arena.print("Hook {f} blocked {s}.", .{ text_utils.terminalSafe(hook_id), tool });
+    return arena.print("Hook {f} blocked {f}.", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool) });
+}
+
+/// The notice for a compaction that a PreCompact deny stopped. A changed hook did not run, so it did not
+/// block anything: fx stopped the compaction, and the notice says how to trust the hook again. Any other
+/// deny came from a hook that ran. Allocated with `arena`.
+fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
+            break :blk "Compaction stopped: a hook changed since you trusted it.";
+        };
+    }
+    return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this compaction.";
+    };
+}
+
+/// Whether the hook that decided an outcome changed since it was trusted: its notice has kind `.changed` and its id.
+fn decidedByChangedHook(outcome: *const hooks_engine.Outcome) bool {
+    const decider = outcome.decided_by orelse return false;
+    for (outcome.notices) |notice| {
+        if (notice.kind == .changed and std.mem.eql(u8, notice.hook_id, decider)) return true;
+    }
+    return false;
+}
+
+/// The notice for a UserPromptSubmit deny or stop. A changed hook did not run, so it did not block the prompt:
+/// fx stopped it. Every other stop keeps the blocked wording. Allocated with `arena`; a notice that cannot be
+/// built falls back to a fixed one.
+fn promptBlockNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) []const u8 {
+    if (outcome.decision == .deny and decidedByChangedHook(outcome)) {
+        const reason = outcome.reason orelse "no reason given";
+        return arena.print("Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped prompt notice shortened: {s}", .{@errorName(err)});
+            break :blk "Prompt stopped: a hook changed since you trusted it.";
+        };
+    }
+    const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason orelse "no reason given";
+    return arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
+        debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
+        break :blk "A hook blocked this prompt.";
+    };
+}
+
+/// What a PreCompact deny becomes: its notice, and whether a changed hook stopped the compaction.
+fn preCompactDenied(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) PreCompactApplied {
+    return .{
+        .blocked_notice = compactionStopNotice(arena, outcome),
+        .stopped_by_changed_hook = decidedByChangedHook(outcome),
+    };
+}
+
+/// The refusal for a setting or model change that a deny stopped. A changed hook did not run, so it did not
+/// refuse the change: fx stopped it. Allocated with `arena`; a refusal that cannot be built falls back to a fixed one.
+fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hooks_engine.Outcome) []const u8 {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) {
+        return arena.print("{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+            debug_trace.logf("hooks", "stopped change notice shortened: {s}", .{@errorName(err)});
+            break :blk kind.fallbackStopped();
+        };
+    }
+    return arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
+        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
+        break :blk kind.fallbackRefusal();
+    };
+}
+
+/// The PermissionRequest verdict for a hook's deny. A changed hook did not run, so fx stops the request
+/// instead of denying it; tool admission words the two differently.
+fn permissionRequestDenial(outcome: *const hooks_engine.Outcome) permission_auto_classifier.PermissionRequestVerdict {
+    const reason = outcome.reason orelse "no reason given";
+    if (decidedByChangedHook(outcome)) return .{ .stopped = reason };
+    return .{ .deny = reason };
+}
+
+/// The warning for a PreToolUse deny. A changed hook did not run, so fx stopped the call rather than a hook
+/// blocking it; its reason says how to trust the hook again. Allocated with `arena`.
+fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome, tool: []const u8) std.mem.Allocator.Error![]u8 {
+    if (decidedByChangedHook(outcome)) {
+        if (outcome.reason) |text| {
+            if (text.len > 0) return arena.print("Call to {f} stopped: {f}", .{ text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
+        }
+        return arena.print("Call to {f} stopped: a hook changed since you trusted it.", .{text_utils.terminalSafe(tool)});
+    }
+    return denyNoticeText(arena, outcome.decided_by orelse "?", tool, outcome.reason);
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
@@ -955,10 +1061,12 @@ pub const InstructionFilterState = struct {
 
     /// The filter to pass into a context input, or null when no user hooks can run here. With no
     /// InstructionsLoaded hook for either reason, there is no filter, so the gather does no stat or hook work.
+    /// The context gather runs before a turn's first refresh, so this refreshes the hook files first.
     pub fn filter(self: *InstructionFilterState) ?context_contract.InstructionFilter {
         if (comptime host_target.is_wasm) return null;
         const lifecycle = self.lifecycle orelse return null;
         const runtime = lifecycle.user_hooks orelse return null;
+        runtime.refresh();
         const trust = lifecycle.trust_required;
         if (!runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.session_start), trust) and
             !runtime.wants(.instructions_loaded, @tagName(context_contract.InstructionLoadReason.nested_traversal), trust)) return null;
@@ -1089,6 +1197,20 @@ pub const ChangeKind = enum {
             .model, .observed => "A hook refused the model change.",
         };
     }
+
+    fn stoppedLabel(self: ChangeKind) []const u8 {
+        return switch (self) {
+            .setting => "Setting change stopped",
+            .model, .observed => "Model change stopped",
+        };
+    }
+
+    fn fallbackStopped(self: ChangeKind) []const u8 {
+        return switch (self) {
+            .setting => "Setting change stopped: a hook changed since you trusted it.",
+            .model, .observed => "Model change stopped: a hook changed since you trusted it.",
+        };
+    }
 };
 
 /// The one decision for a ConfigChange or PreModelSwitch event (R1.8). It runs the hooks that listen for `event`
@@ -1113,12 +1235,7 @@ fn decideChange(
     const notices = decidedNotices(arena, outcome.notices);
     if (outcome.decision != .deny) return .{ .notices = notices };
 
-    const reason = outcome.reason orelse "no reason given";
-    const refusal = arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
-        break :blk kind.fallbackRefusal();
-    };
-    return .{ .refusal = refusal, .notices = notices };
+    return .{ .refusal = changeRefusal(arena, kind, &outcome), .notices = notices };
 }
 
 /// Whether an enabled hook the person trusted, or one that changed since, listens for this event, so the change must
@@ -1282,11 +1399,20 @@ pub const HookGate = struct {
     }
 
     /// Asks the open decision to stop. The hooks stop within one poll, and the next `take` returns `cancelled`. It
-    /// does not wait. Returns false when no gate is open.
+    /// does not wait. Returns false, and sets nothing, when no gate is open or its decision has already finished: the
+    /// decision then keeps its meaning, and the key does what it does otherwise.
     pub fn requestCancel(self: *HookGate) bool {
         const job = self.current orelse return false;
+        if (job.done.load(.acquire)) return false;
         job.cancel.store(true, .seq_cst);
         return true;
+    }
+
+    /// Whether Esc can still stop the open gate: it is open and its decision has not finished. It agrees with
+    /// `requestCancel`, so a finished gate is not active work while it waits for `take`.
+    pub fn cancelable(self: *const HookGate) bool {
+        const job = self.current orelse return false;
+        return !job.done.load(.acquire);
     }
 
     /// Whether a gate is open: started, and not yet taken.
@@ -1400,6 +1526,11 @@ fn toolboxWithArguments(arena: std.mem.Allocator, outer_json: []const u8, update
     };
     if (outer != .object) {
         debug_trace.logf("hooks", "could not rewrite toolbox arguments; the call runs with the hook's input", .{});
+        return outer_json;
+    }
+    // A carried call takes one level less than a direct call, so the wrapped arguments still fit Stringify.
+    if (json_depth.exceedsDepth(updated, json_depth.stringify_max_depth - 1)) {
+        debug_trace.logf("hooks", "could not rewrite toolbox arguments: the hook's input nests too deeply; the call runs with the hook's input", .{});
         return outer_json;
     }
     const updated_value = std.json.parseFromSliceLeaky(std.json.Value, arena, updated, .{}) catch |err| switch (err) {
@@ -2055,6 +2186,225 @@ test "a toolbox run takes the rewritten arguments" {
     try std.testing.expectEqualStrings(untouched, try toolboxWithArguments(arena, untouched, "{\"command\":\"pwd\"}"));
 }
 
+/// `arrays` nested arrays, as the text of one value.
+fn nestedArrays(arena: std.mem.Allocator, arrays: usize) std.mem.Allocator.Error![]u8 {
+    const text = try arena.alloc(u8, arrays * 2);
+    @memset(text[0..arrays], '[');
+    @memset(text[arrays..], ']');
+    return text;
+}
+
+/// `{"a":` then `arrays` nested arrays and a closing brace. The object is one level, so `arrays` make `arrays + 1` levels.
+fn objectWithNestedArrays(arena: std.mem.Allocator, arrays: usize) ![]u8 {
+    return arena.print("{{\"a\":{s}}}", .{try nestedArrays(arena, arrays)});
+}
+
+test "a toolbox run keeps its arguments when a hook's input passes the stringify limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+
+    // 255 arrays make 256 levels, one past what a carried call takes. The fallback keeps the
+    // outer arguments. Before the guard, Stringify aborted here.
+    const too_deep = try objectWithNestedArrays(arena, 255);
+    try std.testing.expectEqualStrings(outer, try toolboxWithArguments(arena, outer, too_deep));
+
+    // 254 arrays make 255 levels, which the outer object wraps to the 256 that Stringify takes.
+    const rewritten = try toolboxWithArguments(arena, outer, try objectWithNestedArrays(arena, 254));
+    try std.testing.expect(!json_depth.exceedsDepth(rewritten, 256));
+    try std.testing.expect(json_depth.exceedsDepth(rewritten, 255));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, rewritten, .{});
+    try std.testing.expectEqualStrings("read_file", parsed.object.get("run").?.string);
+}
+
+/// A PreToolUse hook that cats an answer with an `updatedInput` of `arrays` nested arrays under `a`, and runs
+/// under `on_failure`. The answer goes in a file: a long command word trips the trust scan's stat of that word.
+fn updatedInputHookFile(arena: std.mem.Allocator, workspace: []const u8, arrays: usize, on_failure: []const u8) ![]u8 {
+    const answer_path = try arena.print("{s}/deep-answer.json", .{workspace});
+    const answer = try arena.print(
+        "{{\"hookSpecificOutput\":{{\"permissionDecision\":\"allow\",\"updatedInput\":{{\"a\":{s}}}}}}}",
+        .{try nestedArrays(arena, arrays)},
+    );
+    try io_mod.writeFileAtomic(arena, answer_path, answer);
+    return arena.print(
+        "{{\"hooks\":{{\"PreToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat '{s}'\",\"on_failure\":\"{s}\"}}]}}]}}}}",
+        .{ answer_path, on_failure },
+    );
+}
+
+test "a hook's too deep updated input for a carried tool use keeps the call's input" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    // 255 arrays make 256 levels, one past what a carried call takes.
+    try writeHookFile(alloc, &fixture, try updatedInputHookFile(arena, fixture.workspace, 255, "proceed"));
+    runtime.refresh();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+    const inner = "{\"path\":\"note.txt\"}";
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
+    var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+
+    try std.testing.expectEqualStrings(outer, prepared.ready.arguments_json);
+    try std.testing.expectEqualStrings(inner, subject.?.arguments_json);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.find(u8, capture.hook_texts[0], "updatedInput nests too deeply") != null);
+}
+
+test "a block on failure denies a carried tool use whose hook input is too deep" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+
+    try writeHookFile(alloc, &fixture, try updatedInputHookFile(arena, fixture.workspace, 255, "block"));
+    runtime.refresh();
+    const outer = "{\"run\":\"read_file\",\"arguments\":{\"path\":\"note.txt\"}}";
+    const inner = "{\"path\":\"note.txt\"}";
+    var prepared: runtime_lifecycle.PreparedToolCall = .{ .ready = .{ .id = "call-1", .name = "toolbox", .arguments_json = outer } };
+    var subject: ?types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = inner, .carried_by = "toolbox" };
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+
+    switch (prepared) {
+        .blocked => {},
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expect(subject == null);
+}
+
+/// Writes one `event` hook that writes its pid to `pid_signal`, then sleeps, and fails into a block.
+fn writeSleepingBlockHook(alloc: std.mem.Allocator, fixture: *const HookFixtures, pid_signal: *const hooks_host.test_signal.Signal, event: []const u8) !void {
+    const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
+    defer alloc.free(command);
+    const text = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"",
+        event,
+        "\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"",
+        command,
+        "\",\"on_failure\":\"block\"}]}]}}",
+    });
+    defer alloc.free(text);
+    try writeHookFile(alloc, fixture, text);
+}
+
+/// Sets `cancel` once the hook has written its pid, so a test cancels the turn while the hook runs.
+fn cancelWhenHookStarts(pid_signal: *hooks_host.test_signal.Signal, cancel: *std.atomic.Value(bool)) void {
+    var buf: [64]u8 = undefined;
+    _ = pid_signal.waitLine(&buf, gate_wait_ms) catch return;
+    cancel.store(true, .seq_cst);
+}
+
+test "a cancel stops a block-on-failure PreToolUse hook: no notice, and the call stays ready" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, fixture.workspace, "pre.pid");
+    defer pid_signal.deinit(alloc);
+    try writeSleepingBlockHook(alloc, &fixture, &pid_signal, "PreToolUse");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    var cancel = std.atomic.Value(bool).init(false);
+    turn.cancel = &cancel;
+
+    var canceller = try io_mod.getIo().concurrent(cancelWhenHookStarts, .{ &pid_signal, &cancel });
+    defer canceller.await(io_mod.getIo());
+    var prepared = readyCall();
+    var subject: ?types.ToolCall = prepared.call();
+    _ = try turn.preToolUse(arena, .auto, &prepared, &subject);
+
+    try std.testing.expect(prepared == .ready);
+    try std.testing.expect(subject != null);
+    try std.testing.expectEqual(@as(usize, 0), capture.hook_count);
+}
+
+test "a cancel stops a block-on-failure PermissionRequest hook, and the request ends as cancelled" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, fixture.workspace, "request.pid");
+    defer pid_signal.deinit(alloc);
+    try writeSleepingBlockHook(alloc, &fixture, &pid_signal, "PermissionRequest");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    var cancel = std.atomic.Value(bool).init(false);
+    turn.cancel = &cancel;
+
+    const hook = turn.permissionRequestHook() orelse return error.ExpectedHook;
+    const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
+    var canceller = try io_mod.getIo().concurrent(cancelWhenHookStarts, .{ &pid_signal, &cancel });
+    defer canceller.await(io_mod.getIo());
+    const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
+    switch (verdict) {
+        .cancelled => {},
+        .allow, .deny, .stopped => return error.ExpectedCancelled,
+    }
+}
+
+test "a PermissionRequest hook that allows does not answer once the turn is cancelled" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+    try writeHookFile(alloc, &fixture, permission_allow_file);
+    runtime.refresh();
+    var cancel = std.atomic.Value(bool).init(true);
+    turn.cancel = &cancel;
+
+    const hook = turn.permissionRequestHook() orelse return error.ExpectedHook;
+    const call = types.ToolCall{ .id = "call-1", .name = "shell", .arguments_json = "{\"command\":\"rm -rf /\"}" };
+    const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
+    switch (verdict) {
+        .cancelled => {},
+        .allow, .deny, .stopped => return error.ExpectedCancelled,
+    }
+}
+
 test "PreToolUse applies deny, allow, stop, and context" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2141,7 +2491,7 @@ test "a PermissionRequest hook allow answers the prompt" {
     const verdict = hook.run(hook.context, arena, call, "shell: rm -rf /") orelse return error.ExpectedVerdict;
     switch (verdict) {
         .allow => {},
-        .deny => return error.ExpectedAllow,
+        .deny, .stopped, .cancelled => return error.ExpectedAllow,
     }
 }
 
@@ -2165,6 +2515,7 @@ test "a PermissionRequest hook deny carries its message" {
     switch (verdict) {
         .allow => return error.ExpectedDeny,
         .deny => |reason| try std.testing.expectEqualStrings("not here", reason),
+        .stopped, .cancelled => return error.ExpectedDeny,
     }
 }
 
@@ -2316,6 +2667,38 @@ test "a PostToolUse replacement longer than the tool result limit is cut like a 
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
     try std.testing.expectEqual(deps_mod.HookNoticeTone.neutral, capture.tones[0]);
     try std.testing.expectEqualStrings("Hook output for shell was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
+}
+
+test "a PostToolUse replacement cut for a tool with an escaped name shows the name as text" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const long = try arena.alloc(u8, 300);
+    @memset(long, 'x');
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, try postToolReplaceFile(arena, &fixture, long));
+    runtime.refresh();
+
+    var capture = NoticeCapture{};
+    var deps: AgentRuntimeDeps = undefined;
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    turn.max_tool_result_bytes = 200;
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    const call = types.ToolCall{ .id = "call-1", .name = "evil\x1b[31mtool", .arguments_json = "{\"command\":\"ls\"}" };
+    const applied = turn.postToolResult(arena, &batch, call, "short", true);
+    try std.testing.expect(applied.replaced);
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.findScalar(u8, capture.hook_texts[0], 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook output for evil\\x1b[31mtool was cut to 200 bytes, the tool result limit", capture.hook_texts[0]);
 }
 
 test "a PostToolUse replacement within the tool result limit is kept as it is, with no notice" {
@@ -2717,6 +3100,32 @@ test "an InstructionsLoaded hook decides each instruction file once per session 
     try std.testing.expectEqualStrings("ran\nran\n", written);
 }
 
+test "the instruction filter reads the hook files on its own before the first turn" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"InstructionsLoaded\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"exit 2\"}]}]}}");
+    // Built without startRuntime, so no refresh runs before the filter is asked.
+    var runtime = try runtime_lifecycle.UserHooksRuntime.init(alloc, .{
+        .enabled = true,
+        .home = fixture.home,
+        .workspace_root = fixture.workspace,
+    });
+    defer runtime.deinit();
+    runtime.native.base_env = &fixture.env;
+
+    const lifecycle: runtime_lifecycle.LifecycleContext = .{
+        .view = old_hooks.RuntimeView.empty(),
+        .scope = .{ .kind = .interactive, .workspace_root = fixture.workspace, .session_id = "session-1" },
+        .outcome_allocator = alloc,
+        .user_hooks = &runtime,
+        .trust_required = false,
+    };
+    var state: InstructionFilterState = .{ .lifecycle = lifecycle };
+    const filter = state.filter() orelse return error.MissingInstructionFilter;
+    try std.testing.expect(!filter.allow(filter.context, "/workspace/AGENTS.md", .session_start, 1));
+}
+
 test "hook text a person reads is escaped where it is built, and the model's copy keeps its bytes" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2810,6 +3219,278 @@ test "a PreToolUse deny notice names the hook and the tool, with the reason when
     try std.testing.expectEqualStrings("Hook guard blocked shell.", try denyNoticeText(arena, "guard", "shell", ""));
 }
 
+test "a PreToolUse deny notice shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeText(arena, "guard", tool, "no rm");
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool: no rm", with_reason);
+
+    const without_reason = try denyNoticeText(arena, "guard", tool, null);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Hook guard blocked evil\\x1b[31mtool.", without_reason);
+}
+
+test "a PreToolUse deny by a changed hook shows an escaped tool name as text, with no raw ESC byte" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    var changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    const tool = "evil\x1b[31mtool";
+
+    const with_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, with_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings(
+        "Call to evil\\x1b[31mtool stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        with_reason,
+    );
+
+    changed.reason = null;
+    const without_reason = try denyNoticeFor(arena, &changed, tool);
+    try std.testing.expect(std.mem.findScalar(u8, without_reason, 0x1b) == null);
+    try std.testing.expectEqualStrings("Call to evil\\x1b[31mtool stopped: a hook changed since you trusted it.", without_reason);
+}
+
+test "a compaction stopped by a changed hook says fx stopped it and how to trust it again" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its command or a file it runs changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.",
+        compactionStopNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &plain));
+
+    // A hook that ran and denied wins over a changed hook that did not run, so its own notice stays.
+    const ran_wins: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", compactionStopNotice(arena, &ran_wins));
+}
+
+test "a prompt stopped by a changed hook says fx stopped it, and other stops keep the blocked wording" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Prompt stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        promptBlockNotice(arena, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no secrets"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("A hook blocked this prompt: no secrets", promptBlockNotice(arena, &plain));
+
+    // A stop reason is not a deny, so it keeps the blocked wording even when a changed hook also has notices.
+    const stopped: hooks_engine.Outcome = .{
+        .decision = .proceed,
+        .stop_reason = try arena.dupe(u8, "enough"),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings("A hook blocked this prompt: enough", promptBlockNotice(arena, &stopped));
+}
+
+test "a setting or model change stopped by a changed hook says fx stopped it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Setting change stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        changeRefusal(arena, .setting, &changed),
+    );
+    try std.testing.expectEqualStrings(
+        "Model change stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        changeRefusal(arena, .model, &changed),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "locked"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("A hook refused this setting change: locked", changeRefusal(arena, .setting, &plain));
+    try std.testing.expectEqualStrings("A hook refused the model change: locked", changeRefusal(arena, .model, &plain));
+}
+
+test "a PreCompact deny by a changed hook marks the compaction as stopped, not blocked" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "pre-f"),
+        .text = try arena.dupe(u8, "pre-f: its command or a file it runs changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again."),
+        .decided_by = try arena.dupe(u8, "pre-f"),
+        .notices = changed_notices,
+    };
+    const stopped = preCompactDenied(arena, &changed);
+    try std.testing.expect(stopped.stopped_by_changed_hook);
+    try std.testing.expectEqualStrings(
+        "Compaction stopped: hook pre-f changed since you trusted it. Run fx hook trust pre-f to trust it again.",
+        stopped.blocked_notice.?,
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "repair deny"),
+        .decided_by = try arena.dupe(u8, "repair"),
+    };
+    const blocked = preCompactDenied(arena, &plain);
+    try std.testing.expect(!blocked.stopped_by_changed_hook);
+    try std.testing.expectEqualStrings("A hook blocked this compaction: repair deny", blocked.blocked_notice.?);
+}
+
+test "a PermissionRequest deny by a changed hook stops the request, and a hook's own deny still denies" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    switch (permissionRequestDenial(&changed)) {
+        .stopped => |reason| try std.testing.expectEqualStrings("hook guard changed since you trusted it. Run fx hook trust guard to trust it again.", reason),
+        else => return error.ChangedDenyWasNotStopped,
+    }
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    switch (permissionRequestDenial(&plain)) {
+        .deny => |reason| try std.testing.expectEqualStrings("no", reason),
+        else => return error.PlainDenyWasNotDenied,
+    }
+}
+
+test "a PreToolUse deny by a changed hook says fx stopped the call, and a hook's own deny keeps its notice" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const changed_notices = try arena.alloc(hooks_engine.answer.Notice, 1);
+    changed_notices[0] = .{
+        .kind = .changed,
+        .hook_id = try arena.dupe(u8, "guard"),
+        .text = try arena.dupe(u8, "guard: its command or a file it runs changed since you trusted it. Run fx hook trust guard to trust it again."),
+    };
+    const changed: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "hook guard changed since you trusted it. Run fx hook trust guard to trust it again."),
+        .decided_by = try arena.dupe(u8, "guard"),
+        .notices = changed_notices,
+    };
+    try std.testing.expectEqualStrings(
+        "Call to shell stopped: hook guard changed since you trusted it. Run fx hook trust guard to trust it again.",
+        try denyNoticeFor(arena, &changed, "shell"),
+    );
+
+    var unexplained = changed;
+    unexplained.reason = null;
+    try std.testing.expectEqualStrings(
+        "Call to shell stopped: a hook changed since you trusted it.",
+        try denyNoticeFor(arena, &unexplained, "shell"),
+    );
+
+    const plain: hooks_engine.Outcome = .{
+        .decision = .deny,
+        .reason = try arena.dupe(u8, "no rm"),
+        .decided_by = try arena.dupe(u8, "guard"),
+    };
+    try std.testing.expectEqualStrings("Hook guard blocked shell: no rm", try denyNoticeFor(arena, &plain, "shell"));
+}
+
 test "a ConfigChange hook that fails does not refuse, and its notice names the hook" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -2898,7 +3579,7 @@ fn waitForPid(signal: *hooks_host.test_signal.Signal) !std.posix.pid_t {
         error.Timeout => return error.HookDidNotStart,
         else => return err,
     };
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, line, " \n"), 10);
+    return testing_pid.parse(line);
 }
 
 /// A ConfigChange event for a setting, as `configChange` builds it. `source` is also the match value.
@@ -3042,6 +3723,27 @@ test "requestCancel stops the hooks, and take returns cancelled once they are go
     try std.testing.expect(hooks_host.test_signal.groupGone(pid));
 }
 
+test "Esc does not cancel a gate whose decision already finished, so its refusal keeps its meaning" {
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    try writeHookFile(alloc, &fixture, "{\"hooks\":{\"ConfigChange\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"echo locked >&2; exit 2\"}]}]}}");
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var gate: HookGate = .{ .alloc = alloc };
+    defer gate.deinit();
+    const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = "settings" } }};
+
+    try gate.start(&runtime, .setting, settingEvent(&fixture, "settings", &fields), false);
+    // The decision is done, and the tick has not taken it yet: the window in which Esc used to turn it into a cancel.
+    if (!testing_listener.waitFor(&gate.current.?.done, gate_wait_ms)) return error.GateTimedOut;
+    try std.testing.expect(!gate.requestCancel());
+    var result = gate.take() orelse return error.GateNotFinished;
+    defer result.deinit();
+    try std.testing.expectEqual(HookGate.Outcome.refused, result.outcome);
+    try std.testing.expectEqualStrings("A hook refused this setting change: locked", result.refusal orelse return error.MissingRefusal);
+}
+
 test "deinit stops an open gate's hooks, so a late write never happens" {
     const alloc = std.testing.allocator;
     var fixture = try HookFixtures.init(alloc);
@@ -3167,19 +3869,11 @@ test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never Wri
 test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
-    const actual = if (@typeInfo(@TypeOf(result)) == .error_union)
-        result
-    else
-        @as(std.mem.Allocator.Error!hooks_engine.Value, result);
-    try std.testing.expectError(error.OutOfMemory, actual);
+    try std.testing.expectError(error.OutOfMemory, result);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    const invalid_raw = toolResponseValue(arena_state.allocator(), "plain text");
-    const invalid = if (@typeInfo(@TypeOf(invalid_raw)) == .error_union)
-        try invalid_raw
-    else
-        invalid_raw;
+    const invalid = try toolResponseValue(arena_state.allocator(), "plain text");
     switch (invalid) {
         .string => |s| try std.testing.expectEqualStrings("plain text", s),
         else => return error.TestUnexpectedResult,

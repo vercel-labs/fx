@@ -35,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -49,6 +49,7 @@ import {
   TmuxSession,
   tmuxAvailable,
   turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
@@ -96,7 +97,7 @@ function allReports(raw: string): Record<string, unknown>[] {
   }
   return out;
 }
-const DEFAULT_MODEL = "spacexai/grok-4.7";
+const DEFAULT_MODEL = "google/gemini-4-neon";
 /** What fx says when it cannot connect to the model catalog and drops fast
  * mode (`catalogDownNotice` in `src/core/agent/runtime/orchestrator.zig`). */
 const CATALOG_CONNECT_FAST_NOTICE =
@@ -400,7 +401,7 @@ function compactionLogPath(root: FixtureRoot): string {
 }
 
 function compactionCount(log: string): number {
-  return log.split("\n").slice(0, -1).filter((line) => JSON.parse(line).kind === "compacted").length;
+  return parseCompleteJsonlLines(log).filter((line) => line.kind === "compacted").length;
 }
 
 // Automatic compaction first asks right after the conversation, which keeps
@@ -1060,7 +1061,9 @@ function writeMcpFixture(
     scriptPath,
     `const { appendFileSync, renameSync, writeFileSync } = require("node:fs");
 const callLogPath = process.env.FX_MCP_CALL_LOG;
-writeFileSync(process.env.FX_MCP_PID_PATH + ".tmp", String(process.pid));\nrenameSync(process.env.FX_MCP_PID_PATH + ".tmp", process.env.FX_MCP_PID_PATH);
+const pidTempPath = process.env.FX_MCP_PID_PATH + "." + process.pid + ".tmp";
+writeFileSync(pidTempPath, String(process.pid));
+renameSync(pidTempPath, process.env.FX_MCP_PID_PATH);
 let buffer = Buffer.alloc(0);
 
 function send(message) {
@@ -1224,6 +1227,45 @@ async function waitForMcpServerReady(
 }
 
 describe("gateway stream lifecycle", () => {
+  test("FXC-2612: a skill resource that is a FIFO fails at once through the built binary", async () => {
+    const root = createFixtureRoot("skill-fifo-resource");
+    const directory = join(root.workspace, ".agents", "skills", "fifo-workflow");
+    mkdirSync(directory, { recursive: true });
+    writeFileSync(join(directory, "SKILL.md"), "---\nname: fifo-workflow\ndescription: FIFO resource workflow\n---\nFIFO_MAIN_BODY\n");
+    expect(spawnSync("mkfifo", [join(directory, "pipe.md")]).status).toBe(0);
+    const tracePath = join(root.root, "trace.log");
+    let location = "";
+    let index = 0;
+    const gateway = startDynamicFakeGateway((body) => {
+      switch (index++) {
+        case 0: {
+          const locations = advertisedSkillOpenKeys(body, "fifo-workflow");
+          expect(locations).toHaveLength(1);
+          location = locations[0]!;
+          return fakeGatewayToolCall("fifo_resource", "toolbox", { open: location, resource: "pipe.md" });
+        }
+        case 1:
+          expect(toolResultOutput(body, "fifo_resource")).toContain("InvalidSkillResource");
+          return fakeGatewayFinalText("FIFO resource refused.");
+        default:
+          return new Response("unexpected request", { status: 500 });
+      }
+    }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"], context_window: 100_000 }] });
+    try {
+      const result = await runFx(["ask", "--auto", "--json", "Read the FIFO resource."], {
+        cwd: root.workspace, env: fixtureEnv(root, gateway, tracePath), timeoutMs: 30_000,
+      });
+      if (result.code !== 0) throw new Error(`FIFO resource flow failed: ${result.stderr}\n${result.stdout}`);
+      const output = parseAskJson(result.stdout);
+      expect(output.tool_calls).toEqual([{ name: "toolbox", status: "error" }]);
+      expect(gateway.requestCount()).toBe(2);
+      expect(result.stderr).not.toContain("panic");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
   test("skill context keeps complete scoped resources visible through saved tool results", async () => {
     const root = createFixtureRoot("complete-skill-resources");
     writeLargeSkillCatalog(root.workspace, 48);
@@ -1619,7 +1661,7 @@ describe("gateway stream lifecycle", () => {
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 100, height: 30, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0" },
       });
       await session.waitForStableComposer(15_000);
@@ -3578,7 +3620,7 @@ describe("gateway stream lifecycle", () => {
     let tui: TmuxSession | null = null;
     try {
       tui = await TmuxSession.create({
-        cmd: binary,
+        cmd: shellQuote(binary),
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
         stderrPath,
@@ -3608,7 +3650,7 @@ describe("gateway stream lifecycle", () => {
       rmSync(skillDirectory, { recursive: true, force: true });
       const resumeStderr = join(root.root, "resume-stderr.log");
       tui = await TmuxSession.create({
-        cmd: `${binary} --resume last`,
+        cmd: `${shellQuote(binary)} --resume last`,
         cwd: root.workspace,
         env: fixtureEnv(root, gateway, join(root.root, "resume-trace.log")),
         stderrPath: resumeStderr,
@@ -3719,7 +3761,7 @@ describe("gateway stream lifecycle", () => {
         let tui: TmuxSession | null = null;
         try {
           tui = await TmuxSession.create({
-            cmd: binary,
+            cmd: shellQuote(binary),
             cwd: root.workspace,
             isolated: true,
             remainOnExit: true,
@@ -4916,11 +4958,14 @@ describe("gateway stream lifecycle", () => {
       expect(gateway.requests[2].body).toContain("REPLAY_TOOL_RESULT");
       expect(resumedJson.tool_calls).toEqual([]);
 
-      // The resume appends its turn and rewrites nothing before it.
+      // The resume appends its turn and rewrites nothing before it. fx exited
+      // on its own, so a torn last line is a bug, and so is a blank line: the
+      // raw lines are the records and one empty text after the last newline.
       const logAfterResume = readFileSync(logPath);
       expect(logAfterResume.subarray(0, logBeforeResume.length)).toEqual(logBeforeResume);
-      const appendedKinds = logAfterResume.subarray(logBeforeResume.length).toString("utf8")
-        .trim().split("\n").map((line) => JSON.parse(line).kind);
+      const appended = logAfterResume.subarray(logBeforeResume.length).toString("utf8");
+      const appendedKinds = parseEndedJsonlLines<{ kind: string }>(appended).map((line) => line.kind);
+      expect(appended.split("\n")).toHaveLength(appendedKinds.length + 1);
       expect(appendedKinds).toContain("turn_committed");
     } finally {
       gateway.stop();
@@ -5383,7 +5428,7 @@ describe("gateway stream lifecycle", () => {
         if (tmuxAvailable()) {
           const stderrPath = join(root.root, "tui-stderr.log");
           const tui = await TmuxSession.create({
-            cmd: `${FX_BIN} --resume last`,
+            cmd: `${shellQuote(FX_BIN)} --resume last`,
             cwd: root.workspace,
             env: fixtureEnv(root, gateway, join(root.root, "tui-trace.log")),
             stderrPath,
@@ -5582,6 +5627,48 @@ describe("gateway stream lifecycle", () => {
         gateway.stop();
         rmSync(root.root, { recursive: true, force: true });
       }
+    }
+  });
+
+  test("ask keeps a Hangul reply when the request has an invalid word before an English clause", async () => {
+    const root = createFixtureRoot("response-language-invalid-word");
+    const hangul = "잠금 파일이 다시 손상되었습니다. 즉시 확인하겠습니다.";
+    const gateway = startGateway(() => fakeGatewayFinalText(hangul));
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "Bunu 1and Korece yaz. The lockfile is broken again."], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        timeoutMs: 15_000,
+      });
+
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(parseAskJson(result.stdout).output).toBe(hangul);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  });
+
+  test("ask keeps an English reply that quotes 40 unquoted Han letters", async () => {
+    const root = createFixtureRoot("response-language-quoted-han");
+    const reply = `The README says: ${"中文".repeat(20)}`;
+    const gateway = startGateway(() => fakeGatewayFinalText(reply));
+    try {
+      const result = await runFx(["ask", "--json", "--auto", "--no-save", "What does the README say?"], {
+        cwd: root.workspace,
+        env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+        timeoutMs: 15_000,
+      });
+
+      expect({ code: result.code, stderr: result.stderr }).toEqual({ code: 0, stderr: "" });
+      expect(parseAskJson(result.stdout).output).toBe(reply);
+      expect(gateway.requestCount()).toBe(1);
+      expect(gateway.requests[0]!.body).not.toContain("The previous candidate used a different language");
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
     }
   });
 
@@ -8858,7 +8945,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     const command = [
       'trap "" TERM',
       // Written whole, so the poll below never reads an empty file.
-      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.tmp`)} && mv ${JSON.stringify(`${pidPath}.tmp`)} ${JSON.stringify(pidPath)}`,
+      `printf "%s %s" "$$" "$PPID" > ${JSON.stringify(`${pidPath}.$$.tmp`)} && mv ${JSON.stringify(`${pidPath}.$$.tmp`)} ${JSON.stringify(pidPath)}`,
       "while :; do sleep 1; done",
     ].join("; ");
     const gateway = startGateway(() =>
@@ -9795,7 +9882,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const compactionStderrPath = join(root.root, "compaction-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: compactionStderrPath,
@@ -9922,7 +10009,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
 
         const resumedStderrPath = join(root.root, "resumed-stderr.log");
         tui = await TmuxSession.create({
-          cmd: `${FX_BIN} --resume ${sessionId}`,
+          cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`,
           cwd: root.workspace,
           env: fixtureEnv(root, gateway, tracePath),
           stderrPath: resumedStderrPath,
@@ -10102,7 +10189,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           await tui.waitForPane(() => paneExitMatches(tui!.paneStatus(), 0), 15000);
           expect(readFileSync(stderrPath, "utf8")).toBe("");
           await tui.kill();
-          tui = await TmuxSession.create({ cmd: `${FX_BIN} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
+          tui = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${sessionId}`, cwd: root.workspace, env, stderrPath, remainOnExit: true });
           await tui.waitForPane((text) => hasEmptyComposer(text) && text.includes("WAITER_REPORT_NOTED"), 15000);
           expect(restartReport).toMatch(/\\"outcome\\":\\"cancelled\\"/);
           await tui.sendText("Continue without repeating cancelled work.");
@@ -10454,7 +10541,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       // The notices carry the module's wording, never the provider's detail.
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 2s · attempt 2$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 3$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
       expect(result.stderr).not.toContain("turn route failure");
       expect(result.stdout).toContain("Recovered in ask turn.");
       expect(gateway.requestCount()).toBe(3);
@@ -10572,7 +10659,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           /^\[notice\] Connection lost · next try in 1s · attempt 1$/m,
         );
         expect(result.stderr).toMatch(
-          /^\[notice\] Connection lost · retrying · attempt 2$/m,
+          /^\[notice\] Connection lost · retrying \(try 2\)$/m,
         );
         expect(json.exit_code).toBe(0);
         expect(json.output).toBe(expectedOutput);
@@ -10995,7 +11082,7 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 5$/m);
       expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 6$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying · attempt 7$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 7\)$/m);
       expect(result.stderr).not.toMatch(/next try in (?:[2-9]|\d\d)s/);
       expect(connections).toBe(7);
       expect(requests).toBe(6);
@@ -11722,7 +11809,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "auto", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -11821,7 +11908,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let session: TmuxSession | null = null;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN, cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
+        cmd: shellQuote(FX_BIN), cwd: root.workspace, isolated: true, remainOnExit: true, width: 120, height: 38, stderrPath: stderr,
         env: { ...fixtureEnv(root, gateway, trace), FX_PERMISSION_MODE: "yolo", FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
           FX_TRACE_SCOPES: "agent,tool,permission,subagent" },
       });
@@ -14810,7 +14897,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.output).not.toContain("⚠ API error");
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "server" });
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 3$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 3\)$/m);
       expect(result.stderr).not.toContain("route failure");
       expect(gateway.requestCount()).toBe(3);
       expect(trace).toContain("event=route_failure");
@@ -15096,7 +15183,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(gateway.requestCount()).toBe(13);
       expect(json.recovery).toEqual({ state: "recovered", attempt: 13, cause: "server" });
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 13$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 13\)$/m);
       // No attempt count is ever shown as a fraction of a limit.
       expect(result.stderr).not.toMatch(/attempt \d+\//);
     } finally {
@@ -16428,7 +16515,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         expect(trace).toContain("outcome_kind=assistant");
         // A stream that ends without its finish is a dropped connection.
         expect(result.stderr).toMatch(/^\[notice\] Connection lost · next try in 1s · attempt 1$/m);
-        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying · attempt 2$/m);
+        expect(result.stderr).toMatch(/^\[notice\] Connection lost · retrying \(try 2\)$/m);
         expect(result.stderr).not.toContain("/10");
 
         const json = parseAskJson(result.stdout);
@@ -17014,7 +17101,7 @@ describe("request recovery across statuses and garbled streams", () => {
       expect(result.stdout).toContain("Recovered after every server error.");
       expect(gateway.requestCount()).toBe(4);
       expect(result.stderr).toMatch(/^\[notice\] Gateway error · next try in 1s · attempt 1$/m);
-      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying · attempt 4$/m);
+      expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying \(try 4\)$/m);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });

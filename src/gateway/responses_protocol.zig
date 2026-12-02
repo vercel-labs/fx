@@ -1,7 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
-const model_provider = @import("../core/config/model_provider.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const types = @import("../core/shared/types.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -33,7 +32,7 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
         const keep = if (std.mem.eql(u8, kind, "reasoning")) reasoning else if (std.mem.eql(u8, kind, "message")) text else return error.InvalidProviderState;
         if (!keep) continue;
         if (count > 0) out.writer.writeByte(',') catch return error.OutOfMemory;
-        std.json.Stringify.value(item, .{}, &out.writer) catch return error.OutOfMemory;
+        text_utils.writeJsonCompact(item, &out.writer) catch return error.OutOfMemory;
         count += 1;
     }
     if (count == 0) return null;
@@ -81,7 +80,7 @@ pub fn writeInput(
                 var first_part = true;
                 if (message.content) |content| if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"input_text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     first_part = false;
                 };
@@ -139,7 +138,7 @@ pub fn writeInput(
                         }
                         if (!std.mem.eql(u8, kind.string, "reasoning")) return error.InvalidProviderState;
                         try writeComma(writer, &first);
-                        try std.json.Stringify.value(item, .{}, writer);
+                        try text_utils.writeJsonCompact(item, writer);
                     }
                 }
                 if (span_end) |end| {
@@ -150,22 +149,22 @@ pub fn writeInput(
                 for (message.tool_calls) |call| {
                     try writeComma(writer, &first);
                     try writer.writeAll("{\"type\":\"function_call\",\"call_id\":");
-                    try std.json.Stringify.value(ids.resolve(call.id), .{}, writer);
+                    try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
                     try writer.writeAll(",\"name\":");
-                    try std.json.Stringify.value(call.name, .{}, writer);
+                    try text_utils.writeJsonCompact(call.name, writer);
                     try writer.writeAll(",\"arguments\":");
-                    try std.json.Stringify.value(call.arguments_json, .{}, writer);
+                    try text_utils.writeJsonCompact(call.arguments_json, writer);
                     try writer.writeByte('}');
                 }
             },
             .tool => {
                 try writeComma(writer, &first);
                 try writer.writeAll("{\"type\":\"function_call_output\",\"call_id\":");
-                try std.json.Stringify.value(ids.resolve(message.tool_call_id orelse ""), .{}, writer);
+                try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
                 try writer.writeAll(",\"output\":");
                 const tool_images = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
                 if (tool_images.len == 0) {
-                    try std.json.Stringify.value(message.content orelse "", .{}, writer);
+                    try text_utils.writeJsonCompact(message.content orelse "", writer);
                 } else {
                     const failed = message.tool_result_status == .failure;
                     const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{message.content orelse ""}) else message.content orelse "";
@@ -173,7 +172,7 @@ pub fn writeInput(
                     try writer.writeByte('[');
                     if (text.len > 0) {
                         try writer.writeAll("{\"type\":\"input_text\",\"text\":");
-                        try std.json.Stringify.value(text, .{}, writer);
+                        try text_utils.writeJsonCompact(text, writer);
                         try writer.writeByte('}');
                     }
                     for (tool_images, 0..) |image, index| {
@@ -182,7 +181,7 @@ pub fn writeInput(
                         defer scratch_alloc.free(url);
                         if (index > 0 or text.len > 0) try writer.writeByte(',');
                         try writer.writeAll("{\"type\":\"input_image\",\"image_url\":");
-                        try std.json.Stringify.value(url, .{}, writer);
+                        try text_utils.writeJsonCompact(url, writer);
                         try writer.writeByte('}');
                         try budget.check();
                     }
@@ -203,11 +202,11 @@ fn replay_index(fields: std.json.ObjectMap, name: []const u8) ?usize {
 fn write_assistant_text(writer: *std.Io.Writer, first: *bool, content: []const u8, phase: ?AssistantMessagePhase) !void {
     try writeComma(writer, first);
     try writer.writeAll("{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":");
-    try std.json.Stringify.value(content, .{}, writer);
+    try text_utils.writeJsonCompact(content, writer);
     try writer.writeAll(",\"annotations\":[]}]");
     if (phase) |value| {
         try writer.writeAll(",\"phase\":");
-        try std.json.Stringify.value(@tagName(value), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(value), writer);
     }
     try writer.writeByte('}');
 }
@@ -617,7 +616,7 @@ fn writeInputImage(
     while (offset < image.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, image.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, image.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, image.bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}");
@@ -874,6 +873,10 @@ pub const Reducer = struct {
     usage: types.Usage = .{},
     generation_id: ?[]u8 = null,
     response_model: ?[]u8 = null,
+    /// The model the request named, borrowed until deinit, which the reply's
+    /// model is compared with (`served_model.fromReply`). Empty when the
+    /// caller does not compare, so any model the reply names is kept.
+    requested_model: []const u8 = "",
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -1405,7 +1408,7 @@ pub const Reducer = struct {
             tool.name = &.{};
             initialized += 1;
         }
-        const served = try served_model.fromReply(alloc, self.response_model);
+        const served = try served_model.fromReply(alloc, self.requested_model, self.response_model);
         errdefer if (served) |model| alloc.free(model);
         const generation_id = self.generation_id;
         self.generation_id = null;
@@ -1499,6 +1502,18 @@ test "Responses reply model reaches the completion as served_model" {
     const completion = try stream.finish();
     defer stream.freeCompletion(completion);
     try std.testing.expectEqualStrings("llama3", completion.served_model.?);
+}
+
+test "Responses keeps no served model when the reply echoes a requested model longer than the bound" {
+    const long_model = text_utils.repeat("m", 300);
+    var stream = ToolRecordTest.init(std.testing.allocator);
+    defer stream.deinit();
+    stream.reducer.requested_model = long_model;
+    try stream.apply("{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_echo\",\"model\":\"" ++ long_model ++ "\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_echo\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}");
+    const completion = try stream.finish();
+    defer stream.freeCompletion(completion);
+    try std.testing.expectEqualStrings("ok", completion.content.?);
+    try std.testing.expect(completion.served_model == null);
 }
 
 test "Responses output slot cannot change kind before completion" {
@@ -2159,7 +2174,7 @@ const TextRecordTest = struct {
     fn json(self: *TextRecordTest, event: anytype) !void {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
-        try std.json.Stringify.value(event, .{}, &out.writer);
+        try text_utils.writeJsonCompact(event, &out.writer);
         try self.apply(out.written());
     }
 
@@ -2341,6 +2356,10 @@ test "Responses text finalization fuzzes chunking and capture boundaries" {
         }
     };
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "a", "two chunks", "capture limit is not receipt progress" }) ++ @import("fuzz_corpus").responses_text.*) });
+}
+
+test "every saved input of the responses_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").responses_text);
 }
 
 test "Responses captures assistant commentary phase" {
@@ -2773,7 +2792,7 @@ fn writeFunctionTool(
 ) !void {
     if (name.len == 0) return error.InvalidToolSchema;
     try writer.writeAll("{\"type\":\"function\",\"name\":");
-    try std.json.Stringify.value(name, .{}, writer);
+    try text_utils.writeJsonCompact(name, writer);
     if (description.len > 0) {
         try writer.writeAll(",\"description\":");
         try model_tool_schema.writeCappedDescriptionJsonString(alloc, writer, description);
@@ -2783,7 +2802,7 @@ fn writeFunctionTool(
         .static => |schema| try model_tool_schema.writeObjectSchema(alloc, writer, schema),
         .dynamic => |schema| {
             if (schema != .object) return error.InvalidToolSchema;
-            try std.json.Stringify.value(schema, .{}, writer);
+            try text_utils.writeJsonCompact(schema, writer);
         },
     }
     try writer.writeAll(",\"strict\":false}");

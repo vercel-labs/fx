@@ -44,11 +44,11 @@ pub fn profile(text: []const u8) Profile {
     return profile_with_filter(text, false, true);
 }
 
-pub fn profile_prose(text: []const u8) Profile {
+fn profile_prose(text: []const u8) Profile {
     return profile_with_filter(text, true, true);
 }
 
-pub fn profile_non_latin_prose(text: []const u8) Profile {
+fn profile_non_latin_prose(text: []const u8) Profile {
     return profile_with_filter(text, true, false);
 }
 
@@ -71,7 +71,7 @@ const Quote = enum {
 /// Where a character sits for the prose profiles: in prose, in a code span,
 /// inside a quotation or brackets, or on the quote mark or bracket that opens
 /// or closes one.
-pub const Place = enum { prose, code, quoted, mark };
+const Place = enum { prose, code, quoted, mark };
 
 /// Follows the code spans, quotations, and brackets of a text, one character
 /// at a time, for every scan that reads only prose. A run of backticks opens
@@ -80,7 +80,7 @@ pub const Place = enum { prose, code, quoted, mark };
 /// brackets a backtick is quoted text, so a lone backtick in a quoted error
 /// message does not turn the rest of the text into code. A code span,
 /// quotation, or bracket that is not closed runs to the end of the text.
-pub const ProseFilter = struct {
+const ProseFilter = struct {
     /// The length of the backtick run that opened the current code span, or
     /// 0 outside one.
     fence_len: usize = 0,
@@ -145,35 +145,29 @@ fn profile_with_filter(text: []const u8, prose_only: bool, include_latin: bool) 
     return summarize(counts);
 }
 
+/// Counts the letters of a text. Invalid UTF-8 advances one byte, so a bad lead
+/// byte hides no valid character after it.
 fn count_text(text: []const u8, prose_only: bool) Counts {
     var counts: Counts = .{};
     var index: usize = 0;
     var filter: ProseFilter = .{};
     while (index < text.len) {
-        const width = std.unicode.utf8ByteSequenceLength(text[index]) catch {
-            index += 1;
-            continue;
-        };
-        if (index + width > text.len) break;
-        const codepoint = display_width.decodeUtf8Sequence(text[index .. index + width]) catch {
-            index += width;
-            continue;
-        };
+        const rune = display_width.decodeNextRune(text, index);
         if (prose_only) {
-            if (codepoint == '`') {
-                var run_end = index + width;
+            if (rune.codepoint == '`') {
+                var run_end = index + rune.len;
                 while (run_end < text.len and text[run_end] == '`') : (run_end += 1) {}
                 _ = filter.backticks(run_end - index);
                 index = run_end;
                 continue;
             }
-            if (filter.place(codepoint) != .prose) {
-                index += width;
+            if (filter.place(rune.codepoint) != .prose) {
+                index += rune.len;
                 continue;
             }
         }
-        classify_codepoint(&counts, codepoint);
-        index += width;
+        classify_codepoint(&counts, rune.codepoint);
+        index += rune.len;
     }
     return counts;
 }
@@ -228,7 +222,7 @@ fn is_open_delimiter(codepoint: u21) bool {
 
 /// The closing brackets that end a span the prose profiles skip:
 /// ) ] } and the full-width, lenticular, and corner brackets ） 】 」.
-pub fn is_close_delimiter(codepoint: u21) bool {
+fn is_close_delimiter(codepoint: u21) bool {
     return codepoint == ')' or codepoint == ']' or codepoint == '}' or
         codepoint == 0xFF09 or codepoint == 0x3011 or codepoint == 0x300D;
 }
@@ -262,11 +256,70 @@ fn classify_codepoint(counts: *Counts, codepoint: u21) void {
     }
 }
 
-pub fn is_latin_codepoint(codepoint: u21) bool {
+fn is_latin_codepoint(codepoint: u21) bool {
     return (codepoint >= 'A' and codepoint <= 'Z') or
         (codepoint >= 'a' and codepoint <= 'z') or
-        (codepoint >= 0x00C0 and codepoint <= 0x024F) or
+        (codepoint >= 0x00C0 and codepoint <= 0x024F and codepoint != 0x00D7 and codepoint != 0x00F7) or
         (codepoint >= 0x1E00 and codepoint <= 0x1EFF);
+}
+
+/// Whether a word of the prose satisfies `matches`. Prose is what `ProseFilter`
+/// keeps: text outside code spans, quotations, and brackets. A word is a run of
+/// ASCII letters and apostrophes, with its leading and trailing apostrophes left
+/// out. A digit, `-`, `_`, or `/` that touches the run makes it part of a path or
+/// identifier, so it is not a word.
+pub fn prose_word_matches(text: []const u8, matches: *const fn ([]const u8) bool) bool {
+    var filter: ProseFilter = .{};
+    var word: Word = .{};
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == '`') {
+            var run_end = index + 1;
+            while (run_end < text.len and text[run_end] == '`') : (run_end += 1) {}
+            _ = filter.backticks(run_end - index);
+            if (end_word(text, &word, index, matches)) return true;
+            index = run_end;
+            continue;
+        }
+        const rune = display_width.decodeNextRune(text, index);
+        if (filter.place(rune.codepoint) == .prose and is_token_character(rune.codepoint)) {
+            if (word.start == null) word.start = index;
+            if (joins_word(rune.codepoint)) word.joined = true;
+        } else if (end_word(text, &word, index, matches)) {
+            return true;
+        }
+        index += rune.len;
+    }
+    return end_word(text, &word, text.len, matches);
+}
+
+const Word = struct {
+    start: ?usize = null,
+    /// Whether a digit, `-`, `_`, or `/` touches the run.
+    joined: bool = false,
+};
+
+fn end_word(text: []const u8, word: *Word, end: usize, matches: *const fn ([]const u8) bool) bool {
+    const start = word.start orelse return false;
+    const joined = word.joined;
+    word.* = .{};
+    if (joined) return false;
+    const trimmed = std.mem.trim(u8, text[start..end], "'");
+    return trimmed.len > 0 and matches(trimmed);
+}
+
+/// Whether a character can be part of a word, or of a path or identifier: an
+/// ASCII letter, digit, apostrophe, `-`, `_`, or `/`.
+fn is_token_character(codepoint: u21) bool {
+    return codepoint == '\'' or joins_word(codepoint) or
+        (codepoint < 0x80 and std.ascii.isAlphabetic(@intCast(codepoint)));
+}
+
+/// Whether a character, next to letters, makes them a path or identifier rather
+/// than a word: an ASCII digit, `-`, `_`, or `/`.
+fn joins_word(codepoint: u21) bool {
+    return codepoint < 0x80 and (std.ascii.isDigit(@intCast(codepoint)) or
+        codepoint == '-' or codepoint == '_' or codepoint == '/');
 }
 
 fn is_cyrillic_codepoint(codepoint: u21) bool {
@@ -365,6 +418,43 @@ test "language script prose profile excludes code identifiers and quoted data" {
     const non_latin = profile_non_latin_prose(chinese_with_identifiers);
     try std.testing.expectEqual(Script.han, non_latin.script.?);
     try std.testing.expect(non_latin.dominant_letters >= 8);
+}
+
+fn is_test_word(word: []const u8) bool {
+    return std.mem.eql(u8, word, "the") or std.mem.eql(u8, word, "don't");
+}
+
+test "language script prose word matcher reads words of the prose only" {
+    try std.testing.expect(prose_word_matches("我会先检查 the 锁文件", &is_test_word));
+    try std.testing.expect(!prose_word_matches("2the", &is_test_word));
+    try std.testing.expect(!prose_word_matches("zig-the/bin", &is_test_word));
+    try std.testing.expect(!prose_word_matches("parse_the_slice", &is_test_word));
+    try std.testing.expect(prose_word_matches("the.", &is_test_word));
+    try std.testing.expect(prose_word_matches("'the'", &is_test_word));
+    try std.testing.expect(prose_word_matches("it don't", &is_test_word));
+    try std.testing.expect(!prose_word_matches("`the` (the) \"the\"", &is_test_word));
+    try std.testing.expect(!prose_word_matches("theory and 中文", &is_test_word));
+}
+
+test "language script counts the letters around a bad lead byte" {
+    try std.testing.expectEqual(@as(usize, 3), profile("\xf0abc").letters);
+    try std.testing.expectEqual(Script.latin, profile("\xf0abc").script.?);
+    // A cut-short sequence at the end hides no letter before it.
+    try std.testing.expectEqual(@as(usize, 2), profile("\xf0ab").letters);
+    // A bad continuation byte hides no letter after it.
+    try std.testing.expectEqual(@as(usize, 3), profile("ab\xe4\xb8c").letters);
+}
+
+test "language script prose word matcher reads a word after a bad lead byte" {
+    try std.testing.expect(prose_word_matches("\xf0the", &is_test_word));
+    try std.testing.expect(prose_word_matches("\xe4\xb8the", &is_test_word));
+}
+
+test "language script does not count the multiplication and division signs as Latin letters" {
+    try std.testing.expect(!is_latin_codepoint(0x00D7));
+    try std.testing.expect(!is_latin_codepoint(0x00F7));
+    try std.testing.expect(is_latin_codepoint(0x00C0));
+    try std.testing.expectEqual(@as(?Script, null), profile("×÷×÷×").script);
 }
 
 test "language script prose profile closes a code span only at a backtick run of the same length" {

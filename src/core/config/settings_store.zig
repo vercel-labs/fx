@@ -1,6 +1,8 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const host_target = @import("../hosts/target.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const types = @import("../shared/types.zig");
@@ -133,8 +135,11 @@ pub const UserSettingsPatch = struct {
     context: ?bool = null,
     cache_warming: ?bool = null,
     rex_session_rename: ?bool = null,
+    message_background: ?bool = null,
     /// `experimental.sandbox_execution`, the profile-only switch for sandboxed shell runs.
     experimental_sandbox_execution: ?bool = null,
+    /// `experimental.monitor`, the profile-only switch for the monitor tool.
+    experimental_monitor: ?bool = null,
     /// One `tool_placement.<tool>` entry.
     tool_placement: ?ToolPlacementPatch = null,
     /// One `shortcuts.<key>` entry: added, or removed when `action_json` is null.
@@ -176,7 +181,9 @@ pub const UserSettingsPatch = struct {
             self.context == null and
             self.cache_warming == null and
             self.rex_session_rename == null and
+            self.message_background == null and
             self.experimental_sandbox_execution == null and
+            self.experimental_monitor == null and
             self.tool_placement == null and
             self.shortcut == null and
             self.remove == null;
@@ -1060,7 +1067,7 @@ fn removablePath(path: []const u8) bool {
     const key = settings_keys.find(path[0 .. dot orelse path.len]) orelse return false;
     // A map's entries are free-form; only a tool's placement is one fx sets.
     if (key.map) return tool_placement.toolOfKey(path) != null;
-    return dot == null or key.children.len > 0;
+    return dot == null or key.children().len > 0;
 }
 
 /// Removes `path` and reports whether it was set. A parent object left empty
@@ -1302,6 +1309,22 @@ test "collapse tool calls user patch writes the profile preference" {
     try std.testing.expect(root.object.get("collapse_tool_calls").?.bool);
 }
 
+test "message background user patch writes the profile preference" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), "{}", .{});
+    defer parsed.deinit();
+    var root = parsed.value;
+
+    const on = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = true });
+    try std.testing.expect(on.changed);
+    try std.testing.expect(root.object.get("message_background").?.bool);
+    const off = try applyUserPatchToRoot(arena.allocator(), &root, .{ .message_background = false });
+    try std.testing.expect(off.changed);
+    try std.testing.expect(!root.object.get("message_background").?.bool);
+}
+
 test "provider patch writes one bounded provider model collection" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -1434,6 +1457,20 @@ fn applyUserPatchToRoot(
         application.changed = try putBool(arena, &experimental.object, "sandbox_execution", enabled) or application.changed;
     }
 
+    // The browser build has no monitor tool, so it writes no such setting.
+    if (comptime !host_target.is_wasm) {
+        if (patch.experimental_monitor) |enabled| {
+            var experimental = if (root.object.getPtr("experimental")) |value| blk: {
+                if (value.* != .object) return error.InvalidSettingsFormat;
+                break :blk value;
+            } else blk: {
+                try root.object.put(arena, "experimental", .{ .object = .empty });
+                break :blk root.object.getPtr("experimental").?;
+            };
+            application.changed = try putBool(arena, &experimental.object, "monitor", enabled) or application.changed;
+        }
+    }
+
     if (patch.statusline_item) |item_patch| {
         const statusline = try ensureGroup(arena, &root.object, "status_line", &application.changed);
         application.changed = try putBool(arena, statusline, @tagName(item_patch.item), item_patch.enabled) or application.changed;
@@ -1466,6 +1503,7 @@ fn applyUserPatchToRoot(
     if (patch.context) |value| application.changed = try putBool(arena, &root.object, "context", value) or application.changed;
     if (patch.cache_warming) |value| application.changed = try putBool(arena, &root.object, "cache_warming", value) or application.changed;
     if (patch.rex_session_rename) |value| application.changed = try putBool(arena, &root.object, "rex_session_rename", value) or application.changed;
+    if (patch.message_background) |value| application.changed = try putBool(arena, &root.object, "message_background", value) or application.changed;
     if (patch.tool_placement) |entry| {
         const placements = if (root.object.getPtr("tool_placement")) |value| blk: {
             if (value.* != .object) return error.InvalidSettingsFormat;
@@ -1642,7 +1680,7 @@ fn cleanupLegacyWorkspacePreferences(
 
 /// The settings paths a patch from `fx config set` or `unset` writes that the
 /// `/settings` cleanup above doesn't already cover.
-fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
+fn configWrittenPaths(patch: UserSettingsPatch) [14]?[]const u8 {
     return .{
         if (patch.theme != null) "theme" else null,
         if (patch.sandbox_team != null) "sandbox_team" else null,
@@ -1656,6 +1694,7 @@ fn configWrittenPaths(patch: UserSettingsPatch) [13]?[]const u8 {
         if (patch.context != null) "context" else null,
         if (patch.cache_warming != null) "cache_warming" else null,
         if (patch.rex_session_rename != null) "rex_session_rename" else null,
+        if (patch.message_background != null) "message_background" else null,
         patch.remove,
     };
 }
@@ -2073,7 +2112,7 @@ test "configured model preference keys survive their producer frame" {
     Producer.overwrite_stack();
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(std.json.Value{ .object = root }, .{}, &output.writer);
+    try text_utils.writeJsonCompact(std.json.Value{ .object = root }, &output.writer);
     try std.testing.expectEqualStrings("{\"models\":{\"workspace-only-connection\":\"opaque-model\"}}", output.written());
 }
 
@@ -2230,7 +2269,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
         .bool => |boolean| try writer.writeAll(if (boolean) "true" else "false"),
         .integer => |integer| try writer.print("{d}", .{integer}),
         .float => |float| try writer.print("{d}", .{float}),
-        .string => |string| try std.json.Stringify.value(string, .{}, writer),
+        .string => |string| try text_utils.writeJsonCompact(string, writer),
         .array => |array| {
             try writer.writeByte('[');
             for (array.items, 0..) |item, index| {
@@ -2246,7 +2285,7 @@ fn writeJsonValue(writer: anytype, value: std.json.Value) !void {
             while (it.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 try writeJsonValue(writer, entry.value_ptr.*);
             }
@@ -4620,11 +4659,11 @@ test "workspace directory capacity compaction uses observed source identities" {
     var fixture: std.Io.Writer.Allocating = .init(alloc);
     defer fixture.deinit();
     try fixture.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(primary, .{}, &fixture.writer);
+    try text_utils.writeJsonCompact(primary, &fixture.writer);
     try fixture.writer.writeAll(":{\"additional_directories\":[");
     for (aliases, 0..) |alias, index| {
         if (index > 0) try fixture.writer.writeByte(',');
-        try std.json.Stringify.value(alias, .{}, &fixture.writer);
+        try text_utils.writeJsonCompact(alias, &fixture.writer);
     }
     try fixture.writer.writeAll("]}}}\n");
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());
@@ -4692,11 +4731,11 @@ test "workspace directory add compacts saved aliases before applying effective c
     var fixture: std.Io.Writer.Allocating = .init(alloc);
     defer fixture.deinit();
     try fixture.writer.writeAll("{\"workspaces\":{");
-    try std.json.Stringify.value(primary, .{}, &fixture.writer);
+    try text_utils.writeJsonCompact(primary, &fixture.writer);
     try fixture.writer.writeAll(":{\"additional_directories\":[");
     for (aliases, 0..) |alias, index| {
         if (index > 0) try fixture.writer.writeByte(',');
-        try std.json.Stringify.value(alias, .{}, &fixture.writer);
+        try text_utils.writeJsonCompact(alias, &fixture.writer);
     }
     try fixture.writer.writeAll("]}}}\n");
     try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture.written());

@@ -4,13 +4,14 @@
 //! the top-level CLI dispatch.
 
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const cli_flags = @import("cli_flags.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const record_tape = @import("../workspace/record_tape.zig");
-const ui_terminal = @import("../../ui/terminal/terminal.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const vt_emulator = @import("../terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -115,7 +116,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
             "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
             .{ parser.header.cols, parser.header.rows, parser.header.epoch_ms },
         );
-        try std.json.Stringify.value(parser.header.version, .{}, &summary.writer);
+        try text_utils.writeJsonCompact(parser.header.version, &summary.writer);
         try summary.writer.writeAll(",\"frames\":[");
     }
 
@@ -167,7 +168,7 @@ fn runWithOutput(alloc: Allocator, args: []const [:0]const u8, output: anytype) 
             if (!first_json_frame) try summary.writer.writeAll(",");
             first_json_frame = false;
             try summary.writer.print("{{\"delta_ms\":{d},\"kind\":", .{frame.delta_ms});
-            try std.json.Stringify.value(frameKindName(frame.kind), .{}, &summary.writer);
+            try text_utils.writeJsonCompact(frameKindName(frame.kind), &summary.writer);
             try summary.writer.print(",\"len\":{d}}}", .{frame.payload.len});
         }
 
@@ -275,7 +276,7 @@ fn writeFrameArtifacts(
         "{{\"index\":{d},\"delta_ms\":{d},\"elapsed_ms\":{d},\"kind\":",
         .{ index, frame.delta_ms, elapsed_ms },
     );
-    try std.json.Stringify.value(frameKindName(frame.kind), .{}, &out.writer);
+    try text_utils.writeJsonCompact(frameKindName(frame.kind), &out.writer);
     try out.writer.print(
         ",\"payload_len\":{d},\"size\":{{\"cols\":{d},\"rows\":{d}}},\"cursor\":{{\"row\":{d},\"col\":{d},\"visible\":{s}}},\"footer_candidates\":",
         .{
@@ -310,7 +311,7 @@ fn writeFramesManifest(
         "{{\"cols\":{d},\"rows\":{d},\"epoch_ms\":{d},\"version\":",
         .{ header.cols, header.rows, header.epoch_ms },
     );
-    try std.json.Stringify.value(header.version, .{}, &out.writer);
+    try text_utils.writeJsonCompact(header.version, &out.writer);
     try out.writer.print(
         ",\"frame_count\":{d},\"resize_count\":{d},\"stdout_bytes\":{d},\"frames_dir\":\"frames\"}}\n",
         .{ frame_count, resize_count, stdout_bytes },
@@ -355,7 +356,7 @@ fn writeVisibleMarkers(writer: anytype, snapshot: []const u8, markers: []const [
         if (std.mem.find(u8, snapshot, marker) == null) continue;
         if (!first) try writer.writeByte(',');
         first = false;
-        try std.json.Stringify.value(marker, .{}, writer);
+        try text_utils.writeJsonCompact(marker, writer);
     }
     try writer.writeByte(']');
 }
@@ -468,7 +469,7 @@ fn argsContainJson(args: []const [:0]const u8) bool {
 const ProcessOutput = struct {
     fn classifyWriteError(fd: std.posix.fd_t, err: anyerror) anyerror {
         if (err == error.BrokenPipe) return error.OutputReaderGone;
-        if (ui_terminal.terminalGone(fd, err)) return error.TerminalHungUp;
+        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
         return err;
     }
 
@@ -976,7 +977,7 @@ test "argsContainJson uses cli_flags and skips --golden values and operands afte
 }
 
 test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving real file errors" {
-    const shell_runtime = @import("../../ui/shell_runtime.zig");
+    const test_pty = @import("../shared/test_pty.zig");
     try testing.expectEqual(@as(anyerror, error.OutputReaderGone), ProcessOutput.classifyWriteError(-1, error.BrokenPipe));
 
     var tmp = testing.tmpDir(.{});
@@ -985,8 +986,8 @@ test "ProcessOutput classifies BrokenPipe and closed-pty EIO while preserving re
     defer file.close(io_mod.getIo());
     try testing.expectEqual(@as(anyerror, error.InputOutput), ProcessOutput.classifyWriteError(file.handle, error.InputOutput));
 
-    if (!shell_runtime.supports_test_pty) return error.SkipZigTest;
-    const pty = try shell_runtime.TestPty.open();
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+    const pty = try test_pty.TestPty.open();
     var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
     defer if (master) |f| f.close(io_mod.getIo());
     const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };

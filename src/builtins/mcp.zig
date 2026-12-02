@@ -12,7 +12,6 @@ const config_file = @import("../core/mcp_host/config_file.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const build_options = @import("build_options");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const elicitation = @import("../core/mcp/elicitation.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
@@ -340,6 +339,7 @@ pub fn renderNotes(alloc: Allocator, diagnostics: []const project_config.Workspa
 }
 
 fn traceWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
     for (diagnostics) |diagnostic| {
         var name_buf: [256]u8 = undefined;
         var variable_buf: [160]u8 = undefined;

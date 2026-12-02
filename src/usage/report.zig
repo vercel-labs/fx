@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const sort_utils = @import("../core/shared/sort_utils.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -10,7 +11,7 @@ const Allocator = std.mem.Allocator;
 pub const max_body_bytes: usize = 1024 * 1024;
 /// Most model rows kept from one response.
 pub const max_models: usize = 256;
-const max_model_name_bytes: usize = 256;
+const max_model_name_bytes: usize = durable_model.max_bytes;
 
 /// Whose spend a report covers, chosen by how fx is signed in.
 pub const Scope = enum {
@@ -155,7 +156,7 @@ pub const MonthDay = struct {
 };
 
 pub fn monthDay(day: i64) MonthDay {
-    const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
+    const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(std.math.clamp(day, 0, last_formattable_day)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     return .{ .year = year_day.year, .month = month_day.month.numeric(), .day = @as(u5, month_day.day_index) + 1 };
@@ -169,7 +170,7 @@ pub fn monthStart(day: i64) i64 {
 /// The first UTC day of the next calendar month.
 pub fn nextMonthStart(day: i64) i64 {
     var d = monthStart(day) + 27;
-    while (monthDay(d).day != 1) d += 1;
+    while (d <= last_formattable_day and monthDay(d).day != 1) d += 1;
     return d;
 }
 
@@ -183,7 +184,7 @@ pub fn budgetResetDay(period: RefreshPeriod, today: i64) ?i64 {
 }
 
 /// The UTC day number of 9999-12-31, the last day `YYYY-MM-DD` can hold.
-const last_formattable_day: i64 = 2_932_896;
+pub const last_formattable_day: i64 = 2_932_896;
 
 /// `YYYY-MM-DD` for a UTC day number. Days before 1970 format as 1970-01-01.
 fn formatDay(buf: *[10]u8, day: i64) error{YearOutOfRange}![]const u8 {
@@ -383,6 +384,47 @@ test "paths refuse a day past the year 9999 instead of panicking" {
         try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day, day));
         try testing.expectError(error.YearOutOfRange, budgetPath(&buf, "team_1", day));
     }
+    try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day + 1, last_day));
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=1970-01-01&end=1970-01-01",
+        try budgetPath(&buf, "team_1", -1),
+    );
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=1970-01-01&end=1970-01-01",
+        try budgetPath(&buf, "team_1", std.math.minInt(i64)),
+    );
+}
+
+test "monthDay clamps a day outside the years 1970 to 9999 instead of panicking" {
+    try testing.expectEqual(MonthDay{ .year = 9999, .month = 12, .day = 31 }, monthDay(std.math.maxInt(i64)));
+    try testing.expectEqual(MonthDay{ .year = 1970, .month = 1, .day = 1 }, monthDay(std.math.minInt(i64)));
+}
+
+test "nextMonthStart after December 9999 is 10000-01-01 and returns" {
+    try testing.expectEqual(@as(i64, 2_932_897), nextMonthStart(2_932_896));
+}
+
+fn modelRowBody(alloc: Allocator, name_len: usize) ![]u8 {
+    const name = try alloc.alloc(u8, name_len);
+    defer alloc.free(name);
+    @memset(name, 'm');
+    return alloc.print("{{\"results\":[{{\"model\":\"{s}\",\"request_count\":1,\"total_cost\":1}}]}}", .{name});
+}
+
+test "usage report keeps a model name of 300 and 1024 bytes" {
+    inline for (.{ 300, 1024 }) |len| {
+        const body = try modelRowBody(testing.allocator, len);
+        defer testing.allocator.free(body);
+        var rows = try parseModelRows(testing.allocator, body);
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, len), rows.models[0].model.len);
+    }
+}
+
+test "usage report refuses a model name of 1025 bytes" {
+    const body = try modelRowBody(testing.allocator, 1025);
+    defer testing.allocator.free(body);
+    try testing.expectError(error.InvalidResponse, parseModelRows(testing.allocator, body));
 }
 
 test "model rows parse, merge duplicates and sort by cost" {

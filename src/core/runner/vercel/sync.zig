@@ -4,6 +4,7 @@
 //! the push succeeds. Outside code imports `vercel.zig`, not this file.
 
 const std = @import("std");
+const collections = @import("../../shared/collections.zig");
 const io_mod = @import("../../shared/io.zig");
 const indexer = @import("../../indexer/indexer.zig");
 const config_write = @import("../config_write.zig");
@@ -248,7 +249,7 @@ const Node = struct {
     mode: u32,
 };
 
-const NodeMap = std.array_hash_map.String(Node);
+const NodeMap = collections.StringArrayMap(Node);
 
 const Listing = struct {
     nodes: NodeMap,
@@ -436,8 +437,8 @@ fn hashFile(repo: Repo, rel: []const u8) sandbox.Error![]const u8 {
     var chunk: [io_buffer_bytes]u8 = undefined;
     while (true) {
         const count = reader.interface.readSliceShort(&chunk) catch |err| return sandbox.refuseError(ctx, "push", err);
-        if (count == 0) break;
         hasher.update(chunk[0..count]);
+        if (count < chunk.len) break;
     }
     var digest: [32]u8 = undefined;
     hasher.final(&digest);
@@ -953,6 +954,39 @@ fn expectFailed(outcome: sandbox.Outcome(Result)) !sandbox.Failure {
         .ok => error.UnexpectedSuccess,
         .failed => |failure| failure,
     };
+}
+
+test "FXC-2597: hashFile hashes a repository file at each read chunk edge" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), repo_name);
+    var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+    defer state_dir.close();
+    const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, repo_name);
+    var root = try tmp.dir.openDir(io_mod.getIo(), repo_name, .{});
+    defer root.close(io_mod.getIo());
+    var cancel = std.atomic.Value(bool).init(false);
+    var capture: credentials.CaptureTrace = .{};
+    var base_buffer: [64]u8 = undefined;
+    const base = try baseFor(&base_buffer, 1);
+    var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
+
+    const data = try arena.alloc(u8, io_buffer_bytes + 1);
+    @memset(data, 'h');
+    const sizes = [_]usize{ 0, io_buffer_bytes - 1, io_buffer_bytes, io_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try writeRepoFile(&tmp, "repo/edge.bin", data[0..size]);
+        var hasher = std.crypto.hash.sha2.Sha256.init(.{});
+        hasher.update(data[0..size]);
+        var digest: [32]u8 = undefined;
+        hasher.final(&digest);
+        const expected = std.fmt.bytesToHex(digest, .lower);
+        const got = try hashFile(.{ .ctx = &ctx, .root = root }, "edge.bin");
+        try testing.expectEqualStrings(&expected, got);
+    }
 }
 
 test "a new file is sent in a tar.gz, and the manifest records it only after the push succeeds (V5)" {

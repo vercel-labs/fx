@@ -46,6 +46,22 @@
 # repair drops the summarized turns' updates and the turn decides again, so
 # it must pass RunsAsAsked and FinishedUpdatesStay too.
 #
+# compaction-cancel.cfg is a turn whose first request compacts while the
+# person cancels it or fx crashes (CompactionCancel.tla), on the Gateway or
+# on a provider whose build does not look at the cancel: the turn is saved
+# as it starts, a finished summary is kept, each attempt looks at the
+# cancel before it builds, a build that sees it goes back to that check,
+# and every cancel ends the turn as interrupted and its request as
+# cancelled, never failed. It must pass.
+#
+#   compaction-cancel-today                     fx before it                  FinishedKept
+#   compaction-cancel-mutation-saves-at-request the turn is first saved at
+#                                               its request                   PromptKept
+#   compaction-cancel-mutation-drops-finished   a cancel drops finished notes FinishedKept
+#   compaction-cancel-mutation-build-checks-only
+#                                               only the build looks at the
+#                                               cancel                        NothingSentAfterCancel
+#
 # Usage: ./check.sh [config ...]
 set -eu
 cd "$(dirname "$0")"
@@ -71,4 +87,9 @@ ProviderCompaction provider-compaction-mutation-refold-keeps-bound SentAfterRead
 ProviderCompaction provider-compaction-mutation-refold-misses-open-turn SentAfterRead -deadlock
 ProviderCompaction provider-compaction-mutation-blocked-refold-sends SentAfterRead -deadlock
 ProviderCompaction provider-compaction-refold-effort - -deadlock
+CompactionCancel compaction-cancel - -deadlock
+CompactionCancel compaction-cancel-today FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-saves-at-request PromptKept -deadlock
+CompactionCancel compaction-cancel-mutation-drops-finished FinishedKept -deadlock
+CompactionCancel compaction-cancel-mutation-build-checks-only NothingSentAfterCancel -deadlock
 VERDICTS

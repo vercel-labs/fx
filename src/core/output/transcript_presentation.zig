@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 pub const Event = enum {
     toggle,
@@ -332,7 +333,14 @@ fn pending_anchor_row(state: State, item_rows: []const ItemRow) ?u32 {
     return resolve_bookmark_row(item_rows, state.anchor_entry_id);
 }
 
+/// Counts row lookups in test builds only, so a test can show that a frame with
+/// a settled anchor does no lookup. It is atomic because the UI thread and the
+/// full transcript worker both select offsets.
+var resolve_bookmark_row_calls_in_test: if (builtin.is_test) std.atomic.Value(usize) else void =
+    if (builtin.is_test) .init(0) else {};
+
 fn resolve_bookmark_row(item_rows: []const ItemRow, entry_id: ?u32) ?u32 {
+    if (builtin.is_test) _ = resolve_bookmark_row_calls_in_test.fetchAdd(1, .monotonic);
     const target = entry_id orelse return null;
     var preceding: ?ItemRow = null;
     var following: ?ItemRow = null;
@@ -541,7 +549,106 @@ test "transcript presentation moves to a pending anchor once and then keeps the 
         .anchor_entry_id = 9,
         .anchor_pending = true,
     };
-    try std.testing.expectEqual(@as(u32, 2), missing.select_visual_offset(40, 4, &[_]ItemRow{}).offset);
+    const still_missing = missing.select_visual_offset(40, 4, &[_]ItemRow{});
+    try std.testing.expectEqual(@as(u32, 2), still_missing.offset);
+    try std.testing.expect(still_missing.state.anchor_pending);
+
+    // A pending anchor without an entry id also leaves the scroll offset alone.
+    const no_id = State{
+        .depth = .full,
+        .scroll_rows = 2,
+        .follow_tail = false,
+        .anchor_entry_id = null,
+        .anchor_pending = true,
+    };
+    const no_id_selected = no_id.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 2), no_id_selected.offset);
+    try std.testing.expect(no_id_selected.state.anchor_pending);
+
+    // A pending bookmark wins over a pending anchor, and the anchor stays pending.
+    const both = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+        .bookmark_entry_id = 3,
+        .bookmark_pending = true,
+    };
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    const both_selected = both.select_visual_offset(40, 4, &item_rows);
+    try std.testing.expectEqual(@as(usize, 1), resolve_bookmark_row_calls_in_test.load(.monotonic));
+    try std.testing.expectEqual(@as(u32, 12), both_selected.offset);
+    try std.testing.expect(both_selected.state.anchor_pending);
+    try std.testing.expect(!both_selected.state.bookmark_pending);
+
+    // An anchor below the last full screen clamps to it and follows the tail.
+    const near_end = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 3,
+        .anchor_pending = true,
+    };
+    const clamped = near_end.select_visual_offset(14, 4, &item_rows);
+    try std.testing.expectEqual(@as(u32, 10), clamped.offset);
+    try std.testing.expect(!clamped.state.anchor_pending);
+    try std.testing.expect(clamped.state.follow_tail);
+}
+
+test "transcript presentation looks up no anchor row on frames after the anchor settles" {
+    var item_rows: [4096]ItemRow = undefined;
+    for (&item_rows, 0..) |*item, index| item.* = .{ .entry_id = @intCast(index + 1), .row = @intCast(index * 2) };
+
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 4096,
+        .anchor_pending = true,
+    };
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    const first = pending.select_visual_offset(8192, 40, &item_rows);
+    try std.testing.expectEqual(@as(usize, 1), resolve_bookmark_row_calls_in_test.load(.monotonic));
+    try std.testing.expect(!first.state.anchor_pending);
+
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    var state = first.state;
+    for (0..8) |_| {
+        state = state.scroll(.up, 3).select_visual_offset(8192, 40, &item_rows).state;
+    }
+    try std.testing.expectEqual(@as(usize, 0), resolve_bookmark_row_calls_in_test.load(.monotonic));
+}
+
+test "transcript presentation selects offsets on two threads at once" {
+    // The UI thread and the full transcript worker both select offsets.
+    const item_rows = [_]ItemRow{
+        .{ .entry_id = 1, .row = 0 },
+        .{ .entry_id = 2, .row = 10 },
+        .{ .entry_id = 3, .row = 20 },
+    };
+    const pending = State{
+        .depth = .full,
+        .scroll_rows = 0,
+        .follow_tail = false,
+        .anchor_entry_id = 2,
+        .anchor_pending = true,
+    };
+    const rounds = 20_000;
+    const Worker = struct {
+        fn run(state: State, rows: []const ItemRow, offset_out: *u32) void {
+            for (0..rounds) |_| offset_out.* = state.select_visual_offset(40, 4, rows).offset;
+        }
+    };
+    resolve_bookmark_row_calls_in_test.store(0, .monotonic);
+    var thread_offset: u32 = 0;
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{ pending, &item_rows, &thread_offset });
+    var own_offset: u32 = 0;
+    Worker.run(pending, &item_rows, &own_offset);
+    thread.join();
+    try std.testing.expectEqual(@as(u32, 10), own_offset);
+    try std.testing.expectEqual(@as(u32, 10), thread_offset);
+    try std.testing.expectEqual(@as(usize, 2 * rounds), resolve_bookmark_row_calls_in_test.load(.monotonic));
 }
 
 test "transcript presentation snapshot round trips all state" {
@@ -582,6 +689,32 @@ test "transcript presentation pins reading position to a command output line acr
         @as(?CommandLineBookmark, .{ .owner_entry_id = 7, .record_ordinal = 20 }),
         selected.state.bookmark_command_line,
     );
+}
+
+test "transcript presentation resolve_command_line_row falls back to preceding ordinal or entry bookmark" {
+    const preceding_rows = [_]ItemRow{
+        .{ .entry_id = 7, .row = 18 },
+        .{ .entry_id = 7, .row = 36, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 18 } },
+        .{ .entry_id = 7, .row = 43, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 25 } },
+    };
+    const preceding_state = State{
+        .depth = .full,
+        .bookmark_entry_id = 28,
+        .bookmark_command_line = .{ .owner_entry_id = 7, .record_ordinal = 20 },
+        .bookmark_pending = true,
+        .follow_tail = false,
+    };
+    const from_preceding = preceding_state.select_visual_offset(100, 12, &preceding_rows);
+    try std.testing.expectEqual(@as(u32, 36), from_preceding.offset);
+
+    const missing_rows = [_]ItemRow{
+        .{ .entry_id = 7, .row = 18 },
+        .{ .entry_id = 7, .row = 30, .command_line = .{ .owner_entry_id = 7, .record_ordinal = 25 } },
+        .{ .entry_id = 9, .row = 45, .command_line = .{ .owner_entry_id = 9, .record_ordinal = 20 } },
+        .{ .entry_id = 28, .row = 60 },
+    };
+    const from_entry_fallback = preceding_state.select_visual_offset(100, 12, &missing_rows);
+    try std.testing.expectEqual(@as(u32, 60), from_entry_fallback.offset);
 }
 
 test "transcript presentation bookmark skips synthetic id-0 full-detail records" {

@@ -6,6 +6,8 @@ const hooks = @import("../../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const trust_file_name = "hooks-trust.json";
 const max_file_bytes = 1024 * 1024;
@@ -14,7 +16,7 @@ pub const max_entries = 4096;
 const temp_attempts = 32;
 /// The mode of the trust file, its temp file, its lock file, and the run log: only the owner
 /// reads or writes them.
-pub const private_file_mode = 0o600;
+const private_file_mode = 0o600;
 /// The mode bits that let the group or others write a file. A trust file that has any of them
 /// is refused, and a profile hook file that has any of them is ignored, because someone else
 /// could change what runs or what is trusted.
@@ -309,6 +311,9 @@ const lock_retry_ms = 10;
 /// still held then, it returns `error.TrustFileBusy`, so no caller waits on another
 /// process for longer than it chose. A `wait_ms` of 0 makes exactly one try and no sleep:
 /// the first failed try is already at the deadline.
+///
+/// The lock file must be a regular file. A FIFO or another special file fails with
+/// `error.DurablePathUnsafe` at once, because the open never waits on it.
 pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32) !WriteLock {
     const io = io_mod.getIo();
     if (std.Io.Dir.path.dirname(file_path)) |folder| {
@@ -318,18 +323,15 @@ pub fn lockWriters(alloc: std.mem.Allocator, file_path: []const u8, wait_ms: u32
     defer alloc.free(lock_path);
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + @as(i64, wait_ms);
     while (true) {
-        if (std.Io.Dir.createFileAbsolute(io, lock_path, .{
-            .truncate = false,
-            .lock = .exclusive,
-            .lock_nonblocking = true,
-            .permissions = std.Io.File.Permissions.fromMode(private_file_mode),
-        })) |file| {
-            return .{ .file = file };
-        } else |err| {
-            if (err != error.WouldBlock) return err;
-        }
+        var file = try io_mod.openRegularFileForAppendAbsolute(lock_path, .follow);
+        const locked = file.tryLock(io, .exclusive) catch |err| {
+            file.close(io);
+            return err;
+        };
+        if (locked) return .{ .file = file };
+        file.close(io);
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TrustFileBusy;
-        // Another process holds this lock, and File.lock blocks with no timeout, so retry until the deadline.
+        // Another process holds this lock, so retry until the deadline.
         io_mod.sleep(lock_retry_ms * std.time.ns_per_ms);
     }
 }
@@ -548,7 +550,7 @@ pub fn namedFiles(
         try appendOwned(alloc, &result, named.path);
     }
 
-    std.mem.sort([]u8, result.items, {}, lessThanPath);
+    sort_utils.sort([]u8, result.items, {}, sort_utils.lessThanOwnedBytes);
 
     var kept: usize = 0;
     for (result.items) |item| {
@@ -1126,7 +1128,7 @@ test "a trust file that is a FIFO is refused at once, without waiting for a writ
     const file_path_z = try alloc.dupeSentinel(u8, file_path, 0);
     defer alloc.free(file_path_z);
     // No writer ever opens the FIFO, so a plain open of it would never return.
-    if (mkfifo(file_path_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    try testing_fifo.makeFifo(file_path_z.ptr);
 
     try std.testing.expectError(error.TrustFileNotRegular, load(alloc, file_path));
 }
@@ -1671,6 +1673,52 @@ test "a write lock on a trust file is exclusive until it is released" {
     second.release();
 }
 
+test "FXC-2627: a regular lock file is created, taken, and released for the next writer" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(folder);
+    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
+    defer alloc.free(file_path);
+    const lock_path = try alloc.print("{s}.lock", .{file_path});
+    defer alloc.free(lock_path);
+
+    const first = try lockWriters(alloc, file_path, 0);
+    try std.testing.expectError(error.TrustFileBusy, lockWriters(alloc, file_path, 0));
+    first.release();
+
+    const stat = try std.Io.Dir.cwd().statFile(std.testing.io, lock_path, .{});
+    try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+    const second = try lockWriters(alloc, file_path, 0);
+    second.release();
+}
+
+test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(folder);
+    const file_path = try std.Io.Dir.path.join(alloc, &.{ folder, "hooks-trust.json" });
+    defer alloc.free(file_path);
+    const lock_path = try std.Io.Dir.path.joinZ(alloc, &.{ folder, "hooks-trust.json.lock" });
+    defer alloc.free(lock_path);
+    try testing_fifo.makeFifo(lock_path.ptr);
+
+    var guard: testing_fifo.ReaderGuard = .{};
+    try guard.start(lock_path.ptr);
+    defer guard.finish();
+
+    const taken = lockWriters(alloc, file_path, 0);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (taken) |lock| {
+        lock.release();
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.DurablePathUnsafe, err);
+}
+
 test "two locked updates in a row keep both changes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1728,9 +1776,6 @@ test "a temp name that already exists is skipped, never written" {
     try std.testing.expectEqualStrings("keep me", text);
 }
 
-/// Test-only: `std.posix` in this Zig has no `mkfifo`, so the test calls libc, as `test_signal.zig` does.
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-
 test "a hook whose named file is a FIFO hashes at once, and differs from a regular file" {
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -1744,7 +1789,7 @@ test "a hook whose named file is a FIFO hashes at once, and differs from a regul
     const script_z = try alloc.dupeSentinel(u8, script, 0);
     defer alloc.free(script_z);
     // Nothing ever opens the FIFO for writing, so an open that waits for a writer never returns.
-    if (mkfifo(script_z.ptr, 0o600) != 0) return error.MkfifoFailed;
+    try testing_fifo.makeFifo(script_z.ptr);
 
     const text = "{\"hooks\":{\"PreToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"./scripts/pipe\"}]}]}}";
     var project_file = try hooks.config.parse(alloc, text, .{ .layer = .project });

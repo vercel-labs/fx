@@ -108,6 +108,10 @@
 #   wait-always-follows  wait says it follows whatever the mail does   WaitHonest
 #   lost-at-finish       a finished turn drops the mail left for it    NoneLost
 #   close-with-mail      a final boundary closes with mail unread      JoinsOpenTurn
+#   hangup-next-turn     the loop starts a turn after the terminal hung up  NoTurnAfterHangUp
+#
+# main-mail-hangup.cfg is fx ask with the terminal hang-up: a tool question
+# that finds it gone starts no turn after it (`HangUp`, `NoTurnAfterHangUp`).
 #
 # main-mail-commit.cfg is the design where the host commits a finished turn
 # in a step of its own, as the app's main loop does: mail that missed the
@@ -183,11 +187,35 @@
 #                 answered                                           deadlock
 #
 # No trace driver runs fx along it yet.
+#
+# The QuestionRoute configs:
+#
+# QuestionRoute models where a subagent's question goes (ask_user_question in
+# src/tools/agent/ask_user_question.zig, posted as the child's own message by
+# messageParent in tool_host.zig): to its parent, never the user. The parent
+# answers with a message back, relays it to its own parent, or, as main, asks
+# the user in its own box, with a nested child, a parent busy in a long tool,
+# Esc on the box, a stopped turn, a closed child, and a full mailbox.
+# question-route.cfg and question-route-deep.cfg are the design and must pass.
+# question-route-today.cfg is fx before it: the child's question opens a box
+# on the user's screen. Each question-route-mutation-*.cfg plants one defect,
+# and the rule it names must catch it:
+#
+#   route-to-main     a grandchild's question goes to main            QuestionsGoUp
+#   wrong-child       an answer goes to another open child             AnswersReachAsker
+#   silent-drop       a question fx cannot post is not read back       NoSilentLoss
+#   no-cap            a question is posted past the mailbox bound      MailboxBounded
+#   mail-after-close  a closed child keeps its mail                    ClosedHoldsNothing
+#   idle-only         mail reaches only an idle parent, so a busy one
+#                     never reads the question                        temporal
+#
+# QuestionRouteTrace.tla checks runs of the built fx against it;
+# tests/tla/drivers/subagent/question-route.test.ts runs them.
 
 set -eu
 
 cd "$(dirname "$0")"
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 tlc_verdicts "$@" <<'VERDICTS'
@@ -243,6 +271,8 @@ MainMail main-mail-handoff -
 MainMail main-mail-mutation-nudge-blind NoNudgeWithMail
 MainMail main-mail-mutation-unbounded-wait WaitBounded
 MainMail main-mail-mutation-wait-behind NoPointlessWait
+MainMail main-mail-hangup -
+MainMail main-mail-mutation-hangup-next-turn NoTurnAfterHangUp
 QuietRelay quiet-relay -
 QuietRelay quiet-relay-deep -
 QuietRelay quiet-relay-mutation-relay-late-notice OnePerSpell
@@ -263,6 +293,15 @@ ParentApproval parent-approval-mutation-no-fallback deadlock
 ParentApproval parent-approval-mutation-note-lost deadlock
 ParentApproval parent-approval-mutation-no-nudge deadlock
 ParentApproval parent-approval-mutation-acp-no-ask temporal
+QuestionRoute question-route -
+QuestionRoute question-route-deep -
+QuestionRoute question-route-today NoChildAsksUser
+QuestionRoute question-route-mutation-route-to-main QuestionsGoUp
+QuestionRoute question-route-mutation-wrong-child AnswersReachAsker
+QuestionRoute question-route-mutation-silent-drop NoSilentLoss
+QuestionRoute question-route-mutation-no-cap MailboxBounded
+QuestionRoute question-route-mutation-mail-after-close ClosedHoldsNothing
+QuestionRoute question-route-mutation-idle-only temporal
 # The TuiParentApproval configs:
 # The trial (step 3b) and a must break: the trial breaks NoStaleLent (a lent
 # copy outliving its wait), a breaks NoStalePrompt (the call frees its review).
@@ -319,16 +358,24 @@ TuiParentApproval tui-approval-simulate-nonideal simulate -simulate num=20000 -d
 #                                                   ShownOnlyWhileWaiting
 #     lend-under-picker a view lends the card under the picker it opened
 #                                                    CardYieldsToPicker
+#     lend-under-hook   a view lends the card while a hook checks its pick
+#                                                    CardYieldsToHeldPick
+#     lend-beside-hook  a view lends another card beside a held pick
+#                                            NothingLentBesideHeldPick
 #     stale-pick        a continue keeps its pick       OnceForTheWait
 #     own-model-keeps-pick  the own-screen model does not beat an older pick
 #                                                    LatestChoiceWins
 #   The simulate pair runs under ideal and non-ideal conditions.
+#
+#   view-waits-held-deep is design A three passes deeper with two children,
+#   deep enough for a held pick beside another child's wait.
 #
 #   view-waits-chart is the same design with one child in each tree, small enough
 #   to draw every state as a chart.
 ViewWaits view-waits-chart -
 ViewWaits view-waits-design-a -
 ViewWaits view-waits-design-b -
+ViewWaits view-waits-held-deep -
 ViewWaits view-waits-current-e ShownWhenFree
 ViewWaits view-waits-current-b FooterQuietForShown
 ViewWaits view-waits-current-model ActionReachesOwner
@@ -343,6 +390,8 @@ ViewWaits view-waits-mutant-main-answers MainOnlyTellsOrStops
 ViewWaits view-waits-mutant-view-only OwnScreenActable
 ViewWaits view-waits-mutant-row-as-wait ShownOnlyWhileWaiting
 ViewWaits view-waits-mutant-lend-under-picker CardYieldsToPicker
+ViewWaits view-waits-mutant-lend-under-hook CardYieldsToHeldPick
+ViewWaits view-waits-mutant-lend-beside-hook NothingLentBesideHeldPick
 ViewWaits view-waits-mutant-stale-pick OnceForTheWait
 ViewWaits view-waits-mutant-own-model-keeps-pick LatestChoiceWins
 ViewWaits view-waits-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1

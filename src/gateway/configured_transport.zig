@@ -6,6 +6,7 @@
 //! builds the body and reads the reply.
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
+const collections = @import("../core/shared/collections.zig");
 const build_options = @import("build_options");
 const client_mod = @import("client.zig");
 const chat_codec = @import("chat_completions_protocol.zig");
@@ -521,7 +522,7 @@ pub fn parseModelIds(alloc: Allocator, body: []const u8) Allocator.Error!ModelsR
     };
     var ids: std.ArrayList([]u8) = .empty;
     errdefer freeIds(alloc, &ids);
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
+    var seen: collections.StringArrayMap(void) = .empty;
     defer seen.deinit(alloc);
     for (list.items) |entry| {
         if (entry != .object) continue;

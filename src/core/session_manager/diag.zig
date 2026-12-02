@@ -16,6 +16,10 @@ pub const Kind = enum {
     held_lines_dropped,
     /// The index named a session whose folder is gone; the entry was removed.
     index_healed,
+    /// The index named a session whose folder or log could not be read, so
+    /// its entry could not be checked against the log. The listing goes on
+    /// with the entry as it stands (D107).
+    index_unreadable,
     /// Rebuild removed `count` leftover `.tmp` or `.trash` entries.
     rebuild_swept,
     /// An index write failed after the session change it records had
