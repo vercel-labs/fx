@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import tempfile
@@ -217,6 +218,51 @@ class ZigImportsTests(unittest.TestCase):
         self.assertEqual(1, result.returncode, result.stderr)
         self.assert_no_raw_control(result.stderr)
         self.assertIn(b"std.time.timestamp(); // \\x1b]0;x\\x07 \\x9b\\xff", result.stderr)
+
+    def test_a_violation_with_bytes_that_are_not_utf8_is_found(self) -> None:
+        # The checks read their input as bytes, so grep matches such a line.
+        shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
+        self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
+        self.write("src/core/compactor/reach.zig", 'const x = @import("../\\x9b\\xff.zig");\n')
+        git(self.repo, "add", "-A")
+        result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b'src/core/compactor/reach.zig:1:@import("../\\x9b\\xff.zig")', result.stderr)
+
+    def test_a_source_path_that_is_not_utf8_is_found(self) -> None:
+        shutil.copy(COMPACTOR_CHECK, self.repo / "scripts" / "check-compactor-boundary.sh")
+        self.write("src/core/compactor/compactor.zig", "pub fn run() void {}\n")
+        self.write("src/core/compactor/checkpoint.zig", "pub fn save() void {}\n")
+        try:
+            (self.repo / "src" / "app\udc9b\udcff.zig").write_bytes(b'const c = @import("core/compactor/checkpoint.zig");\n')
+        except (OSError, UnicodeEncodeError):
+            self.skipTest("this file system refuses file names that are not UTF-8")
+        git(self.repo, "add", "-A")
+        result = self.run_bytes("bash", "scripts/check-compactor-boundary.sh")
+        self.assertEqual(1, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b'src/app\\x9b\\xff.zig:1:@import("core/compactor/checkpoint.zig")', result.stderr)
+
+    def test_git_grep_errors_are_reported_safely(self) -> None:
+        script = 'set -euo pipefail; source scripts/zig-imports.sh; zig_imports -- "$1"'
+        result = self.run_bytes("bash", "-c", script, "bash", ":(\x07\x1b[2J)src")
+        self.assertEqual(2, result.returncode, result.stderr)
+        self.assert_no_raw_control(result.stderr)
+        self.assertIn(b"zig-imports: git grep failed", result.stderr)
+
+    def test_every_boundary_check_reads_bytes_from_the_start(self) -> None:
+        helper = HELPER.read_text(encoding="utf-8")
+        self.assertRegex(helper, r"(?m)^export LC_ALL=C$")
+        for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):
+            with self.subTest(check=check.name):
+                code = [line for line in check.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+                reads = [n for n, line in enumerate(code) if re.search(r"\b(grep|awk|sed|sort)\b", line)]
+                if not reads:
+                    continue  # such as check-libfx-boundary.sh, which only runs its Python check
+                sourced = next((n for n, line in enumerate(code) if line.startswith("source scripts/zig-imports.sh")), None)
+                self.assertIsNotNone(sourced)
+                self.assertTrue(all(n > sourced for n in reads), check.name)
 
     def test_every_boundary_check_reports_through_report(self) -> None:
         for check in sorted((ROOT / "scripts").glob("check-*-boundary.sh")):

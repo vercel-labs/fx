@@ -10,6 +10,11 @@
 # Prints the imports in the given files. The reader takes each name only as a
 # path, never as an option or a command, and a file it cannot read stops it
 # with an error.
+# The checks read source, paths and git output as bytes: in a UTF-8 locale,
+# grep and awk skip or stop on a line that is not UTF-8, so a violation on
+# that line would pass unseen.
+export LC_ALL=C
+
 zig_imports_in() {
   python3 "$(dirname "${BASH_SOURCE[0]}")/zig_imports.py" -- "$@"
 }

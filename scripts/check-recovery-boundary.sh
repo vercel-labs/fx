@@ -44,7 +44,7 @@ fi
 
 acting=""
 while IFS= read -r file; do
-  found="$(LC_ALL=C awk '
+  found="$(awk '
     /^test "/ { exit }
     /^[[:space:]]*\/\// { next }
     /std\.(Io|fs|posix|os|process|Thread|time|heap|crypto\.random)([^A-Za-z_]|$)|std\.debug\.print|Allocator|^(pub )?var / {

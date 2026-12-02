@@ -58,7 +58,7 @@ listing_features=(
 )
 feature_spawning=""
 for file in "${listing_features[@]}"; do
-  found="$(LC_ALL=C awk '/^test "/ { exit } /std\.process\.(run|spawn|Child)|safe_git/ { print FILENAME ":" FNR ": " $0 }' "$file")"
+  found="$(awk '/^test "/ { exit } /std\.process\.(run|spawn|Child)|safe_git/ { print FILENAME ":" FNR ": " $0 }' "$file")"
   if [[ -n "$found" ]]; then
     feature_spawning+="$found"$'\n'
   fi

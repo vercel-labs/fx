@@ -96,7 +96,7 @@ fi
 
 acting=""
 while IFS= read -r file; do
-  found="$(LC_ALL=C awk '
+  found="$(awk '
     /^test "/ { exit }
     /^[[:space:]]*\/\// { next }
     {
