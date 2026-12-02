@@ -5062,10 +5062,12 @@ describe("acp: model-independent", () => {
         const root = createIsolatedRoot("fx-acp-subagent-mode-");
         const heldSecond = deferred<Response>();
         const answered = new Set<unknown>();
+        let rootCalls = 0;
         let childRequests = 0;
         const gateway = startDynamicFakeGateway((body) => {
           if (body.includes('"name":"subagent"')) {
-            if (acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_MODE_PARENT_DONE");
+            if (rootCalls > 0 || acpLatestUserIsReport(body)) return finalText("ACP_SUBAGENT_MODE_PARENT_DONE");
+            rootCalls += 1;
             return fakeGatewayToolCall("sub_mode_call", "subagent", {
               request: { action: "message", agent: "writer", message: "Write child-one.txt, then child-two.txt." },
             });
