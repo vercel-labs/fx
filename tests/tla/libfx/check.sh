@@ -4,11 +4,12 @@
 #
 # sockets.cfg is the design: every rule must hold.
 #
-# sockets-today.cfg is libfx as it runs now, in its default auto mode. With no
-# host policy, a dynamic tool runs after an automatic review, with no question
-# to the host, so AskWithoutPolicy must fail. sockets-today-sdk.cfg shows the
-# SDK's "cancelled" answer (sdk/engine.js:1782-1786) once a question reaches it;
-# SdkAnswersYes must fail there. Every other rule holds in both.
+# sockets-today.cfg is libfx before F12 (history): in auto mode, a dynamic tool
+# ran after an automatic review, with no question to the host, so
+# AskWithoutPolicy must fail. sockets-today-sdk.cfg is the SDK before F13
+# (history): once a question reached it, its "cancelled" answer refused the
+# call, so SdkAnswersYes must fail there. Both stay as controls for those rules.
+# sockets.cfg is what libfx runs now. Every other rule holds in both.
 #
 # Each sockets-mutation-*.cfg plants one defect, a single guarded branch in
 # Sockets.tla (see mutations.json). The named rule must catch it:

@@ -118,11 +118,10 @@ export const MUTANTS: Mutant[] = [
       return { ops: next, trace };
     },
   },
-  // X87 (a real SDK run that fails SdkAnswersYes) is not reached on this tree.
-  // The SDK cannot reach ask mode: it has no permission-mode option and never
-  // sends session/set_mode, and sdk-registered-onpermission shows zero calls to
-  // onPermission. X87 is reached only after F12 gives the SDK a mode. This
-  // mutant checks the rule itself, from the driver's view; it is not the SDK.
+  // X87 (the SDK answering cancelled when the app gave no onPermission) was
+  // closed by F13: the SDK now answers allow_once. This mutant still checks
+  // the rule from the driver's view, with an SDK that refuses; no real SDK run
+  // produces that answer now.
   {
     id: "sdk-answers-no",
     base: "sdk-registered",
