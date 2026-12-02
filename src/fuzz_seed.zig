@@ -50,6 +50,16 @@ pub fn preview(input: []const u8) Preview {
     return .{ .bytes = input[0..@min(input.len, max_preview_bytes)] };
 }
 
+/// `std.testing.expectEqualStrings` for text that may hold control bytes or
+/// bytes that are not UTF-8: it compares with `std.mem.eql`, and on a mismatch
+/// prints both texts through `preview`, with their lengths, so no byte reaches
+/// the terminal raw (R4.6).
+pub fn expectEqualEscaped(expected: []const u8, actual: []const u8) error{TestExpectedEqual}!void {
+    if (std.mem.eql(u8, expected, actual)) return;
+    std.debug.print("expected ({d} bytes): \"{f}\"\nfound ({d} bytes): \"{f}\"\n", .{ expected.len, preview(expected), actual.len, preview(actual) });
+    return error.TestExpectedEqual;
+}
+
 /// Printable ASCII as it is, `\` and `"` after a backslash, and every other
 /// byte as `\xNN`, so no byte of a saved input reaches the terminal as a
 /// control code. `std.zig.fmtString` would keep a valid UTF-8 C1 control,
@@ -81,6 +91,13 @@ test "a saved input is shown escaped and cut to its preview limit" {
     const long = try alloc.print("{f}", .{preview(&hundred)});
     defer alloc.free(long);
     try std.testing.expectEqual(max_preview_bytes, long.len);
+}
+
+test "an escaped comparison passes equal text and refuses other text, control bytes too" {
+    try expectEqualEscaped("a\x1b]0;x\x07\xc2\x9b\xff", "a\x1b]0;x\x07\xc2\x9b\xff");
+    try expectEqualEscaped("", "");
+    try std.testing.expectError(error.TestExpectedEqual, expectEqualEscaped("a\xc2\x9bb", "a\xc2\x85b"));
+    try std.testing.expectError(error.TestExpectedEqual, expectEqualEscaped("ab", "abc"));
 }
 
 test "a saved input needs a length in front that fits the bytes after it" {
