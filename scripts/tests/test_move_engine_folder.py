@@ -163,13 +163,20 @@ class MoveEngineFolderTests(unittest.TestCase):
         self.assertIn("RULES.md:1:", out)
         self.assertIn("tests/e2e/helpers.ts:1:", out)
 
-    def test_the_unit_test_list_names_the_moved_files(self) -> None:
-        files = {**RECOVERY, "src/unit_test_files.zig": 'test {\n    _ = @import("core/recovery/recovery.zig");\n}\n'}
+    def test_the_unit_test_list_names_the_moved_files_and_nothing_new(self) -> None:
+        # CI writes the list again before each shard, so the copy in git may
+        # miss newer test files; the move renames its entries and adds none.
+        files = {
+            **RECOVERY,
+            "src/core/agent/newer.zig": 'test "newer" {}\n',
+            "src/unit_test_files.zig": 'test {\n    _ = @import("core/recovery/recovery.zig");\n}\n',
+        }
         repo = make_repo(self.root, files)
         self.assertEqual(0, run_tool(repo, *MOVE)[0])
         listed = (repo / "src/unit_test_files.zig").read_text(encoding="utf-8")
         self.assertIn('@import("libfx/recovery/recovery.zig")', listed)
         self.assertNotIn("core/recovery", listed)
+        self.assertNotIn("newer.zig", listed)
 
     def test_a_planted_wrong_rewrite_fails_the_graph_check(self) -> None:
         repo = make_repo(self.root, RECOVERY)

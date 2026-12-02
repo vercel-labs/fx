@@ -20,7 +20,9 @@ A move of OLD to NEW, both folders under src/:
    joins into the same path;
 5. drops OLD and its ! lines from scripts/libfx-folder-pending.txt, the
    allow-list of scripts/check_libfx_folder.py;
-6. writes src/unit_test_files.zig again (scripts/unit_test_shards.py);
+6. renames the moved files' entries in src/unit_test_files.zig, the list
+   that scripts/unit_test_shards.py writes, each on its own line, and adds
+   no other file;
 7. runs zig fmt on the Zig files it changed;
 8. reads the graph again and fails unless it is the old graph with every path
    moved: the graph check. A move adds and removes no import;
@@ -79,6 +81,7 @@ PATH_TEXT_FILES = (
 )
 
 Edge = tuple[str, str]
+IMPORT_LINE = re.compile(r'^    _ = @import\("([^"]+)"\);$', re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -279,6 +282,18 @@ def shrink_pending(lines: list[str], moves: list[Move]) -> list[str]:
     return kept
 
 
+def moved_unit_test_list(text: str, mapping: Mapping) -> str:
+    """src/unit_test_files.zig with the entries of moved files renamed. CI
+    writes the list again before each shard, so the copy in git may miss
+    newer test files, and the move adds none of them."""
+    def rename(match: re.Match[str]) -> str:
+        name = mapping.moved(f"src/{match.group(1)}").removeprefix("src/")
+        return f'    _ = @import("{name}");'
+
+    # Each entry keeps its line, so the move's diff holds only the renames.
+    return IMPORT_LINE.sub(rename, text)
+
+
 def zig_sources(files: Iterable[str]) -> list[str]:
     return sorted(path for path in files if path.startswith("src/") and path.endswith(".zig") and path not in NOT_READ)
 
@@ -407,8 +422,9 @@ def move(repo: pathlib.Path, moves: list[Move], fmt: bool = True) -> int:
             write_text(repo, PENDING, "".join(shrunk))
     unit_tests = repo / UNIT_TEST_FILES
     if unit_tests.is_file():
-        listed = unit_test_shards.imports_text(unit_test_shards.test_files(repo / "src"))
-        if listed != unit_tests.read_text(encoding="utf-8"):
+        old_list = unit_tests.read_text(encoding="utf-8")
+        listed = moved_unit_test_list(old_list, mapping)
+        if listed != old_list:
             unit_tests.write_text(listed, encoding="utf-8")
 
     changed_zig = sorted({*import_texts, *(path for path in text_changed if path.endswith(".zig"))})
