@@ -11541,6 +11541,95 @@ test "a report or message in the hand-off waits for its own agent until the main
     try std.testing.expect(!Runtime.handoffMailWaiting(&app, &bystander.agent));
 }
 
+test "Ctrl+G's check names a message that waits in a host for a subagent the app does not list yet" {
+    const alloc = std.testing.allocator;
+    const child_state = @import("core/subagent/child_state.zig");
+    const authority = @import("core/subagent/authority.zig");
+    const model_contract = @import("core/subagent/model_contract.zig");
+    const session_language = @import("core/session/session.zig").ConversationLanguage;
+    const start_test_controls = @import("core/subagent/start_test_controls.zig");
+    // A subagent whose turn takes no message and runs until released, so a
+    // second message waits in the host for its next work.
+    const Held = struct {
+        var release: std.atomic.Value(bool) = .init(false);
+        var runs: std.atomic.Value(usize) = .init(0);
+
+        fn resolve(_: ?*anyopaque, a: Allocator, _: []const u8) authority.HostResolveError!authority.HostAuthority {
+            return authority.HostAuthority.capture(a, &.{}, &.{}, .{}, &.{});
+        }
+
+        fn run(_: ?*anyopaque, turn: *subagent_execution.TurnContext, message: subagent_domain.QueuedMessage, _: subagent_domain.AdmissionSnapshot, cancel: *std.atomic.Value(bool)) subagent_execution.ServiceError!subagent_execution.RunOutcome {
+            _ = runs.fetchAdd(1, .seq_cst);
+            while (!release.load(.seq_cst) and !cancel.load(.seq_cst)) io_mod.sleep(std.time.ns_per_ms);
+            if (cancel.load(.seq_cst)) return error.Cancelled;
+            turn.commit(turn.active_work_id.?, .{ .assistant = .{
+                .user = .{ .text = message.content },
+                .assistant = @constCast("CHILD_OK"),
+            } }) catch return error.ProviderFailed;
+            return .completed;
+        }
+    };
+    Held.release.store(false, .seq_cst);
+    Held.runs.store(0, .seq_cst);
+    // The second message meets no turn that takes it, so it queues soon.
+    start_test_controls.test_wait_limit_ms = 50;
+    defer start_test_controls.test_wait_limit_ms = null;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    const subagent_host = try subagent_tool_host.Runtime.create(alloc, &parent.children, .{ .resolve_fn = Held.resolve }, .{ .run_fn = Held.run });
+    defer subagent_host.deinit();
+    defer Held.release.store(true, .seq_cst);
+    const options: subagent_tool_host.ExecuteOptions = .{
+        .caller_id = parent.parent.id(),
+        .invocation_id = "main-sub",
+        .defaults = .{ .provider = .gateway, .model = "parent-model", .effort = .auto, .conversation_language = session_language.literal("en") },
+        .max_result_bytes = 4096,
+        .timestamp_ms = 1,
+    };
+    var first = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "look" } });
+    defer first.deinit(alloc);
+    _ = try subagent_host.executeManaged(arena, &first, options);
+    for (0..5000) |_| {
+        if (Held.runs.load(.seq_cst) == 1) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    } else return error.Timeout;
+    var second = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "reviewer", .message = "and this" } });
+    defer second.deinit(alloc);
+    var second_options = options;
+    second_options.invocation_id = "main-sub-2";
+    const queued = try subagent_host.executeManaged(arena, &second, second_options);
+    try std.testing.expect(queued.success);
+    try std.testing.expect(subagent_host.hasWaitingMessage(blk: {
+        var lock = subagent_host.managed.state_store.acquireLock();
+        defer lock.release();
+        var registry = try subagent_host.managed.state_store.load(arena);
+        break :blk try arena.dupe(u8, registry.findPersistent("reviewer").?.id);
+    }));
+
+    // The app lists only the agent that owns the host, not "reviewer".
+    var app = App{ .alloc = alloc };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    var resolver: authority.Resolver = undefined;
+    const owner = try addReportTarget(&app, "owner", subagent_host, &resolver);
+    defer App.AgentsAppRuntime.shutdownChildren(&app);
+    defer owner.agent.session_persistence.subagent_host = null;
+
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("reviewer", app.queuedWorkElsewhere(&buf) orelse "");
+
+    Held.release.store(true, .seq_cst);
+    for (0..5000) |_| {
+        if (subagent_host.quiet()) break;
+        io_mod.sleep(std.time.ns_per_ms);
+    } else return error.Timeout;
+}
+
 test "a subagent's message keeps who started its turn when the turn ends before the main loop delivers it" {
     const alloc = std.testing.allocator;
     const child_state = @import("core/subagent/child_state.zig");

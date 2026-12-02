@@ -1064,11 +1064,11 @@ pub const Runtime = struct {
                         // (`tests/tla/subagent/StopMessage.tla`
                         // RefusedOnlyWhenClosing).
                         if (self.closingIndexLocked(target.child_id) != null) return self.refuse(alloc, .child_closing);
-                        // Admission checked the restart with the lock released
-                        // after it, so a Ctrl+G since then refuses here too:
-                        // fx exits without the message once the turns stop
+                        // A Ctrl+G since admission refuses the message where
+                        // it lands: the running turn's worker refuses steering
+                        // (`managed_owner.steer` answers `.restarting`), and
+                        // `queuePendingLocked` refuses to queue it
                         // (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
-                        if (self.restartWaits()) return self.refuse(alloc, .child_restarting);
                         var turned_away = false;
                         if (!self.hasPendingLocked(target.child_id) and !self.inTurnWorkLocked(target.child_id)) {
                             var result = try self.managed.steer(target.child_id, target.work_id, operation_id, fingerprint, request.message.message);
@@ -1099,6 +1099,8 @@ pub const Runtime = struct {
                                     // The child may have been closed, or a message may
                                     // have queued for it, while the lock was free.
                                     if (start_wait.closed or self.closingIndexLocked(target.child_id) != null) return self.refuse(alloc, .child_closing);
+                                    // Once fx waits to restart, the start is not
+                                    // waited for: main's turn goes on to its stop.
                                     if (self.restartWaits()) return self.refuse(alloc, .child_restarting);
                                     if (self.hasPendingLocked(target.child_id) or self.inTurnWorkLocked(target.child_id)) {
                                         result = .waiting;
@@ -1136,15 +1138,11 @@ pub const Runtime = struct {
                             debug_trace.eventf("mailbox", "message_refused_unstartable", .{}, "child={s} work_id={s}", .{ target.child_id, target.work_id });
                             return self.refuse(alloc, .state_unavailable);
                         }
-                        // It waits, and starts the child's next turn. Ctrl+G can
-                        // land while the lock is held, so the restart is read
-                        // once more; Ctrl+G reads the waiting messages again
-                        // under this lock after it asks the turns to stop
-                        // (`app_upgrade_runtime` `applyReadyUpgradeWithDeps`).
-                        if (self.restartWaits()) return self.refuse(alloc, .child_restarting);
-                        self.queuePendingLocked(target.child_id, agent, operation_id, fingerprint, request.*, profiled, resolved_model) catch |err| {
-                            if (err == error.QueueFull) return self.refuse(alloc, .{ .queue_full = .subagent });
-                            return err;
+                        // It waits, and starts the child's next turn.
+                        self.queuePendingLocked(target.child_id, agent, operation_id, fingerprint, request.*, profiled, resolved_model) catch |err| switch (err) {
+                            error.QueueFull => return self.refuse(alloc, .{ .queue_full = .subagent }),
+                            error.ReceiverRestarting => return self.refuse(alloc, .child_restarting),
+                            else => |other| return other,
                         };
                         keep_call = true;
                         if (options.observer) |observer| observer.emit(.{ .delegation = .{ .call_id = options.invocation_id, .child_id = target.child_id, .work_id = operation_id, .phase = .dispatched } });
@@ -1266,7 +1264,12 @@ pub const Runtime = struct {
     }
 
     /// Queues a message behind the child's running turn. A call replayed
-    /// with the same operation is queued once.
+    /// with the same operation is queued once. Once fx waits to restart, it
+    /// refuses: fx would exit without the message. Ctrl+G reads the waiting
+    /// messages again under this lock after it asks the turns to stop
+    /// (`app_upgrade_runtime` `applyReadyUpgradeWithDeps`), so each one is
+    /// either seen there or refused here
+    /// (`tests/tla/recovery/RestartWait.tla` NoMailLostAtExit).
     fn queuePendingLocked(
         self: *Runtime,
         child_id: []const u8,
@@ -1277,6 +1280,7 @@ pub const Runtime = struct {
         options: ExecuteOptions,
         resolved_model: ?[]const u8,
     ) !void {
+        if (self.restartWaits()) return error.ReceiverRestarting;
         var waiting: usize = 0;
         for (self.pending.items) |item| {
             if (std.mem.eql(u8, item.work.id, operation_id)) return;
@@ -1351,6 +1355,19 @@ pub const Runtime = struct {
         self.admission_mutex.lockUncancelable(io_mod.getIo());
         defer self.admission_mutex.unlock(io_mod.getIo());
         return self.hasPendingLocked(child_id);
+    }
+
+    /// The name of a subagent that a message waits for in this host, copied
+    /// into `buf`, whether or not the app lists the subagent yet; null when
+    /// none waits. A name longer than `buf` is cut.
+    pub fn waitingMessageAgent(self: *Runtime, buf: []u8) ?[]const u8 {
+        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer self.admission_mutex.unlock(io_mod.getIo());
+        if (self.pending.items.len == 0) return null;
+        const name = self.pending.items[0].agent;
+        const len = @min(name.len, buf.len);
+        @memcpy(buf[0..len], name[0..len]);
+        return buf[0..len];
     }
 
     /// Whether mail for this host's owner is still in its runtime's hands,
@@ -4462,8 +4479,9 @@ const MailboxFixture = struct {
     /// request keeps messages out.
     restart_worker: ?*worker_runtime.WorkerRuntime = null,
     /// While set, the next `restartWaits` answers from `restart_worker` and
-    /// then asks it to stop, as a Ctrl+G that lands just after the host's
-    /// admission check does.
+    /// then asks it, and the hosted child's worker, to stop, as a Ctrl+G
+    /// that lands just after the host's admission check does: the app asks
+    /// every agent (`requestYields`).
     yield_after_next_ask: std.atomic.Value(bool) = .init(false),
     /// While set, a hosted run fails to bind to its agent (`bind`), so its work
     /// ends before its worker attaches.
@@ -4511,7 +4529,10 @@ const MailboxFixture = struct {
         const self: *MailboxFixture = @ptrCast(@alignCast(raw.?));
         const worker = self.restart_worker orelse return false;
         const waits = worker.yield_requested.load(.seq_cst);
-        if (self.yield_after_next_ask.swap(false, .seq_cst)) worker.requestYield();
+        if (self.yield_after_next_ask.swap(false, .seq_cst)) {
+            worker.requestYield();
+            if (self.hosted) |hosted| hosted.requestYield();
+        }
         return waits;
     }
 
@@ -4644,7 +4665,7 @@ const MailboxFixture = struct {
 
 /// A host whose children run on an agent of their own, as the app's do.
 fn hostedMailboxRuntime(alloc: Allocator, fixture: *MailboxFixture, parent: *child_state.TestParent) !*Runtime {
-    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .bind_fn = MailboxFixture.bind, .run_fn = MailboxFixture.run });
+    const runtime = try Runtime.create(alloc, &parent.children, .{ .resolve_fn = MailboxFixture.resolve }, .{ .context = fixture, .bind_fn = MailboxFixture.bind, .run_fn = MailboxFixture.run, .restart_waits_fn = MailboxFixture.restartWaits });
     runtime.report_sink = .{ .context = fixture, .post_fn = MailboxFixture.post };
     return runtime;
 }
@@ -5085,6 +5106,8 @@ test "a message to a busy child that Ctrl+G overtakes after admission is refused
     const child_id = try reviewerId(runtime, arena);
 
     // Admission reads no restart; Ctrl+G asks the turns to stop right after.
+    // The turn takes no steering, so the message reaches the check that
+    // would queue it (`queuePendingLocked`), which refuses it.
     fixture.yield_after_next_ask.store(true, .seq_cst);
     const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
     try std.testing.expect(worker.stopsForRestart());
@@ -5093,6 +5116,87 @@ test "a message to a busy child that Ctrl+G overtakes after admission is refused
     try std.testing.expectEqual(@as(usize, 1), fixture.runs.load(.seq_cst));
 
     worker.cancelYield();
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
+test "a message that would wait behind another for a busy child is refused once Ctrl+G asks after admission, and queues nothing" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .restart_worker = &worker };
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    // Bounds the start wait the second message meets before it queues.
+    start_test_controls.test_wait_limit_ms = 50;
+    defer start_test_controls.test_wait_limit_ms = null;
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try waitForRuns(&fixture, 1);
+    const child_id = try reviewerId(runtime, arena);
+    const waits = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "second" } }, "call-1", null);
+    try std.testing.expect(std.mem.find(u8, waits, "\"ok\":true") != null);
+    try std.testing.expect(runtime.hasWaitingMessage(child_id));
+
+    // A message already waits, so the next one goes straight to the queue,
+    // and Ctrl+G asks the turns to stop right after admission read the
+    // restart: the check that queues it (`queuePendingLocked`) refuses it.
+    fixture.yield_after_next_ask.store(true, .seq_cst);
+    const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "third" } }, "call-2", null);
+    try std.testing.expect(worker.stopsForRestart());
+    try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    const waiting = blk: {
+        runtime.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer runtime.admission_mutex.unlock(io_mod.getIo());
+        break :blk runtime.pending.items.len;
+    };
+    try std.testing.expectEqual(@as(usize, 1), waiting);
+
+    worker.cancelYield();
+    _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
+    fixture.release.set(io_mod.getIo());
+    try waitUntilQuiet(runtime);
+}
+
+test "a message that Ctrl+G overtakes on its way into a running subagent's turn is refused there and joins nothing" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var worker = worker_runtime.WorkerRuntime{};
+    defer worker.deinit(alloc);
+    var hosted_worker = worker_runtime.WorkerRuntime{};
+    defer hosted_worker.deinit(alloc);
+    var fixture = MailboxFixture{ .hold = true, .steerable = true, .hosted = &hosted_worker, .restart_worker = &worker };
+    defer fixture.deinit();
+    const runtime = try hostedMailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "working" } }, "call-0", null);
+    try waitForRuns(&fixture, 1);
+    const child_id = try reviewerId(runtime, arena);
+
+    // Admission reads no restart, and Ctrl+G asks every turn to stop right
+    // after: the running turn's worker refuses the steering under its lock.
+    fixture.yield_after_next_ask.store(true, .seq_cst);
+    const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
+    try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    try std.testing.expectEqual(@as(usize, 0), hosted_worker.queuedPromptCount());
+    try std.testing.expect(!runtime.hasWaitingMessage(child_id));
+
+    worker.cancelYield();
+    hosted_worker.cancelYield();
     _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-stop", null);
     fixture.release.set(io_mod.getIo());
     try waitUntilQuiet(runtime);
@@ -5113,9 +5217,9 @@ test "a message waiting for a starting child's turn is refused once Ctrl+G asks 
     defer fixture.deinit();
     const runtime = try mailboxRuntime(alloc, &fixture, &parent);
     defer runtime.deinit();
-    // Without the check in the start wait, the message waits this long and
-    // then queues.
-    start_test_controls.test_wait_limit_ms = 200;
+    // Without the check in the start wait, the message waits this long
+    // before the check that queues it refuses it, and main's turn waits too.
+    start_test_controls.test_wait_limit_ms = 20_000;
     defer start_test_controls.test_wait_limit_ms = null;
 
     // The work main started is held before its worker attaches, so a
@@ -5126,9 +5230,14 @@ test "a message waiting for a starting child's turn is refused once Ctrl+G asks 
     try HeldStart.waitHeld();
     const child_id = try reviewerId(runtime, arena);
 
+    // Ctrl+G asks the turns to stop just after admission read the restart,
+    // so the next read is the start wait's (`message_waits_start`), which
+    // refuses at once.
     fixture.yield_after_next_ask.store(true, .seq_cst);
+    const asked_ms = io_mod.milliTimestamp();
     const refused = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "more" } }, "call-1", null);
     try std.testing.expect(std.mem.find(u8, refused, "\"error_code\":\"child_restarting\"") != null);
+    try std.testing.expect(io_mod.milliTimestamp() - asked_ms < 10_000);
     try std.testing.expect(!runtime.hasWaitingMessage(child_id));
 
     worker.cancelYield();
@@ -10803,6 +10912,7 @@ fn startCauseText(err: anyerror) []const u8 {
         error.OutOfMemory => "fx ran out of memory",
         error.OwnerClosed => "fx is closing",
         error.ChildBusy => "its record still holds an earlier work",
+        error.ReceiverRestarting => "fx is restarting for an upgrade",
         else => @errorName(err),
     };
 }

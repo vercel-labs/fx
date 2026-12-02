@@ -349,10 +349,6 @@ pub const Owner = struct {
         const attached = slot.work_id orelse return .starting;
         if (!std.mem.eql(u8, attached, work_id)) return .waiting;
         const worker = slot.worker orelse return .waiting;
-        if (worker.stopsForRestart()) {
-            debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
-            return .restarting;
-        }
         if (!worker.isProcessing()) return .starting;
         // The limit is this child's unread messages at one moment. A read
         // one stays only for a replay of its call, so it never counts.
@@ -376,7 +372,15 @@ pub const Owner = struct {
             item.receipt.state.store(.not_applied, .seq_cst);
             worker_runtime.freeQueuedPrompt(self.alloc, prompt);
         };
-        accepted = try worker.admitActiveSteering(self.alloc, prompt);
+        // A turn that stops for fx's restart refuses it under its worker's
+        // lock, where Ctrl+G asks (`WorkerRuntime.enqueuePromptLocked`).
+        accepted = worker.admitActiveSteering(self.alloc, prompt) catch |err| switch (err) {
+            error.ReceiverRestarting => {
+                debug_trace.logf("subagent", "event=steer_refused reason=upgrade_restart child_id={s} work_id={s}", .{ child_id, work_id });
+                return .restarting;
+            },
+            else => |other| return other,
+        };
         if (!accepted) return .waiting;
         // A request that waits for a follow-up the parent may give takes the
         // parent's message as one, as it takes the user's Enter.
