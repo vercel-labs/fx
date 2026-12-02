@@ -2746,6 +2746,46 @@ function heldShellTool(dir: string, id = "held_shell") {
   };
 }
 
+/// A project UserPromptSubmit hook that holds the turn whose prompt holds `text`, after the turn
+/// has started and before its prompt is saved, until the test releases it. The caller trusts the
+/// project's hooks (`trustProjectHooks`).
+function promptSubmitHold(root: ReturnType<typeof createIsolatedRoot>, text: string) {
+  const started = join(root.root, "hook.started");
+  const go = join(root.root, "hook.go");
+  writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ experimental: { hooks: true } }));
+  mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+  const hold = `if grep -q ${text}; then touch '${started}'; while [ ! -f '${go}' ]; do sleep 0.05; done; fi; exit 0`;
+  writeFileSync(
+    join(root.workspace, ".fx", "hooks.json"),
+    JSON.stringify({ hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: hold, timeout: 60 }] }] } }),
+  );
+  return { waitUntilHeld: () => waitForPath(started, TIMEOUT), release: () => writeFileSync(go, "") };
+}
+
+/// Kills `client` with SIGKILL, starts fx acp again with `env`, loads `sessionId`, and returns the
+/// text of every update the load sent.
+async function killAndLoad(
+  client: AcpClient,
+  root: ReturnType<typeof createIsolatedRoot>,
+  env: Record<string, string>,
+  sessionId: string,
+): Promise<{ client: AcpClient; replayed: string }> {
+  const exited = client.waitForExit();
+  client.kill("SIGKILL");
+  await exited;
+  expect(client.signalCode).toBe("SIGKILL");
+  const loader = await AcpClient.create({ cwd: root.workspace, env });
+  await loader.request("initialize", { protocolVersion: 1 }, 20);
+  loader.send({ jsonrpc: "2.0", id: 21, method: "session/load", params: { sessionId, cwd: root.workspace, mcpServers: [] } });
+  const loaded = await readUntilResponses(loader, [21]);
+  expect(loaded.responses.get(21)!.error).toBeUndefined();
+  const replayed = loaded.messages
+    .filter((message) => message.method === "session/update")
+    .map((message) => String(message.params.update?.content?.text ?? ""))
+    .join("\n");
+  return { client: loader, replayed };
+}
+
 describe("acp: model-independent", () => {
   test("response waits continue across an internal read slice timeout", async () => {
     let reads = 0;
@@ -9117,6 +9157,116 @@ describe("acp: model-independent", () => {
         expect(client.stderr).toBe("");
       } finally {
         writeFileSync(hookGo, "");
+        tool.release();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "a late ACP steer that runs as the next turn survives a kill before that turn is saved",
+    async () => {
+      // A steer that arrives after the turn stopped taking input waits on the line and runs as the
+      // next turn (src/protocol/spec/sh-fx.md, "Steers"). fx accepts it as it arrives, so a kill
+      // before that turn's prompt is saved must not lose it (RULES.md R3.4).
+      const root = createIsolatedRoot("fx-acp-late-steer-kill-");
+      const steerText = "LATE_STEER_RUNS_NEXT";
+      const hold = promptSubmitHold(root, steerText);
+      await trustProjectHooks(root);
+      // The command ignores the stop's hang-up, so the stopped turn waits for it (the shell's exit
+      // grace) while it takes no input, and the steer sent right after the stop arrives late.
+      const started = join(root.root, "stubborn.started");
+      const stubborn = fakeShellRun(
+        "stubborn_shell",
+        `trap '' HUP TERM INT; touch '${started}'; while [ -d '${root.root}' ]; do sleep 0.05; done`,
+      );
+      const tracePath = join(root.root, "trace.log");
+      const gateway = startFakeGateway([stubborn, finalText("SHOULD_NOT_RUN_BEFORE_KILL")]);
+      try {
+        const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" };
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(client, 10, "Start a long task.");
+        await waitForPath(started, TIMEOUT);
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        sendSteeringPrompt(client, 11, steerText);
+        expect((await readResponse(client, 10)).result.stopReason).toBe("cancelled");
+
+        // The steer's turn has started, and its hook holds it before the turn's prompt is saved.
+        await hold.waitUntilHeld();
+        expect(readFileSync(tracePath, "utf8")).toContain("steering prompt waits for the next turn");
+        expect(gateway.requests).toHaveLength(1);
+
+        const loaded = await killAndLoad(client, root, env, sessionId);
+        client = loaded.client;
+        hold.release();
+        expect(loaded.replayed).toContain(steerText);
+        expect(client.stderr).toBe("");
+      } finally {
+        hold.release();
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an ACP prompt queued behind a turn survives a kill before its own turn is saved",
+    async () => {
+      // A queued prompt runs as a turn of its own once the running turn ends (src/protocol/spec/sh-fx.md,
+      // "Steering and queued prompts"). fx accepts it as it arrives, so a kill before its turn's
+      // prompt is saved must not lose it (RULES.md R3.4).
+      const root = createIsolatedRoot("fx-acp-queued-kill-");
+      const queuedText = "QUEUED_PROMPT_RUNS_NEXT";
+      const hold = promptSubmitHold(root, queuedText);
+      await trustProjectHooks(root);
+      const tool = heldShellTool(root.root);
+      const gateway = startFakeGateway([tool.response, finalText("FIRST_TURN_DONE"), finalText("SHOULD_NOT_RUN_BEFORE_KILL")]);
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId as string;
+        await client.readLine();
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(client, 10, "Start a long task.");
+        await tool.waitUntilRunning();
+        client.send({
+          jsonrpc: "2.0",
+          id: 11,
+          method: "session/prompt",
+          params: { sessionId, prompt: [{ type: "text", text: queuedText }], _meta: { "sh.fx/delivery": "queue" } },
+        });
+        sendPrompt(client, 12, "barrier");
+        expect((await readResponse(client, 12)).error.code).toBe(-32600);
+        tool.release();
+        expect((await readResponse(client, 10)).result.stopReason).toBe("end_turn");
+
+        // The queued prompt's turn has started, and its hook holds it before its prompt is saved.
+        await hold.waitUntilHeld();
+        expect(gateway.requests).toHaveLength(2);
+
+        const loaded = await killAndLoad(client, root, env, sessionId);
+        client = loaded.client;
+        hold.release();
+        expect(loaded.replayed).toContain(queuedText);
+        expect(client.stderr).toBe("");
+      } finally {
+        hold.release();
         tool.release();
         await client?.close();
         gateway.stop();
