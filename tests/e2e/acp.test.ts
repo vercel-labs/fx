@@ -22832,6 +22832,10 @@ describe("acp: model-independent", () => {
         joiner.close();
         expect(await owner.waitForExit(20_000)).toBe(0);
         expect(owner.stderr).toBe("");
+        // Only the owner's input end finds a running turn, and it is traced once. The joiner's input end
+        // comes after the turn ended.
+        const traced = readFileSync(join(root.root, "trace.log"), "utf8").split("\n").filter((line) => line.includes("event=last_input_end"));
+        expect(traced).toHaveLength(1);
       } finally {
         heldReply.resolve(finalText("UNUSED"));
         joiner?.close();
