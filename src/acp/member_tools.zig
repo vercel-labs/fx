@@ -75,6 +75,21 @@ test "read titles say what they read while other tools keep their verb" {
     try std.testing.expectEqualStrings("Reading", (try tool_call_presentation.describeToolCall(registry, arena, file, null)).title);
 }
 
+test "a shell call's title names a remote or isolated runner after its verb, and a local run's title stays the verb" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var call: ToolCall = .{ .id = "shell", .name = "shell", .arguments_json = "{\"command\":\"uname -a\"}" };
+    call.command_placement = .remote;
+    try std.testing.expectEqualStrings("Running on remote", (try tool_call_presentation.describeToolCall(builtin_tools.registry, arena, call, null)).title);
+    call.command_placement = .isolated;
+    try std.testing.expectEqualStrings("Running on isolated", (try tool_call_presentation.describeToolCall(builtin_tools.registry, arena, call, null)).title);
+    call.command_placement = .local;
+    try std.testing.expectEqualStrings("Running", (try tool_call_presentation.describeToolCall(builtin_tools.registry, arena, call, null)).title);
+    call.command_placement = null;
+    try std.testing.expectEqualStrings("Running", (try tool_call_presentation.describeToolCall(builtin_tools.registry, arena, call, null)).title);
+}
+
 test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic title" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };

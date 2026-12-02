@@ -5,9 +5,9 @@ const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const libfx = @import("../../libfx/lib.zig");
-const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
+const tool_mcp_runtime = @import("../../libfx/lib.zig").tool_mcp_runtime;
 const agent_stream_provider = @import("../agent/stream_provider.zig");
-const command_admission = @import("../permissions/command_admission.zig");
+const command_admission = @import("../../libfx/lib.zig").command_admission;
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
@@ -29,15 +29,15 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const diff_mod = @import("../output/diff.zig");
 const file_mutation = @import("../tooling/file_mutation.zig");
-const command_output_content = @import("../tooling/command_output_content.zig");
+const command_output_content = @import("../../libfx/lib.zig").command_output_content;
 const tool_admission = @import("../tooling/tool_admission.zig");
-const tool_presentation = @import("../tooling/tool_presentation.zig");
+const tool_presentation = @import("../../libfx/lib.zig").tool_presentation;
 const gateway_error_format = @import("../shared/gateway_error_format.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const io_mod = @import("../shared/io.zig");
 const session_runtime = @import("../session/session.zig");
-const subagent_tool_host = @import("../subagent/tool_host.zig");
-const subagent_model_contract = @import("../subagent/model_contract.zig");
+const subagent_tool_host = @import("../../libfx/lib.zig").subagent_tool_host;
+const subagent_model_contract = @import("../../libfx/lib.zig").subagent_model_contract;
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const assistant_presentation = @import("../agent/assistant_presentation.zig");
@@ -3935,7 +3935,7 @@ const TestChildAuthority = struct {
         _: ToolCall,
         _: []const u8,
         _: []const u8,
-        _: @import("../tooling/tool_dispatch.zig").PermissionTargetKind,
+        _: @import("../../libfx/lib.zig").tool_dispatch.PermissionTargetKind,
     ) anyerror!@import("../agent/runtime/deps.zig").ResolvedLiveToolAuthority {
         return error.TestUnexpectedResult;
     }
@@ -4038,8 +4038,8 @@ const CommitSplitTestApp = struct {
     const session_adapter = @import("../session/session_adapter.zig");
     const session_codec = @import("../session/session_codec.zig");
     const model_provider = @import("../config/model_provider.zig");
-    const tool_dispatch = @import("../tooling/tool_dispatch.zig");
-    const tool_set_contract = @import("../tooling/tool_set.zig");
+    const tool_dispatch = @import("../../libfx/lib.zig").tool_dispatch;
+    const tool_set_contract = @import("../../libfx/lib.zig").tool_set;
     const builtin_tools = @import("../../builtins/tools.zig");
 
     alloc: Allocator,
