@@ -1713,9 +1713,11 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
     const path = join(storeRoot(fixture.home), id, "log.jsonl");
     const text = readFileSync(path, "utf8");
     // fx exited on its own, and writes one record per line, so a record's index is its raw line's index.
+    // The text ends in a newline, so the raw lines are the records and one empty text after the last
+    // newline: a blank line inside the log would shift the indexes, and fails here.
     const records = parseEndedJsonlLines<any>(text);
     const raw = text.split("\n");
-    expect(raw.filter((line) => line.length > 0)).toHaveLength(records.length);
+    expect(raw).toHaveLength(records.length + 1);
     const at = records.findIndex((record) => record.kind === "item" && record.type === "user" && record.turn === kept);
     expect(at).toBeGreaterThan(0);
     raw[at] = raw[at]!.replace("request.", "requast.");
@@ -3678,9 +3680,9 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
     await waitForCommits(fixture, id, 3, TIMEOUT * 2);
     await quitApp(app);
     // Every line, superseded turns included: the race can supersede the
-    // turn an answer streamed into.
+    // turn an answer streamed into. fx has quit, so a torn last line is a bug.
     const text = readFileSync(join(storeRoot(fixture.home), id, "log.jsonl"), "utf8");
-    const lines = parseCompleteJsonlLines<LogLine & { turn?: number; data?: unknown }>(text);
+    const lines = parseEndedJsonlLines<LogLine & { turn?: number; data?: unknown }>(text);
     const committed = new Set(lines.filter((line) => line.kind === "turn_committed").map((line) => line.turn));
     expect(committed.size).toBe(3);
     // The prompts take their start and end captures in order, and each
