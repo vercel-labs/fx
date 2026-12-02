@@ -177,13 +177,31 @@ class CheckUnusedImportsTests(unittest.TestCase):
     def test_reading_is_linear_on_unclosed_quotes(self) -> None:
         # One line of 20,000 unclosed quote pairs. A closed-only string or char
         # pattern retries from every quote, which is quadratic: seconds here.
-        cases = {"double": '"\\' * 20_000, "single then double": "'\"\\" * 20_000, "quoted names": '@"\\' * 20_000}
+        cases = {
+            "double": '"\\' * 20_000,
+            "single then double": "'\"\\" * 20_000,
+            "quoted names": '@"\\' * 20_000,
+            # A closed-only char pattern backtracks over each way to pair these.
+            "backslashes in a char": "'" + "\\" * 40,
+            "backslashes in a string": '"' + "\\" * 40,
+        }
         for label, line in cases.items():
             with self.subTest(label):
                 start = time.perf_counter()
                 check_unused_imports.tokens(line + "\n")
                 elapsed = time.perf_counter() - start
                 self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
+
+    def test_checking_is_linear_in_the_number_of_imports(self) -> None:
+        # Each import used once, and one unused. A scan of every token for each
+        # import is quadratic: many seconds at this size.
+        lines = [f'const m{i} = @import("m{i}.zig");' for i in range(20_000)]
+        lines += [f"const u{i} = m{i}.x;" for i in range(1, 20_000)]
+        start = time.perf_counter()
+        found = check_unused_imports.unused_in("a.zig", "\n".join(lines) + "\n")
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual([("a.zig", 1, "m0")], [(item.path, item.line, item.name) for item in found])
 
     def test_an_unclosed_string_ends_at_its_line(self) -> None:
         source = 'const a = @import("a.zig");\nconst s = "x\\\nconst b = a.f;\n'

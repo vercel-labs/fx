@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import re
+from collections import Counter
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -181,16 +182,17 @@ def is_use(toks: list[Token], i: int) -> bool:
 
 def unused_in(path: str, source: str) -> list[UnusedImport]:
     toks = tokens(source)
-    unused: list[UnusedImport] = []
-    for decl in top_level_imports(toks):
-        name = toks[decl]
-        used = any(
-            j != decl and tok.kind == "ident" and tok.text == name.text and is_use(toks, j)
-            for j, tok in enumerate(toks)
-        )
-        if not used:
-            unused.append(UnusedImport(path, name.line, name.text))
-    return unused
+    decls = top_level_imports(toks)
+    names = {toks[decl].text for decl in decls}
+    declared = set(decls)
+    # One pass counts the uses of every imported name, so a file with many
+    # imports is still read once.
+    uses = Counter(
+        tok.text
+        for j, tok in enumerate(toks)
+        if tok.kind == "ident" and tok.text in names and j not in declared and is_use(toks, j)
+    )
+    return [UnusedImport(path, toks[decl].line, toks[decl].text) for decl in decls if uses[toks[decl].text] == 0]
 
 
 def tracked_zig_files(root: Path) -> list[str]:

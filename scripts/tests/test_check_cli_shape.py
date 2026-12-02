@@ -182,7 +182,14 @@ class CheckCliShapeTests(unittest.TestCase):
     def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
         # One line of 20,000 unclosed quote pairs. A closed-only pattern
         # retries from every quote, which is quadratic: seconds here.
-        for label, line in {"double": '"\\' * 20_000, "single then double": "'\"\\" * 20_000}.items():
+        cases = {
+            "double": '"\\' * 20_000,
+            "single then double": "'\"\\" * 20_000,
+            # A closed-only char pattern backtracks over each way to pair these.
+            "backslashes in a char": "'" + "\\" * 40,
+            "backslashes in a string": '"' + "\\" * 40,
+        }
+        for label, line in cases.items():
             with self.subTest(label):
                 start = time.perf_counter()
                 check_cli_shape.code_only(line)
@@ -194,6 +201,7 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "a\\\\"; {'))
         self.assertEqual("x = 1; ", check_cli_shape.code_only('x = 1; // "{'))
         self.assertEqual('x = ""', check_cli_shape.code_only('x = "a { b'))
+        self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a { b"))
         self.assertEqual("if (c == ' ') {", check_cli_shape.code_only("if (c == '\"') {"))
         self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "\'"; {'))
 
