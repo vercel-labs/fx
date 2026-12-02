@@ -1552,7 +1552,8 @@ const App = struct {
     }
 
     fn agentLoopActive(agent: *agents.Agent) bool {
-        return agent.stream.active or agent.worker.isProcessing() or agent.worker.hasPendingEvents();
+        return agent.session_persistence.loop_io.task != null or agent.stream.active or
+            agent.worker.isProcessing() or agent.worker.hasPendingEvents();
     }
 
     fn anyInputGestureArmed(self: *const App) bool {
@@ -1858,10 +1859,10 @@ const App = struct {
     /// any running turn and never steering it. The run shows its prompt as a
     /// user card; an already-presented prompt needs a pending composer
     /// submission (`acceptPresentedPrompt`), which a loop run never has.
-    pub fn queueLoopRun(self: *App, agent: *agents.Agent, prompt: []const u8, turn_id: u64) !void {
+    pub fn queueLoopRun(self: *App, agent: *agents.Agent, prompt: []const u8, turn_id: u64, reserved: bool) !void {
         const queued = try self.snapshotPrompt(agent, prompt, &.{}, null, &.{}, turn_id, false);
         errdefer releaseUnadmittedPrompt(agent, queued);
-        try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
+        if (reserved) try agent.worker.enqueueReservedLoop(std.heap.c_allocator, queued) else try agent.worker.enqueuePrompt(std.heap.c_allocator, queued);
         WorkerAppRuntime.syncState(
             self,
             agent,
@@ -3742,7 +3743,7 @@ const App = struct {
         if (self.launch_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, io_mod.homeDir(), self.workspace_root, self.instances.seed.launchDefaults())) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
-        if (self.loop_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, &self.screenAgent().loops)) {
+        if (self.loop_completion.refresh(self.alloc, self.input_runtime.edit_state.input.items, &self.screenAgent().loops, self.workspace_root)) {
             RenderAppRuntime.requestActiveSurfaceFrame(self, .footer);
         }
         try app_commands.Handlers(App).collectShellSnapshotFacts(self);

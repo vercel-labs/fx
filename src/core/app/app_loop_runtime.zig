@@ -11,10 +11,16 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const mod_registry = @import("../mods/registry.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const session_adapter = @import("../session/session_adapter.zig");
 const types = @import("../shared/types.zig");
 
 /// Longest prompt excerpt a notice shows, after terminal-safe encoding.
 const max_prompt_display_bytes: usize = 200;
+
+comptime {
+    // The scheduler and the session store have independent boundaries.
+    if (loops.max_snapshot_bytes != session_adapter.max_loop_snapshot_bytes) @compileError("loop snapshot caps must match");
+}
 
 /// The wait between runs that tests set with `FX_TEST_LOOP_INTERVAL_MS`, so
 /// an E2E test sees runs without waiting the 1m minimum. Bounded so a typo
@@ -44,7 +50,7 @@ pub const LoopCompletion = struct {
 
     /// Returns whether the footer needs repainting after building or
     /// releasing the snapshot.
-    pub fn refresh(self: *LoopCompletion, alloc: std.mem.Allocator, input: []const u8, set: *const loops.Loops) bool {
+    pub fn refresh(self: *LoopCompletion, alloc: std.mem.Allocator, input: []const u8, set: *const loops.Loops, workspace: []const u8) bool {
         const command = std.mem.trimStart(u8, input, " \t");
         const active = std.mem.startsWith(u8, command, "/loop") and
             (command.len == "/loop".len or command["/loop".len] == ' ' or command["/loop".len] == '\t');
@@ -56,7 +62,7 @@ pub const LoopCompletion = struct {
         if (self.attempted) return false;
         self.attempted = true;
         var next: std.heap.ArenaAllocator = .init(alloc);
-        const entries = buildCompletion(next.allocator(), set) catch |err| {
+        const entries = buildCompletion(next.allocator(), set, workspace) catch |err| {
             next.deinit();
             debug_trace.logf("loop", "completion failed err={s}", .{@errorName(err)});
             return false;
@@ -73,7 +79,7 @@ pub const LoopCompletion = struct {
 /// is not paused, `resume` with one that is, and `remove` with any loop, so
 /// the menu never offers a command that can only fail. Allocates from
 /// `arena`.
-fn buildCompletion(arena: std.mem.Allocator, set: *const loops.Loops) ![]const mod_registry.ArgumentCompletion {
+fn buildCompletion(arena: std.mem.Allocator, set: *const loops.Loops, workspace: []const u8) ![]const mod_registry.ArgumentCompletion {
     var out: std.ArrayList(mod_registry.ArgumentCompletion) = .empty;
     try out.appendSlice(arena, &.{
         .{ .full = "/loop 10m", .description = "run a prompt now, then every 10 minutes", .has_args = true },
@@ -84,7 +90,8 @@ fn buildCompletion(arena: std.mem.Allocator, set: *const loops.Loops) ![]const m
     var any_paused = false;
     var any_active = false;
     for (set.items.items) |loop| {
-        if (loop.state == .paused) any_paused = true else any_active = true;
+        if (loop.state == .paused or workspaceHeld(loop, workspace)) any_paused = true;
+        if (loop.state != .paused) any_active = true;
     }
     if (any_active) try out.append(arena, .{ .full = "/loop pause", .description = "pause a loop, or all of them", .has_args = true });
     if (any_paused) try out.append(arena, .{ .full = "/loop resume", .description = "restart a paused loop, or all of them", .has_args = true });
@@ -97,7 +104,7 @@ fn buildCompletion(arena: std.mem.Allocator, set: *const loops.Loops) ![]const m
         try out.append(arena, .{ .full = "/loop pause all", .description = "pause every loop" });
     }
     if (any_paused) {
-        for (set.items.items) |loop| if (loop.state == .paused) try out.append(arena, .{
+        for (set.items.items) |loop| if (loop.state == .paused or workspaceHeld(loop, workspace)) try out.append(arena, .{
             .full = try arena.print("/loop resume {d}", .{loop.id}),
             .description = try menuDescription(arena, .{ .id = loop.id, .interval_ms = loop.interval_ms, .prompt = loop.prompt, .state = .waiting, .next_due_ms = 0 }),
         });
@@ -122,13 +129,53 @@ fn menuDescription(arena: std.mem.Allocator, loop: loops.Loop) ![]const u8 {
     });
 }
 
+fn workspaceHeld(loop: loops.Loop, workspace: []const u8) bool {
+    return if (loop.workspace) |saved| !std.mem.eql(u8, saved, workspace) else false;
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         /// Runs `/loop <payload>` for `agent`, the agent on screen.
         pub fn handleCommand(app: *App, agent: anytype, payload: []const u8) !void {
             const command = loops.parseCommand(payload) catch |err| return writeParseError(app, err, payload);
+            const persistence = &agent.session_persistence;
+            const io = &persistence.loop_io;
+            if (io.task) |task| {
+                if (task.loading) {
+                    if (command == .list) io.show_list = true;
+                    return writeNotice(app, .neutral, "Loading saved loops.", .{});
+                }
+                if (command != .list) return writeNotice(app, .neutral, "Saving loops. Try again when it finishes.", .{});
+            }
+            if (command == .list) return writeList(app, agent);
+            if (io.blocked) return writeNotice(app, .warning, "Loop changes are on hold. Reopen this session to check its saved loops.", .{});
+            if (persistence.v2 == null) return applyCommand(app, agent, command);
+
+            var previous = agent.loops;
+            agent.loops = try previous.clone(app.alloc);
+            io.staging = true;
+            defer io.staging = false;
+            applyCommand(app, agent, command) catch |err| {
+                agent.loops.deinit(app.alloc);
+                agent.loops = previous;
+                io.discardCandidate(app.alloc);
+                return err;
+            };
+            std.mem.swap(loops.Loops, &agent.loops, &previous);
+            if (io.notice == null) return previous.deinit(app.alloc);
+            io.candidate = previous;
+            saveCandidate(agent, 0) catch |err| switch (err) {
+                error.InvalidSnapshot, error.SnapshotTooLarge => {
+                    io.discardCandidate(app.alloc);
+                    return writeNotice(app, .warning, "Could not save that loop change. Check the prompt and reduce its size.", .{});
+                },
+                else => return saveFailed(app, agent, err),
+            };
+        }
+
+        fn applyCommand(app: *App, agent: anytype, command: loops.Command) !void {
             switch (command) {
-                .list => try writeList(app, agent),
+                .list => unreachable,
                 .arm => |arm| try armLoop(app, agent, arm.interval_ms, arm.prompt),
                 .pause => |target| try pauseLoops(app, agent, target),
                 .resume_loop => |target| try resumeLoops(app, agent, target),
@@ -136,53 +183,168 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        /// Starts the run of every loop that is due on an idle instance. Runs
-        /// on each main-loop pass; a run that cannot be queued counts as a
-        /// failure and waits an interval, so no error leaves this function.
+        pub fn load(app: *App, agent: anytype, session: *session_adapter.Session) void {
+            agent.session_persistence.loop_io.start(session, null, 0) catch |err| loadFailed(app, agent, err) catch |notice_err|
+                debug_trace.logf("loop", "event=notice_failed err={s}", .{@errorName(notice_err)});
+        }
+
+        fn loadFailed(app: *App, agent: anytype, err: anyerror) !void {
+            agent.session_persistence.loop_io.blocked = true;
+            debug_trace.logf("loop", "event=load_failed err={s}", .{@errorName(err)});
+            if (agents.screenAgentOf(app) == agent) try writeNotice(app, .warning, "Could not load saved loops. No loops from this session will run.", .{});
+        }
+
+        fn saveFailed(app: *App, agent: anytype, err: anyerror) !void {
+            const io = &agent.session_persistence.loop_io;
+            io.discardCandidate(app.alloc);
+            io.blocked = true;
+            debug_trace.logf("loop", "event=save_failed err={s}", .{@errorName(err)});
+            if (agents.screenAgentOf(app) == agent) try writeNotice(app, .warning, "Could not save loops. Automatic runs are on hold until fx can confirm the saved state.", .{});
+        }
+
+        fn saveCandidate(agent: anytype, reservation: u64) !void {
+            const persistence = &agent.session_persistence;
+            const io = &persistence.loop_io;
+            const alloc = std.heap.c_allocator;
+            const bytes = try io.candidate.?.encodeSnapshot(alloc, io_mod.milliTimestamp(), app_permission_runtime.monotonicMillis());
+            errdefer alloc.free(bytes);
+            try io.start(persistence.v2.?, bytes, reservation);
+        }
+
+        fn completeIo(app: *App, agent: *agents.Agent) !void {
+            const io = &agent.session_persistence.loop_io;
+            const task = io.completed() orelse return;
+            defer task.deinit();
+            if (task.loading) {
+                const show_list = io.show_list;
+                io.show_list = false;
+                if (task.failure) |err| return loadFailed(app, agent, err);
+                if (task.bytes) |bytes| {
+                    const loaded = loops.Loops.decodeSnapshot(app.alloc, bytes, io_mod.milliTimestamp(), app_permission_runtime.monotonicMillis(), testWaitMs()) catch |err|
+                        return loadFailed(app, agent, err);
+                    agent.loops.deinit(app.alloc);
+                    agent.loops = loaded;
+                    requestFooter(app);
+                    if (agents.screenAgentOf(app) == agent) for (loaded.items.items) |loop| {
+                        if (loop.recovered_slot_utc_ms != null) try writeNotice(app, .neutral, "Loop {d} may have started before fx exited. Its schedule continues at the next interval after recovery.", .{loop.id});
+                    };
+                }
+                if (show_list and agents.screenAgentOf(app) == agent) try writeList(app, agent);
+                return;
+            }
+            if (task.failure) |err| return saveFailed(app, agent, err);
+            agent.loops.deinit(app.alloc);
+            agent.loops = io.candidate.?;
+            io.candidate = null;
+            io.dispatch = if (task.reservation != 0) task.reservation else io.dispatch;
+            defer io.discardCandidate(app.alloc);
+            requestFooter(app);
+            if (io.notice) |body| if (agents.screenAgentOf(app) == agent) {
+                try app.writeDomainNotice(.{ .topic = "loop", .tone = .neutral, .body = body }, true);
+            };
+        }
+
         pub fn tick(app: *App) void {
             if (comptime !agents.hasAgentField(App, "loops")) return;
-            const now_ms = app_permission_runtime.monotonicMillis();
-            if (app_agents_runtime.Runtime(App).firstOpen(app)) tickAgent(app, &app.main_agent, now_ms);
+            if (app_agents_runtime.Runtime(App).firstOpen(app)) tickOne(app, &app.main_agent);
             for (app.child_agents.items) |child| {
-                if (child.agent.role != .instance) continue;
-                tickAgent(app, &child.agent, now_ms);
+                if (child.agent.role == .instance) tickOne(app, &child.agent);
             }
         }
 
-        fn tickAgent(app: *App, agent: *agents.Agent, now_ms: i64) void {
+        fn tickOne(app: *App, agent: *agents.Agent) void {
+            tickAgent(app, agent) catch |err| {
+                if (agent.session_persistence.loop_io.task == null) {
+                    saveFailed(app, agent, err) catch |notice_err| debug_trace.logf("loop", "event=notice_failed err={s}", .{@errorName(notice_err)});
+                } else debug_trace.logf("loop", "event=notice_failed err={s}", .{@errorName(err)});
+            };
+        }
+
+        fn tickAgent(app: *App, agent: *agents.Agent) !void {
+            try completeIo(app, agent);
+            const persistence = &agent.session_persistence;
+            const io = &persistence.loop_io;
+            if (io.task != null or io.blocked) return;
+            if (io.finished) |finished| {
+                io.finished = null;
+                try noteTurnFinished(app, agent, finished);
+                if (io.task != null) return;
+            }
             if (agent.loops.count() == 0 or !agentIdle(agent)) return;
-            const loop = agent.loops.nextDue(now_ms) orelse return;
-            // Only the agent on screen has the transcript a notice draws in.
-            // A hidden instance still shows the run's prompt as a user card.
-            if (agents.screenAgentOf(app) == agent) writeRunMarker(app, loop.*) catch |err| debug_trace.logf("loop", "event=marker_failed id={d} err={s}", .{ loop.id, @errorName(err) });
+            const now_ms = app_permission_runtime.monotonicMillis();
+            agent.loops.rebaseRecovered(io_mod.milliTimestamp(), now_ms);
+            if (io.dispatch != 0) {
+                const turn_id = io.dispatch;
+                io.dispatch = 0;
+                for (agent.loops.items.items) |*loop| {
+                    if (loop.state == .running and loop.running_turn_id == turn_id) return dispatch(app, agent, loop, turn_id, now_ms, true);
+                }
+            }
+            const loop = agent.loops.nextDueInWorkspace(now_ms, app.workspace_root) orelse return;
             const turn_id = debug_trace.nextTurnId();
-            app.queueLoopRun(agent, loop.prompt, turn_id) catch |err| {
-                const finished = agent.loops.noteAdmissionFailed(loop, now_ms);
-                debug_trace.logf("loop", "event=admission_failed id={d} err={s} failures={d}", .{ loop.id, @errorName(err), finished.failures });
-                if (agents.screenAgentOf(app) == agent) {
-                    writeCouldNotStart(app, loop.*, err) catch {};
-                    if (finished.paused) writeFailure(app, finished) catch {};
+            if (persistence.v2 == null) return dispatch(app, agent, loop, turn_id, now_ms, false);
+            io.candidate = try agent.loops.clone(app.alloc);
+            const candidate = &io.candidate.?;
+            candidate.markStarted(candidate.nextDueInWorkspace(now_ms, app.workspace_root).?, turn_id);
+            try saveCandidate(agent, turn_id);
+        }
+
+        fn dispatch(app: *App, agent: *agents.Agent, loop: *loops.Loop, turn_id: u64, now_ms: i64, reserved: bool) !void {
+            const on_screen = agents.screenAgentOf(app) == agent;
+            if (on_screen) writeRunMarker(app, loop.*) catch |err|
+                debug_trace.logf("loop", "event=marker_failed id={d} err={s}", .{ loop.id, @errorName(err) });
+            app.queueLoopRun(agent, loop.prompt, turn_id, reserved) catch |err| {
+                var result: loops.Finished = undefined;
+                if (reserved) {
+                    const io = &agent.session_persistence.loop_io;
+                    io.candidate = try agent.loops.clone(app.alloc);
+                    for (io.candidate.?.items.items) |*item| {
+                        if (item.running_turn_id == turn_id) {
+                            item.runs -|= 1;
+                            break;
+                        }
+                    }
+                    result = io.candidate.?.noteTurnFinished(turn_id, .failed, now_ms).?;
+                    try saveCandidate(agent, 0);
+                } else result = agent.loops.noteAdmissionFailed(loop, now_ms);
+                debug_trace.logf("loop", "event=admission_failed id={d} err={s} failures={d}", .{ loop.id, @errorName(err), result.failures });
+                if (on_screen) {
+                    try writeCouldNotStart(app, loop.*, err);
+                    if (result.paused) try writeFailure(app, result);
                 }
                 return;
             };
-            agent.loops.markStarted(loop, turn_id);
+            if (!reserved) agent.loops.markStarted(loop, turn_id);
             debug_trace.logf("loop", "event=run_started id={d} turn={d}", .{ loop.id, turn_id });
         }
 
-        /// Records how a loop's run ended, so the loop waits an interval
-        /// from now before its next run, and says when a run failed or the
-        /// loop paused.
+        /// A finish can arrive while a command's replacement is in flight.
+        /// Apply it to the result of that replacement, not its old snapshot.
         pub fn noteTurnFinished(app: *App, agent: anytype, finished: types.TurnFinished) !void {
+            const io = &agent.session_persistence.loop_io;
+            if (io.blocked) return;
+            for (agent.loops.items.items) |loop| {
+                if (loop.state == .running and loop.running_turn_id == finished.turn_id) break;
+            } else return;
+            if (io.task != null) {
+                io.finished = finished;
+                return;
+            }
             const outcome: loops.Outcome = switch (finished.outcome) {
                 .completed => .completed,
                 .interrupted => .interrupted,
                 .failed => .failed,
                 .paused => .paused,
             };
-            const result = agent.loops.noteTurnFinished(finished.turn_id, outcome, app_permission_runtime.monotonicMillis()) orelse return;
+            var target = &agent.loops;
+            if (agent.session_persistence.v2 != null) {
+                io.candidate = agent.loops.clone(app.alloc) catch |err| return saveFailed(app, agent, err);
+                target = &io.candidate.?;
+            }
+            const result = target.noteTurnFinished(finished.turn_id, outcome, app_permission_runtime.monotonicMillis()).?;
+            if (target != &agent.loops) saveCandidate(agent, 0) catch |err| return saveFailed(app, agent, err);
             debug_trace.logf("loop", "event=run_finished id={d} outcome={s} failures={d}", .{ result.id, @tagName(outcome), result.failures });
-            if (!result.failed or agents.screenAgentOf(app) != agent) return;
-            try writeFailure(app, result);
+            if (result.failed and agents.screenAgentOf(app) == agent) try writeFailure(app, result);
         }
 
         /// The failure notice, or the pause notice once the loop paused.
@@ -198,7 +360,11 @@ pub fn Runtime(comptime App: type) type {
         /// prompt waiting to be sent, no turn running or queued, and no
         /// compaction, so a message the user just sent always goes first.
         fn agentIdle(agent: *agents.Agent) bool {
-            return agent.submission.pending == null and !agent.worker.isProcessing() and
+            return agent.session_persistence.pending_live_session_policy == null and
+                agent.session_persistence.session_picker_open.openingId() == null and
+                agent.session_persistence.pending_request_resume == null and
+                !agent.session_persistence.pending_input_restore.isActive() and
+                agent.submission.pending == null and !agent.worker.isProcessing() and
                 agent.worker.queuedPromptCount() == 0 and agent.worker.contextCompactionStatus() == .idle;
         }
 
@@ -223,15 +389,18 @@ pub fn Runtime(comptime App: type) type {
         fn armLoop(app: *App, agent: anytype, interval_ms: u64, prompt: []const u8) !void {
             agent.loops.wait_override_ms = testWaitMs();
             const id = agent.loops.arm(app.alloc, interval_ms, prompt, app_permission_runtime.monotonicMillis()) catch |err| switch (err) {
-                error.TooManyLoops => return writeNotice(app, .warning, "A conversation holds at most {d} loops. Stop one with /loop stop <id>.", .{loops.max_loops}),
+                error.TooManyLoops => return writeNotice(app, .warning, "A conversation holds at most {d} loops. Remove one with /loop remove <id>.", .{loops.max_loops}),
                 error.OutOfMemory => return err,
             };
-            debug_trace.logf("loop", "event=armed id={d} interval_ms={d}", .{ id, interval_ms });
+            const durable = agent.session_persistence.v2 != null;
+            if (durable) agent.loops.items.items[agent.loops.items.items.len - 1].workspace = try app.alloc.dupe(u8, app.workspace_root);
             requestFooter(app);
             var shown = try text_utils.encodeTerminalSafe(app.alloc, prompt, max_prompt_display_bytes);
             defer shown.deinit(app.alloc);
             var interval_buf: [32]u8 = undefined;
-            try writeNotice(app, .neutral, "Loop {d} runs now, then every {s} until you remove it or fx exits: {s}", .{ id, formatInterval(&interval_buf, interval_ms), shown.bytes });
+            try changeNotice(app, agent, "Loop {d} runs now, then every {s} until you remove it{s}: {s}", .{
+                id, formatInterval(&interval_buf, interval_ms), if (durable) "" else " or fx exits", shown.bytes,
+            });
         }
 
         fn writeList(app: *App, agent: anytype) !void {
@@ -242,11 +411,13 @@ pub fn Runtime(comptime App: type) type {
             for (agent.loops.items.items, 0..) |loop, index| {
                 if (index > 0) try body.append(app.alloc, '\n');
                 var interval_buf: [32]u8 = undefined;
-                var when_buf: [64]u8 = undefined;
-                const when = switch (loop.state) {
+                var when_buf: [96]u8 = undefined;
+                const when = if (workspaceHeld(loop, app.workspace_root))
+                    try std.mem.print(&when_buf, "on hold in this workspace · /loop resume {d}", .{loop.id})
+                else switch (loop.state) {
                     .paused => try std.mem.print(&when_buf, "{s} · /loop resume {d}", .{ pauseText(loop.pause_reason), loop.id }),
                     .running => "running now",
-                    .waiting => try std.mem.print(&when_buf, "next in {s}", .{formatRemaining(&interval_buf, loop.next_due_ms - now_ms)}),
+                    .waiting => try std.mem.print(&when_buf, "next in {s}", .{formatRemaining(&interval_buf, loop.next_due_ms -| now_ms)}),
                 };
                 var every_buf: [32]u8 = undefined;
                 var shown = try text_utils.encodeTerminalSafe(app.alloc, loop.prompt, max_prompt_display_bytes);
@@ -272,7 +443,7 @@ pub fn Runtime(comptime App: type) type {
                     _ = agent.loops.remove(app.alloc, target) catch return writeUnknownLoop(app, id);
                     debug_trace.logf("loop", "event=removed id={d}", .{id});
                     requestFooter(app);
-                    try writeNotice(app, .neutral, "Removed loop {d}.", .{id});
+                    try changeNotice(app, agent, "Removed loop {d}.", .{id});
                 },
                 .all => {
                     if (agent.loops.count() == 0) return writeNotice(app, .neutral, "No active loops.", .{});
@@ -281,7 +452,7 @@ pub fn Runtime(comptime App: type) type {
                     const removed = agent.loops.endAll(app.alloc);
                     debug_trace.logf("loop", "event=removed ids={s}", .{ids});
                     requestFooter(app);
-                    try writeNotice(app, .neutral, "Removed {s} {s}.", .{ loopWord(removed), ids });
+                    try changeNotice(app, agent, "Removed {s} {s}.", .{ loopWord(removed), ids });
                 },
             }
         }
@@ -294,7 +465,7 @@ pub fn Runtime(comptime App: type) type {
                         error.AlreadyPaused => return writeNotice(app, .neutral, "Loop {d} is already paused.", .{id}),
                     };
                     debug_trace.logf("loop", "event=paused_by_user id={d}", .{id});
-                    try writeNotice(app, .neutral, "Paused loop {d}. /loop resume {d} restarts it.", .{ id, id });
+                    try changeNotice(app, agent, "Paused loop {d}. /loop resume {d} restarts it.", .{ id, id });
                 },
                 .all => {
                     // The ids before pausing: the loops `all` is about to pause.
@@ -303,12 +474,25 @@ pub fn Runtime(comptime App: type) type {
                     const paused = agent.loops.pause(.all) catch unreachable;
                     if (paused == 0) return writeNotice(app, .neutral, "No loops to pause.", .{});
                     debug_trace.logf("loop", "event=paused_by_user ids={s}", .{ids});
-                    try writeNotice(app, .neutral, "Paused {s} {s}. /loop resume all restarts them.", .{ loopWord(paused), ids });
+                    try changeNotice(app, agent, "Paused {s} {s}. /loop resume all restarts them.", .{ loopWord(paused), ids });
                 },
             }
         }
 
         fn resumeLoops(app: *App, agent: anytype, target: loops.Target) !void {
+            for (agent.loops.items.items) |*loop| {
+                if (target != .id or target.id != loop.id) continue;
+                if (!workspaceHeld(loop.*, app.workspace_root)) continue;
+                const workspace = try app.alloc.dupe(u8, app.workspace_root);
+                app.alloc.free(loop.workspace.?);
+                loop.workspace = workspace;
+                if (loop.state != .paused) {
+                    loop.state = .paused;
+                    loop.pause_reason = .user;
+                    loop.running_turn_id = 0;
+                }
+                loop.recovered_slot_utc_ms = null;
+            }
             const now_ms = app_permission_runtime.monotonicMillis();
             switch (target) {
                 .id => |id| {
@@ -321,7 +505,7 @@ pub fn Runtime(comptime App: type) type {
                         if (item.id == id) break item;
                     } else unreachable;
                     var interval_buf: [32]u8 = undefined;
-                    try writeNotice(app, .neutral, "Resumed loop {d}. It runs now, then every {s}.", .{ id, formatInterval(&interval_buf, loop.interval_ms) });
+                    try changeNotice(app, agent, "Resumed loop {d}. It runs now, then every {s}.", .{ id, formatInterval(&interval_buf, loop.interval_ms) });
                 },
                 .all => {
                     const ids = try idList(app, agent, .paused);
@@ -329,48 +513,30 @@ pub fn Runtime(comptime App: type) type {
                     // With one paused loop, the notice names its interval, as
                     // resuming it by id does.
                     var first_interval_ms: u64 = 0;
-                    for (agent.loops.items.items) |item| if (item.state == .paused) {
+                    for (agent.loops.items.items) |item| if (item.state == .paused and !workspaceHeld(item, app.workspace_root)) {
                         first_interval_ms = item.interval_ms;
                         break;
                     };
-                    const resumed = agent.loops.resumeLoop(.all, now_ms) catch unreachable;
+                    var resumed: usize = 0;
+                    for (agent.loops.items.items) |item| {
+                        if (item.state != .paused or workspaceHeld(item, app.workspace_root)) continue;
+                        resumed += agent.loops.resumeLoop(.{ .id = item.id }, now_ms) catch unreachable;
+                    }
                     if (resumed == 0) return writeNotice(app, .neutral, "No paused loops.", .{});
                     debug_trace.logf("loop", "event=resumed ids={s}", .{ids});
                     if (resumed == 1) {
                         var interval_buf: [32]u8 = undefined;
-                        return writeNotice(app, .neutral, "Resumed loop {s}. It runs now, then every {s}.", .{ ids, formatInterval(&interval_buf, first_interval_ms) });
+                        return changeNotice(app, agent, "Resumed loop {s}. It runs now, then every {s}.", .{ ids, formatInterval(&interval_buf, first_interval_ms) });
                     }
-                    try writeNotice(app, .neutral, "Resumed loops {s}. Each runs now, then on its interval.", .{ids});
+                    try changeNotice(app, agent, "Resumed loops {s}. Each runs now, then on its interval.", .{ids});
                 },
             }
         }
 
-        /// Ends every loop `agent` holds, because its conversation changes
-        /// (`/clear`, `/new`, `/reset`, `/resume`, `/fork`). Runs before the
-        /// switch, so no run starts in between; `noteEndedLoops` says which
-        /// loops ended once the new conversation is on screen.
-        pub fn endForConversationChange(app: *App, agent: anytype) !void {
-            if (agent.loops.count() == 0) return;
-            try agent.loops.endForConversation(app.alloc);
-            debug_trace.logf("loop", "event=ended reason=conversation_changed count={d}", .{agent.loops.ended_ids.items.len});
-            requestFooter(app);
-        }
-
-        /// Writes, in the conversation a switch opened, which loops the
-        /// switch ended, as `noteStoppedSubagentTasks` does for subagents.
-        pub fn noteEndedLoops(app: *App, agent: anytype) !void {
-            const ended = agent.loops.ended_ids.items.len;
-            if (ended == 0) return;
-            defer agent.loops.ended_ids.clearRetainingCapacity();
-            if (agents.screenAgentOf(app) != agent) return;
-            var ids: std.ArrayList(u8) = .empty;
-            defer ids.deinit(app.alloc);
-            for (agent.loops.ended_ids.items, 0..) |id, index| {
-                if (index > 0) try ids.appendSlice(app.alloc, ", ");
-                var buf: [16]u8 = undefined;
-                try ids.appendSlice(app.alloc, try std.mem.print(&buf, "{d}", .{id}));
-            }
-            try writeNotice(app, .neutral, "Ended {s} {s} because the conversation changed.", .{ loopWord(ended), ids.items });
+        fn changeNotice(app: *App, agent: anytype, comptime fmt: []const u8, args: anytype) !void {
+            const io = &agent.session_persistence.loop_io;
+            if (!io.staging) return writeNotice(app, .neutral, fmt, args);
+            io.notice = try app.alloc.print(fmt, args);
         }
 
         fn writeUnknownLoop(app: *App, id: u32) !void {
@@ -409,7 +575,10 @@ pub fn Runtime(comptime App: type) type {
             var out: std.ArrayList(u8) = .empty;
             errdefer out.deinit(app.alloc);
             for (agent.loops.items.items) |loop| {
-                if (filter) |f| if ((loop.state == .paused) != (f == .paused)) continue;
+                if (filter) |f| {
+                    if ((loop.state == .paused) != (f == .paused)) continue;
+                    if (f == .paused and workspaceHeld(loop, app.workspace_root)) continue;
+                }
                 if (out.items.len > 0) try out.appendSlice(app.alloc, ", ");
                 var buf: [16]u8 = undefined;
                 try out.appendSlice(app.alloc, try std.mem.print(&buf, "{d}", .{loop.id}));
@@ -471,9 +640,13 @@ test "formatRemaining rounds down to the largest units" {
 }
 
 test "noteTurnFinished reports each failed run, then the pause" {
-    const FakeAgent = struct { loops: loops.Loops = .{} };
+    const FakeAgent = struct {
+        loops: loops.Loops = .{},
+        session_persistence: @import("../session/session_persistence.zig").Persistence = .{},
+    };
     const FakeApp = struct {
         alloc: std.mem.Allocator,
+        workspace_root: []const u8 = "/workspace",
         main_agent: FakeAgent = .{},
         notices: std.ArrayList([]u8) = .empty,
 
@@ -523,6 +696,13 @@ test "noteTurnFinished reports each failed run, then the pause" {
     try std.testing.expectEqualStrings("No paused loops.", app.notices.items[9]);
     try Runtime(FakeApp).removeLoops(&app, &app.main_agent, .{ .id = 1 });
     try std.testing.expectEqualStrings("Removed loop 1.", app.notices.items[10]);
+
+    for (0..loops.max_loops) |_| _ = try app.main_agent.loops.arm(app.alloc, 60_000, "p", 0);
+    try Runtime(FakeApp).armLoop(&app, &app.main_agent, 60_000, "over the limit");
+    try std.testing.expectEqualStrings("A conversation holds at most 10 loops. Remove one with /loop remove <id>.", app.notices.items[11]);
+    try Runtime(FakeApp).removeLoops(&app, &app.main_agent, (try loops.parseCommand("remove 2")).remove);
+    try Runtime(FakeApp).armLoop(&app, &app.main_agent, 60_000, "capacity restored");
+    try std.testing.expectEqual(loops.max_loops, app.main_agent.loops.count());
 }
 
 test "loop completion offers starters, then stop and resume for live loops" {
@@ -531,7 +711,7 @@ test "loop completion offers starters, then stop and resume for live loops" {
     var set: loops.Loops = .{};
     defer set.deinit(std.testing.allocator);
 
-    const starters = try buildCompletion(arena.allocator(), &set);
+    const starters = try buildCompletion(arena.allocator(), &set, "/workspace");
     try std.testing.expectEqual(@as(usize, 3), starters.len);
     try std.testing.expectEqualStrings("/loop 10m", starters[0].full);
     try std.testing.expectEqualStrings("run a prompt now, then every 10 minutes", starters[0].description.?);
@@ -541,7 +721,7 @@ test "loop completion offers starters, then stop and resume for live loops" {
     _ = try set.arm(std.testing.allocator, 60_000, "p\x1b[31m", 0);
     for (0..loops.pause_after_failures) |_| _ = set.noteAdmissionFailed(&set.items.items[1], 0);
 
-    const entries = try buildCompletion(arena.allocator(), &set);
+    const entries = try buildCompletion(arena.allocator(), &set, "/workspace");
     // Loop 1 runs and loop 2 is paused: pause offers only loop 1, resume
     // only loop 2, and remove both.
     const expected = [_][]const u8{
@@ -565,5 +745,5 @@ test "loop completion offers starters, then stop and resume for live loops" {
 
     // With every loop paused, the menu stops offering pause.
     _ = try set.pause(.all);
-    for (try buildCompletion(arena.allocator(), &set)) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.full, "/loop pause"));
+    for (try buildCompletion(arena.allocator(), &set, "/workspace")) |entry| try std.testing.expect(!std.mem.startsWith(u8, entry.full, "/loop pause"));
 }

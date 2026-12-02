@@ -11,12 +11,14 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { onlySessionId } from "./saved-sessions";
 import { closeStatusPanel, lastTranscriptRow, panelSession, readPermissionsPanel, readStatusPanel, showsStatusPanel, waitForStatusPanel } from "./info-panel";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   heldFakeGatewayFinalText,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
@@ -341,16 +343,19 @@ describe.skipIf(SKIP)("tui: slash commands", () => {
 describe.skipIf(TMUX_SKIP)("tui: loop", () => {
   /// Starts fx on the fake gateway in auto mode, wide enough that a loop's
   /// notices and list rows stay on one line each.
-  async function launchLoopTerminal(name: string, env: Record<string, string> = {}): Promise<{ stderrPath: string }> {
-    const root = mkdtempSync(join(tmpdir(), `fx-loop-${name}-`));
+  async function launchLoopTerminal(name: string, env: Record<string, string> = {}, resume?: { root: string; id: string; workspace?: string }): Promise<{ root: string; stderrPath: string }> {
+    const root = resume?.root ?? mkdtempSync(join(tmpdir(), `fx-loop-${name}-`));
     const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    const stderrPath = join(root, "stderr.log");
-    mkdirSync(home);
-    mkdirSync(workspace);
-    tempDirs.push(root);
+    const workspace = join(root, resume?.workspace ?? "workspace");
+    const stderrPath = join(root, resume ? "resume.stderr.log" : "stderr.log");
+    if (!resume) {
+      mkdirSync(home);
+      tempDirs.push(root);
+    }
+    mkdirSync(workspace, { recursive: true });
     session = await TmuxSession.create({
       cwd: workspace,
+      ...(resume ? { cmd: `${shellQuote(FX_BIN)} session resume ${shellQuote(resume.id)}` } : {}),
       stderrPath,
       isolated: true,
       width: 160,
@@ -372,8 +377,50 @@ describe.skipIf(TMUX_SKIP)("tui: loop", () => {
       },
     });
     await session.waitForComposer(10_000);
-    return { stderrPath };
+    return { root, stderrPath };
   }
+
+  test("loop persists across process exit", async () => {
+    let requests = 0;
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(`RESUME_LOOP_REPLY_${++requests}`));
+    const env = { FX_TEST_LOOP_INTERVAL_MS: "5000" };
+    const first = await launchLoopTerminal("persist", env);
+    await session!.sendText("/loop 1m say hello");
+    await session!.waitForReplyAndTurnEnd("RESUME_LOOP_REPLY_1", 10_000);
+    await session!.sendText("/quit");
+    expect(await session!.waitForSessionEnd(5_000)).toBe(true);
+    await session!.kill();
+    const id = onlySessionId(join(first.root, "home"));
+    const resumed = await launchLoopTerminal("persist", env, { root: first.root, id });
+    await session!.sendText("/loop");
+    await session!.waitForText(/1 +every 1m +(?:next|running)/, 5_000);
+    await session!.waitForReplyAndTurnEnd("RESUME_LOOP_REPLY_2", 10_000);
+    await session!.sendText("/loop remove 1");
+    await session!.waitForText("Removed loop 1.", 5_000);
+    expect(readFileSync(first.stderrPath, "utf8")).toBe("");
+    expect(readFileSync(resumed.stderrPath, "utf8")).toBe("");
+  }, TIMEOUT);
+
+  test("loop waits for explicit resume in a different workspace", async () => {
+    let requests = 0;
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(`WORKSPACE_LOOP_REPLY_${++requests}`));
+    const first = await launchLoopTerminal("workspace");
+    await session!.sendText("/loop 1h say hello");
+    await session!.waitForReplyAndTurnEnd("WORKSPACE_LOOP_REPLY_1", 10_000);
+    await session!.sendText("/quit");
+    expect(await session!.waitForSessionEnd(5_000)).toBe(true);
+    await session!.kill();
+    const id = onlySessionId(join(first.root, "home"));
+    const resumed = await launchLoopTerminal("workspace", {}, { root: first.root, id, workspace: "other-workspace" });
+    await session!.sendText("/loop");
+    await session!.waitForText(/1 +every 1h +on hold in this workspace/, 5_000);
+    await session!.sendText("/loop resume all");
+    await session!.waitForText("No paused loops.", 5_000);
+    expect(requests).toBe(1);
+    await session!.sendText("/loop resume 1");
+    await session!.waitForReplyAndTurnEnd("WORKSPACE_LOOP_REPLY_2", 10_000);
+    expect(readFileSync(resumed.stderrPath, "utf8")).toBe("");
+  }, TIMEOUT);
 
   test(
     "loop arms, lists, and removes",
@@ -391,7 +438,7 @@ describe.skipIf(TMUX_SKIP)("tui: loop", () => {
       await waitForCount("No active loops. Start one with /loop <interval> <prompt>.", 2, 5_000);
       expect(await session!.captureFullScrollback()).not.toContain("Usage: /loop <interval> <prompt>");
       await session!.sendText("/loop 1h say LOOP_OK");
-      await session!.waitForText("Loop 1 runs now, then every 1h until you remove it or fx exits: say LOOP_OK", 5_000);
+      await session!.waitForText("Loop 1 runs now, then every 1h until you remove it: say LOOP_OK", 5_000);
       // The first run starts right away, not one interval later.
       await waitForCount("loop 1 · every 1h · say LOOP_OK", 1, 5_000);
       await waitForCount("LOOP_REPLY", 1, 10_000);
@@ -582,10 +629,10 @@ describe.skipIf(TMUX_SKIP)("tui: loop", () => {
   );
 
   test(
-    "clear ends active loops with a notice",
+    "clear opens a new conversation without moving its loops",
     async () => {
       gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("CLEAR_REPLY"));
-      const { stderrPath } = await launchLoopTerminal("clear");
+      const { root, stderrPath } = await launchLoopTerminal("clear");
 
       await session!.sendText("/loop 1h first");
       await session!.waitForText("Loop 1 runs now, then every 1h", 5_000);
@@ -595,12 +642,20 @@ describe.skipIf(TMUX_SKIP)("tui: loop", () => {
       await session!.waitForText("Loop 2 runs now, then every 2h", 5_000);
       await waitForCount("CLEAR_REPLY", 2, 10_000);
       await session!.waitForComposer(5_000);
+      const id = onlySessionId(join(root, "home"));
       await session!.sendText("/clear");
-      await session!.waitForText("Ended loops 1, 2 because the conversation changed.", 5_000);
       await session!.waitForComposer(5_000);
       await session!.sendText("/loop");
       await session!.waitForText("No active loops.", 5_000);
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(5_000)).toBe(true);
+      await session!.kill();
+      const resumed = await launchLoopTerminal("clear", {}, { root, id });
+      await session!.sendText("/loop");
+      await session!.waitForText(/1 +every 1h +next.*first/, 5_000);
+      await session!.waitForText(/2 +every 2h +next.*second/, 5_000);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
+      expect(readFileSync(resumed.stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
   );

@@ -12,9 +12,9 @@
 //!
 //! Every input is checked here; the levels below trust it. A Session is
 //! safe to use from any thread, and each call on it is atomic relative to
-//! the others. Index (catalog) failures never fail a session change: the
-//! session data is already durable, and the failure is reported through
-//! the diagnostics callback (`index_stale`).
+//! the others. Catalog failures report `index_stale` through diagnostics.
+//! An initial loop snapshot also waits for its catalog entry before reporting
+//! success, so a zero-turn session can be found again.
 
 const std = @import("std");
 const schema = @import("schema.zig");
@@ -56,6 +56,7 @@ pub const Filter = catalog_mod.Filter;
 pub const Rebuilt = catalog_mod.Rebuilt;
 pub const BlobHash = [schema.blob_hash_len]u8;
 pub const max_blob_bytes = session_mod.max_blob_bytes;
+pub const max_loop_snapshot_bytes = session_mod.max_loop_snapshot_bytes;
 pub const new_id_len = schema.new_id_len;
 pub const newId = schema.newId;
 pub const validId = schema.validId;
@@ -604,6 +605,34 @@ pub const Session = struct {
         return result.last_seq;
     }
 
+    /// Reads the opaque bytes under this handle's writer lease. The caller
+    /// owns the result; null means the snapshot does not exist.
+    pub fn readLoopSnapshot(s: Session, gpa: std.mem.Allocator) AppendError!?[]u8 {
+        return s.inner.readLoopSnapshot(gpa);
+    }
+
+    /// Replaces the snapshot under this handle's writer lease. Its first
+    /// write can publish a held session and must list it before succeeding.
+    pub fn writeLoopSnapshot(s: Session, bytes: []const u8) AppendError!void {
+        if (bytes.len > max_loop_snapshot_bytes) return error.TooLarge;
+        try s.manager.ready();
+        if (try s.inner.writeLoopSnapshot(bytes)) {
+            s.writeIndex() catch |err| {
+                s.manager.indexStale(s.id());
+                return switch (err) {
+                    error.OutOfMemory => error.OutOfMemory,
+                    else => storage.ioFault(err),
+                };
+            };
+            s.inner.loopSnapshotIndexed();
+        }
+    }
+
+    /// The last log sequence this handle wrote or read from disk.
+    pub fn lastWrittenSeq(s: Session) u64 {
+        return s.inner.lastWrittenSeq();
+    }
+
     /// Stores a large body and returns its hash, once it is durable (D6).
     pub fn putBlob(s: Session, bytes: []const u8) AppendError!BlobHash {
         return s.inner.putBlob(bytes);
@@ -668,14 +697,18 @@ pub const Session = struct {
     /// (D104). The whole entry comes from one read of the session, so it can
     /// never describe a log at one moment with a time from another (D107).
     fn updateIndex(s: Session) void {
+        s.writeIndex() catch s.manager.indexStale(s.id());
+    }
+
+    fn writeIndex(s: Session) catalog_mod.Error!void {
         const m = s.manager;
         var arena = std.heap.ArenaAllocator.init(m.gpa);
         defer arena.deinit();
-        const snapshot = s.inner.indexSnapshot(arena.allocator()) catch return m.indexStale(s.id());
-        var summary = s.indexSummary(arena.allocator(), &snapshot.state) catch return m.indexStale(s.id());
+        const snapshot = try s.inner.indexSnapshot(arena.allocator());
+        var summary = try s.indexSummary(arena.allocator(), &snapshot.state);
         if (snapshot.worked) summary.opened_ms[@backingInt(s.resumed_by orelse summary.host)] = summary.updated_ms;
         summary.log = snapshot.log;
-        m.catalog().put(summary) catch m.indexStale(s.id());
+        try m.catalog().put(summary);
     }
 
     fn indexSummary(s: Session, arena: std.mem.Allocator, st: *const State) error{OutOfMemory}!Summary {
@@ -998,6 +1031,86 @@ const api_tests = struct {
             return std.Io.Dir.cwd().openDir(io, f.root, .{});
         }
     };
+
+    test "loop snapshot replacement keeps prior bytes when the temporary write fails" {
+        var fault: if (storage.hooks) storage.Fault else void = if (storage.hooks) .init(gpa, io, 1) else {};
+        defer if (storage.hooks) fault.deinit();
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        if (storage.hooks) f.manager.setFault(&fault);
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        try s.writeLoopSnapshot("previous snapshot");
+        if (storage.hooks) {
+            fault.fail_error = error.NoSpace;
+            fault.next_write = .{ .keep = 2, .then = .fail };
+            try testing.expectError(error.NoSpaceLeft, s.writeLoopSnapshot("replacement"));
+        }
+        const previous = (try s.readLoopSnapshot(gpa)).?;
+        defer gpa.free(previous);
+        try testing.expectEqualStrings("previous snapshot", previous);
+        try s.writeLoopSnapshot("replacement");
+        const next = (try s.readLoopSnapshot(gpa)).?;
+        defer gpa.free(next);
+        try testing.expectEqualStrings("replacement", next);
+    }
+
+    test "loop snapshot first publish reports a blocked catalog and retries the listing" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        try f.manager.ready();
+        const root = try f.dir();
+        defer root.close(io);
+        try root.createDir(io, "index.jsonl", .default_dir);
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        try testing.expectError(error.AccessDenied, s.writeLoopSnapshot("published but not listed"));
+        try testing.expect(s.onDisk());
+        const saved = (try s.readLoopSnapshot(gpa)).?;
+        defer gpa.free(saved);
+        try testing.expectEqualStrings("published but not listed", saved);
+
+        try root.deleteDir(io, "index.jsonl");
+        try s.writeLoopSnapshot("listed now");
+        var listed = try f.manager.list(gpa, .all, null, 10);
+        defer listed.deinit();
+        try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
+        try testing.expectEqual(@as(u64, 0), listed.items[0].turns);
+    }
+
+    test "loop snapshot enforces encoded size and never opens a symlink" {
+        var f: Fixture = undefined;
+        try f.init();
+        defer f.deinit();
+        const s = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
+        defer s.release();
+        const bytes = try gpa.alloc(u8, api.max_loop_snapshot_bytes + 1);
+        defer gpa.free(bytes);
+        @memset(bytes, 'a');
+        try testing.expectError(error.TooLarge, s.writeLoopSnapshot(bytes));
+        try testing.expect(!s.onDisk());
+        try s.writeLoopSnapshot(bytes[0..api.max_loop_snapshot_bytes]);
+        const read = (try s.readLoopSnapshot(gpa)).?;
+        defer gpa.free(read);
+        try testing.expectEqualSlices(u8, bytes[0..api.max_loop_snapshot_bytes], read);
+        const root = try f.dir();
+        defer root.close(io);
+        const dir = try root.openDir(io, s.id(), .{});
+        defer dir.close(io);
+        try testing.expectEqual(@as(std.posix.mode_t, 0o600), (try dir.statFile(io, "loops.json", .{})).permissions.toMode() & 0o777);
+        const file = try dir.openFile(io, "loops.json", .{ .mode = .read_write });
+        defer file.close(io);
+        try file.writePositionalAll(io, "a", api.max_loop_snapshot_bytes);
+        try testing.expectError(error.TooLarge, s.readLoopSnapshot(gpa));
+        try dir.rename("loops.json", dir, "other", io);
+        try dir.symLink(io, "other", "loops.json", .{});
+        try testing.expectError(error.AccessDenied, s.readLoopSnapshot(gpa));
+        try testing.expectError(error.AccessDenied, s.writeLoopSnapshot("not a replacement"));
+        try testing.expectEqual(@as(u64, api.max_loop_snapshot_bytes + 1), try file.length(io));
+    }
 
     const piece: api.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"hi\"}" } };
 

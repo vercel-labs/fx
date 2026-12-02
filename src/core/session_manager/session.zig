@@ -1,7 +1,7 @@
 //! L2: one session and its lifecycle.
 //!
 //! - `openNew` touches nothing on disk. `set` lines are held in memory until
-//!   the first `turn_started`, which publishes the session (D2).
+//!   the first `turn_started` (D2) or loop snapshot publishes the session.
 //! - `append` assigns seq and ts under the Session mutex, checks the batch
 //!   with the pure rules in fold.zig, writes it with one call, and syncs
 //!   after the unlock when the batch holds a durable-class event (D3).
@@ -31,6 +31,10 @@ const Log = log_mod.Log;
 /// 256 KB and 0.4 ms at 64 KB. Smaller distances gain little and cost more
 /// log bytes when the folded state (settings, children) is large.
 pub const default_snapshot_every_bytes: u64 = 64 << 10;
+
+pub const max_loop_snapshot_bytes: usize = 256 << 10;
+const loop_snapshot_name = "loops.json";
+const loop_snapshot_tmp_name = "loops.json.tmp";
 
 /// How long `openResume` sleeps between tries of a held flock.
 const session_lock_retry_ms: u64 = 10;
@@ -233,6 +237,8 @@ pub const Session = struct {
     /// one: the host using it worked in it. An import's held lines do not
     /// count (D104). Under `mutex`.
     worked: bool = false,
+    /// An initial loop snapshot cannot be acknowledged until it is listed.
+    loop_index_pending: bool = false,
     /// The log's stamp as the close left it, taken while its file was still
     /// open. The entry a close writes describes the log after the close's own
     /// lines, so it carries this and not a stamp read once the file is gone
@@ -264,8 +270,8 @@ pub const Session = struct {
     }
 
     /// Whether this open session's log is on disk, so a resume finds it:
-    /// from the publish of its first turn (D2), or from its open when it
-    /// was resumed or forked (D58). A failed session keeps the log it had.
+    /// from its first turn or loop snapshot, or its open on resume or fork.
+    /// A failed session keeps the log it had.
     /// One whose first publish failed counts as not on disk, though the
     /// publish may have landed before the failure (D90).
     pub fn onDisk(session: *Session) bool {
@@ -351,6 +357,94 @@ pub const Session = struct {
             .closed => return error.SessionClosed,
         };
         return readLines(session.env.s, gpa, log.file, log.end, from, direction, limit);
+    }
+
+    pub fn lastWrittenSeq(session: *Session) u64 {
+        return session.written_seq.load(session.env.s.io);
+    }
+
+    /// Reads the opaque snapshot through the leased directory. Caller owns the bytes.
+    pub fn readLoopSnapshot(session: *Session, gpa: std.mem.Allocator) AppendError!?[]u8 {
+        const s = session.env.s;
+        session.mutex.lockUncancelable(s.io);
+        defer session.mutex.unlock(s.io);
+        const live = switch (session.phase) {
+            .held => return null,
+            .live => |live| live,
+            .failed => |maybe_live| maybe_live orelse return session.fault orelse error.Io,
+            .closed => return error.SessionClosed,
+        };
+        if ((try loopSnapshotStat(s, live.dir)) == null) return null;
+        const file = s.openFile(live.dir, loop_snapshot_name, .read_only) catch |err| return storage.ioFault(err);
+        defer s.closeFile(file);
+        const stat = s.statFile(file) catch |err| return storage.ioFault(err);
+        try checkLoopSnapshotFile(stat);
+        if (stat.size > max_loop_snapshot_bytes) return error.TooLarge;
+        const bytes = try gpa.alloc(u8, @intCast(stat.size));
+        errdefer gpa.free(bytes);
+        if ((s.readAt(file, bytes, 0) catch |err| return storage.ioFault(err)) != bytes.len) return error.Io;
+        var extra: [1]u8 = undefined;
+        if ((s.readAt(file, &extra, stat.size) catch |err| return storage.ioFault(err)) != 0) return error.Io;
+        return bytes;
+    }
+
+    /// Replaces the snapshot under the writer lease. Returns whether this
+    /// handle still needs to list its initial snapshot's session.
+    pub fn writeLoopSnapshot(session: *Session, bytes: []const u8) AppendError!bool {
+        if (bytes.len > max_loop_snapshot_bytes) return error.TooLarge;
+        const s = session.env.s;
+        session.mutex.lockUncancelable(s.io);
+        defer session.mutex.unlock(s.io);
+        switch (session.phase) {
+            .held => {
+                if (session.import) return error.InvalidTransition;
+                try session.publish(&.{}, session.timestamp(), bytes);
+                session.loop_index_pending = true;
+            },
+            .live => |live| {
+                _ = try loopSnapshotStat(s, live.dir);
+                s.deleteFile(live.dir, loop_snapshot_tmp_name) catch |err| switch (err) {
+                    error.NotFound => {},
+                    else => return storage.ioFault(err),
+                };
+                errdefer s.deleteFile(live.dir, loop_snapshot_tmp_name) catch {
+                    // The next replacement removes any residue before writing.
+                };
+                try writeLoopFile(s, live.dir, loop_snapshot_tmp_name, bytes);
+                s.rename(live.dir, loop_snapshot_tmp_name, live.dir, loop_snapshot_name) catch |err| return storage.ioFault(err);
+                s.syncDir(live.dir) catch |err| return storage.ioFault(err);
+            },
+            .failed => return session.fault orelse error.Io,
+            .closed => return error.SessionClosed,
+        }
+        return session.loop_index_pending;
+    }
+
+    pub fn loopSnapshotIndexed(session: *Session) void {
+        const io = session.env.s.io;
+        session.mutex.lockUncancelable(io);
+        defer session.mutex.unlock(io);
+        session.loop_index_pending = false;
+    }
+
+    fn loopSnapshotStat(s: storage.Storage, dir: storage.Dir) AppendError!?storage.Stat {
+        const stat = s.stat(dir, loop_snapshot_name) catch |err| return switch (err) {
+            error.NotFound => null,
+            else => storage.ioFault(err),
+        };
+        try checkLoopSnapshotFile(stat);
+        return stat;
+    }
+
+    fn checkLoopSnapshotFile(stat: storage.Stat) AppendError!void {
+        if (stat.kind != .file or stat.mode & 0o077 != 0) return error.AccessDenied;
+    }
+
+    fn writeLoopFile(s: storage.Storage, dir: storage.Dir, name: []const u8, bytes: []const u8) AppendError!void {
+        const file = s.createFile(dir, name) catch |err| return storage.ioFault(err);
+        defer s.closeFile(file);
+        s.writeAt(file, bytes, 0) catch |err| return storage.ioFault(err);
+        s.sync(file) catch |err| return storage.ioFault(err);
     }
 
     /// An owned copy of the folded state, taken under the mutex.
@@ -463,7 +557,7 @@ pub const Session = struct {
                     try session.hold(bodies, ts);
                 } else {
                     // The publish syncs every line it writes.
-                    try session.publish(bodies, ts);
+                    try session.publish(bodies, ts, null);
                     try session.maybeSnapshot(&session.phase.live, bodies, ts);
                 }
             },
@@ -546,7 +640,7 @@ pub const Session = struct {
         defer session.mutex.unlock(io);
         if (!session.import or session.phase != .held or session.bounds.items.len < 2) return error.InvalidTransition;
         // Nothing is visible; later calls name the cause (D40).
-        const live = session.stage(null) catch |err| {
+        const live = session.stage(null, null) catch |err| {
             session.phase = .{ .failed = null };
             if (session.fault == null) session.fault = asIoFault(err);
             return err;
@@ -569,11 +663,11 @@ pub const Session = struct {
         return session.import and session.phase == .held;
     }
 
-    /// The first turn: stage the session in `.tmp/{id}`, make line 1
-    /// durable, then rename it into place and sync the root, so a visible
-    /// session always has a durable first line (`tests/tla/session_manager/Lifecycle.tla`).
-    fn publish(session: *Session, bodies: []const schema.Body, ts: u64) AppendError!void {
-        session.writeFirstTurn(bodies, ts) catch |err| {
+    /// Stage the first batch or loop snapshot, then rename it into place.
+    /// A visible session always has a durable first line
+    /// (`tests/tla/session_manager/Lifecycle.tla`).
+    fn publish(session: *Session, bodies: []const schema.Body, ts: u64, loop_snapshot: ?[]const u8) AppendError!void {
+        session.writeFirstBatch(bodies, ts, loop_snapshot) catch |err| {
             // Nothing is visible; later calls name the cause (D40).
             session.phase = .{ .failed = null };
             if (session.fault == null) session.fault = asIoFault(err);
@@ -581,7 +675,7 @@ pub const Session = struct {
         };
     }
 
-    fn writeFirstTurn(session: *Session, bodies: []const schema.Body, ts: u64) AppendError!void {
+    fn writeFirstBatch(session: *Session, bodies: []const schema.Body, ts: u64, loop_snapshot: ?[]const u8) AppendError!void {
         const gpa = session.env.gpa;
 
         // Frame everything first: line 1, the held lines, then the batch.
@@ -600,7 +694,7 @@ pub const Session = struct {
         const first_batch_seq = 2 + session.held_lines;
         for (bodies, 0..) |body, i| try session.frameMarked(first_batch_seq + i, ts, body);
 
-        const live = try session.stage(null);
+        const live = try session.stage(null, loop_snapshot);
 
         // Fold the batch; line 1 has no state and the held lines are folded.
         for (bodies, 0..) |body, i| {
@@ -612,19 +706,18 @@ pub const Session = struct {
             });
         }
         session.phase = .{ .live = live };
-        session.wrote(ts);
+        session.state.last_seq = live.log.next_seq - 1;
+        session.wrote(if (bodies.len == 0) created else ts);
         session.held.clearAndFree(gpa);
         session.held_lines = 0;
         session.written_seq.store(session.env.s.io, session.state.last_seq);
         session.setSyncFile(live.log.file, session.state.last_seq);
     }
 
-    /// The staged publish shared by the first turn and fork: `.tmp/{id}`,
-    /// the lines framed in `session.batch`, blobs linked from a fork's
-    /// source, a synced log, the lock, a synced folder, the rename into
-    /// place, and a synced root. Only then is the session visible, always
-    /// with a durable first line (`tests/tla/session_manager/Lifecycle.tla`).
-    fn stage(session: *Session, source_blobs: ?storage.Dir) AppendError!Live {
+    /// Stages the framed log, a first loop snapshot if supplied, or blobs
+    /// from a fork. Syncs the files and folder under the lease, renames it,
+    /// and syncs the root (`tests/tla/session_manager/Lifecycle.tla`).
+    fn stage(session: *Session, source_blobs: ?storage.Dir, loop_snapshot: ?[]const u8) AppendError!Live {
         const env = session.env;
         const s = env.s;
         const tmp = s.ensureDir(env.root, ".tmp") catch |io_err| return storage.ioFault(io_err);
@@ -641,6 +734,7 @@ pub const Session = struct {
                 s.syncDir(blobs) catch |io_err| return storage.ioFault(io_err);
             }
         }
+        if (loop_snapshot) |bytes| try writeLoopFile(s, dir, loop_snapshot_name, bytes);
         var log = Log.create(s, dir, "log.jsonl", .{}) catch |io_err| return storage.ioFault(io_err);
         errdefer log.close();
         session.writeFramed(&log, 1, .header) catch |io_err| return storage.ioFault(io_err);
@@ -2011,7 +2105,7 @@ pub fn openForkWithChildren(env: *const Env, options: ForkOptions, children: []c
         else => |io_err| return storage.ioFault(io_err),
     };
     defer if (blobs) |b| s.closeDir(b);
-    const live = session.stage(blobs) catch |err| return forkError(err);
+    const live = session.stage(blobs, null) catch |err| return forkError(err);
     session.phase = .{ .live = live };
     session.wrote(created);
     session.written_seq.store(session.env.s.io, seq);
@@ -2090,7 +2184,7 @@ fn openChildCopy(env: *const Env, options: ChildCopyOptions) ForkError!*Session 
         else => |io_err| return storage.ioFault(io_err),
     };
     defer if (blobs) |b| s.closeDir(b);
-    const live = session.stage(blobs) catch |err| return forkError(err);
+    const live = session.stage(blobs, null) catch |err| return forkError(err);
     session.phase = .{ .live = live };
     session.wrote(created);
     session.written_seq.store(session.env.s.io, seq);

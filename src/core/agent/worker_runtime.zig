@@ -1309,11 +1309,17 @@ pub const WorkerRuntime = struct {
     }
 
     pub fn enqueuePrompt(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !void {
-        try self.admitPrompt(alloc, prompt, false);
+        try self.admitPrompt(alloc, prompt, false, .journal);
+    }
+
+    /// The loop occurrence already has a durable reservation outside the
+    /// accepted-input journal. A restart must not admit the occurrence twice.
+    pub fn enqueueReservedLoop(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !void {
+        try self.admitPrompt(alloc, prompt, false, .reserved);
     }
 
     pub fn admitInteractivePrompt(self: *WorkerRuntime, alloc: std.mem.Allocator, prompt: QueuedPrompt) !void {
-        try self.admitPrompt(alloc, prompt, true);
+        try self.admitPrompt(alloc, prompt, true, .journal);
     }
 
     /// Takes prompt ownership only on true. Does not cancel an in-flight operation
@@ -1757,6 +1763,7 @@ pub const WorkerRuntime = struct {
         alloc: std.mem.Allocator,
         prompt: QueuedPrompt,
         steer_if_active: bool,
+        acceptance: enum { journal, reserved },
     ) !void {
         var queued = prompt;
         if (queued.turn_id == 0) queued.turn_id = debug_trace.nextTurnId();
@@ -1785,7 +1792,7 @@ pub const WorkerRuntime = struct {
         // Record accepted input outside worker_mutex because the host writes to
         // storage and must not stall UI snapshots (R2.1).
         if (comptime runtime_profile.host.durable_sessions) {
-            if (queued.input_id == null and
+            if (acceptance == .journal and queued.input_id == null and
                 queued.author == .user and
                 queued.work_id == null and
                 queued.recovery_checkpoint == null and
