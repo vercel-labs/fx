@@ -50,6 +50,7 @@ const scripts = [
   "test-cancelled-prompt-answer.mjs",
   "test-steer-limits.mjs",
   "test-durable-fold-differential.mjs",
+  "test-durable-close-held.mjs",
   "test-plain-steer-next-turn.mjs",
   "test-instruction-limits.mjs",
 ];
