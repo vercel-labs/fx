@@ -1743,11 +1743,12 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the session's next turn. A
-        /// changed screen or session drops it, with a trace. A cancelled check keeps no context.
+        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
+        /// trace. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
             if (!app_agent_runtime.gatedTargetIsCurrent(app, taken)) {
-                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the screen or the session changed while its hooks ran", .{});
+                debug_trace.logf("hooks", "dropped the PostModelSwitch result: the agent that switched closed or changed session while its hooks ran", .{});
                 return;
             }
             if (taken.result.outcome == .cancelled) {
@@ -1756,7 +1757,9 @@ pub fn Commands(comptime App: type) type {
             }
             app_agent_runtime.showHookNotices(app, taken.result.notices, "PostModelSwitch");
             const framed = taken.result.context orelse return;
-            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, agents.screenAgentOf(app)).user_hooks orelse return;
+            // The agent that switched, wherever the screen is: `gatedTargetIsCurrent` found it above.
+            const switched = app_agent_runtime.gatedAgent(app, taken) orelse return;
+            const hooks_runtime = app_agent_runtime.Runtime(App).lifecycleContext(app, switched).user_hooks orelse return;
             runtime_user_hooks.queueObservedContext(hooks_runtime, taken.session_id, framed);
         }
 
