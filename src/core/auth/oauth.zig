@@ -1158,6 +1158,10 @@ test "an OAuth reply gives back no block that still holds its secrets on fuzzed 
     });
 }
 
+test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").oauth_reply_secrets);
+}
+
 /// Builds a reply from a fuzzed recipe, three bytes a field, in which only
 /// the secret fields carry the marker; one byte left over cuts the reply
 /// short. Then parses it every way fx parses a reply. Whether a parse

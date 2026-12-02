@@ -2793,6 +2793,10 @@ test "request wrappers sent as JSON text unwrap as tool_args reads them" {
     });
 }
 
+test "every saved input of the request_wrapper_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").request_wrapper_text);
+}
+
 test "terminal request normalization reads a wrapper written as JSON text" {
     const alloc = std.testing.allocator;
     const run = (try normalized_terminal_request_arguments(

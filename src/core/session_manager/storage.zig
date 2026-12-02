@@ -531,6 +531,7 @@ fn translate(err: anyerror) Error {
 // Tests
 
 const testing = std.testing;
+const testing_corpus = @import("testing_corpus.zig");
 
 fn testRoot(tmp: *testing.TmpDir) Dir {
     return .{ .handle = tmp.dir };
@@ -795,10 +796,7 @@ test "lock pid parsing never panics on arbitrary bytes" {
 }
 
 test "every saved input of the session_lock_pid fuzz target starts with the length of the bytes it holds" {
-    // The session manager imports nothing from fx, so this is `fuzz_seed.expectSavedSlices` in its own form.
-    for (@import("build_options").fuzz_corpus_session_lock_pid) |input| {
-        try testing.expect(input.len >= 4 and std.mem.readInt(u32, input[0..4], .little) <= input.len - 4);
-    }
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_lock_pid);
 }
 
 fn fuzzLockPid(_: void, smith: *testing.Smith) anyerror!void {

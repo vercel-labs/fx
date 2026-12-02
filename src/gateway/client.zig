@@ -896,6 +896,10 @@ test "gateway JSON body decode stays bounded and round-trips gzip on fuzzed byte
     });
 }
 
+test "every saved input of the gateway_json_decode fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_json_decode);
+}
+
 fn failedGatewayJsonStatus(status: std.http.Status) ?std.http.Status {
     return if (status == .ok) null else status;
 }

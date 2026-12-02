@@ -4504,6 +4504,10 @@ test "Linux /proc stat and io write_bytes parsers stay bounded and valid on fuzz
     });
 }
 
+test "every saved input of the linux_proc_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").linux_proc_parse);
+}
+
 test "parseLinuxStat includes waited-for child cutime and cstime in cpu_time" {
     const stat = "42 ((a) b c)) S 7 42 42 0 -1 4194304 1 0 0 0 11 22 33 44 20 0 1 0 98765 0 0";
     const parsed = try parseLinuxStat(stat);

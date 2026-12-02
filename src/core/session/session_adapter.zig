@@ -1087,6 +1087,10 @@ test "an agent address parses or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the session_address fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_address);
+}
+
 fn fuzzAgentAddress(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [512]u8 = undefined;
     const bytes = buffer[0..@intCast(smith.slice(&buffer))];
@@ -8345,6 +8349,10 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
     });
 }
 
+test "every saved input of the session_conversation_piece fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_conversation_piece);
+}
+
 /// Reads the bytes as a piece of every kind, as replay does for a v2 item.
 fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
@@ -15539,6 +15547,10 @@ test "fuzzed puts and writes list each compactor record once (D50)" {
             "\x03\x00\x04\x00\x02\x01\x02\x03\x00\x0d",
         }) ++ @import("fuzz_corpus").session_records_listing.*),
     });
+}
+
+test "every saved input of the session_records_listing fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_records_listing);
 }
 
 /// Each byte is one step: keep a new record (0), keep a record again under

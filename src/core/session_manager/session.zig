@@ -22,6 +22,7 @@ const log_mod = @import("log.zig");
 const fold = @import("fold.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -4501,6 +4502,10 @@ const session_tests = struct {
 
     test "a child copy of a child log with arbitrary bytes after its lines never panics and copies whole lines (D97)" {
         try testing.fuzz({}, fuzzChildCopy, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_copy.*) });
+    }
+
+    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds" {
+        try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_child_copy);
     }
 
     fn fuzzChildCopy(_: void, smith: *testing.Smith) anyerror!void {

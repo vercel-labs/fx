@@ -6246,6 +6246,10 @@ test "a failed call's error data is kept whole or cut at a character, within the
     });
 }
 
+test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_error_data);
+}
+
 test "a session past the owner's key limit runs the extra server itself" {
     var f: Fixture = undefined;
     try f.init();

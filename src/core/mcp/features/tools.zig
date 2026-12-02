@@ -1097,6 +1097,10 @@ test "MCP argument repair keeps its laws on fuzzed schemas and arguments" {
     });
 }
 
+test "every saved input of the mcp_argument_repair fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_argument_repair);
+}
+
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
 // result or a listed tool nested past 128 levels is refused (`src/core/mcp/server_json_depth.zig`).
 
@@ -1327,6 +1331,10 @@ test "a server's JSON is refused past 128 levels and kept up to it, whatever its
     try std.testing.fuzz({}, fuzzJsonDepth, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_json_depth.*),
     });
+}
+
+test "every saved input of the mcp_json_depth fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_json_depth);
 }
 
 test "an error's data nested past the limit is left out and the error is kept, whatever its shape" {

@@ -2675,6 +2675,10 @@ test "fuzz provider finish raw" {
     });
 }
 
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_finish_raw);
+}
+
 pub const ProviderFailureCause = enum {
     gateway_stream_timeout,
     non_retryable,
@@ -2818,6 +2822,10 @@ test "fuzzed team slugs and ids show only a valid team name" {
             "\xe2\x80\xaeslug",
         }) ++ @import("fuzz_corpus").gateway_team_display.*),
     });
+}
+
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_team_display);
 }
 
 pub fn validCredentialAccountId(account_id: []const u8) bool {
@@ -4646,6 +4654,10 @@ test "fuzz tool argument diagnostic" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").tool_argument_diagnostic.*),
     });
+}
+
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_argument_diagnostic);
 }
 
 pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {

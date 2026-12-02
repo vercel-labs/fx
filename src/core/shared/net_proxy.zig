@@ -792,6 +792,10 @@ test "a proxy URL parses into a route or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the proxy_url fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_url);
+}
+
 fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
     var list_buffer: [max_no_proxy_bytes + 64]u8 = undefined;
     const list_len: usize = @intCast(smith.slice(&list_buffer));
@@ -846,6 +850,10 @@ test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed by
     });
 }
 
+test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_no_proxy);
+}
+
 fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [max_reply_head_bytes + 64]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -871,6 +879,10 @@ test "a CONNECT reply head is read to its blank line or refused on fuzzed bytes"
             "",
         }) ++ @import("fuzz_corpus").proxy_connect_reply.*),
     });
+}
+
+test "every saved input of the proxy_connect_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_connect_reply);
 }
 
 test "CONNECT head: the credentials go only in Proxy-Authorization, and none are sent without them" {

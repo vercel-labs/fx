@@ -787,6 +787,10 @@ test "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes"
     });
 }
 
+test "every saved input of the checksum_hex fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").checksum_hex);
+}
+
 test "bytesToHex renders lowercase sha256 digest" {
     const bytes: [32]u8 = @splat(0x0f);
     const hex = bytesToHex(&bytes);

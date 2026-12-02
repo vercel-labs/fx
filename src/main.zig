@@ -9527,6 +9527,10 @@ test "the agent list's highlight and the agent on screen hold for fuzzed steps" 
     });
 }
 
+test "every saved input of the agents_menu_selection fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").agents_menu_selection);
+}
+
 /// One fuzzed run of the agent list over the real runtime, as
 /// tests/tla/agents_menu/spec/AgentsMenu.tla models it. Each input byte is a
 /// step, its low three bits naming it: open the list, move its highlight

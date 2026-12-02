@@ -1187,6 +1187,10 @@ test "response language expectation stays conservative on fuzzed prompts" {
     });
 }
 
+test "every saved input of the response_language_expectation fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").response_language_expectation);
+}
+
 test "response language decision is pure conservative and bounded" {
     const expected = infer_expectation("The lockfile is broken again.");
     const matching = evidence("I will inspect the lockfile next.");
