@@ -1139,6 +1139,16 @@ test "boundary messages are framed by who wrote them, whatever the turn" {
     for (suffix.items) |message| try std.testing.expect(!message.permission_feedback);
 }
 
+test "response language context conflicts reads a CJK context message whole past the probe limit" {
+    const alloc = std.testing.allocator;
+    // 1366 Han characters are 4098 bytes, so a cut at 4096 bytes falls inside one.
+    const han_message = try alloc.alloc(u8, 1366 * 3);
+    defer alloc.free(han_message);
+    for (0..1366) |index| @memcpy(han_message[index * 3 ..][0..3], "中");
+    const messages = [_]ChatMessage{.{ .role = .assistant, .content = han_message }};
+    try std.testing.expect(response_language_context_conflicts(.latin, &messages));
+}
+
 test "legacy exec argument projection releases temporary allocations" {
     const Probe = struct {
         fn run(alloc: Allocator) !void {
@@ -4648,7 +4658,7 @@ fn response_language_context_conflicts(
     for (messages) |message| {
         if (message.role == .user) continue;
         const content = message.content orelse continue;
-        const probe = content[0..@min(content.len, 4096)];
+        const probe = text_utils.utf8PrefixByBytes(content, response_language.probe_limit_bytes);
         const actual = response_language.evidence(probe).script orelse continue;
         if (actual != expected_script) return true;
     }

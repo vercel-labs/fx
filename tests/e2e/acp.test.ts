@@ -6846,6 +6846,107 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a long CJK reply in the history keeps a drifted reply's Han text from the client until its retry",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-cjk-history-");
+      const gateway = startFakeGateway([
+        // 4500 bytes of Han, so the 4096-byte probe cut falls inside a character.
+        fakeGatewaySse([
+          { type: "text-delta", id: "long-han", delta: "中文".repeat(750) },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+        // The English request's first answer: a Latin label, then Han text.
+        fakeGatewaySse([
+          { type: "text-delta", id: "drift", delta: "notes.txt: " },
+          { type: "text-delta", id: "drift", delta: "我会先检查锁文件和依赖清单。接下来我将检查项目中的锁文件及其对应的清单文件。" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+        finalText("The file holds Chinese text."),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        const long = await noticeTurn(client, "请写一段很长的中文说明。");
+        expect(long.stopReason).toBe("end_turn");
+
+        const drifted = await noticeTurn(client, "What does this file say?");
+        expect(drifted.stopReason).toBe("end_turn");
+        expect(drifted.messages.map((message) => message.text).join("")).toBe("The file holds Chinese text.");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).toContain("The previous candidate used a different language");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an English reply with a character across byte 4096 streams its first chunk before the reply completes",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-stream-cut-");
+      // A 4089-byte code block, then a 3-byte dash that byte 4096 cuts through.
+      const firstChunk = "```\n" + "x".repeat(4080) + "\n```\nHello—" + " More English prose arrives early.";
+      const firstChunkSeen = deferred<void>();
+      const encoder = new TextEncoder();
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            new ReadableStream({
+              async start(controller) {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "cut", delta: firstChunk })}\n\n`));
+                // The rest waits until the client has the first chunk, so a reply held until completion never finishes.
+                await firstChunkSeen.promise;
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "cut", delta: " Final chunk after the first." })}\n\n`));
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}\n\ndata: [DONE]\n\n`));
+                controller.close();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        const promptId = 4242;
+        client.send({
+          jsonrpc: "2.0",
+          id: promptId,
+          method: "session/prompt",
+          params: { prompt: [{ type: "text", text: "The lockfile is broken again." }] },
+        });
+        const chunks: string[] = [];
+        let promptResult: any = null;
+        const deadline = Date.now() + TIMEOUT;
+        while (promptResult === null && Date.now() < deadline) {
+          const message = await client.readLine(Math.min(10_000, Math.max(1_000, deadline - Date.now()))) as any;
+          if (message.id === promptId) {
+            promptResult = message;
+          } else if (message.method === "session/update" && message.params?.update?.sessionUpdate === "agent_message_chunk") {
+            chunks.push(String(message.params.update.content?.text ?? ""));
+            firstChunkSeen.resolve();
+          }
+        }
+        expect(promptResult?.result?.stopReason).toBe("end_turn");
+        expect(chunks.length).toBeGreaterThanOrEqual(2);
+        expect(chunks.join("")).toContain("Hello—");
+        expect(chunks.join("")).toContain("Final chunk after the first.");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-ending-language-");

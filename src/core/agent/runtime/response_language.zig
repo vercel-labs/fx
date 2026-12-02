@@ -5,8 +5,13 @@ const text_utils = @import("../../shared/text_utils.zig");
 
 const minimum_letters: usize = 5;
 const minimum_unexpected_prose_letters: usize = 8;
+/// A non-Latin script needs at least one fifth of the reply's prose letters.
+const unexpected_share_denominator: usize = 5;
 /// A clause shorter than this is too short to say it is not English.
 const minimum_clause_words: usize = 3;
+/// How many bytes of a reply or context message the script probe reads. The
+/// probe cuts on a character boundary with `text_utils.utf8PrefixByBytes`.
+pub const probe_limit_bytes: usize = 4096;
 
 pub const Script = language_script.Script;
 pub const Evidence = language_script.Profile;
@@ -49,9 +54,8 @@ pub fn evidence(text: []const u8) Evidence {
     return latin_evidence(observed.letters, observed.dominant_letters);
 }
 
-/// A fifth of the letters, rounded up.
 fn minimum_unexpected_share(letters: usize) usize {
-    return letters / 5 + @intFromBool(letters % 5 != 0);
+    return @divCeil(letters, unexpected_share_denominator);
 }
 
 fn unclear(profile: Evidence) Evidence {
@@ -249,10 +253,11 @@ fn is_trailing_punctuation(byte: u8) bool {
     };
 }
 
-/// The token without one trailing `.`, `,`, `!`, `?`, `;`, or `:`.
+/// The token without its trailing run of `.`, `,`, `!`, `?`, `;`, and `:`.
 fn without_trailing_punctuation(token: []const u8) []const u8 {
-    if (token.len > 0 and is_trailing_punctuation(token[token.len - 1])) return token[0 .. token.len - 1];
-    return token;
+    var end = token.len;
+    while (end > 0 and is_trailing_punctuation(token[end - 1])) end -= 1;
+    return token[0..end];
 }
 
 fn has_ascii_letter(token: []const u8) bool {
@@ -656,6 +661,27 @@ test "response language evidence reads a backtick inside a quotation as quoted t
         .expected = infer_expectation("Why does the parser fail?"),
         .candidate = candidate,
     }));
+}
+
+test "response language expectation keeps a request with a run of punctuation after a single quote unclear" {
+    try std.testing.expect(infer_expectation("Bunu yaz:'Why is the lockfile broken'?!") == null);
+}
+
+test "response language evidence reads a path or identifier as no English word" {
+    const drift = [_][]const u8{
+        "我会先检查 zig-out/bin/fx 中的锁文件和依赖清单。",
+        "我会先检查 I/O 错误和锁文件清单。",
+        "我会先检查 parse_from_slice 和锁文件清单。",
+    };
+    for (drift) |reply| {
+        errdefer std.debug.print("expected a Han reply: {s}\n", .{reply});
+        try std.testing.expectEqual(@as(?Script, .han), evidence(reply).script);
+    }
+}
+
+test "response language evidence keeps a reply that quotes unquoted Han after an English label" {
+    const reply = "The README says: " ++ comptime repeat_pair("中", 40);
+    try std.testing.expect(evidence(reply).script != .han);
 }
 
 test "response language expectation never reads a request in another script as English" {
