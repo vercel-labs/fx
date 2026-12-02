@@ -4,6 +4,16 @@ const lex = @import("command_lex.zig");
 /// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
 const whitespace = " \t\n";
 
+/// The bytes after which a new word starts, so a `#` there starts a comment:
+/// the shell's blanks and its operators.
+const word_start_delimiters = whitespace ++ ";&|()<>";
+
+/// Whether the backslash at `i` is followed by a newline: the shell removes
+/// both before it reads words, so they join two lines into one.
+fn joinsLines(input: []const u8, i: usize) bool {
+    return i + 1 < input.len and input[i] == '\\' and input[i + 1] == '\n';
+}
+
 pub const Token = struct {
     text: []const u8,
     start: usize,
@@ -153,7 +163,11 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
     if (trimmed.len == 0) return null;
 
     var segment_start: usize = 0;
-    var segment_end = command.len;
+    // Where a comment cuts the current segment short.
+    var comment_start: ?usize = null;
+    // The last command that a `;` or a newline ended, for a command whose last
+    // lines are blank or only comments. A pipe clears it: it needs a command after it.
+    var last_segment: ?[]const u8 = null;
     // Whether the next byte starts a word: only a `#` there starts a comment.
     var word_start = true;
     var i: usize = 0;
@@ -161,33 +175,37 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
         const ch = command[i];
         if (ch == '#' and word_start) {
             // The comment runs to the end of its line, and that newline ends the segment.
-            i = std.mem.findScalarPos(u8, command, i, '\n') orelse {
-                segment_end = i;
-                break;
-            };
+            comment_start = i;
+            i = std.mem.findScalarPos(u8, command, i, '\n') orelse break;
             continue;
         }
-        // A backslash before a newline joins the lines and keeps the state.
-        const joins_lines = ch == '\\' and i + 1 < command.len and command[i + 1] == '\n';
-        if (!joins_lines) word_start = std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null;
+        // A line continuation keeps the state.
+        if (!joinsLines(command, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         switch (ch) {
             '&' => return null,
             '|' => {
                 if (i + 1 < command.len and command[i + 1] == '|') return null;
+                last_segment = null;
                 segment_start = i + 1;
             },
-            ';', '\n' => segment_start = i + 1,
+            ';', '\n' => {
+                const ended = std.mem.trim(u8, command[segment_start .. comment_start orelse i], whitespace);
+                if (ended.len > 0) last_segment = ended;
+                comment_start = null;
+                segment_start = i + 1;
+            },
             else => {},
         }
         if (ch == '\\') {
+            if (i + 1 >= command.len) return null;
             i += 2;
             continue;
         }
         i = pieceEnd(command, i, .word, 0) orelse return null;
     }
 
-    const segment = std.mem.trim(u8, command[segment_start..segment_end], whitespace);
-    return if (segment.len == 0) null else segment;
+    const segment = std.mem.trim(u8, command[segment_start .. comment_start orelse command.len], whitespace);
+    return if (segment.len > 0) segment else last_segment;
 }
 
 pub fn skip_whitespace(input: []const u8, start: usize) usize {
@@ -237,11 +255,9 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
                 i = std.mem.findScalarPos(u8, input, i, '\n') orelse return null;
                 continue;
             }
-            // A backslash before a newline joins the lines and keeps the state.
-            // Only the shell's blanks and operators end a word: `\r` is part
-            // of one, so `a\r#` starts no comment.
-            const joins_lines = ch == '\\' and i + 1 < input.len and input[i + 1] == '\n';
-            if (!joins_lines) word_start = std.mem.findScalar(u8, " \t\n;&|()<>", ch) != null;
+            // A line continuation keeps the state. Only the shell's blanks and
+            // operators end a word: `\r` is part of one, so `a\r#` starts no comment.
+            if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         }
         switch (text) {
             .word => if (is_whitespace(ch)) return i,
@@ -275,15 +291,17 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
 /// Returns null when the piece is never closed.
 fn pieceEnd(input: []const u8, i: usize, text: ShellText, depth: usize) ?usize {
     const ch = input[i];
-    const next: u8 = if (i + 1 < input.len) input[i + 1] else 0;
     if (ch == '\'' and text != .double_quote) {
         return (std.mem.findScalarPos(u8, input, i + 1, '\'') orelse return null) + 1;
-    } else if (ch == '$' and next == '\'' and text != .double_quote) {
-        return ansiCQuoteEnd(input, i + 2);
-    } else if (ch == '$' and next == '(') {
-        return shellTextEnd(input, i + 2, .command, depth + 1);
-    } else if (ch == '$' and next == '{') {
-        return shellTextEnd(input, i + 2, .parameter, depth + 1);
+    } else if (ch == '$') {
+        // Line continuations go before words are read, so `$\<newline>(` still opens `$(`.
+        var opener = i + 1;
+        while (joinsLines(input, opener)) opener += 2;
+        const next: u8 = if (opener < input.len) input[opener] else 0;
+        if (next == '\'' and text != .double_quote) return ansiCQuoteEnd(input, opener + 1);
+        if (next == '(') return shellTextEnd(input, opener + 1, .command, depth + 1);
+        if (next == '{') return shellTextEnd(input, opener + 1, .parameter, depth + 1);
+        return i + 1;
     } else if (ch == '`') {
         return shellTextEnd(input, i + 1, .backquote, depth + 1);
     } else if (ch == '"') {
@@ -561,6 +579,26 @@ test "terminal segment reads substitutions and ANSI-C quotes as one word" {
     }
     // One that never closes names no segment.
     try std.testing.expect(terminal_exit_segment("grep $(echo a; b") == null);
+}
+
+test "terminal segment keeps the last command before trailing comments and blank lines" {
+    for ([_][]const u8{ "diff a b\n# note", "diff a b # note\n", "diff a b;", "diff a b\n\n", "diff a b; # note" }) |command| {
+        try std.testing.expectEqualStrings("diff a b", terminal_exit_segment(command).?);
+    }
+    // A pipe still needs a command after it.
+    try std.testing.expect(terminal_exit_segment("diff a b |") == null);
+    try std.testing.expect(terminal_exit_segment("diff a b |\n# note") == null);
+}
+
+test "terminal segment refuses a command that ends in a backslash" {
+    try std.testing.expect(terminal_exit_segment("grep foo bar\\") == null);
+}
+
+test "a backslash before a newline joins the start of a substitution" {
+    // The shell removes the backslash and the newline before it reads `$(`.
+    const command = "ls $\\\n(echo a; grep foo)";
+    try std.testing.expectEqualStrings(command, terminal_exit_segment(command).?);
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=$\\\n(echo a b) rm -rf /tmp/x"));
 }
 
 test "assignment values with quotes or escapes stay one word" {
