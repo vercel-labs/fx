@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import pathlib
@@ -1653,6 +1655,114 @@ sys.stderr.write('optimizer warning')""",
                 self.paths,
                 sha256_file(self.paths.bitcode),
             )
+
+    def test_profile_use_fails_when_compact_error_names_skips_unexpectedly(self) -> None:
+        actions = self.root / "skip-actions"
+        ir_size = self.write_executable(
+            "skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({
+        "pass": "compact-error-names",
+        "skipped": "error name table used other than by indexing it",
+        "function": "demo.fn",
+        "user_kind": "constant_expr(gep)",
+    }))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        with self.assertRaisesRegex(
+            PgsoError,
+            r"compact-error-names skipped: error name table used other than by indexing it \(in demo\.fn, user=constant_expr\(gep\)\)",
+        ):
+            apply_profile(
+                toolchain,
+                self.paths,
+                sha256_file(self.paths.bitcode),
+            )
+
+    def test_profile_use_warns_and_continues_when_non_fx_size_pass_skips(self) -> None:
+        actions = self.root / "non-fx-skip-actions"
+        ir_size = self.write_executable(
+            "non-fx-skip-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({
+        "pass": "compact-error-names",
+        "skipped": "error name table used other than by indexing it",
+        "function": "demo.test_fn",
+        "user_kind": "constant_expr(gep)",
+    }))
+else:
+    print('{}')""",
+        )
+        paths = PipelinePaths.create(self.root / "run-unit-tests", selector="unit_tests")
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        paths.bitcode.write_bytes(b"same bitcode")
+        paths.merged_profile.write_bytes(b"profile")
+
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(captured):
+            result = apply_profile(
+                toolchain,
+                paths,
+                sha256_file(paths.bitcode),
+            )
+
+        self.assertEqual(paths.profile_use_bitcode, result)
+        output = captured.getvalue()
+        self.assertIn(
+            "[pgso] warning: unit_tests: compact-error-names skipped: "
+            "error name table used other than by indexing it (in demo.test_fn, user=constant_expr(gep))",
+            output,
+        )
+        logged = json.loads((paths.logs / "compact-error-names.json").read_text())
+        self.assertIn("error name table used other than by indexing it", logged["stdout"])
+
+    def test_profile_use_allows_compact_error_names_skip_when_no_table(self) -> None:
+        actions = self.root / "notable-actions"
+        ir_size = self.write_executable(
+            "notable-ir-size",
+            """import json,pathlib,sys
+if 'dropped-outputs' in sys.argv:
+    print('{"callers": [], "instances": [], "outlined_functions": 0}')
+    sys.exit(0)
+if 'check-outlined' in sys.argv:
+    print('{}')
+    sys.exit(0)
+pathlib.Path(sys.argv[-1]).write_bytes(b'BC\\xc0\\xdestaged')
+if 'compact-error-names' in sys.argv:
+    print(json.dumps({"pass": "compact-error-names", "skipped": "no error name table"}))
+else:
+    print('{}')""",
+        )
+        toolchain = dataclasses.replace(self.profile_use_toolchain(actions), ir_size=ir_size)
+        self.paths.bitcode.write_bytes(b"same bitcode")
+        self.paths.merged_profile.write_bytes(b"profile")
+
+        apply_profile(
+            toolchain,
+            self.paths,
+            sha256_file(self.paths.bitcode),
+        )
 
     def test_compiler_runtime_probe_requires_one_absolute_archive(self) -> None:
         archive = self.root / "libcompiler_rt.a"

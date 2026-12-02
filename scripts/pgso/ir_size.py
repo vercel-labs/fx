@@ -260,6 +260,7 @@ class Llvm:
         self.GetValueName2 = f("LLVMGetValueName2", C.c_char_p, P, C.POINTER(C.c_size_t))
         self.GetOperand = f("LLVMGetOperand", P, P, C.c_uint)
         self.ConstZExt = f("LLVMConstIntGetZExtValue", C.c_ulonglong, P)
+        self.ConstSExt = f("LLVMConstIntGetSExtValue", C.c_longlong, P)
         self.Int8Ty = f("LLVMInt8TypeInContext", P, P)
         self.Int64Ty = f("LLVMInt64TypeInContext", P, P)
         self.ConstInt = f("LLVMConstInt", P, P, C.c_ulonglong, C.c_int)
@@ -379,6 +380,8 @@ class Llvm:
         self.BlockName = f("LLVMGetBasicBlockName", C.c_char_p, P)
         self.IsAArgument = f("LLVMIsAArgument", P, P)
         self.IsAStoreInst = f("LLVMIsAStoreInst", P, P)
+        self.IsASelectInst = f("LLVMIsASelectInst", P, P)
+        self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
 
     def _fn(self, name, res, *args):
         fn = getattr(self.lib, name)
@@ -949,7 +952,52 @@ def _error_names(llvm: Llvm, td, table) -> list[bytes]:
         if count >= len(raw) or raw[count] != 0:
             raise _Skip("error name is not NUL-terminated")
         names.append(raw[:count])
+    if not names:
+        raise _Skip("unexpected error name table")
     return names
+
+
+def _select_arm(llvm: Llvm, inst, value) -> tuple | None:
+    """When `inst` is a scalar `select` with `value` as exactly one arm,
+    returns `(condition, picks_value_on_true)`, else None."""
+    if not llvm.IsASelectInst(inst) or llvm.NumOperands(inst) != 3:
+        return None
+    cond = llvm.GetOperand(inst, 0)
+    cond_type = llvm.TypeOf(cond)
+    if llvm.TypeKind(cond_type) != INTEGER or llvm.IntWidth(cond_type) != 1:
+        return None
+    true_arm, false_arm = llvm.GetOperand(inst, 1), llvm.GetOperand(inst, 2)
+    if true_arm == false_arm or value not in (true_arm, false_arm):
+        return None
+    return cond, true_arm == value
+
+
+def _length_reads(llvm: Llvm, pointer) -> None:
+    """Verifies every use of `pointer` is a 64-bit integer load."""
+    for user in _users(llvm, pointer):
+        ty = llvm.TypeOf(user)
+        if not llvm.IsALoadInst(user) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
+            raise _Skip("error name length used other than by a load")
+
+
+def _passes_to_length_reader(llvm: Llvm, call, field) -> bool:
+    """Whether `call` passes `field` only as arguments of a function defined in
+    the module that only loads a 64-bit length from them."""
+    callee = llvm.IsAFunction(llvm.CalledValue(call))
+    if not callee or llvm.IsDeclaration(callee):
+        return False
+    arguments = llvm.NumOperands(call) - 1
+    if arguments != llvm.CountParams(callee):
+        return False
+    passed = False
+    for i in range(arguments):
+        if llvm.GetOperand(call, i) == field:
+            passed = True
+            try:
+                _length_reads(llvm, llvm.GetParam(callee, i))
+            except _Skip:
+                return False
+    return passed
 
 
 def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
@@ -974,11 +1022,29 @@ def _passes_to_reader(llvm: Llvm, call, entry) -> bool:
     return passed
 
 
-def _entry_reads(llvm: Llvm, entry, allow_phi: bool, allow_calls: bool = True) -> tuple[list, list, list, list, list]:
+def _entry_reads(
+    llvm: Llvm,
+    entry,
+    allow_phi: bool,
+    allow_calls: bool = True,
+    allow_select: bool = False,
+) -> tuple[list, list, list, list, list, list, list, list, list]:
     """The loads of an entry's name pointer and length, the length-field
-    addresses, the PHIs that merge entries, and the calls that pass the entry
-    to a function that only reads it. Anything else stops the pass."""
-    name_loads, length_loads, length_fields, phis, calls = [], [], [], [], []
+    addresses, the PHIs that merge entries, the calls that pass the entry to a
+    function that only reads it, the scalar selects that choose between the
+    entry (or its length field) and another pointer before reading, and the
+    PHIs and read-only calls on the length field. Anything else stops the pass."""
+    (
+        name_loads,
+        length_loads,
+        length_fields,
+        phis,
+        calls,
+        entry_selects,
+        length_selects,
+        length_phis,
+        length_calls,
+    ) = [], [], [], [], [], [], [], [], []
     for user in _users(llvm, entry):
         if llvm.IsALoadInst(user) and llvm.TypeKind(llvm.TypeOf(user)) == POINTER:
             name_loads.append(user)
@@ -993,18 +1059,65 @@ def _entry_reads(llvm: Llvm, entry, allow_phi: bool, allow_calls: bool = True) -
                 raise _Skip("error name entry read at an unexpected offset")
             for load in _users(llvm, user):
                 ty = llvm.TypeOf(load)
-                if not llvm.IsALoadInst(load) or llvm.TypeKind(ty) != INTEGER or llvm.IntWidth(ty) != 64:
+                if llvm.IsALoadInst(load) and llvm.TypeKind(ty) == INTEGER and llvm.IntWidth(ty) == 64:
+                    length_loads.append(load)
+                elif allow_phi and llvm.IsAPHINode(load):
+                    _length_reads(llvm, load)
+                    length_phis.append((load, user))
+                elif allow_calls and llvm.IsACallInst(load) and _passes_to_length_reader(llvm, load, user):
+                    length_calls.append((load, user))
+                elif allow_select and _select_arm(llvm, load, user) is not None:
+                    _length_reads(llvm, load)
+                    length_selects.append((load, user))
+                else:
                     raise _Skip("error name length used other than by a load")
-                length_loads.append(load)
             length_fields.append(user)
         elif allow_phi and llvm.IsAPHINode(user):
             phis.append(user)
         elif allow_calls and llvm.IsACallInst(user) and _passes_to_reader(llvm, user, entry):
             if user not in calls:
                 calls.append(user)
+        elif allow_select and _select_arm(llvm, user, entry) is not None:
+            _entry_reads(llvm, user, allow_phi=False, allow_calls=False, allow_select=False)
+            entry_selects.append(user)
         else:
             raise _Skip("error name entry used other than by reading it")
-    return name_loads, length_loads, length_fields, phis, calls
+    return (
+        name_loads,
+        length_loads,
+        length_fields,
+        phis,
+        calls,
+        entry_selects,
+        length_selects,
+        length_phis,
+        length_calls,
+    )
+
+
+def _select_plan(llvm: Llvm, gep, entry_selects: list, length_selects: list):
+    """For selects reading an error-name entry (and/or its +8 length field),
+    verifies they all sit in one block under one (condition, polarity) and
+    returns `(earliest_select, condition, picks_table_on_true)`."""
+    if not entry_selects and not length_selects:
+        return None
+    arms = [(_select_arm(llvm, sel, gep), sel) for sel in entry_selects]
+    arms.extend((_select_arm(llvm, sel, lf), sel) for sel, lf in length_selects)
+    if any(arm is None for arm, _ in arms):
+        raise _Skip("error name entry used other than by reading it")
+    cond, picks_true = arms[0][0]
+    block = llvm.InstParent(arms[0][1])
+    select_set = set()
+    for (c, pt), sel in arms:
+        if c != cond or pt != picks_true or llvm.InstParent(sel) != block:
+            raise _Skip("error name entry used other than by reading it")
+        select_set.add(sel)
+    inst = llvm.FirstInstruction(block)
+    while inst:
+        if inst in select_set:
+            return inst, cond, picks_true
+        inst = llvm.NextInstruction(inst)
+    raise _Skip("error name entry used other than by reading it")
 
 
 def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
@@ -1049,6 +1162,167 @@ def _error_name_function(llvm: Llvm, ctx, mod, names: list[bytes]):
     return fn, fn_type
 
 
+def _enclosing_function_name(llvm: Llvm, value, depth: int = 0) -> str | None:
+    """The first function name reachable from `value` through its users."""
+    if llvm.IsAInstruction(value):
+        return llvm.name(llvm.BlockParent(llvm.InstParent(value)))
+    if depth >= 4:
+        return None
+    for user in _users(llvm, value):
+        found = _enclosing_function_name(llvm, user, depth + 1)
+        if found:
+            return found
+    return None
+
+
+def _describe_table_user(llvm: Llvm, user) -> tuple[str | None, str]:
+    """Describes an unrecognized user of `__zig_error_name_table` as
+    `(function_name_or_none, user_kind)` for skip diagnostics."""
+    if llvm.IsAInstruction(user):
+        fn_name = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+        if llvm.IsACallInst(user) or llvm.IsAInvoke(user) or llvm.IsACallBr(user):
+            kind = "call"
+        elif llvm.IsAStoreInst(user):
+            kind = "store"
+        elif llvm.IsALoadInst(user):
+            kind = "load"
+        elif llvm.IsAGEPInst(user):
+            kind = "gep"
+        elif llvm.IsAPHINode(user):
+            kind = "phi"
+        elif llvm.IsASelectInst(user):
+            kind = "select"
+        elif llvm.IsAICmpInst(user):
+            kind = "icmp"
+        else:
+            kind = f"instruction(opcode={llvm.InstOpcode(user)})"
+        return fn_name or None, kind
+    if llvm.IsAConstantExpr(user):
+        opcode = llvm.ConstOpcode(user)
+        op_name = "gep" if opcode == GET_ELEMENT_PTR else CASTS.get(opcode, f"opcode={opcode}")
+        return _enclosing_function_name(llvm, user), f"constant_expr({op_name})"
+    if llvm.IsAGlobalValue(user):
+        name = llvm.name(user)
+        return None, f"global({name})" if name else "global"
+    if llvm.IsConstant(user):
+        return _enclosing_function_name(llvm, user), "constant"
+    return None, "value"
+
+
+def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int, int] | None:
+    """When `ce` is a ConstantExpr GEP into `table` at a valid entry (`rem=0`)
+    or length-field (`rem=8`) byte offset, returns `(entry_index, rem)`."""
+    if not llvm.IsAConstantExpr(ce) or llvm.ConstOpcode(ce) != GET_ELEMENT_PTR:
+        return None
+    n = llvm.NumOperands(ce)
+    if n < 2 or llvm.GetOperand(ce, 0) != table:
+        return None
+    if n == 2:
+        idx_val = llvm.GetOperand(ce, 1)
+        if not llvm.IsAConstantInt(idx_val):
+            return None
+        byte_offset = llvm.ConstSExt(idx_val) * llvm.ABISize(td, llvm.GEPSourceType(ce))
+    elif n in (3, 4):
+        idx0, idx1 = llvm.GetOperand(ce, 1), llvm.GetOperand(ce, 2)
+        if not llvm.IsAConstantInt(idx0) or not llvm.IsAConstantInt(idx1):
+            return None
+        if llvm.ConstSExt(idx0) != 0:
+            return None
+        src_ty = llvm.GEPSourceType(ce)
+        if llvm.TypeKind(src_ty) != ARRAY:
+            return None
+        elem_ty = llvm.ElementType(src_ty)
+        if llvm.ABISize(td, elem_ty) != 16:
+            return None
+        byte_offset = llvm.ConstSExt(idx1) * 16
+        if n == 4:
+            idx2 = llvm.GetOperand(ce, 3)
+            if not llvm.IsAConstantInt(idx2) or llvm.TypeKind(elem_ty) != STRUCT:
+                return None
+            field = llvm.ConstSExt(idx2)
+            if field not in (0, 1):
+                return None
+            byte_offset += llvm.OffsetOfElement(td, elem_ty, field)
+    else:
+        return None
+    if byte_offset < 0:
+        return None
+    entry_index, rem = divmod(byte_offset, 16)
+    if rem not in (0, 8) or entry_index >= count:
+        return None
+    return entry_index, rem
+
+
+def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> None:
+    """Rewrites valid instruction-only ConstantExpr GEPs into `table` (such as
+    constant error indices folded by `ipsccp`) into real GEP instructions so
+    the standard `compact-error-names` proof and rewrite handle them."""
+    builder = llvm.CreateBuilder(ctx)
+    i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
+    entry_ty = llvm.ArrayType2(i8, 16)
+    gep_cache: dict[tuple[int, int], int] = {}
+    field_cache: dict[tuple[int, int], int] = {}
+
+    def get_gep(before, entry_index: int):
+        key = (before, entry_index)
+        gep = gep_cache.get(key)
+        if gep is not None:
+            return gep
+        llvm.PositionBefore(builder, before)
+        placeholder = llvm.BuildFreeze(builder, table, b"")
+        gep = llvm.BuildGEP2(builder, entry_ty, placeholder, (P * 1)(llvm.ConstInt(i64, entry_index, 0)), 1, b"")
+        llvm.SetOperand(gep, 0, table)
+        llvm.Erase(placeholder)
+        gep_cache[key] = gep
+        return gep
+
+    def get_value(before, entry_index: int, rem: int):
+        gep = get_gep(before, entry_index)
+        if rem == 0:
+            return gep
+        key = (before, entry_index)
+        field = field_cache.get(key)
+        if field is not None:
+            return field
+        llvm.PositionBefore(builder, before)
+        field = llvm.BuildGEP2(builder, i8, gep, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
+        field_cache[key] = field
+        return field
+
+    for user in _users(llvm, table):
+        parsed = _const_gep_entry_offset(llvm, td, user, table, count)
+        if parsed is None:
+            continue
+        ce_users = _users(llvm, user)
+        if not ce_users or not all(llvm.IsAInstruction(u) for u in ce_users):
+            continue
+        # Ensure every PHI incoming predecessor has a valid non-catchswitch terminator.
+        valid = True
+        for u in ce_users:
+            if llvm.IsAPHINode(u):
+                for k in range(llvm.CountIncoming(u)):
+                    if llvm.IncomingValue(u, k) == user:
+                        pred = llvm.IncomingBlock(u, k)
+                        if not pred or not llvm.BlockTerminator(pred):
+                            valid = False
+                            break
+            if not valid:
+                break
+        if not valid:
+            continue
+        entry_index, rem = parsed
+        for u in ce_users:
+            if llvm.IsAPHINode(u):
+                for k in range(llvm.CountIncoming(u)):
+                    if llvm.IncomingValue(u, k) == user:
+                        term = llvm.BlockTerminator(llvm.IncomingBlock(u, k))
+                        llvm.SetOperand(u, k, get_value(term, entry_index, rem))
+            else:
+                for k in range(llvm.NumOperands(u)):
+                    if llvm.GetOperand(u, k) == user:
+                        llvm.SetOperand(u, k, get_value(u, entry_index, rem))
+
+
 def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) -> dict:
     """Reads error names through one function over a compact table.
 
@@ -1069,23 +1343,45 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         if not table:
             raise _Skip("no error name table")
         names = _error_names(llvm, td, table)
+        _materialize_table_const_geps(llvm, ctx, td, table, len(names))
         plans, phis = [], {}
         for user in _users(llvm, table):
+            if llvm.IsAConstantExpr(user) and not _users(llvm, user):
+                continue
             if not llvm.IsAGEPInst(user) or llvm.NumOperands(user) != 2 or llvm.GetOperand(user, 0) != table:
+                fn_name, user_kind = _describe_table_user(llvm, user)
+                if fn_name:
+                    summary["function"] = fn_name
+                summary["user_kind"] = user_kind
                 raise _Skip("error name table used other than by indexing it")
             index = llvm.GetOperand(user, 1)
             index_type = llvm.TypeOf(index)
             if llvm.ABISize(td, llvm.GEPSourceType(user)) != 16 or llvm.TypeKind(index_type) != INTEGER or llvm.IntWidth(index_type) != 64:
+                fn_name, user_kind = _describe_table_user(llvm, user)
+                if fn_name:
+                    summary["function"] = fn_name
+                summary["user_kind"] = user_kind
                 raise _Skip("unexpected error name index")
-            reads = _entry_reads(llvm, user, allow_phi=True)
-            plans.append((user, index, reads))
+            try:
+                reads = _entry_reads(llvm, user, allow_phi=True, allow_select=True)
+                sel_plan = _select_plan(llvm, user, reads[5], reads[6])
+                if sel_plan is not None and any(reads[i] for i in (0, 1, 3, 4, 7, 8)):
+                    raise _Skip("error name entry used other than by reading it")
+            except _Skip as reason:
+                summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(user)))
+                raise reason
+            plans.append((user, index, reads, sel_plan))
             for phi in reads[3]:
                 phis[phi] = None
         for phi in phis:
             # The merged pointer must itself be read only as an entry.
-            _entry_reads(llvm, phi, allow_phi=False)
+            try:
+                _entry_reads(llvm, phi, allow_phi=False)
+            except _Skip as reason:
+                summary["function"] = llvm.name(llvm.BlockParent(llvm.InstParent(phi)))
+                raise reason
     except _Skip as reason:
-        llvm.save(mod, output)
+        output.write_bytes(source.read_bytes())
         summary["skipped"] = str(reason)
         return summary
 
@@ -1105,10 +1401,52 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         llvm.SetAlignment(llvm.BuildStore(builder, name, slot), 8)
         length_at = llvm.BuildGEP2(builder, i8, slot, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
         llvm.SetAlignment(llvm.BuildStore(builder, length, length_at), 8)
+        return length_at
 
-    slots = {phi: new_slot(phi) for phi in phis}
-    for gep, index, (name_loads, length_loads, length_fields, gep_phis, gep_calls) in plans:
-        call_slot = new_slot(gep) if gep_calls else None
+    for (
+        gep,
+        index,
+        (
+            name_loads,
+            length_loads,
+            length_fields,
+            gep_phis,
+            gep_calls,
+            entry_selects,
+            length_selects,
+            gep_length_phis,
+            gep_length_calls,
+        ),
+        sel_plan,
+    ) in plans:
+        if sel_plan is not None:
+            first_sel, cond, picks_true = sel_plan
+            slot = new_slot(first_sel)
+            llvm.PositionBefore(builder, first_sel)
+            zero = llvm.ConstInt(i64, 0, 0)
+            # When the select takes the other pointer, `index` may not be read
+            # in the original program; index 0 is always in bounds in the offset table.
+            safe_index = (
+                llvm.BuildSelect(builder, cond, index, zero, b"")
+                if picks_true
+                else llvm.BuildSelect(builder, cond, zero, index, b"")
+            )
+            call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(safe_index), 1, b"")
+            name = llvm.BuildExtractValue(builder, call, 0, b"")
+            length = llvm.BuildExtractValue(builder, call, 1, b"")
+            length_at = store_pair(slot, name, length)
+            arm = 1 if picks_true else 2
+            for sel in entry_selects:
+                llvm.SetOperand(sel, arm, slot)
+            for sel, _ in length_selects:
+                llvm.SetOperand(sel, arm, length_at)
+            for field in length_fields:
+                llvm.Erase(field)
+            summary["spilled_reads"] += 1
+            llvm.Erase(gep)
+            continue
+        needs_slot = bool(gep_phis or gep_calls or gep_length_phis or gep_length_calls)
+        spill_slot = new_slot(gep) if needs_slot else None
         llvm.PositionBefore(builder, gep)
         call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
         name = llvm.BuildExtractValue(builder, call, 0, b"")
@@ -1119,22 +1457,27 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
         for load in length_loads:
             llvm.ReplaceAllUses(load, length)
             llvm.Erase(load)
-        for field in length_fields:
-            llvm.Erase(field)
-        for phi in gep_phis:
-            slot = slots[phi]
-            store_pair(slot, name, length)
-            for k in range(llvm.CountIncoming(phi)):
-                if llvm.IncomingValue(phi, k) == gep:
-                    llvm.SetOperand(phi, k, slot)
-            summary["spilled_reads"] += 1
-        if call_slot is not None:
-            store_pair(call_slot, name, length)
+        if spill_slot is not None:
+            length_at = store_pair(spill_slot, name, length)
+            for phi in gep_phis:
+                for k in range(llvm.CountIncoming(phi)):
+                    if llvm.IncomingValue(phi, k) == gep:
+                        llvm.SetOperand(phi, k, spill_slot)
+            for lphi, lf in gep_length_phis:
+                for k in range(llvm.CountIncoming(lphi)):
+                    if llvm.IncomingValue(lphi, k) == lf:
+                        llvm.SetOperand(lphi, k, length_at)
             for passing in gep_calls:
                 for k in range(llvm.NumOperands(passing) - 1):
                     if llvm.GetOperand(passing, k) == gep:
-                        llvm.SetOperand(passing, k, call_slot)
+                        llvm.SetOperand(passing, k, spill_slot)
+            for passing, lf in gep_length_calls:
+                for k in range(llvm.NumOperands(passing) - 1):
+                    if llvm.GetOperand(passing, k) == lf:
+                        llvm.SetOperand(passing, k, length_at)
             summary["spilled_reads"] += 1
+        for field in length_fields:
+            llvm.Erase(field)
         if name_loads or length_loads:
             summary["rewritten_reads"] += 1
         llvm.Erase(gep)
