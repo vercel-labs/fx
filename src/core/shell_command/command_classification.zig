@@ -33,7 +33,7 @@ const Redirection = enum {
     fn joins(self: Redirection, input: []const u8, i: usize) bool {
         return switch (input[i]) {
             '|' => self == .gt,
-            '&' => self == .gt or self == .lt or (self == .none and byteAfterContinuations(input, i + 1) == '>'),
+            '&' => self == .gt or self == .lt or (self == .none and lex.byteAfterContinuations(input, i + 1) == '>'),
             else => false,
         };
     }
@@ -48,13 +48,6 @@ const Redirection = enum {
         };
     }
 };
-
-/// The byte at `i` or after the line continuations there, or 0 at the end.
-fn byteAfterContinuations(input: []const u8, i: usize) u8 {
-    var next = i;
-    while (joinsLines(input, next)) next += 2;
-    return if (next < input.len) input[next] else 0;
-}
 
 /// Whether the backslash at `i` is followed by a newline: the shell removes
 /// both before it reads words, so they join two lines into one.
@@ -267,7 +260,7 @@ pub fn terminal_exit_segment(command: []const u8) ?[]const u8 {
             '&' => return null,
             '|' => {
                 // The shell joins `|`, a line continuation, and `|` into `||`.
-                if (byteAfterContinuations(command, i + 1) == '|') return null;
+                if (lex.byteAfterContinuations(command, i + 1) == '|') return null;
                 if (redirection != .none) return null;
                 last_segment = null;
                 segment_start = i + 1;
