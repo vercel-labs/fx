@@ -817,6 +817,49 @@ test "command risk note sees a removal after an unspaced operator" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>out rm -rf /tmp/x").?);
 }
 
+test "command risk note sees a removal after a redirection in a skipped word" {
+    for ([_][]const u8{
+        "CI=a>&2 rm -rf /tmp/x",
+        "CI=a<&0 rm -rf /tmp/x",
+        "CI=a>&- rm -rf /tmp/x",
+        "CI=a>|out rm -rf /tmp/x",
+        "CI=a&>out rm -rf /tmp/x",
+        "CI=a&>>out rm -rf /tmp/x",
+        "env CI=a>&2 rm -rf /tmp/x",
+        "nice -5>&2 rm -rf /tmp/x",
+        "stdbuf -oL>&2 rm -rf /tmp/x",
+        "stdbuf -oL>|out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("CI=a>&2 git reset --hard").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("CI=a>&2 diff a b", 1, "").?);
+}
+
+test "command risk note sees a removal after a skipped word with a substitution" {
+    for ([_][]const u8{
+        "CI=$(echo a); rm -rf /tmp/x",
+        "CI=$(echo a);rm -rf /tmp/x",
+        "CI=$(echo a)&&rm -rf /tmp/x",
+        "CI=$(echo a)|rm -rf /tmp/x",
+        "CI=${X:-a}; rm -rf /tmp/x",
+        "CI=`echo a`; rm -rf /tmp/x",
+        "CI=a>out; rm -rf /tmp/x",
+        "env CI=$(echo a); rm -rf /tmp/x",
+        "CI=$(echo a) CI=2;rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("CI=$(echo a); git reset --hard").?);
+}
+
+test "command risk note sees a removal after quoted nice and stdbuf arguments" {
+    for ([_][]const u8{ "nice -n '5 6';rm -rf /tmp/x", "nice -5' ';rm -rf /tmp/x", "stdbuf -o'L ';rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+}
+
 test "command risk note detects quoted su command payload" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'rm -rf /tmp'").?);
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c \"git reset --hard\"").?);

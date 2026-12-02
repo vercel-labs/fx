@@ -6,6 +6,7 @@ import pathlib
 import shlex
 import tempfile
 import types
+import time
 import unittest
 from unittest import mock
 
@@ -132,6 +133,19 @@ class LinuxPlatformTests(unittest.TestCase):
         toolchain.target = linux.X86_64.TARGET
         argv = linux._zig_cc_argv(toolchain, (self.root / "a.o",), self.root / "out")
         self.assertEqual("x86_64-linux", argv[argv.index("-target") + 1])
+
+    def test_elf_layout_fields_stay_on_their_line(self) -> None:
+        headers = CONTROL_HEADERS.replace("  Type:                              EXEC (Executable file)\n", "  Type:\n")
+        self.assertIsNone(linux.parse_elf_layout(headers, "", CONTROL_SECTIONS)["type"])
+
+    def test_elf_layout_reading_is_linear_on_blank_lines(self) -> None:
+        # An indent that may cross lines retries every later blank line from
+        # each line start, which is quadratic: seconds at this size.
+        start = time.perf_counter()
+        layout = linux.parse_elf_layout(" \n" * 40_000 + CONTROL_HEADERS, "", CONTROL_SECTIONS)
+        elapsed = time.perf_counter() - start
+        self.assertLess(elapsed, 2.0, f"took {elapsed:.2f} s")
+        self.assertEqual("AArch64", layout["machine"])
 
     def test_elf_layout_reads_the_static_control_contract(self) -> None:
         layout = linux.parse_elf_layout(CONTROL_HEADERS, "", CONTROL_SECTIONS)

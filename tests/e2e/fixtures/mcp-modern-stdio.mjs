@@ -365,7 +365,8 @@ function handle(message) {
               }
             : {}),
         },
-        instructions: "Use the modern echo tool.",
+        // FX_MCP_NO_INSTRUCTIONS=1 leaves the instructions out of the initialize result.
+        ...(process.env.FX_MCP_NO_INSTRUCTIONS === "1" ? {} : { instructions: "Use the modern echo tool." }),
       },
     };
     if (

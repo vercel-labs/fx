@@ -648,7 +648,7 @@ pub const ShortLine = struct {
 /// The first sentence of `description`, trimmed, and no longer than
 /// `max_bytes`, cut at a UTF-8 boundary and a word where it can be.
 pub fn shortLine(description: []const u8, max_bytes: usize) ShortLine {
-    const trimmed = std.mem.trim(u8, description, " \t\r\n");
+    const trimmed = std.mem.trim(u8, description, &std.ascii.whitespace);
     var end = trimmed.len;
     var index: usize = 0;
     while (index < trimmed.len) : (index += 1) {
@@ -843,6 +843,12 @@ test "a short line keeps the first sentence and cuts long ones at a word" {
     // A cut never splits a UTF-8 sequence.
     const unicode = shortLine("Ünïcödé ünïcödé ünïcödé ünïcödé", 9);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unicode.text));
+}
+
+test "a short line trims vertical tabs and form feeds as the rest of the menu does" {
+    try std.testing.expectEqualStrings("", shortLine("\x0b\x0c", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("\x0bReads a file.\x0c More.", 80).text);
+    try std.testing.expectEqualStrings("Reads a file.", shortLine("Reads a file.", 80).text);
 }
 
 fn fuzzMenu(_: void, smith: *std.testing.Smith) anyerror!void {

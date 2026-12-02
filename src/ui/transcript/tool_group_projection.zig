@@ -5831,7 +5831,7 @@ fn shellCallNeverRan(scratch: std.mem.Allocator, record: *const ToolDetailRecord
     if (record.outcome != .failed or !isShellCommandCall(scratch, record)) return false;
     if (record.invalid_field_count > 0) return true;
     const result = record.result orelse return false;
-    const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return false;
+    const correction = tool_result_errors.inspectTerminalActionFieldCorrection(result) catch return false;
     return correction != null;
 }
 
@@ -5850,7 +5850,7 @@ fn neverRanReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
         record.invalid_field_count
     else blk: {
         const result = record.result orelse return null;
-        const correction = tool_result_errors.inspectTerminalActionFieldCorrection(scratch, result) catch return null;
+        const correction = tool_result_errors.inspectTerminalActionFieldCorrection(result) catch return null;
         break :blk (correction orelse return null).invalid_field_count;
     };
     if (count == 0) return null;
@@ -5945,7 +5945,7 @@ pub fn extractProjectionFlagsFromResult(alloc: std.mem.Allocator, detail: *ToolD
     defer arena_state.deinit();
     const scratch = arena_state.allocator();
     if (detail.outcome == .failed and isShellCommandCall(scratch, detail)) {
-        if (tool_result_errors.inspectTerminalActionFieldCorrection(scratch, res) catch null) |correction| {
+        if (tool_result_errors.inspectTerminalActionFieldCorrection(res) catch null) |correction| {
             detail.invalid_field_count = @intCast(@min(correction.invalid_field_count, std.math.maxInt(u16)));
         }
     }
