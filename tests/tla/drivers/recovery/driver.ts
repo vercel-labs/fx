@@ -160,6 +160,8 @@ function opsFor(label: string, s: Model): Op[] {
     case "TimerFires": return [{ op: "wait" }];
     case "Crash": return [{ op: "exit" }];
     case "Close": return [{ op: "event", name: "closing" }, { op: "exit" }];
+    // fx acp's question had nobody to answer: fx closes the request as a close does.
+    case "Unanswered": return [{ op: "event", name: "closing" }, { op: "exit" }];
     case "Relaunch": return [{ op: "start", resume: true }];
     case "Yield": return [{ op: "event", name: "closing" }, { op: "exit" }];
     case "Continue": return [{ op: "start", resume: true, continues: true }];
