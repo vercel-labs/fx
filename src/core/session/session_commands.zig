@@ -1,5 +1,4 @@
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -20,7 +19,6 @@ const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -181,6 +179,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => {},
         }
     }
@@ -1320,7 +1319,7 @@ pub fn Commands(comptime App: type) type {
         /// opened the picker for a subagent (`openModelPickerForAgent`).
         fn restoreCardModelPickerDraft(app: *App) void {
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while

@@ -29,6 +29,7 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const session_event = @import("session_event.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -405,15 +406,16 @@ pub const Cursor = struct {
 };
 
 fn openCacheFile(dir: *io_mod.VerifiedDir, mode: std.Io.Dir.OpenFileOptions.Mode) !std.Io.File {
-    var file = try dir.dir.openFile(io_mod.getIo(), file_name, .{
-        .mode = mode,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    });
+    var file = switch (mode) {
+        .read_only => io_mod.openExistingReadOnlyRegularFile(dir.dir, file_name, .no_follow),
+        .read_write, .write_only => io_mod.openExistingRegularFile(dir.dir, file_name, mode),
+    } catch |err| switch (err) {
+        error.DurablePathUnsafe => return error.HistoryCacheUnsafe,
+        else => return err,
+    };
     errdefer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    if (stat.kind != .file or stat.nlink != 1) return error.HistoryCacheUnsafe;
+    if (stat.nlink != 1) return error.HistoryCacheUnsafe;
     if (mode == .read_write and stat.permissions.toMode() & 0o777 != 0o600)
         return error.HistoryCachePermissionsUnsupported;
     return file;
@@ -442,6 +444,38 @@ fn copyFixtureSession(alloc: Allocator, dir: std.Io.Dir) ![]u8 {
     errdefer alloc.free(log);
     try dir.writeFile(io, .{ .sub_path = "events.jsonl", .data = log });
     return log;
+}
+
+test "FXC-2762: a FIFO history cache is refused at once, and its open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fifo = try arena.dupeSentinel(u8, try std.Io.Dir.path.join(arena, &.{ root, file_name }), 0);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    var dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    const opened = openCacheFile(&dir, .read_only);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.HistoryCacheUnsafe, opened);
+}
+
+test "FXC-2762: a regular history cache opens read-only through the regular-file helper" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = file_name, .data = "cache" });
+    var dir: io_mod.VerifiedDir = .{ .dir = tmp.dir };
+    var file = try openCacheFile(&dir, .read_only);
+    defer file.close(std.testing.io);
+    var buffer: [8]u8 = undefined;
+    const len = try file.readPositionalAll(std.testing.io, &buffer, 0);
+    try std.testing.expectEqualStrings("cache", buffer[0..len]);
 }
 
 test "history snapshot codec rejects a truncated payload" {

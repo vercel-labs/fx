@@ -3,12 +3,13 @@ const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const mod_program = @import("../shared/mod_program.zig");
+const durable_model = @import("../shared/durable_model.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_providers = 32;
 const max_models = 256;
 pub const max_id_bytes = 64;
-pub const max_model_bytes = 1024;
+pub const max_model_bytes = durable_model.max_bytes;
 const max_url_bytes = 2048;
 const max_env_bytes = 128;
 const max_json_bytes = 1024 * 1024;

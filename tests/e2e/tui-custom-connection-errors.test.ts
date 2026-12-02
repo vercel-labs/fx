@@ -1,7 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { completion, createConfiguredProviderFixture as fixture, neverAnswers } from "./fixtures/chat-completions";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
-import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { FAKE_GATEWAY_MODEL, TmuxSession, startFakeGateway, tmuxAvailable, shellQuote } from "./tmux-helpers";
 
 // The TUI reports a custom connection's wrong settings the way `fx ask` does:
 // the file, the setting's path, and what to do
@@ -19,6 +22,79 @@ async function waitForExit(tui: TmuxSession, message: string): Promise<string> {
   }
   return screen;
 }
+
+// A refused FX_GATEWAY_BASE_URL is named at startup as a warning note, and the TUI still opens. Every gateway
+// override points at the fake gateway or at a closed port, so no request leaves the machine.
+describe("TUI gateway base URL", () => {
+  function tuiEnv(
+    home: string,
+    gateway: ReturnType<typeof startFakeGateway>,
+    base: string | undefined,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-tui-gateway-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_PERMISSION_MODE: "auto",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_GATEWAY_BASE_URL: base,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    };
+  }
+
+  async function withHome(run: (home: string, gateway: ReturnType<typeof startFakeGateway>, workspace: string) => Promise<void>) {
+    const home = mkdtempSync(join(tmpdir(), "fx-tui-gateway-"));
+    const workspace = join(home, "workspace");
+    mkdirSync(workspace);
+    const gateway = startFakeGateway([]);
+    try {
+      await run(home, gateway, workspace);
+    } finally {
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }
+
+  test.skipIf(!tmuxAvailable())("a refused FX_GATEWAY_BASE_URL is named at startup, and the TUI still opens", async () => {
+    await withHome(async (home, gateway, workspace) => {
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, "https://example.com/v1"), width: 240, height: 30 });
+        await tui.waitForText("FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address", 20000);
+        await tui.waitForComposer(15000);
+      } finally {
+        await tui?.kill();
+      }
+    });
+  }, 60000);
+
+  async function expectNoGatewayWarning(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
+    await withHome(async (home, gateway, workspace) => {
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({ cwd: workspace, env: tuiEnv(home, gateway, base(gateway)), width: 240, height: 30 });
+        await tui.waitForComposer(15000);
+        expect(await tui.captureFullScrollback()).not.toContain("FX_GATEWAY_BASE_URL=");
+      } finally {
+        await tui?.kill();
+      }
+    });
+  }
+
+  test.skipIf(!tmuxAvailable())("a loopback FX_GATEWAY_BASE_URL shows no gateway warning at startup", async () => {
+    await expectNoGatewayWarning((gateway) => gateway.baseUrl);
+  }, 60000);
+
+  test.skipIf(!tmuxAvailable())("an unset FX_GATEWAY_BASE_URL shows no gateway warning at startup", async () => {
+    await expectNoGatewayWarning(() => undefined);
+  }, 60000);
+});
 
 describe("TUI custom connection errors", () => {
   test.skipIf(!tmuxAvailable())("startup with a refused setting names the setting and what to do", async () => {

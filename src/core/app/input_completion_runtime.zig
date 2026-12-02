@@ -657,7 +657,7 @@ pub fn CompletionRuntime(comptime App: type) type {
             return app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) != null;
         }
 
-        fn copyReplies(agent: *AppAgent, buffer: *[3][]const u8) []const []const u8 {
+        fn copyReplies(agent: *AppAgent, buffer: [][]const u8) []const []const u8 {
             if (comptime agents.hasAgentField(App, "session")) {
                 if (comptime @hasDecl(@TypeOf(agent.session), "copyReplies")) return agent.session.copyReplies(buffer);
             }
@@ -667,14 +667,14 @@ pub fn CompletionRuntime(comptime App: type) type {
         pub fn copyPickerStale(app: *App, agent: *AppAgent) bool {
             const picker = &app.input_runtime.picker;
             if (picker.copy_snapshot_count == null) return false;
-            var buffer: [3][]const u8 = undefined;
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             return !picker.reconcileCopySnapshot(@intFromPtr(agent), copyReplies(agent, &buffer));
         }
 
         /// Labels borrow picker storage until the next call or picker deinit.
         pub fn copyPickerCompletions(app: *App, agent: *AppAgent) ![]const []const u8 {
             const query = app.input_runtime.picker.activeCopyPickerQuery(&app.input_runtime.edit_state) orelse return &.{};
-            var replies: [3][]const u8 = undefined;
+            var replies: [picker_state.max_copy_replies][]const u8 = undefined;
             const found = copyReplies(agent, &replies);
             if (!app.input_runtime.picker.reconcileCopySnapshot(@intFromPtr(agent), found)) return &.{};
             const picker = &app.input_runtime.picker;
@@ -1480,18 +1480,18 @@ pub fn CompletionRuntime(comptime App: type) type {
         /// agent's model, not the one on screen (`app.model_choice_target`).
         /// `reason` names the opener in the traces of what it closes.
         pub fn openModelPickerForAgent(app: *App, agent: *AppAgent, reason: []const u8) !void {
-            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             // The picker borrows the composer as its query box. The person's
             // draft goes back when the pick or the close is done, so a choice
             // made for a subagent never costs them what they typed.
             if (comptime @hasField(App, "input_runtime")) {
-                // A Ctrl+P flow gives its draft back as its menus close, so
-                // the draft set aside below is the person's and not the
-                // catalog's query. A card picker already open keeps the draft
-                // it set aside.
+                // A model picker already open gives its draft back as the
+                // menus close, so the draft set aside below is the person's
+                // and not a picker's query.
                 closeComposerMenusForPicker(app, reason);
-                app.input_runtime.stashModelPickerDraft();
+                app.input_runtime.setDraftAsideForModelPicker(.agent_choice);
             }
+            // After the close, which lets go of an earlier picker's agent.
+            if (comptime @hasField(App, "model_choice_target")) app.model_choice_target = agent;
             try openCurrentModelPicker(app);
         }
 
@@ -1843,7 +1843,7 @@ pub fn CompletionRuntime(comptime App: type) type {
 test "copy picker keeps no copy of the replies it lists" {
     const TestSession = struct {
         replies: []const []const u8,
-        pub fn copyReplies(self: *const @This(), out: *[3][]const u8) []const []const u8 {
+        pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
             @memcpy(out[0..self.replies.len], self.replies);
             return out[0..self.replies.len];
         }
@@ -1873,7 +1873,7 @@ test "copy picker keeps no copy of the replies it lists" {
 test "copy picker caches labels until the snapshot resets" {
     const TestSession = struct {
         replies: []const []const u8,
-        pub fn copyReplies(self: *const @This(), out: *[3][]const u8) []const []const u8 {
+        pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
             @memcpy(out[0..self.replies.len], self.replies);
             return out[0..self.replies.len];
         }
@@ -1916,7 +1916,7 @@ test "copy picker caches labels until the snapshot resets" {
 test "copy picker lists and filters the selected agent replies" {
     const TestSession = struct {
         replies: []const []const u8,
-        pub fn copyReplies(self: *const @This(), out: *[3][]const u8) []const []const u8 {
+        pub fn copyReplies(self: *const @This(), out: [][]const u8) []const []const u8 {
             @memcpy(out[0..self.replies.len], self.replies);
             return out[0..self.replies.len];
         }

@@ -7,7 +7,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const builtin_tools_built = build_options.builtin_tools;
 const agent_stream_provider = @import("../agent/stream_provider.zig");
-const auth_runtime = @import("../auth/auth_runtime.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
@@ -22,11 +21,9 @@ const tool_contracts = @import("../agent/runtime/tool_contracts.zig");
 const result_commit = @import("result_commit.zig");
 const vision_executor = @import("../agent/runtime/vision_executor.zig");
 const image_provider = @import("../agent/runtime/image_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const change_tracker = @import("../workspace/change_tracker.zig");
 const diff_mod = @import("../output/diff.zig");
-const file_mutation = @import("file_mutation.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const hooks = @import("../hooks/hooks.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
@@ -39,7 +36,6 @@ const command_admission = @import("../permissions/command_admission.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const pathing = @import("../workspace/pathing.zig");
 const execution_router = @import("../execution/router.zig");
-const skill_runtime = @import("../skills/skill_runtime.zig");
 const subagent_model_contract = @import("../subagent/model_contract.zig");
 const subagent_refusal = @import("../subagent/refusal.zig");
 const subagent_tool_host = @import("../subagent/tool_host.zig");
@@ -48,7 +44,6 @@ const session_runtime = @import("../session/session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const session_child_store = @import("../session/session_child_store.zig");
 const command_replay_store = @import("../session/command_replay_store.zig");
-const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const mcp_access_policy = @import("../mcp/access_policy.zig");
@@ -79,8 +74,8 @@ const web_fetch_artifacts = @import("../session/web_fetch_artifacts.zig");
 const types = @import("../shared/types.zig");
 const model_provider = @import("../config/model_provider.zig");
 const provider_set = @import("../gateway/provider_set.zig");
-const credential_authority = @import("../auth/credential_authority.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const execution_memory = @import("../agent/execution_memory.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const test_builtin_tools = if (builtin.is_test)
     @import("../../builtins/tools.zig")
@@ -1406,7 +1401,7 @@ const BridgeCallRow = struct {
             .reconciles_provisional_call_id = null,
             .tool_name = self.tool,
             .activity_kind = .mcp,
-            .arguments_json = if (arguments_json.len <= max_argument_bytes) try text_utils.maskSecrets(arena, arguments_json) else null,
+            .arguments_json = if (arguments_json.len <= max_argument_bytes) try execution_memory.redactToolArgumentsJson(arena, self.tool, arguments_json) else null,
         } });
         try self.publisher.push(.{ .progress = .{
             .id = self.id,
@@ -1677,6 +1672,45 @@ test "a bridge call's row ends, then keeps its shell call, tool, and outcome for
     var rowless_state = McpCallBridgeState{ .runtime = ok_runtime.context() };
     _ = try runBridgeCall(@ptrCast(&rowless_state), arena, "fx-mcp-call-10", "mcp_fs_read", secret_arguments, .{}, &cancel);
     try std.testing.expectEqual(@as(usize, 2), rows.saved.items.len);
+}
+
+test "a bridge call's row gets its arguments masked by their JSON strings, so a host can still read them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Rows = struct {
+        arena: Allocator,
+        started: ?[]const u8 = null,
+
+        fn push(raw: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .authoritative_started) {
+                self.started = try self.arena.dupe(u8, event.authoritative_started.arguments_json orelse return error.TestExpectedArguments);
+            }
+        }
+
+        fn save(_: *anyopaque, _: types.BridgeCallRecord) anyerror!void {}
+    };
+    var rows: Rows = .{ .arena = arena };
+    var marker: u8 = 0;
+    var runtime = TestRuntime{ .mcp_ctx = @ptrCast(&marker), .mcp_call_tool = McpFixture.callOk };
+    defer runtime.deinit(std.testing.allocator);
+    const publisher: ToolLifecyclePublisher = .{ .context = @ptrCast(&rows), .push_fn = Rows.push, .save_bridge_call_fn = Rows.save };
+    var cancel: std.atomic.Value(bool) = .init(false);
+    // A quoted secret after a key name, which a text mask cut at the `\` of
+    // its `\"`, closing the JSON string early, and a credential's own key.
+    const arguments =
+        \\{"query":"echo ok\nAPI_KEY=\"FAKEVALUE11111\" ./deploy.sh","token":"FAKEVALUE22222"}
+    ;
+    var ctx = runtime.context();
+    ctx.nested_tool_lifecycle = publisher;
+    ctx.output_chunk_lifecycle_id = .{ .turn_id = 4, .call_id = "shell-call-1" };
+    var state = McpCallBridgeState{ .runtime = ctx };
+    _ = try runBridgeCall(@ptrCast(&state), arena, "fx-mcp-call-7", "mcp_fs_read", arguments, .{}, &cancel);
+    const started = rows.started orelse return error.TestExpectedStart;
+    errdefer std.debug.print("started arguments: {s}\n", .{started});
+    try std.testing.expect(try std.json.validate(arena, started));
+    try std.testing.expect(std.mem.find(u8, started, "FAKEVALUE") == null);
 }
 
 const RunCommandBackendState = struct {
@@ -6941,7 +6975,6 @@ test "run_command timeout returns model-visible failure" {
 
     const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
     const runtime_config = @import("../agent/runtime/config.zig");
-    const execution_memory = @import("../agent/execution_memory.zig");
     const session_codec = @import("../session/session_codec.zig");
 
     var cancel = std.atomic.Value(bool).init(false);

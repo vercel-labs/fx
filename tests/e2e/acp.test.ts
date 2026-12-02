@@ -5592,6 +5592,63 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // A refused FX_GATEWAY_BASE_URL is named once per process: a warning notice on the first session, none on the next.
+  async function acpGatewayWarningLines(
+    root: ReturnType<typeof createIsolatedRoot>,
+    env: Record<string, string | undefined>,
+  ): Promise<string[]> {
+    const client = await AcpClient.create({ cwd: root.workspace, env, args: ["acp"] });
+    try {
+      await client.request("initialize", { protocolVersion: 1, clientCapabilities: { session: { notices: {} } } }, 1);
+      for (const id of [2, 3]) {
+        const created = (await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, id)) as any;
+        expect(created.error).toBeUndefined();
+      }
+      return client.rawLines.filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    } finally {
+      await client.close();
+    }
+  }
+
+  test("ACP sends the refused FX_GATEWAY_BASE_URL warning once, as a warning notice on the first session", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-warning-");
+    const gateway = startFakeGateway([]);
+    try {
+      const lines = await acpGatewayWarningLines(root, {
+        ...fakeGatewayEnv(root, gateway),
+        FX_GATEWAY_BASE_URL: "https://example.com/v1",
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      });
+      expect(lines).toHaveLength(1);
+      const update = JSON.parse(lines[0]!).params.update;
+      expect(update.sessionUpdate).toBe("notice");
+      expect(update.severity).toBe("warning");
+      expect(update.title).toBe(
+        "FX_GATEWAY_BASE_URL=https://example.com/v1 is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+      );
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ACP shows no gateway warning for a loopback FX_GATEWAY_BASE_URL", async () => {
+    const root = createIsolatedRoot("fx-acp-gateway-quiet-");
+    const gateway = startFakeGateway([]);
+    try {
+      const lines = await acpGatewayWarningLines(root, {
+        ...fakeGatewayEnv(root, gateway),
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      });
+      expect(lines).toEqual([]);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   // An editor's MCP server is always loaded, so its tools are advertised to the
   // model on every turn, not found through toolbox. Full access ignores a deny
   // rule on one of them, as on every MCP path; ask and auto leave it out.
@@ -6791,6 +6848,107 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a long CJK reply in the history keeps a drifted reply's Han text from the client until its retry",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-cjk-history-");
+      const gateway = startFakeGateway([
+        // 4500 bytes of Han, so the 4096-byte probe cut falls inside a character.
+        fakeGatewaySse([
+          { type: "text-delta", id: "long-han", delta: "中文".repeat(750) },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+        // The English request's first answer: a Latin label, then Han text.
+        fakeGatewaySse([
+          { type: "text-delta", id: "drift", delta: "notes.txt: " },
+          { type: "text-delta", id: "drift", delta: "我会先检查锁文件和依赖清单。接下来我将检查项目中的锁文件及其对应的清单文件。" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        ]),
+        finalText("The file holds Chinese text."),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        const long = await noticeTurn(client, "请写一段很长的中文说明。");
+        expect(long.stopReason).toBe("end_turn");
+
+        const drifted = await noticeTurn(client, "What does this file say?");
+        expect(drifted.stopReason).toBe("end_turn");
+        expect(drifted.messages.map((message) => message.text).join("")).toBe("The file holds Chinese text.");
+        expect(gateway.requests).toHaveLength(3);
+        expect(gateway.requests[2]!.body).toContain("The previous candidate used a different language");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
+    "an English reply with a character across byte 4096 streams its first chunk before the reply completes",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-stream-cut-");
+      // A 4089-byte code block, then a 3-byte dash that byte 4096 cuts through.
+      const firstChunk = "```\n" + "x".repeat(4080) + "\n```\nHello—" + " More English prose arrives early.";
+      const firstChunkSeen = deferred<void>();
+      const encoder = new TextEncoder();
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            new ReadableStream({
+              async start(controller) {
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "cut", delta: firstChunk })}\n\n`));
+                // The rest waits until the client has the first chunk, so a reply held until completion never finishes.
+                await firstChunkSeen.promise;
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "text-delta", id: "cut", delta: " Final chunk after the first." })}\n\n`));
+                controller.enqueue(encoder.encode(`data: ${JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" } })}\n\ndata: [DONE]\n\n`));
+                controller.close();
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          ),
+      ]);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await startNoticeSession(client, root.workspace, {});
+
+        const promptId = 4242;
+        client.send({
+          jsonrpc: "2.0",
+          id: promptId,
+          method: "session/prompt",
+          params: { prompt: [{ type: "text", text: "The lockfile is broken again." }] },
+        });
+        const chunks: string[] = [];
+        let promptResult: any = null;
+        const deadline = Date.now() + TIMEOUT;
+        while (promptResult === null && Date.now() < deadline) {
+          const message = await client.readLine(Math.min(10_000, Math.max(1_000, deadline - Date.now()))) as any;
+          if (message.id === promptId) {
+            promptResult = message;
+          } else if (message.method === "session/update" && message.params?.update?.sessionUpdate === "agent_message_chunk") {
+            chunks.push(String(message.params.update.content?.text ?? ""));
+            firstChunkSeen.resolve();
+          }
+        }
+        expect(promptResult?.result?.stopReason).toBe("end_turn");
+        expect(chunks.length).toBeGreaterThanOrEqual(2);
+        expect(chunks.join("")).toContain("Hello—");
+        expect(chunks.join("")).toContain("Final chunk after the first.");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "a turn-ending response-language failure reaches an editor that shows notices as an agent message, not a notice",
     async () => {
       const root = createIsolatedRoot("fx-acp-turn-ending-language-");
@@ -7339,7 +7497,7 @@ describe("acp: model-independent", () => {
         // v2 keeps the prompt as one setting in the session's own log
         // (D46): nothing beside the log can go bad on its own.
         const log = readFileSync(join(root.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
-        const prompts = log.trimEnd().split("\n").map((line) => JSON.parse(line))
+        const prompts = parseCompleteJsonlLines<any>(log)
           .filter((line) => line.kind === "set" && line.key === "client_prompt");
         expect(prompts).toHaveLength(1);
         expect(JSON.stringify(prompts[0].value)).toContain(marker);
@@ -8149,9 +8307,7 @@ describe("acp: model-independent", () => {
         expect(afterWithdraw.responses.get(13)!.error.code).toBe(-32600);
 
         const log = readFileSync(join(sessionDir(root.home, sessionId), "log.jsonl"), "utf8");
-        const kinds = log.trimEnd().split("\n")
-          .filter((line) => line.length > 0)
-          .map((line) => JSON.parse(line).kind);
+        const kinds = parseCompleteJsonlLines<any>(log).map((line) => line.kind);
         expect(kinds).toContain("input_accepted");
         expect(kinds).toContain("input_withdrawn");
 
@@ -10168,6 +10324,9 @@ describe("acp: model-independent", () => {
     { name: "takes", input: "http://[::1]:8080/x", refused: false },
     { name: "refuses", input: "https://[]/x", refused: true },
     { name: "refuses", input: "http://[::1]evil.test:8080/x", refused: true },
+    // `std.Uri` also keeps a space or a control character.
+    { name: "refuses", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
+    { name: "refuses", input: "https://example.test/my path", refused: true },
   ]) {
     test(
       `an editor's answer ${JSON.stringify(row.input)} in a uri field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,

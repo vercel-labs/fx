@@ -26,7 +26,7 @@ import {
 } from "../evals/eval-helpers";
 import { liveVercelChildEnv } from "../evals/live-vercel-runner";
 import { completion, createConfiguredProviderFixture, neverAnswers } from "./fixtures/chat-completions";
-import { firstCompleteJsonlLine, parseCompleteJsonlLines } from "./saved-sessions";
+import { firstCompleteJsonlLine, parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 import { rootSessionIds, savedSessionIds, storeRoot } from "./saved-sessions";
 import {
   buildObservedCommand,
@@ -1322,6 +1322,23 @@ test("firstCompleteJsonlLine reads line 1 only once it is complete", () => {
   expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq":2}\n')).toEqual({ seq: 1 });
   expect(firstCompleteJsonlLine<{ seq: number }>('{"seq":1}\n{"seq')).toEqual({ seq: 1 });
   expect(() => firstCompleteJsonlLine('{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines reads 3 complete lines as 3, and an empty text as none", () => {
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\n{"seq":2}\n{"seq":3}\n').map((line) => line.seq)).toEqual([1, 2, 3]);
+  expect(parseEndedJsonlLines("")).toEqual([]);
+});
+
+test("parseEndedJsonlLines throws on a torn last line and names its text", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":2}\n{"seq":3}\n{"seq":4,"ki')).toThrow(JSON.stringify('{"seq":4,"ki'));
+});
+
+test("parseEndedJsonlLines throws on a damaged complete line", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":\n')).toThrow();
+});
+
+test("parseEndedJsonlLines skips a blank CRLF line as parseCompleteJsonlLines does", () => {
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {

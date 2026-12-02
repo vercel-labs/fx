@@ -1,6 +1,5 @@
 const std = @import("std");
 const toolbox = @import("../tooling/toolbox.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -26,7 +25,6 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
-const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -59,15 +57,11 @@ const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
 const recovery_policy = @import("../recovery/recovery.zig");
@@ -96,7 +90,6 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -109,7 +102,6 @@ const tool_runtime = @import("../tooling/tool_runtime.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -1952,7 +1944,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {
-            try notice_writer.writer.print("fx ask: note: {s}", .{text});
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx ask: config {s}: {s}",
@@ -2104,6 +2097,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .fast_mode = ctx.fast_mode,
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
+        presenter.?.command_rows = .{ .registry = ctx.toolRegistry(), .workspace_root = ctx.workspace_root };
         ctx.presenter = &presenter.?;
     }
 
@@ -2268,17 +2262,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     const context_history = try ctx.session.snapshotHistory(alloc);
     defer types.freeHistoryTurnSlice(alloc, context_history);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        ctx.session.agent.history.items,
-    );
-    defer alloc.free(root_user_intent_context);
     ctx.active_turn_id = debug_trace.nextTurnId();
     ctx.user_turn_id = ctx.active_turn_id;
 
     const job: worker_runtime.QueuedPrompt = .{
         .turn_id = ctx.active_turn_id,
+        // The user gave `fx ask` this prompt. A report's turn after it takes
+        // the report's author.
+        .author = .user,
         .prompt = owned_prompt,
         .images = current_images,
         .authorized_image_catalog = authorized_image_catalog,
@@ -2291,7 +2282,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .history = context_history,
         .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
@@ -7507,6 +7497,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     // worker frees what it queues with `std.heap.c_allocator`.
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
+        .author = .child,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -11138,11 +11129,11 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         try deps.append_turn_piece.?(deps.ctx, .{
             .user = .{ .text = @constCast("resume me") },
             .execution = .{},
-            .recovery_record = .{ .save = rec1 },
+            .recovery_record = .{ .save = .{ .record = rec1 } },
         });
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
         try std.testing.expect(try save_rec(deps.ctx, .clear));
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
     }
 
     var reopened_store = try session_adapter.Store.open(alloc, home);

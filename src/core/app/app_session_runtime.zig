@@ -3883,9 +3883,10 @@ pub fn Runtime(comptime App: type) type {
         pub fn reportProgramResume(app: *App) void {
             if (comptime (!@hasField(App, "program_resume") or !@hasDecl(App, "programResumeToken"))) return;
             const token = App.programResumeToken() orelse return;
-            const session_id = savedSessionId(&app.main_agent) orelse return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse return;
+            const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
-            const folder = sessionFolderRealPath(app.alloc, &app.main_agent) catch |err| blk: {
+            const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
                 debug_trace.logf("program_resume", "reason=folder_unavailable err={s}", .{@errorName(err)});
                 break :blk null;
             };
@@ -3909,7 +3910,11 @@ pub fn Runtime(comptime App: type) type {
                 debug_trace.logf("rex_rule", "outcome={s}", .{@tagName(outcome)});
                 return;
             }
-            app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rule", "notice dropped reason=no_open_instance", .{});
+                return;
+            };
+            app_worker_runtime.Runtime(App).pushSemanticNotice(app, agent, .{
                 .topic = "rex",
                 .tone = .information,
                 .body = "fx added its Rex resume rule",
@@ -3953,11 +3958,15 @@ pub fn Runtime(comptime App: type) type {
         /// and it copies what it keeps, so the arguments live in a scratch arena.
         fn startRexRule(app: *App, session_folder: []const u8) void {
             if (comptime !@hasField(App, "rex_rule")) return;
+            const agent = @import("app_agents_runtime.zig").Runtime(App).firstInstance(app) orelse {
+                debug_trace.logf("rex_rule", "start dropped reason=no_open_instance", .{});
+                return;
+            };
             const sessions_dir = std.Io.Dir.path.dirname(session_folder) orelse return;
             var scratch = std.heap.ArenaAllocator.init(app.alloc);
             defer scratch.deinit();
             const alloc = scratch.allocator();
-            const state_dir = rexStateDir(alloc, &app.main_agent) catch |err| {
+            const state_dir = rexStateDir(alloc, agent) catch |err| {
                 debug_trace.logf("rex_rule", "state dir unavailable err={s}", .{@errorName(err)});
                 return;
             };
@@ -13014,6 +13023,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     // A follow-up typed during the start capture interrupts the model, but
     // the capture keeps running.
     try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "follow-up"),
         .images = &.{},
         .model = try alloc.dupe(u8, "model"),
@@ -14547,6 +14557,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     worker.direct_steering_closed = true;
     try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     try worker.postMail(alloc, .{
+        .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -14697,6 +14708,7 @@ fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
 
 fn eb03MakeQueuedPrompt(alloc: Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -16005,6 +16017,172 @@ test "eb03: failed restore notice still withdraws accepted inputs" {
     var remaining = try app.agent().session_persistence.v2.?.pendingAcceptedInputs(alloc);
     defer remaining.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), remaining.ids.len);
+}
+
+test "a resume report names the first open instance's session once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const ui_program_resume = @import("../../ui/terminal/program_resume.zig");
+    const Session = struct {
+        id_text: []const u8,
+
+        pub fn saved(_: *const @This()) bool {
+            return true;
+        }
+
+        pub fn id(self: *const @This()) []const u8 {
+            return self.id_text;
+        }
+
+        pub fn folderPath(_: *const @This(), _: std.mem.Allocator) ![]u8 {
+            return error.FolderUnavailable;
+        }
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        program_resume: ui_program_resume.Reporter = .{},
+        written: std.ArrayList(u8) = .empty,
+
+        pub fn programResumeToken() ?[]const u8 {
+            return "fx-test-resume-token-0123456789";
+        }
+
+        pub fn programResumeExecutable(_: anytype) ?[]const u8 {
+            return "/Users/example/bin/fx";
+        }
+
+        pub fn writeProgramResume(self: *@This(), bytes: []const u8) void {
+            self.written.appendSlice(self.alloc, bytes) catch unreachable;
+        }
+    };
+    var second: Child = .{ .agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "second-session" } } } };
+    var app: FakeApp = .{
+        .main_agent = .{ .session_persistence = .{ .v2 = .{ .id_text = "first-session" } } },
+        .instances = .{ .first_open = false },
+    };
+    defer app.child_agents.deinit(alloc);
+    defer app.written.deinit(alloc);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).reportProgramResume(&app);
+
+    // The report carries its resume argument in base64, so the test looks for each ID's base64.
+    const base64 = std.base64.standard.Encoder;
+    var second_b64: [base64.calcSize("second-session".len)]u8 = undefined;
+    var first_b64: [base64.calcSize("first-session".len)]u8 = undefined;
+    _ = base64.encode(&second_b64, "second-session");
+    _ = base64.encode(&first_b64, "first-session");
+    try std.testing.expect(std.mem.find(u8, app.written.items, &second_b64) != null);
+    try std.testing.expect(std.mem.find(u8, app.written.items, &first_b64) == null);
+}
+
+test "the Rex resume rule notice reaches the open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const Outcome = enum { added, unchanged };
+    const RexRule = struct {
+        outcome: ?Outcome = null,
+
+        pub fn takeOutcome(self: *@This()) ?Outcome {
+            const outcome = self.outcome;
+            self.outcome = null;
+            return outcome;
+        }
+    };
+    const Child = struct { agent: agents.Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_rule: RexRule = .{},
+    };
+    var second: Child = .{ .agent = .{} };
+    var app: FakeApp = .{ .instances = .{ .first_open = false }, .rex_rule = .{ .outcome = .added } };
+    defer app.child_agents.deinit(alloc);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).noticeRexRule(&app);
+
+    try std.testing.expect(!app.main_agent.worker.hasPendingEvents());
+    var events = second.agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings("fx added its Rex resume rule", events.items[0].semantic_notice.body);
+}
+
+test "the Rex resume rule notice is dropped, and main takes none, when no instance is open" {
+    const alloc = std.testing.allocator;
+    const Outcome = enum { added, unchanged };
+    const RexRule = struct {
+        outcome: ?Outcome = null,
+
+        pub fn takeOutcome(self: *@This()) ?Outcome {
+            const outcome = self.outcome;
+            self.outcome = null;
+            return outcome;
+        }
+    };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        main_agent: agents.Agent = .{},
+        child_agents: std.ArrayList(*struct { agent: agents.Agent }) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_rule: RexRule = .{},
+    };
+    var app: FakeApp = .{ .instances = .{ .first_open = false }, .rex_rule = .{ .outcome = .added } };
+    defer app.child_agents.deinit(alloc);
+
+    Runtime(FakeApp).noticeRexRule(&app);
+
+    try std.testing.expect(!app.main_agent.worker.hasPendingEvents());
+}
+
+test "the Rex rule takes its state folder from the first open instance once the first instance has closed" {
+    const alloc = std.testing.allocator;
+    const Session = struct {
+        store: struct { home: []const u8 },
+    };
+    const Agent = struct {
+        role: agents.Role = .instance,
+        session_persistence: struct { v2: ?Session = null } = .{},
+    };
+    const Child = struct { agent: Agent };
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        workspace_root: []const u8 = "/Users/example/project",
+        main_agent: Agent = .{},
+        child_agents: std.ArrayList(*Child) = .empty,
+        instances: struct { first_open: bool = true } = .{},
+        rex_resume_rule_enabled: bool = false,
+        rex_rule: struct {
+            state_dir: ?[]u8 = null,
+
+            pub fn start(self: *@This(), start_alloc: std.mem.Allocator, args: @import("../rex_rule/installer.zig").StartArgs) void {
+                self.state_dir = start_alloc.dupe(u8, args.state_dir) catch unreachable;
+            }
+        } = .{},
+    };
+    var second: Child = .{ .agent = .{ .session_persistence = .{ .v2 = .{ .store = .{ .home = "/Users/example/.fx" } } } } };
+    var app: FakeApp = .{ .instances = .{ .first_open = false } };
+    defer app.child_agents.deinit(alloc);
+    defer if (app.rex_rule.state_dir) |dir| alloc.free(dir);
+    try app.child_agents.append(alloc, &second);
+
+    Runtime(FakeApp).startRexRule(&app, "/Users/example/.fx/sessions/second-session");
+
+    const expected = try profile_paths.rootPath(alloc, "/Users/example/.fx", &.{Runtime(FakeApp).rex_state_dir_name});
+    defer alloc.free(expected);
+    try std.testing.expect(app.rex_rule.state_dir != null);
+    try std.testing.expectEqualStrings(expected, app.rex_rule.state_dir.?);
 }
 
 test "app_session_runtime says again that persistence is degraded when the warning could not be written" {

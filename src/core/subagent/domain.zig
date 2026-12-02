@@ -265,6 +265,19 @@ test "captured admission owns independent authority slices" {
     try std.testing.expectEqualStrings("read_file", snapshot.tool_names[0]);
 }
 
+test "a subagent model override of exactly the durable model bound is admitted" {
+    const alloc = std.testing.allocator;
+    const bound_model: [1024]u8 = @splat('m');
+    var snapshot = try captureAdmission(alloc, .{
+        .parent_id = "01J00000000000000000000000",
+        .source_id = "01J00000000000000000000000",
+        .model = &bound_model,
+        .effort = .auto,
+    });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(bound_model.len, snapshot.model.len);
+}
+
 test "a subagent model override up to the durable model bound is admitted and a longer one is refused" {
     const alloc = std.testing.allocator;
     const accepted_model: [300]u8 = @splat('m');

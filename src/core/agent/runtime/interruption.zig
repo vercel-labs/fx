@@ -467,6 +467,7 @@ test "eb03: persistInterruptedTurnOnce and persistFailedPartialTurnOnce carry jo
     const deps = fake.deps();
 
     const job: QueuedPrompt = .{
+        .author = .user,
         .turn_id = 1,
         .input_id = 91,
         .prompt = @constCast("interrupted prompt"),

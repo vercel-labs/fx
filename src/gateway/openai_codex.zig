@@ -6,6 +6,7 @@ const secret = @import("../core/auth/secret.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const types = @import("../core/shared/types.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
@@ -48,7 +49,7 @@ pub const agent_stream_provider = stream_provider.Provider{
 };
 
 fn validateModel(model: []const u8) !void {
-    if (model.len == 0 or model.len > 1024) return error.InvalidOpenAICodexModel;
+    if (model.len == 0 or model.len > durable_model.max_bytes) return error.InvalidOpenAICodexModel;
     for (model) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidOpenAICodexModel;
     }

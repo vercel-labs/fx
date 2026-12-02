@@ -2901,7 +2901,7 @@ pub const Session = struct {
         // send, so a turn's first write already carries it
         // (`tests/tla/recovery/Resume.tla` CrashLoopAsks).
         var tail: std.ArrayList(sm.Event) = .empty;
-        if (try self.recoveryItem(a, record)) |piece| try tail.append(a, .{ .item = piece });
+        try self.appendRecoveryItems(a, &tail, record);
         if (!self.turn_open or start < pieces.encoded.len) {
             // A skip happens only before the first write, so `start` is 0 then.
             const written = try withoutSkipped(a, pieces.events, pieces.encoded, skip);
@@ -2994,8 +2994,10 @@ pub const Session = struct {
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const a = arena.allocator();
-        const piece = (try self.recoveryItem(a, record)) orelse return false;
-        _ = try self.write(&.{.{ .item = piece }});
+        var items: std.ArrayList(sm.Event) = .empty;
+        try self.appendRecoveryItems(a, &items, record);
+        if (items.items.len == 0) return false;
+        _ = try self.write(items.items);
         return true;
     }
 
@@ -3291,13 +3293,19 @@ pub const Session = struct {
         _ = try self.write(&.{.{ .item = .{ .type = model_recovery_type, .data = out.written() } }});
     }
 
-    fn recoveryItem(self: *Session, a: Allocator, record: types.RecoveryRecordWrite) !?sm.Piece {
+    /// The record's item, and after it, when the write goes before a send
+    /// fx made on its own, that send's `own_resend` item. The record keeps
+    /// the form every fx reads (`parseRecoveryRecord`).
+    fn appendRecoveryItems(self: *Session, a: Allocator, items: *std.ArrayList(sm.Event), record: types.RecoveryRecordWrite) !void {
         const bytes: []u8 = switch (record) {
-            .keep => return null,
-            .save => |value| try a.print("{{\"record\":\"{x}\"}}", .{&value}),
+            .keep => return,
+            .save => |value| try recoveryRecordData(a, value.record),
             .clear => try a.dupe(u8, "{\"record\":null}"),
         };
-        return try self.itemAs(a, recovery_type, bytes);
+        try items.append(a, .{ .item = try self.itemAs(a, recovery_type, bytes) });
+        if (record != .save) return;
+        const try_number = record.save.own_resend_try orelse return;
+        try items.append(a, .{ .item = try self.itemAs(a, own_resend_type, try a.print("{{\"try\":{d}}}", .{try_number})) });
     }
 
     /// The model request a crash or a close left unfinished in the newest
@@ -4130,7 +4138,7 @@ pub const Session = struct {
         refs[0] = hash_copy;
         return .{
             .type = item_type,
-            .data = try a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash_copy }),
+            .data = try blobRefData(a, hash_copy),
             .blobs = refs,
         };
     }
@@ -4581,18 +4589,17 @@ pub const Session = struct {
         const src = self.source();
         var lines: std.ArrayList(ReportLine) = .empty;
         var from: sm.From = .start;
-        // Set from the first line, the session's `session_created`.
-        var fork_seq: ?u64 = null;
+        // Set from line 1, the session's `session_created`, as `stateAt` reads it: a later one does not move it.
+        var fork_seq: u64 = 0;
         while (true) {
             var page = try src.read(arena, from, replay_page_lines);
             defer page.deinit();
             for (page.entries) |entry| {
                 const body = entry.body orelse continue;
-                if (fork_seq == null) fork_seq = switch (body) {
-                    .session_created => |created| if (created.forked_from) |origin| origin.seq else 0,
-                    else => 0,
-                };
-                if (entry.seq <= fork_seq.?) continue;
+                if (entry.seq == 1 and body == .session_created) {
+                    if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
+                }
+                if (entry.seq <= fork_seq) continue;
                 switch (body) {
                     .child_spawned => |line| try lines.append(arena, .{ .spawned = .{
                         .child = try arena.dupe(u8, line.child),
@@ -4608,12 +4615,9 @@ pub const Session = struct {
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
                         const data = try src.pieceData(arena, piece);
-                        const taken = std.json.parseFromSliceLeaky(ChildReportData, arena, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => {
-                                debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
-                                continue;
-                            },
+                        const taken = (try decodeChildReport(arena, data)) orelse {
+                            debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
+                            continue;
                         };
                         try lines.append(arena, .{ .taken = .{ .child = taken.child, .work_id = taken.work_id } });
                     },
@@ -7198,6 +7202,7 @@ noinline fn replay(
                     // nothing of what that turn continues. A request's recovery
                     // status (`saveModelRecovery`) decides nothing either.
                     const is_record = std.mem.eql(u8, piece.type, recovery_type) or
+                        std.mem.eql(u8, piece.type, own_resend_type) or
                         std.mem.eql(u8, piece.type, model_recovery_type);
                     if (!is_record) yield_item = false;
                     // The next turn's first piece is not its prompt: the held
@@ -7213,6 +7218,17 @@ noinline fn replay(
                     }
                     // The recovery module's record, which only a launch reads.
                     if (std.mem.eql(u8, piece.type, recovery_type)) continue;
+                    // fx sent the request again on its own: the failed call
+                    // before it says so in Ctrl+O, even if that send never
+                    // settled because fx died.
+                    if (std.mem.eql(u8, piece.type, own_resend_type)) {
+                        if (try parseOwnResend(pa, try src.pieceData(pa, piece))) |try_number| {
+                            builder.noteOwnResend(try_number);
+                        } else {
+                            debug_trace.logf("session", "event=sessions_v2_own_resend_unreadable session={s} dropped=retry_try", .{src.id});
+                        }
+                        continue;
+                    }
                     // A workspace capture, evidence beside the conversation (D98).
                     if (std.mem.eql(u8, piece.type, workspace_capture_type)) continue;
                     // A model request's recovery status, for reading the log.
@@ -7840,6 +7856,16 @@ const child_report_type = "child_report";
 
 const ChildReportData = struct { child: []const u8, work_id: []const u8 };
 
+/// The subagent and work a `child_report` item's data names, or null when
+/// it cannot be read. A newer fx's extra fields are ignored. Strings are in
+/// `a`.
+fn decodeChildReport(a: Allocator, data: []const u8) Allocator.Error!?ChildReportData {
+    return std.json.parseFromSliceLeaky(ChildReportData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
 /// The `child_report` item's data for `event`, or null when the piece
 /// carries no subagent report.
 fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]u8 {
@@ -7920,6 +7946,31 @@ const recovery_type = "recovery";
 /// failed, why, how long fx waited, and how it ended. No reader of the
 /// conversation reads it. Older builds drop the piece as an unknown item.
 const model_recovery_type = "model_recovery";
+
+/// `{"try":N}`: the send the write goes before is try N, which the recovery
+/// module made on its own after a failure. It follows that write's
+/// `recovery` item, so a resume names the failed call before it
+/// `retrying (try N)` even when fx died before the send settled. Older
+/// builds drop the piece as an unknown item.
+const own_resend_type = "own_resend";
+
+/// The try of an `own_resend` item, or null for one fx cannot read or one
+/// that names no try after the first. A newer fx's extra fields are
+/// ignored. Only running out of memory is an error.
+fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
+    const OwnResend = struct { @"try": u32 };
+    const parsed = json_decode.parseFromSliceLeaky(OwnResend, arena, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return if (parsed.@"try" > 1) parsed.@"try" else null;
+}
+/// A `recovery` item's data for a saved record, in the form
+/// `parseRecoveryRecord` reads. Owned by `a`.
+fn recoveryRecordData(a: Allocator, record: [32]u8) ![]u8 {
+    return a.print("{{\"record\":\"{x}\"}}", .{&record});
+}
+
 /// The bytes of a `recovery` piece's record; null for a cleared one or one
 /// that does not parse, which the recovery module treats as no record.
 fn parseRecoveryRecord(data: []const u8) ?[32]u8 {
@@ -8333,6 +8384,27 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
+/// What a `file_review` item's data holds: rows that pass the checks a
+/// tool result's rows do, or why it holds none, as the name of the parse
+/// error or the failed check.
+const FileReviewData = union(enum) {
+    review: FileReview,
+    invalid: []const u8,
+};
+
+/// The rows a `file_review` item's data holds. A newer fx's extra fields
+/// are ignored. Strings are in `a` or `data`.
+fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewData {
+    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = @errorName(err) },
+    };
+    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
+        return .{ .invalid = @errorName(err) };
+    };
+    return .{ .review = review };
+}
+
 /// Gives a replayed edit the rows its `file_review` item holds. A review
 /// that cannot be read, or matches no edit of the turn, is dropped and the
 /// edit keeps its preview.
@@ -8344,16 +8416,12 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
             return;
         },
     };
-    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, @errorName(err) });
+    const review = switch (try decodeFileReview(a, data)) {
+        .review => |value| value,
+        .invalid => |reason| {
+            debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, reason });
             return;
         },
-    };
-    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, @errorName(err) });
-        return;
     };
     if (!try builder.attachReviewLines(review.call_id, review.lifecycle_id, review.rows)) {
         debug_trace.logf("session", "event=sessions_v2_file_review_unmatched session={s} call_id={s} dropped=file_review", .{ src.id, review.call_id });
@@ -8363,6 +8431,12 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
 pub const unfinished_tool_output = continuation_rule.unfinished_call_output;
 const blob_ref_key = "$blob";
 const blob_ref_prefix = "{\"" ++ blob_ref_key ++ "\":\"";
+
+/// A large piece's data in the log: a reference to the blob that holds its
+/// bytes, in the form `blobRefOf` reads. Owned by `a`.
+fn blobRefData(a: Allocator, hash: []const u8) ![]u8 {
+    return a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash });
+}
 
 /// The blob a large piece's data refers to (`itemAs`), or null for a piece
 /// held inline. Borrows from `data`.
@@ -8560,6 +8634,48 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"call_id\":\"\",\"display_output\":\"x\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"\"}",
             "{\"call_id\":\"call-read\",\"display_output\":\"\\ud800\"}",
+            // An own resend, as v2 writes it, with a newer fx's extra field,
+            // and ones that name no try after the first or that fx cannot read.
+            "{\"try\":2}",
+            "{\"try\":3,\"future\":1}",
+            "{\"try\":1}",
+            "{\"try\":0}",
+            "{\"try\":-1}",
+            "{\"try\":4294967296}",
+            "{\"try\":true}",
+            "[]",
+            // Who wrote a message (`author`), as v2 writes it, one a newer
+            // fx could write, and ones fx reads as a subagent's.
+            "{\"by\":\"user\"}",
+            "{\"by\":\"parent\"}",
+            "{\"by\":\"someone_new\"}",
+            "{\"by\":\"user\",\"by\":\"parent\"}",
+            "{\"by\":\"\\u0075ser\"}",
+            // A request's recovery record, in upper case, cleared, and one
+            // that is not hex.
+            "{\"record\":\"abababababababababababababababababababababababababababababababab\"}",
+            "{\"record\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}",
+            "{\"record\":null}",
+            "{\"record\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}",
+            // A bridge call's record, one with an outcome this fx doesn't
+            // know, and one with a name to refuse.
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"github.search\",\"outcome\":\"completed\"}",
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\",\"outcome\":\"teleported\"}",
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\\u001b[2J\",\"outcome\":\"failed\"}",
+            // A cancelled command (D100), with a newer fx's extra field.
+            "{\"call_id\":\"call-cmd\",\"future\":1}",
+            // An edit's review rows, and ones to refuse.
+            "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}]}",
+            "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}",
+            "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"text\":\"\\ud800\"}]}",
+            // A continued turn's marker, and one fx reads as not extending.
+            "{\"extends\":true}",
+            "{\"extends\":\"yes\"}",
+            // A subagent report the history took.
+            "{\"child\":\"child-1\",\"work_id\":\"work-1\"}",
+            // A large piece's blob reference, and one a byte short.
+            "{\"$blob\":\"abababababababababababababababababababababababababababababababab\"}",
+            "{\"$blob\":\"abababababababababababababababababababababababababababababababa\"}",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
     });
 }
@@ -8601,6 +8717,40 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
         try std.testing.expect(display.display_output.len > 0 and display.display_output.len <= session_event.max_conversation_text_bytes);
         try std.testing.expect(std.unicode.utf8ValidateSlice(display.display_output));
     }
+    // An own resend names a try after the first.
+    if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |try_number| {
+        try std.testing.expect(try_number > 1);
+    }
+    const a = arena_state.allocator();
+    const data = buffer[0..len];
+    // An author item names a person only in JSON that reads; anything
+    // else is a subagent's.
+    if (try decodeAuthor(a, data) != .child) try std.testing.expect(try std.json.validate(a, data));
+    // A recovery record reads back the same from the form fx writes.
+    if (parseRecoveryRecord(data)) |record| {
+        try std.testing.expectEqual(record, parseRecoveryRecord(try recoveryRecordData(a, record)).?);
+    }
+    // A bridge call's record is one fx may show and could save again.
+    if (try decodeBridgeCall(a, data)) |record| {
+        try std.testing.expect(types.validBridgeCallRecord(record));
+        _ = try encodeBridgeCall(a, record);
+    }
+    // A cancelled command (D100) names one call, within the identity limit.
+    if (try decodeCancelledCommand(a, data)) |call_id| {
+        try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
+    }
+    // An edit's review rows pass the checks a tool result's rows do, and a
+    // review fx refuses says why.
+    switch (try decodeFileReview(a, data)) {
+        .review => |review| try session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows),
+        .invalid => |reason| try std.testing.expect(reason.len > 0),
+    }
+    // A continued turn's marker extends it, and a subagent's report is
+    // taken, only in JSON that reads.
+    if (try continuedExtends(a, data)) try std.testing.expect(try std.json.validate(a, data));
+    if (try decodeChildReport(a, data) != null) try std.testing.expect(try std.json.validate(a, data));
+    // A blob reference is exactly the form a large piece's data takes.
+    if (blobRefOf(data)) |hash| try std.testing.expectEqualStrings(data, try blobRefData(a, hash));
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
@@ -9370,6 +9520,47 @@ test "an author item a reader cannot read never counts as the user's" {
     try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child));
 }
 
+test "a recovery item and a blob reference read back from the form fx writes, and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record: [32]u8 = @splat(0xab);
+    const written = try recoveryRecordData(a, record);
+    try testing.expectEqualStrings("{\"record\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\"}", written);
+    try testing.expectEqual(record, parseRecoveryRecord(written).?);
+    try testing.expectEqual(@as(?[32]u8, null), parseRecoveryRecord("{\"record\":null}"));
+    try testing.expectEqual(@as(?[32]u8, null), parseRecoveryRecord(written[0 .. written.len - 1]));
+    const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expectEqualStrings(hash, blobRefOf(try blobRefData(a, hash)).?);
+    try testing.expectEqual(@as(?[]const u8, null), blobRefOf("{\"$blob\":\"" ++ hash[1..] ++ "\"}"));
+}
+
+test "a file review item reads as its checked rows, and one fx refuses says why" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = try decodeFileReview(a, "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}],\"future\":1}");
+    try testing.expectEqualStrings("call-edit", read.review.call_id);
+    try testing.expectEqual(@as(usize, 1), read.review.rows.len);
+    try testing.expectEqualStrings("x = 1", read.review.rows[0].text);
+    // An empty call id fails its check; bytes that are not JSON fail to parse.
+    const unnamed = try decodeFileReview(a, "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}");
+    try testing.expect(unnamed == .invalid and unnamed.invalid.len > 0);
+    const garbled = try decodeFileReview(a, "not json");
+    try testing.expect(garbled == .invalid and garbled.invalid.len > 0);
+}
+
+test "a child report item names its subagent and work, and one fx cannot read is null" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const report = (try decodeChildReport(a, "{\"child\":\"child-1\",\"work_id\":\"work-1\",\"future\":1}")).?;
+    try testing.expectEqualStrings("child-1", report.child);
+    try testing.expectEqualStrings("work-1", report.work_id);
+    try testing.expectEqual(@as(?ChildReportData, null), try decodeChildReport(a, "{\"child\":\"child-1\"}"));
+    try testing.expectEqual(@as(?ChildReportData, null), try decodeChildReport(a, "[]"));
+}
+
 test "a running tool call is saved once, and resume answers it as possibly run" {
     var t: TestHome = undefined;
     try t.init();
@@ -9417,9 +9608,9 @@ test "a send's record rides with the turn's first write, and a reopen finds the 
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("go") };
     // Nothing is written until the turn's first pieces are.
-    try testing.expect(!try s.saveRecovery(.{ .save = @splat(0x11) }));
-    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x22) });
-    try testing.expect(try s.saveRecovery(.{ .save = @splat(0x33) }));
+    try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(0x11) } }));
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+    try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x33) } }));
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
     try testing.expectEqual(@as(usize, 2), try countItems(t.store.manager, id, recovery_type));
@@ -9435,6 +9626,101 @@ test "a send's record rides with the turn's first write, and a reopen finds the 
     defer restored.deinit(testing.allocator);
     try testing.expectEqual(@as(usize, 1), restored.history.len);
     try testing.expectEqualStrings("go", restored.history[0].interrupted.user.text);
+}
+
+test "the write before fx's own retry keeps its try for the failed call before it when fx dies" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("go") };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" },
+        .{ .at_ms = 2, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "invalid_request" },
+    };
+    // The first try fails and is saved; then the write before fx sends the
+    // request again on its own, as try 2.
+    try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+    try s.appendProgressWithRecord(user, .{ .model_calls = calls[0..1] }, null, .{}, .{ .save = .{ .record = @splat(0x33), .own_resend_try = 2 } });
+    // Try 2 fails too, and the user's answer sends try 3: no try of fx's own.
+    try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
+    try testing.expectEqual(@as(usize, 3), try countItems(t.store.manager, s.id(), recovery_type));
+    try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), own_resend_type));
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    // fx dies with try 3 on the wire: nothing more is written.
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    // The send's record keeps the form every fx reads.
+    try testing.expectEqual(@as([32]u8, @splat(0x44)), (try r.interruptedRequest()).?.record.?);
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].interrupted.execution.model_calls;
+    try testing.expectEqual(@as(usize, 2), saved.len);
+    try testing.expectEqual(@as(?u32, 2), saved[0].next_try);
+    try testing.expectEqual(@as(?u32, null), saved[1].next_try);
+}
+
+test "an own_resend item names a try after the first, and any other one names no resend" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const named: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":2}");
+    try testing.expectEqual(@as(?u32, 2), try named);
+    const newer: Allocator.Error!?u32 = parseOwnResend(a, "{\"try\":7,\"future\":1}");
+    try testing.expectEqual(@as(?u32, 7), try newer);
+    for ([_][]const u8{ "{\"try\":1}", "{\"try\":0}", "{\"try\":-1}", "{\"try\":4294967296}", "{\"try\":true}", "{\"bad\":2}", "[]", "", "not json", "{\"try\":}" }) |data| {
+        const none: Allocator.Error!?u32 = parseOwnResend(a, data);
+        try testing.expectEqual(@as(?u32, null), try none);
+    }
+}
+
+test "an own_resend item fx has no memory to read is an error, not an item it cannot read" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var arena = std.heap.ArenaAllocator.init(failing.allocator());
+    defer arena.deinit();
+    const got: Allocator.Error!?u32 = parseOwnResend(arena.allocator(), "{\"try\":2}");
+    try testing.expect(failing.has_induced_failure);
+    try testing.expectError(error.OutOfMemory, got);
+}
+
+test "a resume reads past own_resend items that name no resend or that it cannot read" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    const user: types.UserTurn = .{ .text = @constCast("go") };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" },
+    };
+    try s.appendProgressWithRecord(user, .{ .model_calls = &calls }, null, .{}, .{ .save = .{ .record = @splat(0x22) } });
+    // Items that name no resend or that fx cannot read, as another writer
+    // can leave (the log takes only JSON), then the one fx writes before
+    // its own try 3. Had one of the first counted, the failed call would
+    // keep its try instead.
+    _ = try s.handle.append(&.{
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":1}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":0}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":-1}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"bad\":2}" } },
+        .{ .item = .{ .type = own_resend_type, .data = "[]" } },
+        .{ .item = .{ .type = own_resend_type, .data = "{\"try\":3}" } },
+    });
+    const id = try testing.allocator.dupe(u8, s.id());
+    defer testing.allocator.free(id);
+    s.close();
+
+    const r = try Session.resumeSession(testing.allocator, &t.store, .{ .id = id }, "/w", .app);
+    defer r.close();
+    var restored = try r.restore(testing.allocator);
+    defer restored.deinit(testing.allocator);
+    const saved = restored.history[0].interrupted.execution.model_calls;
+    try testing.expectEqual(@as(usize, 1), saved.len);
+    try testing.expectEqual(@as(?u32, 3), saved[0].next_try);
 }
 
 test "an unfinished newest turn is interrupted unless another fx has the session open" {
@@ -9471,7 +9757,7 @@ test "a cleared record leaves the turn resumable without one" {
     var model = "m".*;
     const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     const user: types.UserTurn = .{ .text = @constCast("run it") };
-    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x44) });
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x44) } });
     // The response arrived: its tool call runs with no request in flight.
     try testing.expect(try s.saveRecovery(.clear));
     const call: types.ToolCall = .{ .id = "call_1", .name = "bash", .arguments_json = "{}" };
@@ -9524,8 +9810,8 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     const user: types.UserTurn = .{ .text = @constCast("work") };
     // Nothing is open yet, so nothing is marked.
     try testing.expect(!try s.markYielded());
-    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = @splat(0x55) });
-    try testing.expect(try s.saveRecovery(.{ .save = @splat(0x66) }));
+    try s.appendProgressWithRecord(user, .{}, null, .{}, .{ .save = .{ .record = @splat(0x55) } });
+    try testing.expect(try s.saveRecovery(.{ .save = .{ .record = @splat(0x66) } }));
     try testing.expect(try s.markYielded());
     const id = try testing.allocator.dupe(u8, s.id());
     defer testing.allocator.free(id);
@@ -9541,7 +9827,7 @@ test "a yielded turn is found as yielded, and a later piece clears it" {
     const s2 = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
     try s2.appendProgress(user, .{}, .{});
     try testing.expect(try s2.markYielded());
-    try testing.expect(try s2.saveRecovery(.{ .save = @splat(0x77) }));
+    try testing.expect(try s2.saveRecovery(.{ .save = .{ .record = @splat(0x77) } }));
     const id2 = try testing.allocator.dupe(u8, s2.id());
     defer testing.allocator.free(id2);
     s2.close();
@@ -12503,8 +12789,8 @@ test "workspace capture: a recovery record is not saved into a failed turn left 
     defer s.close();
     try leaveStaleTurn(s, &failing);
     // The host takes the record with the fresh turn's first write instead.
-    try testing.expect(!try s.saveRecovery(.{ .save = @splat(7) }));
-    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .{ .save = @splat(7) });
+    try testing.expect(!try s.saveRecovery(.{ .save = .{ .record = @splat(7) } }));
+    try s.appendProgressWithRecord(.{ .text = @constCast("two") }, .{}, null, .{}, .{ .save = .{ .record = @splat(7) } });
     try testing.expectEqual(@as(usize, 1), try countItems(t.store.manager, s.id(), superseded_type));
     try testing.expect(s.turn_open and !s.turn_stale);
 }
@@ -19139,6 +19425,312 @@ test "a fork's report lines leave out its source's subagents from before the for
     try testing.expectEqual(@as(usize, 2), source_lines.len);
     try testing.expectEqualStrings(kept_id, source_lines[0].spawned.child);
     try testing.expectEqualStrings(kept_id, source_lines[1].finished.child);
+}
+
+test "a later session_created line does not hide a session's own report lines" {
+    const alloc = testing.allocator;
+    const io = io_mod.getIo();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    var model = "test-model".*;
+    const kid_id = "1786460757753-kept";
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    const id = blk: {
+        try parent.beginTurn();
+        try parent.appendChildLines(&.{.{ .spawned = .{ .child = kid_id, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+        {
+            const child = try Session.openChild(alloc, &t.store, parent.id(), kid_id, "/w", childSeed(&model, "Be brief."));
+            defer child.close();
+            try child.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
+        }
+        try parent.appendChildLines(&.{.{ .finished = .{ .child = kid_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
+        try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+        const before = try parent.reportLines(a);
+        try testing.expectEqual(@as(usize, 2), before.len);
+        try testing.expectEqualStrings(kid_id, before[0].spawned.child);
+        try testing.expectEqualStrings(kid_id, before[1].finished.child);
+        break :blk try alloc.dupe(u8, parent.id());
+    };
+    defer alloc.free(id);
+
+    const log_path = try std.Io.Dir.path.join(alloc, &.{ ".fx", "sessions", "v2", id, "log.jsonl" });
+    defer alloc.free(log_path);
+    const bytes = try t.tmp.dir.readFileAlloc(io, log_path, alloc, .limited(1 << 20));
+    defer alloc.free(bytes);
+    const first_nl = std.mem.findScalarPos(u8, bytes, 0, '\n') orelse return error.TestExpectedLine;
+    const second_nl = std.mem.findScalarPos(u8, bytes, first_nl + 1, '\n') orelse return error.TestExpectedLine;
+    const first = bytes[0..first_nl];
+    const first_payload = first[0 .. std.mem.findLast(u8, first, ",\"crc\":\"") orelse return error.TestExpectedChecksum];
+
+    // Line 1 keeps its body but gets a kind this reader does not know, so its body reads as null.
+    const renamed = try std.mem.replaceOwned(u8, alloc, first_payload, "\"kind\":\"session_created\"", "\"kind\":\"session_seed\"");
+    defer alloc.free(renamed);
+    // Line 2 is a second session_created with a fork point past every line the session has.
+    const seq_two = try std.mem.replaceOwned(u8, alloc, first_payload, "\"seq\":1,", "\"seq\":2,");
+    defer alloc.free(seq_two);
+    var forked_line: std.ArrayList(u8) = .empty;
+    defer forked_line.deinit(alloc);
+    try forked_line.appendSlice(alloc, seq_two);
+    try forked_line.appendSlice(alloc, ",\"forked_from\":{\"id\":\"1786460757753-source\",\"seq\":1000}");
+
+    const frame = struct {
+        fn line(gpa: Allocator, out: *std.ArrayList(u8), payload: []const u8) !void {
+            try out.appendSlice(gpa, payload);
+            try out.print(gpa, ",\"crc\":\"{x:0>8}\"}}\n", .{std.hash.crc.@"CRC-32/ISCSI".hash(payload)});
+        }
+    };
+    var patched: std.ArrayList(u8) = .empty;
+    defer patched.deinit(alloc);
+    try frame.line(alloc, &patched, renamed);
+    try frame.line(alloc, &patched, forked_line.items);
+    try patched.appendSlice(alloc, bytes[second_nl + 1 ..]);
+    try t.tmp.dir.writeFile(io, .{ .sub_path = log_path, .data = patched.items });
+
+    // Read through the open session: a reopen refuses the renamed line 1.
+    const lines = try parent.reportLines(a);
+    try testing.expectEqual(@as(usize, 2), lines.len);
+    try testing.expectEqualStrings(kid_id, lines[0].spawned.child);
+    try testing.expectEqualStrings(kid_id, lines[1].finished.child);
+}
+
+fn reportChild(line: ReportLine) []const u8 {
+    return switch (line) {
+        .spawned => |l| l.child,
+        .finished => |l| l.child,
+        .taken => |l| l.child,
+    };
+}
+
+/// Seq of the `child_finished` line about `child` in session `id`'s log.
+fn childFinishedSeq(t: *TestHome, id: []const u8, child: []const u8) !u64 {
+    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1000);
+    defer page.deinit();
+    var found: ?u64 = null;
+    for (page.entries) |entry| {
+        const body = entry.body orelse continue;
+        switch (body) {
+            .child_finished => |line| if (std.mem.eql(u8, line.child, child)) {
+                found = entry.seq;
+            },
+            else => {},
+        }
+    }
+    return found orelse error.TestExpectedChildFinished;
+}
+
+/// The seq of the source line a fork was made at, from its line 1.
+fn forkOriginSeq(t: *TestHome, id: []const u8) !u64 {
+    var page = try t.store.manager.read(testing.allocator, id, .start, .forward, 1);
+    defer page.deinit();
+    return page.entries[0].body.?.session_created.forked_from.?.seq;
+}
+
+/// Spawns `child_id` in its own turn of `parent`, runs it to one committed
+/// turn, and finishes it with its report owed, then commits that turn.
+fn delegateInTurn(t: *TestHome, parent: *Session, model: []u8, child_id: []const u8, work_id: []const u8) !void {
+    try parent.beginTurn();
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = child_id, .work_id = work_id, .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+    {
+        const child = try Session.openChild(testing.allocator, &t.store, parent.id(), child_id, "/w", childSeed(model, "Be brief."));
+        defer child.close();
+        try child.commitTurn(assistantTurn("task", "done"), types.ConversationLanguage.default());
+    }
+    try parent.appendChildLines(&.{.{ .finished = .{ .child = child_id, .work_id = work_id, .outcome = .ok, .data = "{\"report\":true}" } }});
+    try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+}
+
+test "a subagent copy whose cut lands on its own subagent's child_finished line leaves that line out" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    const kid_id = "1786460757753-kept";
+    const grand_id = "1786460757753-grand";
+    try parent.beginTurn();
+    try parent.appendChildLines(&.{.{ .spawned = .{ .child = kid_id, .work_id = "w1", .data = "{\"fingerprint\":\"ab\",\"report\":\"final\"}" } }});
+    // Stays open until the fork: closing it writes a `closed` line that can
+    // fall before the fork point and become the cut instead of the finish.
+    const kid = try Session.openChild(alloc, &t.store, parent.id(), kid_id, "/w", childSeed(&model, "Be brief."));
+    defer kid.close();
+    try kid.commitTurn(assistantTurn("task one", "done one"), types.ConversationLanguage.default());
+    // Outside a turn, after a committed turn: the kid's own subagent runs and finishes.
+    try kid.appendChildLines(&.{.{ .spawned = .{ .child = grand_id, .work_id = "g1", .data = "{\"fingerprint\":\"cd\",\"report\":\"final\"}" } }});
+    {
+        const grand = try Session.openChild(alloc, &t.store, kid.id(), grand_id, "/w", childSeed(&model, "Be brief."));
+        defer grand.close();
+        try grand.commitTurn(assistantTurn("task two", "done two"), types.ConversationLanguage.default());
+    }
+    try kid.appendChildLines(&.{.{ .finished = .{ .child = grand_id, .work_id = "g1", .outcome = .ok, .data = "{\"report\":true}" } }});
+    // The kid's last line is its grandchild's finish, written before the parent's fork point.
+    try parent.appendChildLines(&.{.{ .finished = .{ .child = kid_id, .work_id = "w1", .outcome = .ok, .data = "{\"report\":true}" } }});
+    try parent.commitTurn(assistantTurn("delegate", "delegated"), types.ConversationLanguage.default());
+
+    var forked = try forkSession(&t.store, alloc, parent.id());
+    defer forked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), forked.copied_agents);
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    const copies = try fork.children(alloc);
+    defer freeChildren(alloc, copies);
+    try testing.expectEqual(@as(usize, 1), copies.len);
+    const copy_id = copies[0].id;
+    // The copy's fork point is the kid's own child_finished line for the grandchild.
+    try testing.expectEqual(try childFinishedSeq(&t, kid_id, grand_id), try forkOriginSeq(&t, copy_id));
+
+    const copy = try Session.openChild(alloc, &t.store, fork.id(), copy_id, "/w", testSeed(&model));
+    defer copy.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const copy_lines = try copy.reportLines(arena.allocator());
+    for (copy_lines) |line| try testing.expect(!std.mem.eql(u8, grand_id, reportChild(line)));
+
+    // The kid itself still reads its grandchild's spawn and finish.
+    const own_lines = try kid.reportLines(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), own_lines.len);
+    try testing.expectEqualStrings(grand_id, own_lines[0].spawned.child);
+    try testing.expectEqualStrings(grand_id, own_lines[1].finished.child);
+}
+
+test "a fork's report lines keep its own owed reports and leave out the source's" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const parent = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer parent.close();
+    const kid_a = "1786460757753-kept";
+    try delegateInTurn(&t, parent, &model, kid_a, "w1");
+
+    var forked = try forkSession(&t.store, alloc, parent.id());
+    defer forked.deinit(alloc);
+    try testing.expectEqual(@as(usize, 1), forked.copied_agents);
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    const owned = try fork.children(alloc);
+    defer freeChildren(alloc, owned);
+    try testing.expectEqual(@as(usize, 1), owned.len);
+    const copy_a = owned[0].id;
+
+    const kid_b = "1786460757753-bee";
+    try delegateInTurn(&t, fork, &model, kid_b, "w2");
+
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const lines = try fork.reportLines(a);
+    var spawned_b = false;
+    var finished_b = false;
+    for (lines) |line| {
+        const child = reportChild(line);
+        try testing.expect(!std.mem.eql(u8, kid_a, child));
+        try testing.expect(std.mem.eql(u8, kid_b, child) or std.mem.eql(u8, copy_a, child));
+        switch (line) {
+            .spawned => |l| if (std.mem.eql(u8, kid_b, l.child)) {
+                spawned_b = true;
+            },
+            .finished => |l| if (std.mem.eql(u8, kid_b, l.child)) {
+                finished_b = true;
+            },
+            .taken => {},
+        }
+    }
+    try testing.expect(spawned_b and finished_b);
+
+    const source_lines = try parent.reportLines(a);
+    try testing.expectEqual(@as(usize, 2), source_lines.len);
+    try testing.expectEqualStrings(kid_a, source_lines[0].spawned.child);
+    try testing.expectEqualStrings(kid_a, source_lines[1].finished.child);
+}
+
+test "a fork of a fork leaves out both earlier sessions' subagents" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const source = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer source.close();
+    const kid_a = "1786460757753-kept";
+    try delegateInTurn(&t, source, &model, kid_a, "w1");
+
+    var first_fork = try forkSession(&t.store, alloc, source.id());
+    defer first_fork.deinit(alloc);
+    const first = try Session.resumeSession(alloc, &t.store, .{ .id = first_fork.id }, "/w", .ask);
+    defer first.close();
+    const first_owned = try first.children(alloc);
+    defer freeChildren(alloc, first_owned);
+    try testing.expectEqual(@as(usize, 1), first_owned.len);
+    const copy_a = first_owned[0].id;
+
+    const kid_b = "1786460757753-bee";
+    try delegateInTurn(&t, first, &model, kid_b, "w2");
+
+    var second_fork = try forkSession(&t.store, alloc, first.id());
+    defer second_fork.deinit(alloc);
+    // B finished before the second fork's point, so the test covers a child of the first fork.
+    try testing.expect(try childFinishedSeq(&t, first.id(), kid_b) < try forkOriginSeq(&t, second_fork.id));
+    const second = try Session.resumeSession(alloc, &t.store, .{ .id = second_fork.id }, "/w", .ask);
+    defer second.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const lines = try second.reportLines(arena.allocator());
+    for (lines) |line| {
+        const child = reportChild(line);
+        try testing.expect(!std.mem.eql(u8, kid_a, child));
+        try testing.expect(!std.mem.eql(u8, kid_b, child));
+        try testing.expect(!std.mem.eql(u8, copy_a, child));
+    }
+}
+
+test "a fork's pre-fork lines past the first read page are left out too" {
+    const alloc = testing.allocator;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "test-model".*;
+    const source = try Session.create(alloc, &t.store, "/w", .ask, testSeed(&model));
+    defer source.close();
+    for (0..110) |_| try source.commitTurn(assistantTurn("question", "answer"), types.ConversationLanguage.default());
+    const kid_a = "1786460757753-late";
+    try delegateInTurn(&t, source, &model, kid_a, "w1");
+
+    var forked = try forkSession(&t.store, alloc, source.id());
+    defer forked.deinit(alloc);
+    // A's spawn must sit past the first 256-line read page of the fork's log.
+    var page = try t.store.manager.read(alloc, forked.id, .start, .forward, 1000);
+    defer page.deinit();
+    var spawned_at: ?usize = null;
+    for (page.entries, 0..) |entry, index| {
+        const body = entry.body orelse continue;
+        switch (body) {
+            .child_spawned => |line| if (std.mem.eql(u8, kid_a, line.child)) {
+                spawned_at = index;
+            },
+            else => {},
+        }
+    }
+    const index = spawned_at orelse return error.TestExpectedChildSpawned;
+    try testing.expect(index > 300);
+    try testing.expect(index >= replay_page_lines);
+
+    const fork = try Session.resumeSession(alloc, &t.store, .{ .id = forked.id }, "/w", .ask);
+    defer fork.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const lines = try fork.reportLines(arena.allocator());
+    for (lines) |line| try testing.expect(!std.mem.eql(u8, kid_a, reportChild(line)));
+    // The source reads its own A lines from the same page, so the page is real.
+    const source_lines = try source.reportLines(arena.allocator());
+    try testing.expectEqual(@as(usize, 2), source_lines.len);
 }
 
 test "forkSession refuses missing, invalid, child, and corrupt sessions" {

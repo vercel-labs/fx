@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const durable_model = @import("../../shared/durable_model.zig");
 const types = @import("../../shared/types.zig");
 const checkpoint_codec = @import("checkpoint.zig");
 const session_codec = @import("../../session/session_codec.zig");
@@ -438,7 +439,7 @@ pub const RequestByteLimitState = struct {
     }
 };
 
-const max_request_calibration_model_bytes: usize = 128;
+const max_request_calibration_model_bytes: usize = durable_model.max_bytes;
 
 pub const RequestTokenCalibrationState = struct {
     model: [max_request_calibration_model_bytes]u8 = undefined,
@@ -452,6 +453,31 @@ pub const RequestTokenCalibrationState = struct {
         return self.model[0..self.model_len];
     }
 };
+
+test "request calibration keeps a model id of 300 and 1024 bytes and refuses 1025" {
+    const cost = runtime_prompt_context.RequestTokenCalibration{
+        .request = .{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 },
+        .exact_input_tokens = 90,
+    };
+    inline for (.{ 300, 1024 }) |len| {
+        var agent: Agent = .{};
+        defer agent.deinit(std.testing.allocator);
+        const model = text_utils.repeat("m", len);
+        agent.storeRequestTokenCalibration(model, cost);
+        try std.testing.expect(agent.request_token_calibration != null);
+        try std.testing.expectEqual(@as(usize, len), agent.request_token_calibration.?.modelSlice().len);
+        agent.lowerRequestByteLimit(model, 4000);
+        try std.testing.expectEqual(@as(?usize, 4000), agent.requestByteLimit(model));
+    }
+
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    const too_long = text_utils.repeat("m", 1025);
+    agent.storeRequestTokenCalibration(too_long, cost);
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
+    agent.lowerRequestByteLimit(too_long, 4000);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit(too_long));
+}
 
 test "Agent request token calibration survives startTurn and dies with cleared history" {
     const alloc = std.testing.allocator;

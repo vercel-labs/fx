@@ -1372,8 +1372,10 @@ const catalog_model_tests = struct {
         fault.next_write = .{ .keep = 0, .then = .fail };
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        // The listing still answers from the log it read.
+        // The listing still answers from the log it read, for the session it
+        // is about: a row count alone would let a wrong one pass.
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         try testing.expectEqual(truth.updated, page.items[0].updated_ms);
         try testing.expectEqual(truth.turns, page.items[0].turns);
         // The write failed, so the file still holds the stale line: the
@@ -1415,6 +1417,7 @@ const catalog_model_tests = struct {
 
         var ids: [3][]u8 = undefined;
         for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
         const truth = try listedFacts(m, ids[0]);
         const owned: []const []const u8 = &.{ ids[0], ids[1], ids[2] };
         var stale = try writeStaleEntries(&tmp, owned, truth.?.updated);
@@ -1427,12 +1430,20 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 3), page.items.len);
-        for (page.items) |item| try testing.expectEqual(truth.?.turns, item.turns);
+        // Each of the three appears exactly once, so a listing that answered
+        // with a wrong session, or the same one twice, cannot pass on counts.
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (page.items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+                try testing.expectEqual(truth.?.turns, item.turns);
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         // Not one line more: the first refusal stopped the rest of the pass.
         const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
         defer gpa.free(after);
         try testing.expectEqualStrings(stale.items, after);
-        for (ids) |id| gpa.free(id);
     }
 
     test "a listing with several gone folders waits out the store once (D107, R2.3)" {
@@ -1509,6 +1520,7 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         // The damaged line is still there: the rewrite did not land.
         const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(after);
@@ -1518,6 +1530,7 @@ const catalog_model_tests = struct {
         var healed = try m.list(gpa, .all, null, 10);
         defer healed.deinit();
         try testing.expectEqual(@as(usize, 1), healed.items.len);
+        try testing.expectEqualStrings(id, healed.items[0].id);
         const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(rewritten);
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);

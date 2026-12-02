@@ -2,7 +2,6 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
-const skill_contract = @import("../skills/skill_contract.zig");
 const recovery = @import("../recovery/recovery.zig");
 const quiet_notice = @import("../execution/quiet_notice.zig");
 const json_decode = @import("json_decode.zig");
@@ -52,6 +51,16 @@ pub const SemanticNotice = struct {
     detail: []const u8 = "",
     /// Where the detail row shows; `.full_only` keeps it to the full transcript.
     detail_visibility: NoticeVisibility = .compact_and_full,
+    /// When what the notice reports happened, in Unix milliseconds, for a
+    /// notice that shows after it, such as a model call's line, which waits
+    /// until fx knows what came of the call. Null for now.
+    at_ms: ?i64 = null,
+    /// Whether the notice tells of the turn the person stopped with Esc,
+    /// after fx wrote that turn's `Cancelled` line, as the line of a call
+    /// that settled as the turn stopped does. A notice that shows only in
+    /// the full transcript goes just above that line, where a resume shows
+    /// it; any other one, such as a later command's, goes after it.
+    of_stopped_turn: bool = false,
 };
 
 /// Status glyph leading every semantic notice, keyed by tone. Tool activity owns "●",
@@ -81,6 +90,8 @@ pub fn dupeSemanticNotice(alloc: std.mem.Allocator, notice: SemanticNotice) std.
         .visibility = notice.visibility,
         .detail = try alloc.dupe(u8, notice.detail),
         .detail_visibility = notice.detail_visibility,
+        .at_ms = notice.at_ms,
+        .of_stopped_turn = notice.of_stopped_turn,
     };
 }
 
@@ -1746,7 +1757,9 @@ pub const ModelCallRecord = struct {
     /// on its own. Null when fx does not send it again by itself, so the
     /// failure is final or waits for the user. fx learns it after the record
     /// is saved, and the session log never rewrites a record, so a saved one
-    /// leaves it null (`full_transcript_metadata.savedNextTry`).
+    /// leaves it null; a resume sets it from the write before that send
+    /// (`own_resend` items) or reads it from the call after
+    /// (`full_transcript_metadata.savedNextTry`).
     next_try: ?u32 = null,
     /// For a call that answered on a later try than its request's first: the
     /// try that worked, counted as the status line counts it.
@@ -1757,6 +1770,12 @@ pub const ModelCallRecord = struct {
     /// compaction. A replay reads from it that the failed call before it was
     /// retried (`full_transcript_metadata.savedNextTry`).
     resent_as_try: ?u32 = null,
+    /// The call's reply showed text before the call settled. Ctrl+O shows
+    /// its line under that text, live and in a replay, which places the
+    /// step's text above the last call that showed some
+    /// (`full_transcript_metadata.stepModelCalls`). False in records an
+    /// older fx saved.
+    showed_text: bool = false,
     input_tokens: ?u64 = null,
     output_tokens: ?u64 = null,
     after_tool_step_count: usize = 0,
@@ -3276,9 +3295,6 @@ pub const AssistantHistoryTurn = struct {
     saved_execution: ?ExecutionMemory = null,
 };
 
-/// What a turn write does with the recovery module's record for the model
-/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
-/// save these bytes, or clear it because the request's response is complete.
 /// A model request a previous fx process left unfinished, which a turn
 /// resumes: the record its turn saved last, if any, and whether it was
 /// interrupted more than a day ago.
@@ -3290,10 +3306,23 @@ pub const RecoveryResume = struct {
     continues: bool = false,
 };
 
+/// What a turn write does with the recovery module's record for the model
+/// request in flight (`src/core/recovery/recovery.zig` `Record`): leave it,
+/// save it, or clear it because the request's response is complete.
 pub const RecoveryRecordWrite = union(enum) {
     keep,
-    save: [32]u8,
+    save: SavedRecoveryRecord,
     clear,
+};
+
+pub const SavedRecoveryRecord = struct {
+    record: [32]u8,
+    /// When the write goes before a send the recovery module made on its own
+    /// after a failure: that send's try. The session keeps it beside the
+    /// record, so a resume after fx died with the send on the wire names
+    /// the failed call before it `retrying (try N)`, as Ctrl+O did live
+    /// (`tests/tla/full_detail/RetryRows.tla` CrashKeepsLive).
+    own_resend_try: ?u16 = null,
 };
 
 pub const InterruptedTerminalReason = enum {

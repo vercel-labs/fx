@@ -2,6 +2,7 @@ const std = @import("std");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const session_child_store = @import("session_child_store.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -138,12 +139,20 @@ pub const Store = struct {
         if (!(try self.contains(handle))) return error.ArtifactNotFound;
         const path = try self.pathForHandle(alloc, handle);
         defer alloc.free(path);
-        var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return error.ArtifactNotFound,
-            else => return err,
-        };
+        var file = try openArtifactFile(path);
         defer file.close(io_mod.getIo());
         return io_mod.readFileToEnd(alloc, &file, max_bytes);
+    }
+
+    /// Opens a stored artifact, following a link as before. A FIFO or other
+    /// non-regular file is refused without a wait, as a corrupt store, the same
+    /// answer `contains` gives for such an entry.
+    fn openArtifactFile(path: []const u8) !std.Io.File {
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| switch (err) {
+            error.FileNotFound => return error.ArtifactNotFound,
+            error.DurablePathUnsafe => return error.CorruptArtifactStore,
+            else => return err,
+        };
     }
 
     pub fn contains(self: *Store, handle: []const u8) !bool {
@@ -408,6 +417,43 @@ fn createFileAbsolute(path: []const u8, bytes: []const u8) !void {
     var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), path, .{ .truncate = true });
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), bytes);
+}
+
+test "FXC-2762: a FIFO artifact is refused at once as a corrupt store, and the open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "artifact-fifo.bin" });
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+    const opened = Store.openArtifactFile(path);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.CorruptArtifactStore, opened);
+}
+
+test "FXC-2762: a regular artifact opens through the regular-file helper" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "artifact-plain.bin", .data = "artifact body" });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const path = try std.Io.Dir.path.join(alloc, &.{ root, "artifact-plain.bin" });
+    defer alloc.free(path);
+    var file = try Store.openArtifactFile(path);
+    defer file.close(io_mod.getIo());
+    var buffer: [32]u8 = undefined;
+    const len = try file.readPositionalAll(io_mod.getIo(), &buffer, 0);
+    try std.testing.expectEqualStrings("artifact body", buffer[0..len]);
 }
 
 test "web_fetch binary artifact write is byte exact" {

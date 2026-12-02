@@ -1111,7 +1111,7 @@ test "every saved input of the OAuth answers target holds the length of the body
     // second is the status, which the fuzzer reads as 8 bytes (little-endian) whose value is an index into the statuses.
     for (@import("fuzz_corpus").mcp_oauth_answers) |input| {
         testing.expect(input.len >= 12 and std.mem.readInt(u32, input[0..4], .little) == input.len - 12 and std.mem.readInt(u64, input[input.len - 8 ..][0..8], .little) < 7) catch |err| {
-            std.debug.print("saved input {s}\n", .{input});
+            std.debug.print("saved input \"{f}\"\n", .{@import("fuzz_seed").preview(input)});
             return err;
         };
     }

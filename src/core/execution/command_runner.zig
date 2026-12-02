@@ -4587,7 +4587,7 @@ test "a graceful deadline control round-trips, and a control with no mode keeps 
 }
 
 fn expectProcessGoneWithinForTest(pid: std.posix.pid_t, timeout_ms: i64) !void {
-    if (pid <= 0) return error.TestUnexpectedResult;
+    _ = testing_pid.check(pid) catch return error.TestUnexpectedResult;
     const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
     while (io_mod.milliTimestamp() < deadline_ms) {
         std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
@@ -6220,12 +6220,7 @@ test "timeout terminates foreground process group descendants" {
 
     const pid_text = try readAbsoluteFile(alloc, ready_path, 64);
     defer alloc.free(pid_text);
-    const pid = try std.fmt.parseInt(
-        std.posix.pid_t,
-        std.mem.trim(u8, pid_text, " \t\r\n"),
-        10,
-    );
-    if (pid <= 0) return error.TestUnexpectedResult;
+    const pid = try testing_pid.parse(pid_text);
 
     const started_ms = io_mod.milliTimestamp();
     while (true) {
@@ -6382,7 +6377,7 @@ test "timeout terminates environment-sanitized double-fork descendants" {
 }
 
 fn expectProcessGone(pid: std.posix.pid_t) !void {
-    if (pid <= 0) return error.TestUnexpectedResult;
+    _ = testing_pid.check(pid) catch return error.TestUnexpectedResult;
     const started_ms = io_mod.milliTimestamp();
     while (true) {
         if (!try process_tree.processIsAlive(std.testing.allocator, pid)) return;
@@ -7154,15 +7149,21 @@ fn readPidsForTest(alloc: Allocator, path: []const u8) ![]std.posix.pid_t {
 }
 
 fn stopProcessesForTest(pids: []const std.posix.pid_t) void {
-    for (pids) |pid| if (pid > 0) std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    for (pids) |pid| {
+        _ = testing_pid.check(pid) catch continue;
+        // A process that already exited has nothing left to stop, so its kill error is not a test failure.
+        std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+    }
 }
 
-test "expectProcessGone refuses a pid that names no one process, before it signals anything" {
+test "the process-gone probes refuse a pid that names no one process before they signal anything, and stopProcessesForTest signals none" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
 
-    for ([_]std.posix.pid_t{ 0, -1, std.math.minInt(std.posix.pid_t) }) |pid| {
+    for ([_]std.posix.pid_t{ 1, 0, -1, std.math.minInt(std.posix.pid_t) }) |pid| {
+        try std.testing.expectError(error.TestUnexpectedResult, expectProcessGoneWithinForTest(pid, 1000));
         try std.testing.expectError(error.TestUnexpectedResult, expectProcessGone(pid));
     }
+    stopProcessesForTest(&.{ 1, 0, -1, std.math.minInt(std.posix.pid_t) });
 }
 
 test "readPidsForTest reads every pid in the file and refuses a file with one that names no one process" {

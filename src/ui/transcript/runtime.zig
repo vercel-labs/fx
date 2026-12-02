@@ -5,6 +5,8 @@ const transcript_window_shell = @import("transcript_window_shell.zig");
 const diagnostics = @import("../../core/workspace/diagnostics.zig");
 const managed_execution = @import("../../core/execution/managed_execution.zig");
 const agent_tool_presentation = @import("../../core/agent/runtime/tool_presentation.zig");
+const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const file_mutation_execution = @import("../../core/tooling/file_mutation_execution.zig");
 const tool_result_display = @import("../../core/tooling/tool_result_display.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -22,7 +24,6 @@ const footer_viewport_runtime = @import("../footer/viewport.zig");
 const render_request = @import("../render_request.zig");
 const command_output_runtime = @import("command_output_runtime.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
-const user_message_card = @import("../assistant/user_message_card.zig");
 const render_engine = @import("../render_engine.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_io = @import("io.zig");
@@ -7412,6 +7413,34 @@ pub const TranscriptRuntime = struct {
         const search = self.toolDetailSearch(entry_id);
         if (!search.found) return null;
         return &self.notebook.tool_details.items[search.index];
+    }
+
+    /// Names a started command call's row from the call's own arguments
+    /// (`tooling_presentation.startedCommandRow`), as the TUI and `fx ask`
+    /// both do. False when they hold no command, as for a terminal
+    /// session's interact, whose row the caller may name from the session.
+    pub fn nameStartedCommand(
+        self: *TranscriptRuntime,
+        alloc: Allocator,
+        registry: tool_dispatch.Registry,
+        workspace_root: []const u8,
+        started: @FieldType(types.ToolLifecycleEvent, "authoritative_started"),
+    ) bool {
+        const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return true;
+        const call: types.ToolCall = .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = arguments_json };
+        switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, started.id.turn_id, call)) {
+            .no_command => return false,
+            .unnamed => return true,
+            .named => |row| {
+                defer alloc.free(row.display);
+                self.setToolCommandMetadata(alloc, started.id, row.display, row.action_label) catch |err| debug_trace.logf(
+                    "ui_activity",
+                    "command metadata unavailable turn_id={d} err={s}",
+                    .{ started.id.turn_id, @errorName(err) },
+                );
+                return true;
+            },
+        }
     }
 
     pub fn setToolCommandMetadata(

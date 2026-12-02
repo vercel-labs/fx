@@ -361,7 +361,6 @@ fn parseTool(alloc: Allocator, value: std.json.Value, limits: Limits) Error!Tool
     if (value.object.get("outputSchema")) |output_schema| {
         try prepareSchema(output_schema, false);
     }
-    try server_json_depth.require(value, .tool);
     if (value.object.get("icons")) |icons| try validateIcons(icons, limits);
     if (value.object.get("annotations")) |annotations| try validateToolAnnotations(annotations, limits);
     if (value.object.get("_meta")) |metadata| if (metadata != .object) return error.InvalidTool;
@@ -1444,6 +1443,32 @@ test "a listed tool past the server depth limit is refused before it parses, and
     try std.testing.expectError(error.NestingTooDeep, parseToolJson(failing.allocator(), past, .{}));
     var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, parseToolJson(reached.allocator(), at, .{}));
+}
+
+test "a response at the call parse cap is parsed with its deep data dropped, and one level past it is refused" {
+    const alloc = std.testing.allocator;
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"bad\",\"data\":";
+    const tail = "}}";
+    // The response object and its error object add two levels to the data's own depth.
+    for ([_]struct { data_levels: usize, refused: bool }{
+        .{ .data_levels = max_call_outcome_parse_depth - 2, .refused = false },
+        .{ .data_levels = max_call_outcome_parse_depth - 1, .refused = true },
+    }) |case| {
+        const text = try alloc.alloc(u8, head.len + 2 * case.data_levels + tail.len);
+        defer alloc.free(text);
+        @memcpy(text[0..head.len], head);
+        @memset(text[head.len..][0..case.data_levels], '[');
+        @memset(text[head.len + case.data_levels ..][0..case.data_levels], ']');
+        @memcpy(text[head.len + 2 * case.data_levels ..], tail);
+        if (case.refused) {
+            try std.testing.expectError(error.InvalidEnvelope, parseCallOutcome(alloc, text, .legacy, null, 4 * 1024 * 1024, .{}));
+        } else {
+            var outcome = try parseCallOutcome(alloc, text, .legacy, null, 4 * 1024 * 1024, .{});
+            defer outcome.deinit(alloc);
+            try std.testing.expectEqual(@as(i64, -32602), outcome.protocol_failure.code);
+            try std.testing.expect(outcome.protocol_failure.data_json == null);
+        }
+    }
 }
 
 test "a response nested 100,000 levels is refused before the parse allocates" {

@@ -5101,9 +5101,9 @@ fn checkProofForAllocationTest(alloc: std.mem.Allocator, arguments_json: []const
 }
 
 test "automatic review root context preserves secret-like user text" {
-    const context = try auto_classifier_context.buildCanonicalRootUserContext(
+    const context = try auto_classifier_context.forTurn(
         std.testing.allocator,
-        "Run the requested fixture with TOOL_DATA_TOKEN=literal-fixture-value.",
+        .{ .author = .user, .text = "Run the requested fixture with TOOL_DATA_TOKEN=literal-fixture-value." },
         &.{},
     );
     defer std.testing.allocator.free(context);

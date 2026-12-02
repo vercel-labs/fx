@@ -849,6 +849,7 @@ test {
     _ = @import("session.zig");
     _ = @import("catalog.zig");
     _ = @import("lock_wait.zig");
+    _ = @import("testing_corpus.zig");
     // Fault injection and traces exist only with -Dhooks=true.
     if (storage.hooks) {
         _ = @import("storage_fault.zig");
@@ -1061,10 +1062,13 @@ const api_tests = struct {
         // Once a session is saved, the same calls find it.
         const s = try f.manager.openNew(.{ .workspace = "/w", .host = .acp });
         _ = try s.append(&.{ .turn_started, piece, .turn_committed });
+        const id = try gpa.dupe(u8, s.id());
+        defer gpa.free(id);
         s.release();
         var listed = try f.manager.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
     }
 
     test "a read-only session folder fails with AccessDenied, not Io (D29)" {
@@ -1104,6 +1108,7 @@ const api_tests = struct {
             var page = try m.list(gpa, .{ .workspace = "/w" }, null, 10);
             defer page.deinit();
             try testing.expectEqual(@as(usize, 1), page.items.len);
+            try testing.expectEqualStrings(s.id(), page.items[0].id);
             try testing.expectEqualStrings("\"first\"", page.items[0].title.?);
         }
         s.release();
@@ -1812,6 +1817,7 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(s.id(), listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(try newestTs(m, s.id()), listed.items[0].updated_ms);
     }
@@ -1863,6 +1869,7 @@ const api_tests = struct {
         var listed = try m.list(gpa, .all, null, 10);
         defer listed.deinit();
         try testing.expectEqual(@as(usize, 1), listed.items.len);
+        try testing.expectEqualStrings(id, listed.items[0].id);
         try testing.expectEqual(@as(u64, 1), listed.items[0].turns);
         try testing.expectEqual(newest, listed.items[0].updated_ms);
         try testing.expectEqual(lines_after_close, try indexLines(&f));

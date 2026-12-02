@@ -21,7 +21,6 @@ const lexical_relevance = @import("../../core/shared/lexical_relevance.zig");
 const capability_search_impl = @import("capability_search.zig");
 const skill_impl = @import("../skills/skill.zig");
 const skill_invocation = @import("../../core/skills/skill_invocation.zig");
-const skill_search = @import("../skills/skill_search.zig");
 const toolbox_core = @import("../../core/tooling/toolbox.zig");
 const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
