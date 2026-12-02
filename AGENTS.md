@@ -106,6 +106,8 @@ Key rules:
 
 * fx-core.wasm and the Node addon, built from `src/wasm_core_main.zig` and `src/napi_core_main.zig`, never import `src/ui/`, `src/core/app/` or `src/core/cli/`, even through other files, because libfx has no terminal and no command line, and its host draws its own screen. Code that libfx and the terminal app share lives under `src/core/`, outside `src/core/app/` and `src/core/cli/`. fx-term.wasm, built from `src/wasm_term_main.zig`, is the terminal app and imports both. `scripts/check-libfx-boundary.sh` enforces this in CI. `tests/tla/import_rules/ImportRules.tla` states the same rule, with the rule that outside code reaches a module only through its front door, and CI's import rules driver checks each pull request's import graph against it.
 
+* `src/libfx/lib.zig` is libfx's front door: `Engine`, `Session`, `Turn` and `Event`, the `Socket` a host fills, and the `Store` for the session log. Each name is today's owner, not a copy. Code that reaches the engine on libfx's behalf goes through these names, and a new public libfx name is added here, not beside an old type.
+
 ### Adding a Feature
 
 Before implementing, answer in order:
