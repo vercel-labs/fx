@@ -6530,12 +6530,17 @@ describe("cli: credits", () => {
         await ask([], "SAVING_ASK");
         expect(models()).toEqual(["google/gemini-4-neon"]);
         expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
+        // The run fetches the catalog: a young saved one would answer at
+        // start, and its marks never answer for the team.
+        const catalogPath = join(home, ".fx", "cache", "model-catalog-v1.json");
+        expect(existsSync(catalogPath)).toBe(true);
+        rmSync(catalogPath);
         const savedBytes = readFileSync(savedPath);
         const before = snapshotTree(home);
 
         // The credits check fails. The model list's marks say the team has
         // Token Pass, so the run starts on the Token Pass default and saves
-        // nothing.
+        // nothing, not even the catalog it fetched.
         creditsDown = true;
         await ask(["--no-save"], "CREDITS_DOWN_ASK");
         await lookupFinished;
@@ -6543,6 +6548,100 @@ describe("cli: credits", () => {
         expect(models()[1]).toBe("deepseek/deepseek-v4.1-flash");
         expect(trace()).toContain("check answered answer=has_pass source=catalog");
         expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(existsSync(catalogPath)).toBe(false);
+        expect(snapshotTree(home)).toEqual(before);
+      } finally {
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save with a young saved model catalog starts on the saved Token Pass answer when the credits check fails, and fetches and writes nothing",
+    async () => {
+      const root = mkdtempSync(join(tmpdir(), "fx-e2e-no-save-young-catalog-"));
+      const home = join(root, "home");
+      mkdirSync(home);
+      const savedPath = join(home, ".fx", "token-pass.json");
+      const catalogPath = join(home, ".fx", "cache", "model-catalog-v1.json");
+      let tracePath = "";
+      const trace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+      let creditsDown = false;
+      let creditsFailed = 0;
+      let lookupFinished: Promise<void> = Promise.resolve();
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVING_ASK"),
+        async () => {
+          // Reply once the lookup has the 503, so it fails during the run.
+          lookupFinished = untilChangeWithin(
+            root,
+            () => trace().includes("[credits] lookup finished"),
+            10_000,
+            "`[credits] lookup finished` in the trace",
+          );
+          await lookupFinished.catch(() => {});
+          return fakeGatewayFinalText("YOUNG_CATALOG_ASK");
+        },
+      ], {
+        // AI Gateway marks Token Pass models only for a team with a pass.
+        models: tokenPassCatalog(true),
+        usage: (url) => {
+          if (url.pathname !== "/coding-agent/v1/credits") return null;
+          if (!creditsDown) return Response.json({ balance: "5.00", token_pass: null });
+          creditsFailed += 1;
+          return new Response("unavailable", { status: 503 });
+        },
+      });
+      try {
+        const ask = async (args: string[], answer: string) => {
+          tracePath = join(root, `${answer}.trace.log`);
+          const result = await runFx(["ask", "--json", ...args, "Which model answers?"], {
+            env: {
+              AI_GATEWAY_API_KEY: "fake-no-save-young-catalog-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              HOME: home,
+              FX_MODEL: undefined,
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+              FX_AUTO_UPGRADE: "0",
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "credits,token_pass",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+          expect(result.stdout).toContain(answer);
+        };
+        const models = () => gateway.requests.map((request) => request.headers.get("ai-language-model-id"));
+
+        // A run that saves its session saves that the team has no Token Pass,
+        // and the model catalog it fetched.
+        await ask([], "SAVING_ASK");
+        expect(models()).toEqual(["spacexai/grok-4.7"]);
+        expect(Object.values(JSON.parse(readFileSync(savedPath, "utf8")).teams)).toEqual(["no_pass"]);
+        expect(existsSync(catalogPath)).toBe(true);
+        const savedBytes = readFileSync(savedPath);
+        const catalogBytes = readFileSync(catalogPath);
+        const before = snapshotTree(home);
+        const catalogRequests = gateway.modelRequests.length;
+
+        // The credits check fails. The saved catalog is young, so the run
+        // fetches none, and its marks never answer for the team: the saved
+        // answer stands, and the run saves nothing.
+        creditsDown = true;
+        await ask(["--no-save"], "YOUNG_CATALOG_ASK");
+        await lookupFinished;
+        expect(creditsFailed).toBe(1);
+        expect(models()[1]).toBe("spacexai/grok-4.7");
+        expect(gateway.modelRequests.length).toBe(catalogRequests);
+        expect(trace()).not.toContain("check answered answer=has_pass");
+        expect(readFileSync(savedPath).equals(savedBytes)).toBe(true);
+        expect(readFileSync(catalogPath).equals(catalogBytes)).toBe(true);
         expect(snapshotTree(home)).toEqual(before);
       } finally {
         gateway.stop();
@@ -6606,6 +6705,128 @@ describe("cli: credits", () => {
         expect(trace).toContain("event=title_generation_done status=generated");
         expect(trace).not.toContain("reason=exit_no_wait");
         expect(Object.values(JSON.parse(readFileSync(join(home, ".fx", "token-pass.json"), "utf8")).teams)).toEqual(["has_pass"]);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask answers from the model catalog it saved while a fresh one never arrives",
+    async () => {
+      const home = createIsolatedTestHome();
+      let catalogHangs = false;
+      const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ASK"), fakeGatewayFinalText("SAVED_CATALOG_ASK")], {
+        models: () => catalogHangs
+          ? new Promise<Response>(() => {})
+          : [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }],
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: null })
+          : null,
+      });
+      const path = join(home, ".fx", "cache", "model-catalog-v1.json");
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-saved-catalog-ask-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        // A run that saves its session saves the catalog too.
+        const first = await runFx(["ask", "--json", "Say hello."], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        expect(first.stdout).toContain("FIRST_ASK");
+        expect(existsSync(path)).toBe(true);
+
+        // Ten minutes later the catalog is due, and AI Gateway never answers
+        // for it. Waiting for it would take its 30-second deadline. A
+        // --no-save run reads the saved catalog too.
+        const text = readFileSync(path, "utf8");
+        const newline = text.indexOf("\n");
+        const header = JSON.parse(text.slice(0, newline));
+        header.saved_ms = Date.now() - 10 * 60_000;
+        writeFileSync(path, JSON.stringify(header) + text.slice(newline));
+        catalogHangs = true;
+        const started = Date.now();
+        const second = await runFx(["ask", "--json", "--no-save", "Say hello again."], { env, timeoutMs: TIMEOUT });
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain("SAVED_CATALOG_ASK");
+        expect(gateway.modelRequests.length).toBe(2);
+        expect(Date.now() - started).toBeLessThan(10_000);
+      } finally {
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask --no-save leaves a due saved model catalog as it was while a fresh one arrives",
+    async () => {
+      const home = createIsolatedTestHome();
+      let freshCatalog = false;
+      let catalogServed: () => void = () => {};
+      const freshServed = new Promise<void>((resolve) => { catalogServed = resolve; });
+      const gateway = startFakeGateway([
+        fakeGatewayFinalText("SAVED_ASK"),
+        // The reply waits until the fresh catalog went out, so a run that
+        // saved it would have it before it ends.
+        async () => {
+          await freshServed;
+          return fakeGatewayFinalText("NO_SAVE_ASK");
+        },
+      ], {
+        models: () => {
+          if (!freshCatalog) return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+          catalogServed();
+          return [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: "fake/fresh-model", type: "language", tags: ["tool-use"] },
+          ];
+        },
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? Response.json({ balance: "5.00", token_pass: null })
+          : null,
+      });
+      const path = join(home, ".fx", "cache", "model-catalog-v1.json");
+      try {
+        const env = {
+          AI_GATEWAY_API_KEY: "fake-no-save-catalog-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          HOME: home,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        };
+        const first = await runFx(["ask", "--json", "Say hello."], { env, timeoutMs: TIMEOUT });
+        expect(first.code, first.stderr).toBe(0);
+        expect(first.stdout).toContain("SAVED_ASK");
+
+        // Ten minutes later the saved catalog is due, so the next run fetches
+        // a fresh one in the background.
+        const text = readFileSync(path, "utf8");
+        const newline = text.indexOf("\n");
+        const header = JSON.parse(text.slice(0, newline));
+        header.saved_ms = Date.now() - 10 * 60_000;
+        const due = JSON.stringify(header) + text.slice(newline);
+        writeFileSync(path, due);
+        freshCatalog = true;
+        const second = await runFx(["ask", "--json", "--no-save", "Say hello again."], { env, timeoutMs: TIMEOUT });
+        expect(second.code, second.stderr).toBe(0);
+        expect(second.stdout).toContain("NO_SAVE_ASK");
+        expect(gateway.modelRequests.length).toBe(2);
+        expect(readFileSync(path, "utf8")).toBe(due);
       } finally {
         gateway.stop();
         cleanupIsolatedTestHome(home);

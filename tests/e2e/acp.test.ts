@@ -219,6 +219,37 @@ function tokenPassCreditsReply(hasPass: boolean) {
     : null;
 }
 
+// The model catalog fx saved for the profile at `home`: a one-line header,
+// then AI Gateway's response body.
+function savedCatalogPath(home: string) {
+  return join(home, ".fx", "cache", "model-catalog-v1.json");
+}
+
+// Moves the saved catalog's time `ageMs` into the past.
+function ageSavedCatalog(home: string, ageMs: number) {
+  const path = savedCatalogPath(home);
+  const text = readFileSync(path, "utf8");
+  const newline = text.indexOf("\n");
+  const header = JSON.parse(text.slice(0, newline));
+  header.saved_ms = Date.now() - ageMs;
+  writeFileSync(path, JSON.stringify(header) + text.slice(newline));
+}
+
+function effortCatalogModel(efforts: string[]) {
+  return {
+    id: FAKE_GATEWAY_MODEL,
+    type: "language",
+    tags: ["tool-use"],
+    context_window: 128_000,
+    reasoning_options: [{ type: "effort", values: efforts }],
+  };
+}
+
+function effortValues(reply: any): string[] {
+  const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
+  return effort.options.map((option: any) => option.value);
+}
+
 // Trusts the workspace's project hooks, as a person does with `fx hook trust --all`. An ACP session
 // runs only trusted hooks, so a test that expects a hook to run trusts it before the session starts.
 async function trustProjectHooks(root: ReturnType<typeof createIsolatedRoot>) {
@@ -2689,6 +2720,264 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP answers session/new from the model catalog it saved while a fresh one loads, and the next reply takes the fresh one",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-catalog-");
+      let efforts = ["low", "high"];
+      let held: Promise<void> | undefined;
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_CATALOG_OK"), {
+        models: async () => {
+          if (held) await held;
+          return [effortCatalogModel(efforts)];
+        },
+      });
+      const path = savedCatalogPath(root.home);
+      try {
+        // A first start fetches the catalog and saves it.
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await waitForCondition("the saved catalog", () => existsSync(path));
+        await client.close();
+        client = undefined;
+        expect(statSync(path).mode & 0o777).toBe(0o600);
+        expect(readFileSync(path, "utf8")).not.toContain("fake-acp-file-key");
+
+        // Ten minutes later AI Gateway is slow, and it lists one more effort.
+        ageSavedCatalog(root.home, 10 * 60_000);
+        let release = () => {};
+        held = new Promise<void>((resolve) => { release = resolve; });
+        efforts = ["low", "medium", "high"];
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        await waitForCondition("the fresh catalog request", () => gateway.modelRequests.length === 2);
+        // The fetch is held, so a reply that waited for it would time out.
+        const first = await client.request("session/new", { mcpServers: [] }, 2, 1_000) as any;
+        expect(effortValues(first)).toEqual(["auto", "low", "high"]);
+        release();
+        await waitForCondition("the fresh catalog load's end", () => trace().includes("model catalog load ended loaded=true"));
+        // The load saved the fresh catalog before it ended.
+        expect(readFileSync(path, "utf8")).toContain("medium");
+        const next = await client.request("session/new", { mcpServers: [] }, 3, 1_000) as any;
+        expect(effortValues(next)).toEqual(["auto", "low", "medium", "high"]);
+        expect(gateway.modelRequests.length).toBe(2);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP's next prompt takes the fresh model catalog that landed after the reply that opened the chat",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-catalog-prompt-");
+      let maxTokens = 32_000;
+      let held: Promise<void> | undefined;
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_PROMPT_OK"), {
+        models: async () => {
+          if (held) await held;
+          return [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 128_000, max_tokens: maxTokens }];
+        },
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await waitForCondition("the saved catalog", () => existsSync(savedCatalogPath(root.home)));
+        await client.close();
+        client = undefined;
+
+        ageSavedCatalog(root.home, 10 * 60_000);
+        let release = () => {};
+        held = new Promise<void>((resolve) => { release = resolve; });
+        maxTokens = 48_000;
+        const tracePath = join(root.root, "trace.log");
+        const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+        await client.request("session/new", { mcpServers: [] }, 2, 1_000);
+        await client.readLine();
+        release();
+        await waitForCondition("the fresh catalog load's end", () => trace().includes("model catalog load ended loaded=true"));
+        const result = await runPrompt(client, "Which limit?", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        expect(JSON.parse(gateway.requests[0]!.body).maxOutputTokens).toBe(48_000);
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP starts from a saved model catalog younger than five minutes without fetching one",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-catalog-young-");
+      const tracePath = join(root.root, "trace.log");
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_YOUNG_OK"), {
+        models: () => [effortCatalogModel(["low", "high"])],
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await waitForCondition("the saved catalog", () => existsSync(savedCatalogPath(root.home)));
+        await client.close();
+        client = undefined;
+
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const reply = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        expect(effortValues(reply)).toEqual(["auto", "low", "high"]);
+        await client.readLine();
+        const result = await runPrompt(client, "Which catalog?", TIMEOUT);
+        expect(result.promptResult.result.stopReason).toBe("end_turn");
+        // Only the first start asked AI Gateway for the catalog.
+        expect(gateway.modelRequests.length).toBe(1);
+        expect(readFileSync(tracePath, "utf8")).toContain("model catalog saved copy used fetch=false");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP waits for the fresh model catalog when the saved one is older than a day, for another team, or unreadable",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-catalog-cold-");
+      let held: Promise<void> | undefined;
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_COLD_OK"), {
+        models: async () => {
+          if (held) await held;
+          return [effortCatalogModel(["low", "high"])];
+        },
+      });
+      const path = savedCatalogPath(root.home);
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await waitForCondition("the saved catalog", () => existsSync(path));
+        await client.close();
+        client = undefined;
+        const saved = readFileSync(path, "utf8");
+
+        const cases: Array<{ name: string; prepare: () => void; env?: Record<string, string> }> = [
+          { name: "older than a day", prepare: () => { writeFileSync(path, saved); ageSavedCatalog(root.home, 25 * 60 * 60_000); } },
+          { name: "another team", prepare: () => writeFileSync(path, saved), env: { AI_GATEWAY_API_KEY: "fake-acp-other-team-key" } },
+          { name: "cut short", prepare: () => writeFileSync(path, saved.slice(0, saved.length - 40)) },
+        ];
+        for (const each of cases) {
+          each.prepare();
+          let release = () => {};
+          held = new Promise<void>((resolve) => { release = resolve; });
+          const requestsBefore = gateway.modelRequests.length;
+          client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), ...each.env } });
+          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          await waitForCondition(`the catalog request (${each.name})`, () => gateway.modelRequests.length === requestsBefore + 1);
+          let repliedAt = 0;
+          const created = (client.request("session/new", { mcpServers: [] }, 2) as Promise<any>)
+            .then((reply) => { repliedAt = Date.now(); return reply; });
+          // Paces the release: a reply that does not wait comes well within it.
+          await Bun.sleep(200);
+          const releasedAt = Date.now();
+          release();
+          const reply = await created;
+          expect({ case: each.name, waited: repliedAt >= releasedAt }).toEqual({ case: each.name, waited: true });
+          expect(effortValues(reply)).toEqual(["auto", "low", "high"]);
+          expect(client.stderr).toBe("");
+          await client.close();
+          client = undefined;
+        }
+        // The broken file was replaced by the fresh catalog.
+        expect(readFileSync(path, "utf8").length).toBeGreaterThanOrEqual(saved.length - 40);
+        expect(readFileSync(path, "utf8").split("\n", 1)[0]).toContain("\"format\":1");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP never takes a saved model catalog's Token Pass marks as the team's answer",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-saved-catalog-marks-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let creditsHeld: Promise<void> | undefined;
+      let hasPass = true;
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_MARKS_OK"), {
+        models: () => tokenPassCatalog(true),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? (creditsHeld ?? Promise.resolve()).then(() => Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null }))
+          : null,
+      });
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined } });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { mcpServers: [] }, 2);
+        await waitForCondition("the saved catalog", () => existsSync(savedCatalogPath(root.home)));
+        await client.close();
+        client = undefined;
+
+        // The team has lost its pass, and fx has no saved answer: only the
+        // saved catalog still marks Token Pass models.
+        rmSync(join(root.home, ".fx", "token-pass.json"), { force: true });
+        hasPass = false;
+        let releaseCredits = () => {};
+        creditsHeld = new Promise<void>((resolve) => { releaseCredits = resolve; });
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_MODEL: undefined, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "token_pass" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = client.request("session/new", { mcpServers: [] }, 2) as Promise<any>;
+        await waitForCondition("the credits check wait", () => trace().includes("check wait started"));
+        releaseCredits();
+        const model = (await created).result.configOptions.find((option: any) => option.id === "model");
+        expect(model.currentValue).toBe("spacexai/grok-4.7");
+        expect(trace()).not.toContain("source=catalog");
+        expect(client.stderr).toBe("");
+      } finally {
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "ACP checks --effort, --fast and ultrafast_mode against the Token Pass model the catalog starts the team on",
     async () => {
       // The start model takes low and high effort and fast mode; the Token
@@ -2869,6 +3158,8 @@ describe("acp: model-independent", () => {
           held = true;
           catalogRequests = 0;
           rmSync(tracePath, { force: true });
+          // The cold case: a young saved catalog would answer at once.
+          rmSync(savedCatalogPath(root.home), { force: true });
           client = await AcpClient.create({ cwd: root.workspace, env });
           await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
           const opened = client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2) as Promise<any>;
@@ -2878,6 +3169,70 @@ describe("acp: model-independent", () => {
           const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
           expect([method, effort.options.map((option: any) => option.value)]).toEqual([method, ["auto", "low", "high"]]);
           expect([method, catalogRequests]).toEqual([method, 1]);
+          expect(client.stderr).toBe("");
+          await client.close();
+          client = undefined;
+        }
+      } finally {
+        releaseCatalog();
+        await client?.close();
+        client = undefined;
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "ACP session/load and session/resume of a saved chat answer at once from a young saved model catalog",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-catalog-saved-chat-young-");
+      const tracePath = join(root.root, "trace.log");
+      const trace = () => existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      let held = false;
+      let releaseCatalog = () => {};
+      let catalogRequests = 0;
+      const catalog = [{
+        id: FAKE_GATEWAY_MODEL,
+        type: "language",
+        tags: ["tool-use"],
+        reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+      }];
+      const gateway = startDynamicFakeGateway(_raw => finalText("ACP_SAVED_CHAT_YOUNG_OK"), {
+        models: () => {
+          catalogRequests += 1;
+          if (!held) return catalog;
+          return new Promise<void>((resolve) => { releaseCatalog = resolve; }).then(() => catalog);
+        },
+      });
+      const env = { ...fakeGatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway" };
+      try {
+        // A first start fetches the catalog and saves it, and saves the chat.
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const saved = await client.request("session/new", { mcpServers: [] }, 2) as any;
+        const sessionId = saved.result.sessionId as string;
+        sendPrompt(client, 3, "Save this chat.");
+        expect((await readResponse(client, 3)).result.stopReason).toBe("end_turn");
+        await waitForCondition("the saved catalog", () => existsSync(savedCatalogPath(root.home)));
+        await client.close();
+        client = undefined;
+
+        // AI Gateway's catalog is held now, so a reply that waited for it
+        // would time out.
+        held = true;
+        for (const method of ["session/load", "session/resume"]) {
+          catalogRequests = 0;
+          rmSync(tracePath, { force: true });
+          client = await AcpClient.create({ cwd: root.workspace, env });
+          await client.request("initialize", { protocolVersion: 1 }, 1, 1_000);
+          const reply = await client.request(method, { sessionId, cwd: root.workspace, mcpServers: [] }, 2, 1_000) as any;
+          const effort = reply.result.configOptions.find((option: any) => option.id === "effort");
+          expect([method, effort.options.map((option: any) => option.value)]).toEqual([method, ["auto", "low", "high"]]);
+          expect([method, trace().includes("model catalog first load wait started")]).toEqual([method, false]);
+          // A saved catalog younger than five minutes needs no load.
+          expect([method, catalogRequests]).toEqual([method, 0]);
           expect(client.stderr).toBe("");
           await client.close();
           client = undefined;

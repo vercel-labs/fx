@@ -9,6 +9,7 @@ test {
     _ = @import("acp/jsonrpc.zig");
     _ = @import("acp/mcp_servers.zig");
     _ = @import("builtins/context.zig");
+    _ = @import("builtins/gateway.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
     _ = @import("core/agent/execution_memory.zig");
@@ -45,6 +46,7 @@ test {
     _ = @import("core/app/host_record.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/gateway/token_pass_memory.zig");
+    _ = @import("core/gateway/saved_catalog.zig");
     _ = @import("core/auth/chatgpt_oauth.zig");
     _ = @import("core/auth/subscription_session.zig");
     _ = @import("core/hooks_host/decoder_tests.zig");

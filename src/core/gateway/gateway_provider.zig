@@ -10,6 +10,9 @@ const io_mod = @import("../shared/io.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const model_catalog = @import("model_catalog.zig");
 const model_catalog_metadata = @import("model_catalog_metadata.zig");
+const saved_catalog = @import("saved_catalog.zig");
+const saved_catalog_plan = @import("saved_catalog_plan.zig");
+const token_pass = @import("token_pass.zig");
 const token_pass_team = @import("token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;
@@ -168,21 +171,28 @@ pub const CapabilityResolver = struct {
     /// A load `resolveWithin` or `refreshWithin` started whose wait was
     /// cancelled, kept for the next call to wait on.
     pending_load: ?*CatalogLoad = null,
-    /// Loads given up on before they connected. Each runs until its own
-    /// deadline; a later load frees the ones that ended, and `deinit` waits
-    /// for the rest.
-    abandoned_loads: ?*CatalogLoad = null,
+    /// Loads given up on before they connected, and loads whose catalog was
+    /// taken while they still save it. Each runs until it ends; a later load
+    /// frees the ones that ended, and `deinit` waits for the rest.
+    ending_loads: ?*CatalogLoad = null,
     /// Why the last refresh failed, until one loads.
     last_failure: ?model_catalog.FailureCategory = null,
+    /// Whether `catalog` is the one fx saved, read at the start, rather than
+    /// one this process fetched.
+    catalog_saved: bool = false,
+    /// Where loads save the catalog they fetch (`useSavedCatalog`).
+    save_to: ?SaveTarget = null,
 
     pub fn deinit(self: *CapabilityResolver, alloc: Allocator) void {
         if (self.pending_load) |load| load.discard(alloc);
         self.pending_load = null;
-        while (self.abandoned_loads) |load| {
-            self.abandoned_loads = load.next;
+        while (self.ending_loads) |load| {
+            self.ending_loads = load.next;
             load.discard(alloc);
         }
         model_catalog.freeModelCatalog(alloc, &self.catalog);
+        if (self.save_to) |*target| target.deinit(alloc);
+        self.save_to = null;
     }
 
     /// A copy of this resolver that a reader owns: it shares no memory with
@@ -197,7 +207,83 @@ pub const CapabilityResolver = struct {
             .requested_access = self.requested_access,
             .provider_id = self.provider_id,
             .last_failure = self.last_failure,
+            .catalog_saved = self.catalog_saved,
         };
+    }
+
+    /// Starts from the catalog fx saved for `team` in the profile at `home`
+    /// (`saved_catalog.zig`), when `saved_catalog_plan.start` says it is young
+    /// enough, and, with `.read_and_save`, has later loads for the same
+    /// provider and access save what they fetch. The refresh interval counts
+    /// from the time it was saved, so a saved catalog that is due starts the
+    /// background load `startLoad` makes. Call it before the first load. With
+    /// no catalog fx can use, the resolver stays as it was, and the first
+    /// request that needs the catalog waits for it.
+    pub fn useSavedCatalog(
+        self: *CapabilityResolver,
+        alloc: Allocator,
+        provider: model_catalog.Provider,
+        input: model_catalog.FetchInput,
+        home: []const u8,
+        team: [token_pass.identity_len]u8,
+        use: SavedCatalogUse,
+    ) void {
+        const format = provider.saved orelse return;
+        const requested = model_catalog.AccessMetadata.init(input.access);
+        if (self.state != .idle or requested.level != .authenticated) return;
+        if (self.save_to) |*earlier| earlier.deinit(alloc);
+        self.save_to = null;
+        var target = SaveTarget.init(alloc, format, provider.provider_id, requested, input.endpoint, home, team) catch |err| {
+            debug_trace.logf("gateway", "model catalog saved copy unused err={s}", .{@errorName(err)});
+            return;
+        };
+        // Loads save only through `save_to`, so a run that must leave
+        // nothing on disk keeps no target.
+        switch (use) {
+            .read_and_save => self.save_to = target,
+            .read_only => {},
+        }
+        defer if (use == .read_only) target.deinit(alloc);
+        var saved = saved_catalog.load(alloc, home, target.key()) orelse return;
+        defer saved.deinit(alloc);
+        const now_ms = io_mod.milliTimestamp();
+        const interval_ms = provider.refresh_interval_ms orelse 0;
+        const plan = saved_catalog_plan.start(saved.saved_ms, now_ms, interval_ms);
+        if (plan == .cold) {
+            debug_trace.logf("gateway", "model catalog saved copy ignored reason=age age_ms={d}", .{now_ms -| saved.saved_ms});
+            return;
+        }
+        const parsed = format.parse_fn(alloc, saved.body) catch |err| {
+            debug_trace.logf("gateway", "model catalog saved copy unused err={s}", .{@errorName(err)});
+            return;
+        };
+        const catalog = switch (parsed) {
+            .catalog => |catalog| catalog,
+            .failure => |failure| {
+                debug_trace.logf("gateway", "model catalog saved copy ignored reason={t}", .{failure.category});
+                return;
+            },
+        };
+        model_catalog.freeModelCatalog(alloc, &self.catalog);
+        self.catalog = catalog;
+        publishSavedTokenPassModels(provider, self.catalog.items);
+        self.state = .ready;
+        self.catalog_saved = true;
+        self.requested_access = requested;
+        self.provider_id = provider.provider_id;
+        self.last_failure = null;
+        // A saved catalog in use comes due once it is an interval old; one
+        // that must be fetched is due now.
+        self.last_attempt_ms = model_catalog.clockMs() - switch (plan) {
+            .use => now_ms - saved.saved_ms,
+            .use_and_fetch => interval_ms,
+            .cold => unreachable,
+        };
+        debug_trace.logf("gateway", "model catalog saved copy used fetch={} entries={d} age_ms={d}", .{
+            plan == .use_and_fetch,
+            self.catalog.items.len,
+            now_ms - saved.saved_ms,
+        });
     }
 
     /// Why the catalog is down, or null while it has entries or has not been
@@ -276,6 +362,7 @@ pub const CapabilityResolver = struct {
                     if (self.catalog.items.len > 0) debug_trace.logf("gateway", "dropping model catalog after access changed entries={d}", .{self.catalog.items.len});
                     model_catalog.freeModelCatalog(alloc, &self.catalog);
                     self.catalog = .empty;
+                    self.catalog_saved = false;
                     publishTokenPassModels(provider, self.catalog.items);
                 }
                 if (self.catalog.items.len == 0) self.state = .failed;
@@ -285,6 +372,7 @@ pub const CapabilityResolver = struct {
         };
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = loaded.catalog;
+        self.catalog_saved = false;
         publishTokenPassModels(provider, self.catalog.items);
         self.state = .ready;
         self.last_attempt_ms = attempt_ms;
@@ -322,12 +410,24 @@ pub const CapabilityResolver = struct {
         input: model_catalog.FetchInput,
     ) void {
         if (comptime builtin.single_threaded) return;
-        if (!provider.reports_connection or self.pending_load != null) return;
+        if (!canLoadInBackground(provider) or self.pending_load != null) return;
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
-        self.pending_load = CatalogLoad.start(alloc, provider, input) catch |err| {
+        self.pending_load = self.startCatalogLoad(alloc, provider, input) catch |err| {
             debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
             return;
         };
+    }
+
+    /// A load on a thread of its own that saves what it fetches when the
+    /// saved catalog is for its provider and access.
+    fn startCatalogLoad(
+        self: *const CapabilityResolver,
+        alloc: Allocator,
+        provider: model_catalog.Provider,
+        input: model_catalog.FetchInput,
+    ) !*CatalogLoad {
+        const save_to = if (self.save_to) |*target| if (target.serves(provider, input)) target else null else null;
+        return CatalogLoad.start(alloc, provider, input, save_to);
     }
 
     /// Whether the first load runs, from `startLoad` or a wait that was
@@ -336,11 +436,12 @@ pub const CapabilityResolver = struct {
         return self.state == .idle and self.pending_load != null;
     }
 
-    /// `refreshIfDue` for a caller that must not wait out a refresh that
-    /// cannot reach the catalog. A due load runs as `loadWithin` describes;
-    /// one given up on fails as any failed refresh does, so the catalog
-    /// already loaded for the same access stays in use until the next
-    /// refresh is due.
+    /// `refreshIfDue` for a caller that must not wait for the network while
+    /// fx holds a catalog for its access (`saved_catalog_plan.request`). A
+    /// due refresh then loads in the background, and the first call after
+    /// it ends takes its result. With no catalog for the access, the load
+    /// runs as `loadWithin` describes; one given up on fails as any failed
+    /// refresh does.
     pub fn refreshWithin(
         self: *CapabilityResolver,
         alloc: Allocator,
@@ -348,8 +449,65 @@ pub const CapabilityResolver = struct {
         input: model_catalog.FetchInput,
         wait_ms: i64,
     ) model_capabilities.ResolveError!void {
-        if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
-        try self.loadWithin(alloc, provider, input, wait_ms);
+        // No load runs on a thread of its own, so a due refresh loads inline.
+        if (comptime builtin.single_threaded) {
+            if (self.loadDue(provider, .init(input.access), model_catalog.clockMs())) try self.refreshIfDue(alloc, provider, input);
+            return;
+        }
+        self.freeEndedLoads(alloc);
+        self.leaveLoadForOtherAccess(provider, input.access);
+        const requested = model_catalog.AccessMetadata.init(input.access);
+        const landed = if (self.pending_load) |load| load.finished.load(.acquire) else false;
+        switch (saved_catalog_plan.request(.{
+            .has_catalog = self.state == .ready and !self.accessChanged(provider, requested),
+            .due = self.loadDue(provider, requested, model_catalog.clockMs()),
+            .load_running = self.pending_load != null,
+            .load_landed = landed,
+            .can_load_in_background = canLoadInBackground(provider),
+        })) {
+            .go_on => {},
+            .take_landed => try self.takeLandedLoad(alloc, provider),
+            .start_background => self.startLoad(alloc, provider, input),
+            .wait => try self.loadWithin(alloc, provider, input, wait_ms),
+        }
+    }
+
+    /// Takes a load for `provider` and `access` that has ended, for a caller
+    /// that must neither wait for nor start one, such as a prompt.
+    pub fn takeLanded(
+        self: *CapabilityResolver,
+        alloc: Allocator,
+        provider: model_catalog.Provider,
+        access: credentials.CatalogAccess,
+    ) model_capabilities.ResolveError!void {
+        const load = self.pending_load orelse return;
+        if (!load.finished.load(.acquire) or !load.serves(provider, access)) return;
+        try self.takeLandedLoad(alloc, provider);
+    }
+
+    fn takeLandedLoad(self: *CapabilityResolver, alloc: Allocator, provider: model_catalog.Provider) model_capabilities.ResolveError!void {
+        const load = self.pending_load.?;
+        self.pending_load = null;
+        const requested = model_catalog.AccessMetadata.init(load.input.access);
+        const started_ms = load.started_ms;
+        const result = load.takeResult();
+        // A load that still saves its catalog ends on its own, so the request
+        // never waits for the disk.
+        load.next = self.ending_loads;
+        self.ending_loads = load;
+        self.freeEndedLoads(alloc);
+        try self.adopt(alloc, provider, requested, started_ms, result);
+    }
+
+    /// Leaves a pending load started for another provider or access, such as
+    /// by `startLoad`: it would answer for the wrong catalog. Every call that
+    /// loads or adopts a catalog leaves it first, also for a provider that
+    /// loads on the caller's thread.
+    fn leaveLoadForOtherAccess(self: *CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) void {
+        const pending = self.pending_load orelse return;
+        if (pending.serves(provider, access)) return;
+        debug_trace.logf("gateway", "model catalog load left: started for another provider or access", .{});
+        self.abandonPendingLoad();
     }
 
     /// Loads the catalog on a thread of its own, because on a dead network
@@ -374,10 +532,10 @@ pub const CapabilityResolver = struct {
         if (comptime builtin.single_threaded) return self.refreshIfDue(alloc, provider, input);
         self.leaveLoadForOtherAccess(provider, input.access);
         if (!provider.reports_connection) return self.refreshIfDue(alloc, provider, input);
-        self.freeEndedAbandonedLoads(alloc);
+        self.freeEndedLoads(alloc);
         const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
         const load = self.pending_load orelse started: {
-            const started = CatalogLoad.start(alloc, provider, input) catch |err| {
+            const started = self.startCatalogLoad(alloc, provider, input) catch |err| {
                 debug_trace.logf("gateway", "model catalog {s} runs inline err={s}", .{ kind, @errorName(err) });
                 return self.refreshIfDue(alloc, provider, input);
             };
@@ -403,22 +561,7 @@ pub const CapabilityResolver = struct {
             if (builtin.is_test) _ = test_load_waits_while_running.fetchAdd(1, .monotonic);
             waitLoadPoll(load);
         }
-        self.pending_load = null;
-        const requested = model_catalog.AccessMetadata.init(load.input.access);
-        const started_ms = load.started_ms;
-        try self.adopt(alloc, provider, requested, started_ms, load.finish(alloc));
-    }
-
-    /// Leaves a pending load started for another provider or access, such as
-    /// by `startLoad`: it would answer for the wrong catalog. Every call that
-    /// loads or adopts a catalog leaves it first, also for a provider that
-    /// loads on the caller's thread.
-    fn leaveLoadForOtherAccess(self: *CapabilityResolver, provider: model_catalog.Provider, access: credentials.CatalogAccess) void {
-        const pending = self.pending_load orelse return;
-        if (pending.serves(provider, access)) return;
-        const kind: []const u8 = if (self.state == .idle) "first load" else "refresh";
-        debug_trace.logf("gateway", "model catalog {s} left: started for another provider or access", .{kind});
-        self.abandonPendingLoad();
+        try self.takeLandedLoad(alloc, provider);
     }
 
     /// Cancels the pending load and keeps it until it ends, unadopted.
@@ -426,8 +569,8 @@ pub const CapabilityResolver = struct {
         const load = self.pending_load orelse return;
         load.cancel_requested.store(true, .seq_cst);
         self.pending_load = null;
-        load.next = self.abandoned_loads;
-        self.abandoned_loads = load;
+        load.next = self.ending_loads;
+        self.ending_loads = load;
     }
 
     /// Waits up to one load poll for `load` to finish. A cancelled task gets
@@ -444,10 +587,10 @@ pub const CapabilityResolver = struct {
         };
     }
 
-    fn freeEndedAbandonedLoads(self: *CapabilityResolver, alloc: Allocator) void {
-        var link = &self.abandoned_loads;
+    fn freeEndedLoads(self: *CapabilityResolver, alloc: Allocator) void {
+        var link = &self.ending_loads;
         while (link.*) |load| {
-            if (load.finished.load(.acquire)) {
+            if (load.ended.load(.acquire)) {
                 link.* = load.next;
                 load.discard(alloc);
             } else {
@@ -531,6 +674,7 @@ pub const CapabilityResolver = struct {
         model_catalog.freeModelCatalog(alloc, &self.catalog);
         self.catalog = owned_catalog.*;
         owned_catalog.* = .empty;
+        self.catalog_saved = false;
         publishTokenPassModels(provider, self.catalog.items);
         self.state = .ready;
         self.last_attempt_ms = model_catalog.clockMs();
@@ -545,6 +689,97 @@ pub const CapabilityResolver = struct {
 fn publishTokenPassModels(provider: model_catalog.Provider, entries: []const model_catalog.ModelCatalogEntry) void {
     if (provider.provider_id != .gateway) return;
     token_pass_team.publishCatalog(entries);
+}
+
+/// As `publishTokenPassModels`, for a saved catalog, whose marks never
+/// answer for the team.
+fn publishSavedTokenPassModels(provider: model_catalog.Provider, entries: []const model_catalog.ModelCatalogEntry) void {
+    if (provider.provider_id != .gateway) return;
+    token_pass_team.publishSavedCatalog(entries);
+}
+
+fn canLoadInBackground(provider: model_catalog.Provider) bool {
+    return !builtin.single_threaded and provider.reports_connection;
+}
+
+/// Where a resolver's loads save the catalog they fetch: the saved catalog
+/// of one team, for one provider and access. Owns its copies.
+/// Whether a run that reads the saved catalog may also write it. A run
+/// that must leave no durable state, such as `fx ask --no-save`, reads it
+/// only.
+pub const SavedCatalogUse = enum { read_and_save, read_only };
+
+const SaveTarget = struct {
+    home: []u8,
+    team: [token_pass.identity_len]u8,
+    url: []u8,
+    provider_id: model_provider.ProviderId,
+    access: model_catalog.AccessMetadata,
+    endpoint: []u8,
+    /// Writes the saved catalog; a test holds a save with its own.
+    save_fn: *const fn (Allocator, []const u8, saved_catalog.Key, []const u8, i64) anyerror!void = writeSavedCatalog,
+
+    fn init(
+        alloc: Allocator,
+        format: model_catalog.SavedFormat,
+        provider_id: model_provider.ProviderId,
+        access: model_catalog.AccessMetadata,
+        endpoint: []const u8,
+        home: []const u8,
+        team: [token_pass.identity_len]u8,
+    ) !SaveTarget {
+        const url = format.url_fn(alloc, endpoint) orelse return error.CatalogUrlUnknown;
+        errdefer alloc.free(url);
+        const owned_home = try alloc.dupe(u8, home);
+        errdefer alloc.free(owned_home);
+        return .{
+            .home = owned_home,
+            .team = team,
+            .url = url,
+            .provider_id = provider_id,
+            .access = access,
+            .endpoint = try alloc.dupe(u8, endpoint),
+        };
+    }
+
+    fn dupe(self: *const SaveTarget, alloc: Allocator) !SaveTarget {
+        const home = try alloc.dupe(u8, self.home);
+        errdefer alloc.free(home);
+        const url = try alloc.dupe(u8, self.url);
+        errdefer alloc.free(url);
+        return .{
+            .home = home,
+            .team = self.team,
+            .url = url,
+            .provider_id = self.provider_id,
+            .access = self.access,
+            .endpoint = try alloc.dupe(u8, self.endpoint),
+            .save_fn = self.save_fn,
+        };
+    }
+
+    fn deinit(self: *SaveTarget, alloc: Allocator) void {
+        alloc.free(self.home);
+        alloc.free(self.url);
+        alloc.free(self.endpoint);
+    }
+
+    fn key(self: *const SaveTarget) saved_catalog.Key {
+        return .{ .team = self.team, .url = self.url };
+    }
+
+    /// Whether a load for `provider` and `input` fetches this team's catalog.
+    fn serves(self: *const SaveTarget, provider: model_catalog.Provider, input: model_catalog.FetchInput) bool {
+        return provider.saved != null and
+            std.meta.eql(provider.provider_id, self.provider_id) and
+            input.view == .full and
+            std.mem.eql(u8, input.endpoint, self.endpoint) and
+            std.meta.eql(model_catalog.AccessMetadata.init(input.access), self.access);
+    }
+};
+
+fn writeSavedCatalog(alloc: Allocator, home: []const u8, key: saved_catalog.Key, body: []const u8, saved_ms: i64) anyerror!void {
+    return saved_catalog.save(alloc, home, key, body, saved_ms);
 }
 
 /// How long a request waits for a model catalog load to connect, for
@@ -572,14 +807,21 @@ const test_load_wait_limit_ms: i64 = 3_000;
 /// its load.
 const gated_catalog_hold_limit_ms: i64 = 2 * test_load_wait_limit_ms;
 
-/// Waits until `load` ended, for at most `test_load_wait_limit_ms`. Returns
-/// whether it ended.
+/// Waits until `load`'s thread is done with it (`CatalogLoad.ended`), for at
+/// most `test_load_wait_limit_ms`. Returns whether it ended.
 fn loadEndedForTest(load: *CatalogLoad) bool {
+    const zio = io_mod.getIo();
+    const started = std.Io.Clock.Timestamp.now(zio, .awake);
     const limit: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(test_load_wait_limit_ms), .clock = .awake } };
     // A plain test thread is never cancelled, and a timeout leaves the
     // caller's check to fail.
-    load.done.waitTimeout(io_mod.getIo(), limit) catch {};
-    return load.finished.load(.acquire);
+    load.done.waitTimeout(zio, limit) catch {};
+    // `ended` follows `done` once any save is over, and has no event.
+    while (!load.ended.load(.acquire)) {
+        if (started.durationTo(std.Io.Clock.Timestamp.now(zio, .awake)).raw.toMilliseconds() >= test_load_wait_limit_ms) return false;
+        io_mod.sleep(std.time.ns_per_ms);
+    }
+    return true;
 }
 
 /// Yields until `CapabilityResolver.loadWithin` began a wait, for at most
@@ -612,18 +854,28 @@ const CatalogLoad = struct {
     cancel_requested: std.atomic.Value(bool) = .init(false),
     /// Set by the provider once the load's request has a connection.
     connected: std.atomic.Value(bool) = .init(false),
+    /// Set once `result` is final: the reader may take it (`takeResult`).
     finished: std.atomic.Value(bool) = .init(false),
-    /// Set after `finished`, to wake `CapabilityResolver.loadWithin`.
+    /// Set right after `finished`, to wake `CapabilityResolver.loadWithin`.
     done: std.Io.Event = .unset,
-    /// Set before `finished`; owns any loaded catalog.
+    /// Set once the load's thread is done with it, after any save: the
+    /// reader may join and free it.
+    ended: std.atomic.Value(bool) = .init(false),
+    /// Set before `finished`; owns any loaded catalog until `takeResult`.
     result: model_catalog.FetchResult = undefined,
+    /// Whether the reader took `result`, which the load then never frees.
+    result_taken: bool = false,
     thread: std.Thread = undefined,
-    /// The next load in `CapabilityResolver.abandoned_loads`.
+    /// The next load in `CapabilityResolver.ending_loads`.
     next: ?*CatalogLoad = null,
+    /// Where the load saves the team's catalog it fetches, for the next start.
+    save_to: ?SaveTarget = null,
 
-    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput) !*CatalogLoad {
+    fn start(alloc: Allocator, provider: model_catalog.Provider, input: model_catalog.FetchInput, save_to: ?*const SaveTarget) !*CatalogLoad {
         const load = try alloc.create(CatalogLoad);
         errdefer alloc.destroy(load);
+        var owned_target = if (save_to) |target| try target.dupe(alloc) else null;
+        errdefer if (owned_target) |*target| target.deinit(alloc);
         const endpoint = try alloc.dupe(u8, input.endpoint);
         errdefer alloc.free(endpoint);
         const access = try dupeCatalogAccess(alloc, input.access);
@@ -638,16 +890,59 @@ const CatalogLoad = struct {
                 .connected = &load.connected,
             },
             .started_ms = model_catalog.clockMs(),
+            .save_to = owned_target,
         };
         load.thread = try std.Thread.spawn(.{}, run, .{ load, alloc });
         return load;
     }
 
     fn run(self: *CatalogLoad, alloc: Allocator) void {
-        self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, self.input);
+        var body: ?[]u8 = null;
+        defer if (body) |bytes| alloc.free(bytes);
+        var input = self.input;
+        if (self.save_to != null) input.body_out = &body;
+        self.result = model_catalog.fetchWithPublicFallback(self.provider, alloc, input);
+        // Decided before the catalog lands, because the reader may take the
+        // result from then on.
+        const saved_entries = if (body != null) self.entriesToSave() else null;
+        const loaded = self.result == .loaded;
+        // The catalog lands before the save, so a request that waits for it
+        // never waits for the disk.
         self.finished.store(true, .release);
-        // Safe: the waiter frees the load only after joining this thread.
+        // Wakes a waiting request before the save. Safe: the reader frees
+        // the load only after `ended`, and joins this thread first.
         self.done.set(io_mod.getIo());
+        if (saved_entries) |entries| self.saveFetched(alloc, body.?, entries);
+        debug_trace.logf("gateway", "model catalog load ended loaded={}", .{loaded});
+        // The reader may free the load from here on, so only locals remain.
+        self.ended.store(true, .release);
+    }
+
+    /// How many entries the load saves for the next start, or null when
+    /// what it fetched is not the team's catalog to keep.
+    fn entriesToSave(self: *const CatalogLoad) ?usize {
+        if (self.save_to == null) return null;
+        const loaded = switch (self.result) {
+            .loaded => |loaded| loaded,
+            .failed => return null,
+        };
+        // The public list after a rejected credential is not the team's.
+        if (loaded.provenance.anonymous_fallback_used or loaded.provenance.access.level != .authenticated) return null;
+        // A load given up on answers for nothing.
+        if (self.cancel_requested.load(.seq_cst)) return null;
+        return loaded.catalog.items.len;
+    }
+
+    /// Saves the team's catalog that the load fetched. It runs after the
+    /// catalog landed and reads only `save_to`, which the reader leaves to
+    /// the load until it ends.
+    fn saveFetched(self: *CatalogLoad, alloc: Allocator, body: []const u8, entries: usize) void {
+        const target = &self.save_to.?;
+        target.save_fn(alloc, target.home, target.key(), body, io_mod.milliTimestamp()) catch |err| {
+            debug_trace.logf("gateway", "model catalog not saved err={s} bytes={d}", .{ @errorName(err), body.len });
+            return;
+        };
+        debug_trace.logf("gateway", "model catalog saved entries={d} bytes={d}", .{ entries, body.len });
     }
 
     fn serves(self: *const CatalogLoad, provider: model_catalog.Provider, access: credentials.CatalogAccess) bool {
@@ -655,32 +950,33 @@ const CatalogLoad = struct {
             std.meta.eql(model_catalog.AccessMetadata.init(self.input.access), model_catalog.AccessMetadata.init(access));
     }
 
-    /// Joins a finished load, frees it, and returns its result.
-    fn finish(self: *CatalogLoad, alloc: Allocator) model_catalog.FetchResult {
-        self.thread.join();
-        const result = self.result;
-        self.destroy(alloc);
-        return result;
+    /// Moves the result of a finished load out; the caller owns it.
+    fn takeResult(self: *CatalogLoad) model_catalog.FetchResult {
+        std.debug.assert(self.finished.load(.acquire) and !self.result_taken);
+        self.result_taken = true;
+        return self.result;
     }
 
-    /// Cancels the load, waits for it, and frees it with anything it loaded.
+    /// Cancels the load, waits for it, and frees it with anything it loaded
+    /// that the reader did not take.
     fn discard(self: *CatalogLoad, alloc: Allocator) void {
         self.cancel_requested.store(true, .seq_cst);
         self.thread.join();
-        switch (self.result) {
+        if (!self.result_taken) switch (self.result) {
             .loaded => |loaded| {
                 var catalog = loaded.catalog;
                 debug_trace.logf("gateway", "model catalog load discarded entries={d}", .{catalog.items.len});
                 model_catalog.freeModelCatalog(alloc, &catalog);
             },
             .failed => {},
-        }
+        };
         self.destroy(alloc);
     }
 
     fn destroy(self: *CatalogLoad, alloc: Allocator) void {
         freeCatalogAccess(alloc, self.input.access);
         alloc.free(self.input.endpoint);
+        if (self.save_to) |*target| target.deinit(alloc);
         alloc.destroy(self);
     }
 };
@@ -1097,6 +1393,11 @@ const GatedCatalog = struct {
     /// Set once the fetch saw its cancel; a test waits on it.
     saw_cancel: std.Io.Event = .unset,
     saw_credential: std.atomic.Value(bool) = .init(false),
+    /// When set, the fetch answers with these comma-separated ids and hands
+    /// this body back for saving (`savingProvider`).
+    body: ?[]const u8 = null,
+    /// Rejects an authenticated request, so the public retry answers.
+    rejects_credential: bool = false,
 
     fn fetch(
         raw: ?*anyopaque,
@@ -1108,6 +1409,9 @@ const GatedCatalog = struct {
         if (self.connects) input.connected.?.store(true, .release);
         if (std.mem.eql(u8, input.access.authorizationCredential() orelse "", "test-key")) {
             self.saw_credential.store(true, .seq_cst);
+        }
+        if (self.rejects_credential and input.access.authorizationCredential() != null) {
+            return .{ .failure = .{ .category = .authentication, .http_status = .unauthorized } };
         }
         const zio = io_mod.getIo();
         const started = std.Io.Clock.Timestamp.now(zio, .awake);
@@ -1121,12 +1425,26 @@ const GatedCatalog = struct {
             }
             io_mod.sleep(std.time.ns_per_ms);
         }
+        if (self.body) |body| {
+            var catalog = try testCatalogFromBody(alloc, body);
+            errdefer model_catalog.freeModelCatalog(alloc, &catalog);
+            if (input.body_out) |out| out.* = try alloc.dupe(u8, body);
+            return .{ .catalog = catalog };
+        }
         var ready = FakeCatalog{ .outcome = .ready };
         return FakeCatalog.fetch(&ready, alloc, input);
     }
 
     fn provider(self: *GatedCatalog) model_catalog.Provider {
         return .{ .context = self, .fetch_fn = fetch, .reports_connection = self.reports_connection };
+    }
+
+    /// A provider whose catalog fx saves, refreshed every minute.
+    fn savingProvider(self: *GatedCatalog) model_catalog.Provider {
+        var provider_value = self.provider();
+        provider_value.refresh_interval_ms = 60_000;
+        provider_value.saved = test_saved_format;
+        return provider_value;
     }
 
     /// Releases the catalog after `delay_ms` from a thread of its own.
@@ -1224,7 +1542,7 @@ test "a catalog that answers after its wait ended is freed, not adopted" {
     _ = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 20);
     try std.testing.expectEqual(CapabilityResolverState.failed, resolver.state);
     gated.released.store(true, .seq_cst);
-    try std.testing.expect(loadEndedForTest(resolver.abandoned_loads.?));
+    try std.testing.expect(loadEndedForTest(resolver.ending_loads.?));
 
     const later = try resolver.resolveWithin(alloc, gated.provider(), input, "provider/model", .{}, 60_000);
     try std.testing.expectEqual(@as(?u32, null), later.context_window);
@@ -1477,7 +1795,9 @@ test "loadWithin in a cancelled task sleeps one poll, then adopts the load" {
     try std.testing.expectEqual(@as(?u32, 256_000), capabilities.context_window);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
     try std.testing.expect(resolver.pending_load == null);
-    try std.testing.expect(resolver.abandoned_loads == null);
+    // The adopted load can stay listed until its thread ends, but no load
+    // was given up on.
+    if (resolver.ending_loads) |load| try std.testing.expect(load.result_taken and load.next == null);
 }
 
 /// Loads `gated`'s catalog once through a provider with a refresh interval,
@@ -1498,7 +1818,7 @@ fn loadRefreshableCatalogForTest(
     return provider;
 }
 
-test "a due catalog refresh that never connects keeps the catalog after its wait" {
+test "a due catalog refresh that never connects runs in the background, and the catalog stays in use" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
@@ -1509,12 +1829,15 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     const provider = try loadRefreshableCatalogForTest(alloc, &resolver, &gated);
     gated.connects = false;
 
-    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 20);
+    // fx holds a catalog for the access, so the refresh waits for nothing,
+    // whatever wait the caller allows.
+    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
     try std.testing.expectEqualStrings("provider/model", resolver.catalogEntries().?[0].id);
     try std.testing.expect(resolver.downFailure() == null);
+    try std.testing.expect(resolver.pending_load != null);
 
-    // The refresh given up on counts as this interval's attempt.
+    // A refresh while it runs starts no second load.
     try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
     resolver.deinit(alloc);
     resolver_freed = true;
@@ -1522,7 +1845,7 @@ test "a due catalog refresh that never connects keeps the catalog after its wait
     try std.testing.expect(gated.saw_cancel.isSet());
 }
 
-test "a due catalog refresh that connected is waited for past the wait and adopted" {
+test "a due catalog refresh runs in the background, and the first refresh after it lands takes it" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
@@ -1530,32 +1853,332 @@ test "a due catalog refresh that connected is waited for past the wait and adopt
     const provider = try loadRefreshableCatalogForTest(alloc, &resolver, &gated);
     const due_since_ms = resolver.last_attempt_ms;
 
-    // The request connects at once and the catalog answers well after the wait.
-    const releaser = try gated.releaseAfter(300);
-    defer releaser.join();
-    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 50);
+    // The fetch is held, so a refresh that waited for it would not return.
+    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
+    const load = resolver.pending_load.?;
+    try std.testing.expectEqual(due_since_ms, resolver.last_attempt_ms);
+    gated.released.store(true, .seq_cst);
+    while (!load.finished.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+
+    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
+    try std.testing.expect(resolver.pending_load == null);
     try std.testing.expectEqual(CapabilityResolverState.ready, resolver.state);
     try std.testing.expect(resolver.last_attempt_ms > due_since_ms);
     try std.testing.expect(!gated.saw_cancel.isSet());
     try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
 }
 
-test "a catalog refresh after one given up on starts its own load and frees the one that ended" {
+test "a catalog refresh with no catalog, after one given up on, starts its own load and frees the one that ended" {
+    const alloc = std.testing.allocator;
+    var gated: GatedCatalog = .{};
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var provider = gated.provider();
+    provider.refresh_interval_ms = 60_000;
+    const input = model_catalog.FetchInput{ .endpoint = "/v1/models" };
+
+    // The first load never connects, so the catalog fails.
+    try resolver.refreshWithin(alloc, provider, input, 20);
+    try std.testing.expectEqual(CapabilityResolverState.failed, resolver.state);
+    try std.testing.expect(loadEndedForTest(resolver.ending_loads.?));
+
+    resolver.last_attempt_ms -= 60_000;
+    try resolver.refreshWithin(alloc, provider, input, 20);
+    // Only the second load is left; the testing allocator fails the test if
+    // the first leaks.
+    try std.testing.expect(resolver.ending_loads.?.next == null);
+    try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
+    try std.testing.expectEqual(CapabilityResolverState.failed, resolver.state);
+}
+
+const test_saved_format = model_catalog.SavedFormat{ .url_fn = testSavedUrl, .parse_fn = testParseSaved };
+
+fn testSavedUrl(alloc: Allocator, endpoint: []const u8) ?[]u8 {
+    return alloc.print("http://catalog.test{s}", .{endpoint}) catch null;
+}
+
+/// A body that starts with '!' does not parse.
+fn testParseSaved(alloc: Allocator, body: []const u8) Allocator.Error!model_catalog.ProviderResult {
+    if (body.len == 0 or body[0] == '!') return .{ .failure = .{ .category = .malformed_response } };
+    return .{ .catalog = try testCatalogFromBody(alloc, body) };
+}
+
+fn testCatalogFromBody(alloc: Allocator, body: []const u8) !std.ArrayList(model_catalog.ModelCatalogEntry) {
+    var ids: std.ArrayList([]const u8) = .empty;
+    defer ids.deinit(alloc);
+    var it = std.mem.splitScalar(u8, body, ',');
+    while (it.next()) |id| try ids.append(alloc, id);
+    return testCatalogOf(alloc, ids.items);
+}
+
+fn testTeam(secret_text: []const u8) [token_pass.identity_len]u8 {
+    var team: [token_pass.identity_len]u8 = undefined;
+    _ = token_pass.identity(&team, .api_key, secret_text, "team_123");
+    return team;
+}
+
+fn saveTestCatalog(alloc: Allocator, home: []const u8, team: [token_pass.identity_len]u8, body: []const u8, saved_ms: i64) !void {
+    try saved_catalog.save(alloc, home, .{ .team = team, .url = "http://catalog.test/v1/models" }, body, saved_ms);
+}
+
+fn savedTestBody(alloc: Allocator, home: []const u8, team: [token_pass.identity_len]u8) ?[]u8 {
+    var saved = saved_catalog.load(alloc, home, .{ .team = team, .url = "http://catalog.test/v1/models" }) orelse return null;
+    defer saved.deinit(alloc);
+    return alloc.dupe(u8, saved.body) catch null;
+}
+
+fn savingTestInput() model_catalog.FetchInput {
+    return .{
+        .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", "team_123"),
+        .endpoint = "/v1/models",
+    };
+}
+
+/// Waits for every load the resolver keeps to end, so what they saved is on
+/// disk, and frees them.
+fn awaitEndedLoads(alloc: Allocator, resolver: *CapabilityResolver) void {
+    while (resolver.ending_loads) |load| {
+        resolver.ending_loads = load.next;
+        // A save never reads the cancel flag, so `discard` waits for it.
+        load.discard(alloc);
+    }
+}
+
+/// A save that waits until the test releases it, and fails after two
+/// seconds without it. It sets `returned` once it has finished.
+const HeldSave = struct {
+    var released: std.Io.Event = .unset;
+    var returned: std.Io.Event = .unset;
+
+    fn reset() void {
+        released = .unset;
+        returned = .unset;
+    }
+
+    fn save(alloc: Allocator, home: []const u8, key: saved_catalog.Key, body: []const u8, saved_ms: i64) anyerror!void {
+        defer returned.set(io_mod.getIo());
+        try released.waitTimeout(io_mod.getIo(), .{ .duration = .{
+            .clock = .awake,
+            .raw = .fromSeconds(2),
+        } });
+        return writeSavedCatalog(alloc, home, key, body, saved_ms);
+    }
+};
+
+test "a fetched catalog lands before its save ends, so a request that waits for it never waits for the disk" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    HeldSave.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const team = testTeam("test-key");
+
+    var gated: GatedCatalog = .{ .body = "fresh/model", .connects = true };
+    gated.released.store(true, .seq_cst);
+    const provider = gated.savingProvider();
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    resolver.useSavedCatalog(alloc, provider, savingTestInput(), home, team, .read_and_save);
+    resolver.save_to.?.save_fn = HeldSave.save;
+
+    // With no saved catalog, the first lookup waits for the load.
+    _ = try resolver.resolveWithin(alloc, provider, savingTestInput(), "fresh/model", .{}, 60_000);
+    try std.testing.expectEqualStrings("fresh/model", resolver.catalogEntries().?[0].id);
+    // It took the fresh catalog while the save is still held.
+    try std.testing.expect(!HeldSave.returned.isSet());
+
+    HeldSave.released.set(io_mod.getIo());
+    awaitEndedLoads(alloc, &resolver);
+    try std.testing.expect(HeldSave.returned.isSet());
+    const saved = savedTestBody(alloc, home, team).?;
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("fresh/model", saved);
+}
+
+test "a saved catalog younger than the refresh interval answers at once, and no load starts" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const team = testTeam("test-key");
+    try saveTestCatalog(alloc, home, team, "saved/model", io_mod.milliTimestamp() - 1_000);
+
+    var gated: GatedCatalog = .{ .body = "fresh/model", .connects = true };
+    const provider = gated.savingProvider();
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    resolver.useSavedCatalog(alloc, provider, savingTestInput(), home, team, .read_and_save);
+    resolver.startLoad(alloc, provider, savingTestInput());
+    try std.testing.expect(resolver.pending_load == null);
+    try std.testing.expect(resolver.catalog_saved);
+    try std.testing.expectEqualStrings("saved/model", resolver.catalogEntries().?[0].id);
+    try resolver.refreshWithin(alloc, provider, savingTestInput(), 60_000);
+    try std.testing.expectEqual(@as(usize, 0), gated.calls.load(.seq_cst));
+}
+
+test "a due saved catalog answers while a background load saves the fresh one, and the next refresh takes it" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const team = testTeam("test-key");
+    try saveTestCatalog(alloc, home, team, "saved/model", io_mod.milliTimestamp() - 120_000);
+
+    var gated: GatedCatalog = .{ .body = "fresh/model,fresh/other", .connects = true };
+    const provider = gated.savingProvider();
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    resolver.useSavedCatalog(alloc, provider, savingTestInput(), home, team, .read_and_save);
+    resolver.startLoad(alloc, provider, savingTestInput());
+    const load = resolver.pending_load.?;
+    // The fetch is held: the saved catalog answers.
+    try resolver.refreshWithin(alloc, provider, savingTestInput(), 60_000);
+    try std.testing.expectEqualStrings("saved/model", resolver.catalogEntries().?[0].id);
+    try std.testing.expect(resolver.pending_load == load);
+
+    gated.released.store(true, .seq_cst);
+    while (!load.ended.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    // The load saved what it fetched before it ended.
+    const saved = savedTestBody(alloc, home, team).?;
+    defer alloc.free(saved);
+    try std.testing.expectEqualStrings("fresh/model,fresh/other", saved);
+
+    try resolver.refreshWithin(alloc, provider, savingTestInput(), 60_000);
+    try std.testing.expect(resolver.pending_load == null);
+    try std.testing.expect(!resolver.catalog_saved);
+    try std.testing.expectEqual(@as(usize, 2), resolver.catalogEntries().?.len);
+    try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+}
+
+test "a saved catalog older than a day, for another team, or broken leaves the first lookup to wait, which saves the fresh one" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    const Case = enum { old, other_team, broken };
+    for ([_]Case{ .old, .other_team, .broken }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        const team = testTeam("test-key");
+        const now = io_mod.milliTimestamp();
+        switch (case) {
+            .old => try saveTestCatalog(alloc, home, team, "saved/model", now - saved_catalog_plan.max_age_ms),
+            .other_team => try saveTestCatalog(alloc, home, testTeam("other-key"), "saved/model", now),
+            .broken => try saveTestCatalog(alloc, home, team, "!saved/model", now),
+        }
+
+        var gated: GatedCatalog = .{ .body = "fresh/model", .connects = true };
+        gated.released.store(true, .seq_cst);
+        const provider = gated.savingProvider();
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+        resolver.useSavedCatalog(alloc, provider, savingTestInput(), home, team, .read_and_save);
+        try std.testing.expectEqual(CapabilityResolverState.idle, resolver.state);
+        _ = try resolver.resolveWithin(alloc, provider, savingTestInput(), "fresh/model", .{}, 60_000);
+        try std.testing.expectEqualStrings("fresh/model", resolver.catalogEntries().?[0].id);
+        awaitEndedLoads(alloc, &resolver);
+        const saved = savedTestBody(alloc, home, team).?;
+        defer alloc.free(saved);
+        try std.testing.expectEqualStrings("fresh/model", saved);
+    }
+}
+
+test "the public catalog after a rejected credential is never saved" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const team = testTeam("test-key");
+
+    var gated: GatedCatalog = .{ .body = "public/model", .connects = true, .rejects_credential = true };
+    gated.released.store(true, .seq_cst);
+    const provider = gated.savingProvider();
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    resolver.useSavedCatalog(alloc, provider, savingTestInput(), home, team, .read_and_save);
+    _ = try resolver.resolveWithin(alloc, provider, savingTestInput(), "public/model", .{}, 60_000);
+    try std.testing.expectEqualStrings("public/model", resolver.catalogEntries().?[0].id);
+    awaitEndedLoads(alloc, &resolver);
+    try std.testing.expect(savedTestBody(alloc, home, team) == null);
+}
+
+test "a run that saves nothing reads the saved catalog, and neither its refresh nor a first load writes one" {
+    const alloc = std.testing.allocator;
+    defer token_pass_team.clear();
+    const Case = enum { due, none };
+    for ([_]Case{ .due, .none }) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(home);
+        const team = testTeam("test-key");
+        if (case == .due) try saveTestCatalog(alloc, home, team, "saved/model", io_mod.milliTimestamp() - 120_000);
+
+        var gated: GatedCatalog = .{ .body = "fresh/model", .connects = true };
+        gated.released.store(true, .seq_cst);
+        const provider = gated.savingProvider();
+        var resolver: CapabilityResolver = .{};
+        defer resolver.deinit(alloc);
+        resolver.useSavedCatalog(alloc, provider, savingTestInput(), home, team, .read_only);
+        switch (case) {
+            .due => {
+                // The due saved catalog answers while its refresh loads.
+                try std.testing.expectEqualStrings("saved/model", resolver.catalogEntries().?[0].id);
+                resolver.startLoad(alloc, provider, savingTestInput());
+                const load = resolver.pending_load.?;
+                try load.done.waitTimeout(io_mod.getIo(), .{ .duration = .{
+                    .clock = .awake,
+                    .raw = .fromSeconds(5),
+                } });
+                try resolver.refreshWithin(alloc, provider, savingTestInput(), 60_000);
+            },
+            .none => _ = try resolver.resolveWithin(alloc, provider, savingTestInput(), "fresh/model", .{}, 60_000),
+        }
+        try std.testing.expectEqualStrings("fresh/model", resolver.catalogEntries().?[0].id);
+        awaitEndedLoads(alloc, &resolver);
+        try std.testing.expectEqual(@as(usize, 1), gated.calls.load(.seq_cst));
+
+        const saved = savedTestBody(alloc, home, team);
+        defer if (saved) |body| alloc.free(body);
+        switch (case) {
+            .due => try std.testing.expectEqualStrings("saved/model", saved.?),
+            .none => {
+                try std.testing.expect(saved == null);
+                // Not even the profile folder.
+                try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io_mod.getIo(), ".fx", .{}));
+            },
+        }
+    }
+}
+
+test "taking a landed catalog load never starts one or waits for one" {
     const alloc = std.testing.allocator;
     var gated: GatedCatalog = .{};
     var resolver: CapabilityResolver = .{};
     defer resolver.deinit(alloc);
     const provider = try loadRefreshableCatalogForTest(alloc, &resolver, &gated);
-    gated.connects = false;
+    const access = (model_catalog.FetchInput{ .endpoint = "/v1/models" }).access;
 
-    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 20);
-    try std.testing.expect(loadEndedForTest(resolver.abandoned_loads.?));
-
-    resolver.last_attempt_ms -= 60_000;
-    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 20);
-    // Only the second load is left; the testing allocator fails the test if
-    // the first leaks.
-    try std.testing.expect(resolver.abandoned_loads.?.next == null);
-    try std.testing.expectEqual(@as(usize, 3), gated.calls.load(.seq_cst));
-    try std.testing.expectEqualStrings("provider/model", resolver.catalogEntries().?[0].id);
+    // Due, but nothing runs: nothing starts.
+    try resolver.takeLanded(alloc, provider, access);
+    try std.testing.expect(resolver.pending_load == null);
+    try resolver.refreshWithin(alloc, provider, .{ .endpoint = "/v1/models" }, 60_000);
+    const load = resolver.pending_load.?;
+    // Running and held: nothing waits.
+    try resolver.takeLanded(alloc, provider, access);
+    try std.testing.expect(resolver.pending_load == load);
+    gated.released.store(true, .seq_cst);
+    while (!load.finished.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
+    try resolver.takeLanded(alloc, provider, access);
+    try std.testing.expect(resolver.pending_load == null);
+    try std.testing.expectEqual(@as(usize, 2), gated.calls.load(.seq_cst));
 }

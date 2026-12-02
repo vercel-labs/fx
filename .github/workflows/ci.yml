@@ -194,6 +194,9 @@ jobs:
       - name: Model-check the connection open hand-off
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/gateway_open/check.sh
 
+      - name: Model-check the saved model catalog and its planted bugs
+        run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/catalog_open/check.sh
+
       - name: Model-check session titles and the model list under a shared sign-in
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" tests/tla/session_title/check.sh
 
