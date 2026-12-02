@@ -5203,6 +5203,69 @@ tmuxTest(
 );
 
 tmuxTest(
+  "closing a subagent from the agent list while a hook checks its card pick ends the check and lends the next card",
+  async () => {
+    const { card, workspace } = await startRefusedCards(
+      (ws) => ({
+        PreModelSwitch: [{ hooks: [{ type: "command", id: "model-holder", command: `echo $$ > '${join(ws, "hook.pid")}'; exec sleep 30` }] }],
+      }),
+      ["model-holder"],
+      ["alpha", "beta"],
+    );
+    await pickModelFromCard(card);
+    const pidFile = join(workspace, "hook.pid");
+    const started = Date.now() + TIMEOUT;
+    while (!existsSync(pidFile) || readFileSync(pidFile, "utf8").trim() === "") {
+      if (Date.now() > started) throw new Error("the PreModelSwitch hook never started");
+      await Bun.sleep(25);
+    }
+    const hookPid = Number(readFileSync(pidFile, "utf8").trim());
+    const alive = (pid: number): boolean => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    expect(alive(hookPid)).toBe(true);
+    // Beta's card waits beside the held pick, so the composer has the keys.
+    await session!.waitForText("keep my draft", TIMEOUT);
+    expect(await session!.capturePane()).not.toContain(cardOf("beta"));
+
+    // Close alpha in the agent list. The list puts a subagent that waits for
+    // the person first, so beta's row comes before alpha's: Down opens the
+    // list on main's row, two more select alpha, and Delete twice closes it.
+    await session!.sendKeys("C-u");
+    await session!.waitForPane((pane) => !pane.includes("keep my draft"), TIMEOUT);
+    await session!.sendKeys("Down");
+    const rowAt = (pane: string, name: string): number => pane.split("\n").findIndex((line) => new RegExp(`[├└] ${name} `).test(line));
+    await session!.waitForPane((pane) => pane.includes("esc back") && rowAt(pane, "beta") >= 0 && rowAt(pane, "beta") < rowAt(pane, "alpha"), TIMEOUT);
+    await session!.sendKeys("Down");
+    await session!.sendKeys("Down");
+    await session!.waitForText("enter switch     delete close     esc back", TIMEOUT);
+    await session!.sendKeys("DC");
+    await session!.waitForText("press delete again to close this subagent", TIMEOUT);
+    await session!.sendKeys("DC");
+    await session!.waitForPane((pane) => rowAt(pane, "alpha") < 0 && rowAt(pane, "beta") >= 0, TIMEOUT);
+
+    // The close ends alpha's check: its hook stops, and the drop names the close.
+    await session!.waitForText("The model change was dropped: its agent closed while its hooks ran.", TIMEOUT);
+    const stopBy = Date.now() + 5_000;
+    while (alive(hookPid) && Date.now() < stopBy) await Bun.sleep(25);
+    expect(alive(hookPid)).toBe(false);
+    await session!.sendKeys("Escape");
+    // Nothing holds the view now, so beta's card is lent, and beta still waits.
+    await session!.waitForText(cardOf("beta"), TIMEOUT);
+    const scrollback = await session!.captureFullScrollback();
+    expect(scrollback).not.toContain("beta was cancelled");
+    expect(scrollback).not.toContain("the session changed while its hooks ran");
+    expect(readFileSync(stderrPath!, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
   "a PostModelSwitch hook's notice shows on main's screen when a card's pick switches the subagent",
   async () => {
     const { card, tracePath } = await startRefusedCards(

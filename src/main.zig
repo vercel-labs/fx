@@ -15120,6 +15120,76 @@ test "closing a subagent while a hook checks its card pick ends the check, and t
     try std.testing.expect(app.wait_card_lender == fixture.other);
 }
 
+/// Whether a notice on the screen on view says `text`.
+fn testNoticeShown(app: *App, text: []const u8) bool {
+    for (app.shell.notebook.entries.items) |entry| {
+        if (entry != .semantic_notice) continue;
+        if (std.mem.find(u8, entry.semantic_notice.body, text) != null) return true;
+    }
+    return false;
+}
+
+/// The kinds of change a hook check holds, each dropped by its own finish.
+const DroppedKind = enum { model_pick, setting_pick, permission_mode };
+
+/// A change of `kind` held by a 30-second hook, whose agent closes while the
+/// hook runs: a card pick whose subagent closes, or a permission mode change
+/// whose first instance closes. The drop names the close, not a session change.
+fn runDropAfterClose(alloc: Allocator, kind: DroppedKind) !void {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(alloc, switch (kind) {
+        .model_pick => "{\"hooks\":{\"PreModelSwitch\":[{\"hooks\":[{\"type\":\"command\",\"id\":\"gate\",\"command\":\"sleep 30\"}]}]}}",
+        .setting_pick, .permission_mode => hookHeldConfigChange(.abort),
+    });
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const expected = switch (kind) {
+        .model_pick => "The model change was dropped: its agent closed while its hooks ran.",
+        .setting_pick => "The setting change was dropped: its agent closed while its hooks ran.",
+        .permission_mode => "The permission mode change was dropped: its agent closed while its hooks ran.",
+    };
+    switch (kind) {
+        .model_pick, .setting_pick => {
+            try fixture.submitPickFor(&fixture.payer.agent);
+            try std.testing.expect(app.hook_gate.pending != null);
+            fixture.closePayer();
+        },
+        .permission_mode => {
+            _ = try addTestInstanceAgent(app, "second");
+            const Permissions = app_permission_runtime.Runtime(App);
+            const target: types.PermissionMode = if (Permissions.modeOf(app, &app.main_agent) == .auto) .ask else .auto;
+            try std.testing.expectEqual(app_permission_runtime.ModeChange.pending, try Permissions.trySelectMode(app, &app.main_agent, target, .typed));
+            try App.AgentsAppRuntime.closeFirstInstance(app);
+        },
+    }
+    try fixture.answer(.allow);
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expect(testNoticeShown(app, expected));
+    try std.testing.expect(!testNoticeShown(app, "the session changed while its hooks ran"));
+}
+
+test "a hook-held change dropped because its agent or instance closed names the close" {
+    for (std.enums.values(DroppedKind)) |kind| {
+        runDropAfterClose(std.testing.allocator, kind) catch |err| {
+            std.debug.print("kind={t}\n", .{kind});
+            return err;
+        };
+    }
+}
+
+test "a hook-held pick for main dropped because a subagent is on screen keeps the session text" {
+    var fixture: HookHeldFixture = undefined;
+    try fixture.init(std.testing.allocator, hookHeldConfigChange(.allow));
+    defer fixture.deinit();
+    const app = &fixture.app;
+    try fixture.submitPick();
+    try App.AgentsAppRuntime.show(app, fixture.payer);
+    try fixture.answer(.allow);
+    try std.testing.expect(app.hook_gate.pending == null);
+    try std.testing.expect(testNoticeShown(app, "The setting change was dropped: the session changed while its hooks ran."));
+    try App.AgentsAppRuntime.show(app, null);
+}
+
 test "a PostModelSwitch result of a first instance that closed is dropped, not shown on the instance left" {
     const alloc = std.testing.allocator;
     var fixture: HookHeldFixture = undefined;

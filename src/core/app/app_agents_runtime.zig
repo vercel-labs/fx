@@ -4360,7 +4360,7 @@ pub fn Runtime(comptime App: type) type {
         /// The open agent at address `key`: the first instance's while it is
         /// open, or a subagent's or another instance's in the list. Null once
         /// it closed. The one lookup of the agent a hook check belongs to
-        /// (`app_agent_runtime.gatedAgent`, `viewHookHoldsPick`).
+        /// (`app_agent_runtime.gatedTarget`, `viewHookHoldsPick`).
         pub fn openAgentAt(app: *App, key: usize) ?*AppAgent {
             if (firstOpen(app) and key == @intFromPtr(&app.main_agent)) return &app.main_agent;
             for (app.child_agents.items) |child| {
