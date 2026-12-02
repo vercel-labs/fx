@@ -1073,8 +1073,8 @@ pub fn canonicalResponse(
     response_json: []const u8,
     limits: Limits,
 ) Error![]u8 {
+    // validateResponse already refused a response nested past the server limit.
     const action = try validateResponse(alloc, request, response_json, limits);
-    if (json_depth.exceedsDepth(response_json, server_json_depth.max_server_json_depth)) return error.InvalidResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
