@@ -15,6 +15,7 @@
 //! https://codeberg.org/ziglang/zig/issues/35294.
 
 const std = @import("std");
+const url_authority = @import("url_authority.zig");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const signal_storm = @import("testing_signal_storm.zig");
@@ -87,19 +88,12 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
         value
     else
         std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
-    // A port is digits: `std.Uri.parse` takes `:+80` and `:8_0`, and no proxy
-    // is reached through one.
-    if (!std.mem.containsAtLeast(u8, url, 1, "://[")) {
-        const after = url[(std.mem.find(u8, url, "://") orelse 0) + 3 ..];
-        const authority = after[0 .. std.mem.findAny(u8, after, "/?#") orelse after.len];
-        if (std.mem.findScalarLast(u8, authority, ':')) |colon| {
-            const port = authority[colon + 1 ..];
-            if (port.len == 0) return .invalid;
-            for (port) |byte| if (!std.ascii.isDigit(byte)) return .invalid;
-        }
-    }
+    // A bracketed host and an explicit port follow one rule, shared with the
+    // rest of fx: a port is digits, and `userinfo@` is not a port.
+    if (url_authority.bracketedAuthorityIsBad(url)) return .invalid;
     const uri = std.Uri.parse(url) catch return .invalid;
     const protocol = Protocol.fromUri(uri) orelse return .{ .unsupported_scheme = uri.scheme };
+    if (url_authority.authorityPortIsBad(url)) return .invalid;
     // TLS to the proxy itself would need TLS inside TLS for an HTTPS request,
     // which std cannot do.
     if (protocol == .tls) return .{ .unsupported_scheme = uri.scheme };
@@ -642,6 +636,23 @@ test "proxy URL: a proxy with no scheme is an http proxy on its port" {
     try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
     try std.testing.expectEqual(@as(u16, 3128), route.proxy.port);
     try std.testing.expect(route.proxy.authorization == null);
+}
+
+test "proxy URL: credentials with no port are a proxy on its default port" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+    try std.testing.expectEqual(@as(u16, 80), route.proxy.port);
+    var bare: Route = .{};
+    try std.testing.expect(parseInto(&bare, "user:secret@proxy.corp") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", bare.proxy.host.bytes);
+}
+
+test "proxy URL: a bad port is refused wherever the rest of the URL puts a bracket" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://proxy.corp:+80/?q=://[") == .invalid);
+    try std.testing.expect(parseInto(&route, "http://proxy.corp:8_0/://[") == .invalid);
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp:8_0/") == .invalid);
 }
 
 test "proxy URL: credentials become the Basic authorization and stay out of the host" {
