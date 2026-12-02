@@ -936,6 +936,13 @@ test "semantic annotation reads the last command before a trailing comment line"
     try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n# note", 1, "").?);
 }
 
+test "semantic annotation reads line continuations as the shell does" {
+    // A line of only a continuation runs nothing, so `diff` ran last.
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n\\\n# note", 1, "").?);
+    // `|\<newline>|` is `||`, which gets no note, as `||` does: the exit can come from either side.
+    try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
+}
+
 test "command risk note sees a substitution opened across a line continuation" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$\\\n(echo a b) rm -rf /tmp/x").?);
 }
