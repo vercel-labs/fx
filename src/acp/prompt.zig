@@ -8758,7 +8758,7 @@ test "ACP registry callbacks preserve snapshot bytes before transient context" {
     );
 
     const tool_context = try ctx.toolContext(arena);
-    try std.testing.expectEqual(PermissionMode.auto, tool_context.permission_mode);
+    try std.testing.expectEqual(PermissionMode.ask, tool_context.permission_mode);
     try std.testing.expectEqualStrings("test.acp_context", tool_context.context_registry.defaultProvider().id);
 
     ctx.session.context_enabled = false;

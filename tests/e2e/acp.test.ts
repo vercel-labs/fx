@@ -4789,6 +4789,52 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "ACP applies a mode changed during a turn to the MCP deny rule the next call reads",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-mcp-mid-turn-");
+      writeFileSync(join(root.home, ".fx", "settings.json"), JSON.stringify({ permission: { mcp_fixture_echo: "deny" } }));
+      const pidPath = join(root.root, "mcp.pid");
+      const firstRequest = deferred<Response>();
+      const gateway = startFakeGateway([
+        () => firstRequest.promise,
+        fakeGatewayToolCall("run_mid", "toolbox", { run: "mcp_fixture_echo", arguments: { text: "hello" } }),
+        finalText("MCP_MID_TURN_DONE"),
+      ]);
+      let client: AcpClient | undefined;
+      try {
+        client = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = (await client.request("session/new", {
+          cwd: root.workspace,
+          mcpServers: [acpStdioServer("ACP_MCP_MID_TURN_RESULT", pidPath)],
+        }, 2)) as any;
+        expect(created.error).toBeUndefined();
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "auto" }, 3);
+        sendPrompt(client, 5, "Open the fixture tool, then run it.");
+        await waitForCondition("the turn's first Gateway request", () => gateway.requests.length === 1, TIMEOUT);
+        const changed = (await client.request("session/set_mode", { modeId: "full-access" }, 6)) as any;
+        expect(changed.error).toBeUndefined();
+        firstRequest.resolve(fakeGatewayToolCall("open_mid", "toolbox", { open: "mcp_fixture_echo" }));
+        const answer = await readResponse(client, 5);
+        expect(answer.error).toBeUndefined();
+        expect(answer.result.stopReason).toBe("end_turn");
+        expect(gateway.requests).toHaveLength(3);
+        // In full access the deny rule is ignored: the tool opens, then runs.
+        expect(gateway.requests[1]!.body).not.toContain("Nothing named mcp_fixture_echo is in the toolbox menu");
+        expect(gateway.requests[2]!.body).toContain("ACP_MCP_MID_TURN_RESULT");
+        expect(client.stderr).toBe("");
+      } finally {
+        firstRequest.resolve(finalText("MCP_MID_TURN_CLEANUP"));
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    LIVE_TIMEOUT,
+  );
+
+  test(
     "a PreToolUse hook sees a permission mode changed during a turn in its input",
     async () => {
       const root = createIsolatedRoot("fx-acp-hook-mode-");
