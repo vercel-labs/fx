@@ -5843,6 +5843,30 @@ test "a cancel while a resumed turn's first step reads its runtime context keeps
     }
 }
 
+test "a cancel that ends a resumed turn's first step with an error keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    for ([_]types.ModelRecoveryAction{ .retrying_request, .delivering_response }) |action| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        // The cancel lands as the step reads its runtime context, and the
+        // read ends with it, so the turn leaves its steps as an error.
+        hooks.cancel_on_runtime_context = &fixture.cancel_flag;
+        hooks.runtime_context_error = error.Cancelled;
+        var gateway = FakeGateway.init(alloc, &.{});
+        defer gateway.deinit();
+        var job = fixture.job();
+        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.recovery_resume = .{ .record = quotaWaitRecord() };
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
+        try std.testing.expect(!test_support.textContains(&hooks, "Restarted the answer"));
+    }
+}
+
 test "steering while a resumed turn's first step reads its runtime context follows the text its earlier run wrote, even a reply saved to deliver" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{steered_reply};

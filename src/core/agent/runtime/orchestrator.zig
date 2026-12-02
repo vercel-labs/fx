@@ -8495,7 +8495,11 @@ fn processQueuedPromptInner(
             finalization.state == .open and !stop_state.terminal_materializing)
         {
             runtime_telemetry.traceCancelObserved(finish_trace.ctx, false);
-            try persistCancelledTurn(deps, finalization, job, "", .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
+            // Before the first step restores a resumed turn's earlier text,
+            // only `earlier_run` holds it, so the turn keeps it as a cancel
+            // before that step does (`interruptBeforeFirstStep`).
+            try earlier_run.show(deps, semantic_presentation, turn_id, 0);
+            try persistCancelledTurn(deps, finalization, job, earlier_run.text(), .turn, completed_tool_names.items, &interrupted_persisted, finish_trace.ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing);
             finish_trace.finish("interrupted");
             return;
         }
