@@ -1094,25 +1094,27 @@ fn loadProjectMcpConfigs(
         choices.choices,
     );
     errdefer workspace.deinit(alloc);
-    for (workspace.diagnostics.items) |diagnostic| {
-        var name_buf: [256]u8 = undefined;
-        var variable_buf: [160]u8 = undefined;
-        debug_trace.logf(
-            "mcp",
-            "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
-            .{
-                @tagName(diagnostic.cause),
-                if (diagnostic.server_name) |name|
-                    debug_trace.terminalPreview(name_buf[0..], name)
-                else
-                    "none",
-                if (diagnostic.environment_field) |field| @tagName(field) else "none",
-                if (diagnostic.environment_variable) |name|
-                    debug_trace.terminalPreview(variable_buf[0..], name)
-                else
-                    "none",
-            },
-        );
+    if (debug_trace.isScopeEnabled("mcp")) {
+        for (workspace.diagnostics.items) |diagnostic| {
+            var name_buf: [256]u8 = undefined;
+            var variable_buf: [160]u8 = undefined;
+            debug_trace.logf(
+                "mcp",
+                "ACP workspace MCP config skipped cause={s} server={s} field={s} variable={s}",
+                .{
+                    @tagName(diagnostic.cause),
+                    if (diagnostic.server_name) |name|
+                        debug_trace.terminalPreview(name_buf[0..], name)
+                    else
+                        "none",
+                    if (diagnostic.environment_field) |field| @tagName(field) else "none",
+                    if (diagnostic.environment_variable) |name|
+                        debug_trace.terminalPreview(variable_buf[0..], name)
+                    else
+                        "none",
+                },
+            );
+        }
     }
     // Project servers run in the session's workspace, which a client `cwd`
     // may have moved away from the directory fx was launched in.
