@@ -1337,8 +1337,11 @@ test("parseEndedJsonlLines throws on a damaged complete line", () => {
   expect(() => parseEndedJsonlLines('{"seq":1}\n{"seq":\n')).toThrow();
 });
 
-test("parseEndedJsonlLines skips a blank CRLF line as parseCompleteJsonlLines does", () => {
-  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
+test("parseEndedJsonlLines throws on a blank line inside the log", () => {
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n\r\n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(() => parseEndedJsonlLines('{"seq":1}\n   \n{"seq":2}\n')).toThrow(/^blank line in a log fx ended: line 2$/);
+  expect(parseEndedJsonlLines<{ seq: number }>('{"seq":1}\r\n{"seq":2}\r\n')).toEqual([{ seq: 1 }, { seq: 2 }]);
 });
 
 test("rootSessionIds lists only root sessions whose first complete line is in their log", () => {
