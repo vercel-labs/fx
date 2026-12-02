@@ -4569,3 +4569,57 @@ test "FXC-2296: maskSecrets and maskSecretsWith return OutOfMemory and never Wri
     const plain = try maskSecrets(std.testing.allocator, "plain safe text");
     try std.testing.expectEqualStrings("plain safe text", plain);
 }
+
+test "writeJsonCompact matches std.json.Stringify.value across string and value shapes" {
+    const alloc = std.testing.allocator;
+    const expectSame = struct {
+        fn check(a: std.mem.Allocator, value: anytype) !void {
+            var actual: std.Io.Writer.Allocating = .init(a);
+            defer actual.deinit();
+            var expected: std.Io.Writer.Allocating = .init(a);
+            defer expected.deinit();
+            try writeJsonCompact(value, &actual.writer);
+            try std.json.Stringify.value(value, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }.check;
+
+    // String-literal pointers (*const [N:0]u8)
+    try expectSame(alloc, "");
+    try expectSame(alloc, "hello \"world\" \\ \x00\x08\x0c\n\r\t\x1f Ω界");
+
+    // Slice shapes: []const u8, []u8, [:0]const u8, [:0]u8
+    const const_slice: []const u8 = "alpha\n\"beta\"\\\x1b[31m";
+    try expectSame(alloc, const_slice);
+
+    var mutable_buf = "mutable\t\"slice\"".*;
+    const mut_slice: []u8 = mutable_buf[0..];
+    try expectSame(alloc, mut_slice);
+
+    const sentinel_const: [:0]const u8 = "sentinel\r\nconst";
+    try expectSame(alloc, sentinel_const);
+
+    var sentinel_mut_buf: [14:0]u8 = "sentinel\x00mut!!".*;
+    const sentinel_mut: [:0]u8 = sentinel_mut_buf[0..14 :0];
+    try expectSame(alloc, sentinel_mut);
+
+    // Optional string shapes (non-null and null)
+    try expectSame(alloc, @as(?[]const u8, const_slice));
+    try expectSame(alloc, @as(?[]const u8, null));
+    try expectSame(alloc, @as(?[]u8, mut_slice));
+    try expectSame(alloc, @as(?[]u8, null));
+    try expectSame(alloc, @as(?[:0]const u8, sentinel_const));
+    try expectSame(alloc, @as(?[:0]const u8, null));
+    try expectSame(alloc, @as(?[:0]u8, sentinel_mut));
+    try expectSame(alloc, @as(?[:0]u8, null));
+
+    // std.json.Value (null, bool, integer, string, array, object)
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        "{\"empty\":\"\",\"nested\":[null,true,false,42,\"a\\nb\\u0000Ω\"]}",
+        .{},
+    );
+    defer parsed.deinit();
+    try expectSame(alloc, parsed.value);
+}

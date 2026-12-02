@@ -2087,7 +2087,7 @@ pub const Session = struct {
     /// Encodings of the open turn's pieces already appended, in order.
     streamed: std.ArrayList([]u8) = .empty,
     /// Result files the open turn's stream wrote, by call id; both owned.
-    stored_results: std.StringHashMapUnmanaged([]u8) = .empty,
+    stored_results: collections.StringArrayMap([]u8) = .empty,
     /// Ids of the open turn's calls already saved as running (D28), owned.
     running: std.ArrayList([]u8) = .empty,
     /// Prompt images saved as blobs (D89), digest to blob path, both owned.
@@ -7725,8 +7725,8 @@ pub fn listSummariesWith(
     if (cancel.load(.acquire)) return error.Cancelled;
     var v1_roots = try v1_conversion.listRoots(alloc, store.home, active_id);
     defer v1_roots.deinit(alloc);
-    var held: std.StringHashMapUnmanaged(void) = .empty;
-    try held.ensureTotalCapacity(scratch.allocator(), @intCast(list.items.len));
+    var held: collections.StringArrayMap(void) = .empty;
+    try held.ensureTotalCapacity(scratch.allocator(), list.items.len);
     for (list.items) |summary| held.putAssumeCapacity(summary.id, {});
     try list.ensureUnusedCapacity(alloc, v1_roots.summaries.items.len);
     var kept: usize = 0;
