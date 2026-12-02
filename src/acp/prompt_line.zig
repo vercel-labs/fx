@@ -105,8 +105,15 @@ pub const Line = struct {
         }
     }
 
-    /// Wakes the waiters after a join ends or a close begins. The caller holds
-    /// the lock.
+    /// Waits until a turn's state changes: a join ends, a close begins, a turn ends
+    /// (its worker is reapable), or a slot is given back. The wait releases the lock
+    /// while it sleeps. The caller holds the lock and checks again what it waits for.
+    pub fn waitForTurnChangeLocked(self: *Line) void {
+        self.joining_done.waitUncancelable(io_mod.getIo(), &self.mutex);
+    }
+
+    /// Wakes the waiters after a join ends, a close begins, a turn ends, or a slot
+    /// is given back. The caller holds the lock.
     pub fn wakeWaitersLocked(self: *Line) void {
         self.joining_done.broadcast(io_mod.getIo());
     }

@@ -3185,20 +3185,32 @@ fn resolveSubagentAuthority(
 }
 
 /// Joins the child threads before the session they append to can close
-/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren).
+/// (`tests/tla/session_manager/Wiring.tla` ParentOutlivesChildren). Two callers can
+/// stop one session's host at once, such as the last holder's end and a session/close
+/// from a client that joined after that end looked at the session. The host and its
+/// children leave the session in one hold of `audience_mutex`, taken alone, so only
+/// the first caller stops them, outside the lock, and the other finds none.
 pub fn disableSubagentHost(session: *ActiveSessionState) void {
     // The host is never created when native tools are off, so libfx's kernel has nothing to free.
     if (comptime build_options.libfx_kernel) return;
-    if (session.subagent_host) |host| {
-        host.deinit();
+    const host, const children = taken: {
+        var audience = lockAudience(session);
+        defer audience.unlock();
+        const host = session.subagent_host;
+        const children = session.subagent_v2_children;
         session.subagent_host = null;
+        session.subagent_v2_children = null;
+        break :taken .{ host, children };
+    };
+    if (host) |stopped| {
+        prompt_test_controls.noteSubagentHostTaken();
+        stopped.deinit();
     }
-    if (session.subagent_v2_children) |children| {
-        children.deinit();
+    if (children) |owned| {
+        owned.deinit();
         const main_record = holdMain(session);
         defer main_record.drop();
-        main_record.alloc.destroy(children);
-        session.subagent_v2_children = null;
+        main_record.alloc.destroy(owned);
     }
 }
 
@@ -4975,6 +4987,7 @@ fn startClaimedTurn(session: *ActiveSessionState, active: *ActivePrompt) !void {
             defer session.waiting_prompts.unlock();
             session.prompt = null;
             session.waiting_prompts.worker_running = false;
+            session.waiting_prompts.wakeWaitersLocked();
             break :collected session.steering.finishTurn(alloc, alloc, "spawn_failed") catch |finish_err| {
                 // The steers stay in the runtime when collection fails, so this failure is traced.
                 debug_trace.logf("acp", "failed to collect the steers of a turn that did not start err={s}", .{@errorName(finish_err)});
@@ -5815,6 +5828,7 @@ pub fn releaseTurnForTest(session: *ActiveSessionState) void {
     };
     session.prompt = null;
     session.waiting_prompts.worker_running = false;
+    session.waiting_prompts.wakeWaitersLocked();
     session.waiting_prompts.unlock();
     freeActivePrompt(turn);
 }
@@ -6117,8 +6131,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             active.group_ids = &.{};
             line.worker_running = false;
             // AcpSessionReaders WorkerEnd: the worker is reapable here. Its last answers
-            // follow in publishTurnOutcome, so a second turn waits for the join.
+            // follow in publishTurnOutcome, so a second turn waits for the join. A reap that
+            // waits for this turn to end wakes.
             active.reapable.store(true, .seq_cst);
+            line.wakeWaitersLocked();
             break :next null;
         };
 
@@ -6587,24 +6603,33 @@ fn steerResponse(active: *ActivePrompt, stop_reason: acp_types.StopReason, deliv
 /// slot and marks it joining (AcpSessionReaders ReapTake). Outside the lock it
 /// joins the thread and frees the turn (JoinOwn, FreeOwn), then clears joining and
 /// wakes the waiters. A reap that finds a join under way waits for it, so no turn
-/// is joined twice. `wait` reaps a turn that is still running (a close); otherwise
-/// only a finished turn is taken.
+/// is joined twice. Only a finished turn is taken. With `wait`, a reap whose turn
+/// still runs (a close, or the last holder's wait for a kept turn) waits for it to
+/// end, and the turn stays in its slot meanwhile: so another client's cancel or
+/// close still finds it, and no other reader waits on a join for as long as the
+/// turn runs. The wait releases the line lock while it sleeps.
 fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
     if (comptime host_target.is_wasm) return;
     const line = &session.waiting_prompts;
     const active = taken: {
         lockLine(session);
         defer line.unlock();
-        const was_joining = line.joining;
-        line.waitWhileJoiningLocked(false);
-        if (was_joining) prompt_test_controls.noteJoinPassed();
-        // AcpSessionReaders ReapRetry: the slot is empty, so there is nothing to reap.
-        const active = session.prompt orelse return;
-        if (!wait and !active.reapable.load(.seq_cst)) return;
-        // AcpSessionReaders ReapTake: the turn leaves the slot, and joining marks it taken.
-        session.prompt = null;
-        line.joining = true;
-        break :taken active;
+        while (true) {
+            const was_joining = line.joining;
+            line.waitWhileJoiningLocked(false);
+            if (was_joining) prompt_test_controls.noteJoinPassed();
+            // AcpSessionReaders ReapRetry: the slot is empty, so there is nothing to reap.
+            const active = session.prompt orelse return;
+            if (active.reapable.load(.seq_cst)) {
+                // AcpSessionReaders ReapTake: the turn leaves the slot, and joining marks it taken.
+                session.prompt = null;
+                line.joining = true;
+                break :taken active;
+            }
+            if (!wait) return;
+            prompt_test_controls.noteTurnWaiting();
+            line.waitForTurnChangeLocked();
+        }
     };
     prompt_test_controls.noteReapBeforeJoin();
     // AcpSessionReaders JoinOwn: the join runs outside the lock.
@@ -11416,11 +11441,16 @@ const LastLeaveWorker = struct {
     release: std.atomic.Value(bool) = .init(false),
     took_any: bool = false,
     took: ?i64 = null,
+    /// Whether the turn was stopped (its cancel) before the wait ran out.
+    stopped: bool = false,
 
     fn run(self: *LastLeaveWorker) void {
         var waited: u64 = 0;
         while (waited < lock_cycle_timeout_ms) : (waited += 1) {
-            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) break;
+            if (self.wait_for_cancel and self.session.cancel_flag.load(.acquire)) {
+                self.stopped = true;
+                break;
+            }
             if (self.release.load(.acquire)) break;
             io_mod.sleep(std.time.ns_per_ms);
         }
@@ -11440,6 +11470,9 @@ const LastLeaveWorker = struct {
             }
         };
         line.worker_running = false;
+        // As the real worker's end does (`promptWorkerMain`).
+        self.session.prompt.?.reapable.store(true, .seq_cst);
+        line.wakeWaitersLocked();
     }
 };
 
@@ -11506,6 +11539,51 @@ test "a last member that leaves as a follower after a stale read still runs its 
     try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
 }
 
+// The gate's mutant M5 of X103's fix. The last member's input ends while it reads its standing as a
+// follower, so its end detaches it as a follower (`releaseMembershipAt`), not through `runServer`'s end
+// loop, which stops an unkept turn on its own. Nobody kept the running turn, so that leave must stop it
+// (`tests/tla/acp/AcpSessionStaysOpen.tla` LastLeaveStopsUnkeptTurn).
+test "a last member that leaves as a follower after a stale read stops the running turn that nobody kept" {
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var follower_wire = AnswerWire{ .alloc = alloc };
+    defer follower_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&follower_wire, AnswerWire.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openAnswerSession(alloc, &state, &follower);
+
+    try claimTurnForTest(&state, alloc, session);
+    var worker = LastLeaveWorker{ .session = session, .wait_for_cancel = true };
+    session.prompt.?.thread = try std.Thread.spawn(.{}, LastLeaveWorker.run, .{&worker});
+
+    try std.testing.expect(leaveMember(&state, session, .left));
+    releaseMembershipForSession(&state, session, .left);
+    detachFollower(&follower, "session_answers", .left);
+
+    try std.testing.expect(worker.stopped);
+    test_host.shared.mutex.lockUncancelable(io_mod.getIo());
+    defer test_host.shared.mutex.unlock(io_mod.getIo());
+    try std.testing.expectEqual(@as(usize, 0), test_host.shared.sessions.items.len);
+}
+
 // X104. The last holder's input ends with keep, so it waits for the kept turn before it closes the
 // session. A client that joins during that wait keeps the session open: the close looks at the
 // members again after the wait (`tests/tla/acp/AcpSessionStaysOpen.tla` StaysOpenWhileMember,
@@ -11550,9 +11628,9 @@ test "a client that joins while the last holder waits for its kept turn keeps th
     try claimTurnForTest(&state, alloc, session);
     var worker = LastLeaveWorker{ .session = session, .wait_for_cancel = false };
     session.prompt.?.thread = try std.Thread.spawn(.{}, LastLeaveWorker.run, .{&worker});
-    var reap_gate = prompt_test_controls.Gate{};
-    prompt_test_controls.reap_gate = &reap_gate;
-    defer prompt_test_controls.reap_gate = null;
+    var turn_waiting = prompt_test_controls.Gate{};
+    prompt_test_controls.turn_waiting = &turn_waiting;
+    defer prompt_test_controls.turn_waiting = null;
 
     // The owner leaves first and lets go. The follower, which keeps, is then the last member, and its
     // end waits for the kept turn on its own thread, as a socket connection's end does.
@@ -11564,10 +11642,9 @@ test "a client that joins while the last holder waits for its kept turn keeps th
         }
     };
     const leaver = try std.Thread.spawn(.{}, Leaver.run, .{&follower});
-    reap_gate.awaitReached();
+    turn_waiting.awaitReached();
     // A client joins during the wait.
     try joinMemberForTest(session, &joiner);
-    reap_gate.release();
     worker.release.store(true, .release);
     leaver.join();
 
@@ -12417,6 +12494,7 @@ const ParkedTurn = struct {
         self.line.lock();
         self.line.worker_running = false;
         self.active.reapable.store(true, .seq_cst);
+        self.line.wakeWaitersLocked();
         self.line.unlock();
         if (self.reapable_gate) |gate| gate.mark();
         prompt_test_controls.pauseAfterTerminalWrite();
@@ -12486,6 +12564,7 @@ fn giveBackClaim(session: *ActiveSessionState, turn: *ActivePrompt) void {
     session.waiting_prompts.lock();
     if (session.prompt == turn) session.prompt = null;
     session.waiting_prompts.worker_running = false;
+    session.waiting_prompts.wakeWaitersLocked();
     session.waiting_prompts.unlock();
     freeActivePrompt(turn);
 }

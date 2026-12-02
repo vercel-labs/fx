@@ -22783,6 +22783,96 @@ describe("acp: model-independent", () => {
     TIMEOUT,
   );
 
+  /// An owner that keeps its turns runs a turn whose model reply waits for `heldReply`, in ask mode, and its
+  /// input ends. Returns once fx traced that the last input end kept the turn, so fx acp waits for that turn.
+  async function ownerKeptTurnWait(
+    root: SharedRoot,
+    gateway: ReturnType<typeof startFakeGateway>,
+    tracePath: string,
+  ) {
+    const owner = await AcpClient.create({
+      cwd: root.workspace,
+      env: { ...leaderEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "acp" },
+    });
+    const sessionId = await startSessionListing(owner, keepingCapabilities(true));
+    const mode = (await owner.request("session/set_mode", { sessionId, modeId: "ask" }, 4)) as any;
+    expect(mode.error).toBeUndefined();
+    expect((await runPrompt(owner, "TURN_ONE_PROMPT", TIMEOUT)).promptResult.result.stopReason).toBe("end_turn");
+    const { socket } = JSON.parse(sessionLock(root.home, sessionId)) as { socket: string };
+    sendPrompt(owner, 10, "KEPT_WAIT_PROMPT");
+    await waitForCondition("the held model request", () => gateway.requests.length === 2, TIMEOUT);
+    owner.endStdin();
+    await waitForCondition(
+      "the kept last input end in the trace",
+      () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=last_input_end") && readFileSync(tracePath, "utf8").includes("keep=true"),
+      TIMEOUT,
+    );
+    return { owner, sessionId, socket };
+  }
+
+  test(
+    "a client that joins while fx acp waits for a kept turn answers its permission question, and the turn goes on",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-kept-wait-ask-");
+      const heldReply = deferred<Response>();
+      const gateway = startFakeGateway([finalText("TURN_ONE"), () => heldReply.promise, finalText("AFTER_PERMISSION")]);
+      let owner: AcpClient | undefined;
+      let joiner: LeaderSocketClient | undefined;
+      try {
+        const started = await ownerKeptTurnWait(root, gateway, join(root.root, "trace.log"));
+        owner = started.owner;
+        joiner = await followSession(started.socket, started.sessionId, root, keepingCapabilities(false));
+        heldReply.resolve(fakeShellRun("kept_wait_shell", "echo KEPT_WAIT_RAN"));
+        await joiner.waitForMessage((message) => message.method === "session/request_permission", "the permission question", TIMEOUT);
+        const asked = joiner.received.find((message) => message.method === "session/request_permission");
+        joiner.respond(asked.id, { outcome: { outcome: "selected", optionId: "allow_once" } });
+        await waitForCondition("the turn's next model request", () => gateway.requests.length === 3, 15_000);
+        expect(gateway.requests[2]!.body).toContain("KEPT_WAIT_RAN");
+        await joiner.waitForMessage(agentChunk("AFTER_PERMISSION"), "the turn's last text", 15_000);
+        joiner.close();
+        expect(await owner.waitForExit(20_000)).toBe(0);
+        expect(owner.stderr).toBe("");
+      } finally {
+        heldReply.resolve(finalText("UNUSED"));
+        joiner?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "a client that joins while fx acp waits for a kept turn and closes the session stops that turn as the last close",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-kept-wait-close-");
+      const heldReply = deferred<Response>();
+      const gateway = startFakeGateway([finalText("TURN_ONE"), () => heldReply.promise]);
+      let owner: AcpClient | undefined;
+      let joiner: LeaderSocketClient | undefined;
+      try {
+        const started = await ownerKeptTurnWait(root, gateway, join(root.root, "trace.log"));
+        owner = started.owner;
+        joiner = await followSession(started.socket, started.sessionId, root, keepingCapabilities(false));
+        // The joiner is the only member, so its close is the last close: it stops the kept turn, and is
+        // answered while the turn's model reply is still held.
+        const closed = await joiner.request("session/close", { sessionId: started.sessionId }, 10_000);
+        expect(closed.answer.error).toBeUndefined();
+        joiner.close();
+        expect(await owner.waitForExit(20_000)).toBe(0);
+        expect(owner.stderr).toBe("");
+      } finally {
+        heldReply.resolve(finalText("UNUSED"));
+        joiner?.close();
+        await owner?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 3,
+  );
+
   test(
     "a permission request still open when the opener leaves goes to the follower, which answers it, and the turn goes on",
     async () => {
