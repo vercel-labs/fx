@@ -171,7 +171,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
         std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
-            std.debug.print("name: {f}\n", .{std.zig.fmtString(case.name)});
+            std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
             return failure;
         };
         if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
