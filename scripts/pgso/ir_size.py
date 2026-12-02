@@ -397,6 +397,7 @@ class Llvm:
         self.IsASelectInst = f("LLVMIsASelectInst", P, P)
         self.BuildSelect = f("LLVMBuildSelect", P, P, P, P, P, C.c_char_p)
         self.BuildZExt = f("LLVMBuildZExt", P, P, P, P, C.c_char_p)
+        self.FunctionCallConv = f("LLVMGetFunctionCallConv", C.c_uint, P)
 
     def _fn(self, name, res, *args):
         fn = getattr(self.lib, name)
@@ -2111,14 +2112,18 @@ def cold_memops(
             return libc_targets[libc_name]
         param_tys = (P * 3)(ptr_ty, i32_ty if is_memset else ptr_ty, i64_ty)
         fn_type = llvm.FunctionType(ptr_ty, param_tys, 3, 0)
-        existing = llvm.GetNamedFunction(mod, libc_name.encode())
+        raw_name = libc_name.encode()
+        existing = llvm.GetNamedFunction(mod, raw_name)
         if existing:
-            if llvm.GlobalValueType(existing) != fn_type:
+            if llvm.GlobalValueType(existing) != fn_type or llvm.FunctionCallConv(existing) != 0:
                 libc_targets[libc_name] = None
                 return None
             target_fn = existing
+        elif llvm.GetNamedAlias(mod, raw_name, len(raw_name)) or llvm.GetNamedGlobal(mod, raw_name):
+            libc_targets[libc_name] = None
+            return None
         else:
-            target_fn = llvm.AddFunction(mod, libc_name.encode(), fn_type)
+            target_fn = llvm.AddFunction(mod, raw_name, fn_type)
         libc_targets[libc_name] = (target_fn, fn_type)
         return libc_targets[libc_name]
 
@@ -2146,10 +2151,12 @@ def cold_memops(
                 if is_minsize:
                     summary["minsize_functions"] += 1
                 for inst in _instructions(llvm, fn):
-                    if not llvm.IsACallInst(inst):
+                    if not llvm.IsACallInst(inst) or not llvm.IsAIntrinsic(inst):
                         continue
                     callee = llvm.CalledValue(inst)
-                    spec = COLD_MEMOP_INTRINSICS.get(llvm.name(callee) if callee else "")
+                    if not callee or not llvm.IsAFunction(callee):
+                        continue
+                    spec = COLD_MEMOP_INTRINSICS.get(llvm.name(callee))
                     if spec is None:
                         continue
                     if not is_minsize:
