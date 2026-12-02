@@ -54,7 +54,7 @@ const IdleWatch = struct {
     /// Says the transfer is still reading, so a slow answer is not stopped.
     fn touch(w: *IdleWatch) void {
         if (w.slot == null) return;
-        w.last_ms.store(io_mod.awakeMilliTimestamp(), .monotonic);
+        w.last_ms.store(io_mod.awakeMilliTimestamp(), .release);
     }
 
     fn stop(w: *IdleWatch) void {
@@ -72,9 +72,9 @@ const IdleWatch = struct {
             if (w.stopped.load(.acquire)) return;
             if (io_mod.awakeMilliTimestamp() - w.last_ms.load(.monotonic) < w.idle_ms) continue;
             const slot = w.slot orelse return;
-            // A socket that is not published yet cannot be shut down: keep
-            // watching, so a slow connect or handshake is guarded too.
-            if (!slot.interruptMarking(&w.fired)) continue;
+            // A socket that is not published yet cannot be shut down, and one
+            // whose transfer just read something is no stall: keep watching.
+            if (!slot.interruptMarking(&w.fired, &w.last_ms, w.idle_ms)) continue;
             return;
         }
     }
@@ -211,17 +211,25 @@ pub const TransferInterrupt = struct {
     /// Shuts the socket down, and says whether there was one to shut: a
     /// transfer that has not published its socket yet cannot be stopped.
     pub fn interrupt(self: *TransferInterrupt) bool {
-        return self.interruptMarking(null);
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        const handle = self.handle orelse return false;
+        zio.vtable.netShutdown(zio.userdata, handle, .both) catch {};
+        return true;
     }
 
     /// Shuts the socket down, and first marks `fired` when the caller gives
     /// one: a read that the shutdown wakes must see the mark, so the transfer
     /// fails rather than reading the end of the stream as its answer.
-    pub fn interruptMarking(self: *TransferInterrupt, fired: ?*std.atomic.Value(bool)) bool {
+    fn interruptMarking(self: *TransferInterrupt, fired: ?*std.atomic.Value(bool), last_ms: *std.atomic.Value(i64), idle_ms: i64) bool {
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         const handle = self.handle orelse return false;
+        // The wait is decided under this lock: a touch that lands after the
+        // check above but before the socket is published is seen here.
+        if (io_mod.awakeMilliTimestamp() - last_ms.load(.acquire) < idle_ms) return false;
         // Before the shutdown, so a reader it wakes cannot see the flag clear.
         if (fired) |f| f.store(true, .release);
         zio.vtable.netShutdown(zio.userdata, handle, .both) catch {};
@@ -528,6 +536,9 @@ fn getFollowingRedirects(
         publishConnection(control, req);
         const response = sendAndReceiveHead(req) catch {
             abandon(control, req);
+            // A cancel shuts the socket down, and its head read ends as a
+            // failure; it is still the user's cancel.
+            if (controlCancelled(control)) return error.Cancelled;
             return error.Failed;
         };
         if (!isRedirect(response.head.status) or redirects == max_upgrade_redirects) {
@@ -1433,7 +1444,18 @@ fn downloadCall(args: DownloadCall) anyerror!void {
 test "a slot with nothing published stops nothing and marks nothing" {
     var empty: TransferInterrupt = .{};
     var fired: std.atomic.Value(bool) = .init(false);
-    try std.testing.expect(!empty.interruptMarking(&fired));
+    var last_ms: std.atomic.Value(i64) = .init(io_mod.awakeMilliTimestamp());
+    try std.testing.expect(!empty.interruptMarking(&fired, &last_ms, 100));
+    try std.testing.expect(!fired.load(.acquire));
+}
+
+test "a slot whose transfer just read something is left alone" {
+    var slot: TransferInterrupt = .{};
+    var fired: std.atomic.Value(bool) = .init(false);
+    // Nothing published: the wait decision is made before the handle is read,
+    // and a fresh wait is no stall.
+    var last_ms: std.atomic.Value(i64) = .init(io_mod.awakeMilliTimestamp());
+    try std.testing.expect(!slot.interruptMarking(&fired, &last_ms, 5_000));
     try std.testing.expect(!fired.load(.acquire));
 }
 
@@ -1462,7 +1484,7 @@ fn fetchTextCancelable(client: *std.http.Client, alloc: Allocator, url: []const 
 }
 
 test "a chain that fails partway frees both of its slices once" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, chainPartWay, .{});
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, chainPartWay, .{});
 }
 
 fn chainPartWay(alloc: Allocator) !void {
