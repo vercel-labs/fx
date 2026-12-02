@@ -1493,6 +1493,63 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY tables on a four-column pane keep their styles and links out of the text after them",
+    async () => {
+      const root = createRoot();
+      // At four columns a table gets two cells, so each field is cut to fit.
+      // A cut that drops a close would carry the bold or the link into the
+      // paragraph after the table.
+      const answer = [
+        "| **Alpha** | PlainCol |",
+        "|---|---|",
+        "",
+        "After1",
+        "",
+        "| [Alpha](https://example.com) | PlainCol |",
+        "|---|---|",
+        "",
+        "After2",
+        "",
+        "| **Gamma** | x |",
+        "|---|---|",
+        "| [Delta](https://example.com/d) | y |",
+        "",
+        "After3",
+      ].join("\n");
+      const gateway = startFakeGateway([fakeGatewayFinalText(answer)]);
+      gateways.push(gateway);
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--no-save", "Render the narrow styled tables."]),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), NO_COLOR: undefined },
+        width: 4,
+        height: 8,
+        remainOnExit: true,
+        stderrPath,
+      });
+      sessions.push(session);
+
+      // The exit marker wraps across rows on a four-column pane.
+      await session.waitForPane((pane) => pane.replace(/\n/g, "").includes("__FX_EXIT_0__"), TIMEOUT);
+      const lines = (await session.captureFullScrollbackEscapes()).split("\n");
+      const visible = (line: string) =>
+        line.replace(/\x1b\[[0-9;]*m|\x1b\]8;[^\x1b\x07]*(?:\x1b\\|\x07)/g, "").trim();
+      // The paragraphs wrap two cells a row ("Af", "te", "r1"), and the plain
+      // fields are cut to "Pl" and "x:". tmux may start a row with a reset;
+      // any other escape on these rows is a style or link carried over.
+      const plain = lines.filter((line) => ["Af", "te", "r1", "r2", "r3", "Pl", "x:"].includes(visible(line)));
+      expect(plain).toHaveLength(12);
+      expect(plain.filter((line) => line.replace(/\x1b\[0?m/g, "").includes("\x1b"))).toEqual([]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "TTY tables drop the frame when only the frame keeps many short columns from fitting",
     async () => {
       const root = createRoot();
