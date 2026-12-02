@@ -17,8 +17,6 @@ const build_checkpoint = @import("render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("render_engine/transcript_blocks.zig");
 const command_output_runtime = @import("transcript/command_output_runtime.zig");
 const tool_group_projection = @import("transcript/tool_group_projection.zig");
-const user_message_card = @import("assistant/user_message_card.zig");
-const ui_render = @import("render.zig");
 const types = @import("../core/shared/types.zig");
 const vt_emulator = @import("../core/terminal/engine.zig");
 

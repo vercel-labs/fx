@@ -14,13 +14,11 @@ const gateway_client = @import("../../../../gateway/client.zig");
 const builtin_tools = @import("../../../../builtins/tools.zig");
 const session_runtime = @import("../../../session/session.zig");
 const session_codec = @import("../../../session/session_codec.zig");
-const model_provider = @import("../../../config/model_provider.zig");
 const command_replay_store = @import("../../../session/command_replay_store.zig");
 const session_child_store = @import("../../../session/session_child_store.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const model_capabilities = @import("../../../config/model_capabilities.zig");
 const model_catalog = @import("../../../gateway/model_catalog.zig");
-const provider_set = @import("../../../gateway/provider_set.zig");
 const file_mutation = @import("../../../tooling/file_mutation.zig");
 const file_mutation_contract = @import("../../../tooling/file_mutation_contract.zig");
 const context_contract = @import("../../../workspace/context_contract.zig");
@@ -851,6 +849,9 @@ pub const FakeAgentRuntimeDeps = struct {
     steering_author: worker_runtime.MessageAuthor = .user,
     steering_take_at: usize = 1,
     steering_take_count: usize = 0,
+    /// The steering at `steering_take_at` cannot join the turn, as a
+    /// `$skill` or image steer cannot, so the turn hands off to it.
+    steering_handoff: bool = false,
     immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
@@ -1186,6 +1187,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .model, .finalizing => blk: {
                 self.steering_take_count += 1;
                 if (self.steering_take_count != self.steering_take_at) return .none;
+                if (self.steering_handoff) return .handoff;
                 break :blk self.steering_messages;
             },
             .cancelled => blk: {
@@ -2264,6 +2266,7 @@ pub const PromptFixture = struct {
 
     pub fn job(self: *PromptFixture) QueuedPrompt {
         return .{
+            .author = .user,
             .prompt = @constCast("user prompt"),
             .images = self.images[0..],
             .model = @constCast("anthropic/claude-opus-4.6"),

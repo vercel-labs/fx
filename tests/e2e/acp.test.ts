@@ -10473,6 +10473,9 @@ describe("acp: model-independent", () => {
     { name: "takes", input: "http://[::1]:8080/x", refused: false },
     { name: "refuses", input: "https://[]/x", refused: true },
     { name: "refuses", input: "http://[::1]evil.test:8080/x", refused: true },
+    // `std.Uri` also keeps a space or a control character.
+    { name: "refuses", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
+    { name: "refuses", input: "https://example.test/my path", refused: true },
   ]) {
     test(
       `an editor's answer ${JSON.stringify(row.input)} in a uri field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,

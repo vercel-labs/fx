@@ -12990,6 +12990,7 @@ test "an app agent's captures stop for its cancel, not for a steer that interrup
     // A follow-up typed during the start capture interrupts the model, but
     // the capture keeps running.
     try worker.admitInteractivePrompt(alloc, .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "follow-up"),
         .images = &.{},
         .model = try alloc.dupe(u8, "model"),
@@ -14523,6 +14524,7 @@ test "a live session switch drops the finishes it holds, so a later report is no
     worker.direct_steering_closed = true;
     try worker.pushEvent(alloc, .{ .finish_prompt = .{ .turn = turn } });
     try worker.postMail(alloc, .{
+        .author = .child,
         .prompt = try alloc.dupe(u8, "a report"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -14673,6 +14675,7 @@ fn eb03DrainPendingInputRestore(app: anytype, agent: anytype) !void {
 
 fn eb03MakeQueuedPrompt(alloc: Allocator, text: []const u8) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, text),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),

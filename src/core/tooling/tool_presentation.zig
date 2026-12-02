@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const command_policy = @import("command_policy.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
@@ -364,6 +365,26 @@ fn largeReadArguments(alloc: Allocator) ![]u8 {
     for (0..32 * 1024 / "a line\\n".len) |_| try args.writer.writeAll("a line\\n");
     try args.writer.writeAll("\"}");
     return args.toOwnedSlice();
+}
+
+test "a started command's row reads the call's own command, and a call with no command names none" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const run: ToolCall = .{ .id = "run", .name = "shell", .arguments_json =
+        \\{"action":"run","command":"API_KEY=FAKEVALUE1 python3 /work/rexboard/board.py send 925 \"hi\""}
+    };
+    switch (startedCommandRow(alloc, registry, "/work", 1, run)) {
+        .named => |row| {
+            defer alloc.free(row.display);
+            try std.testing.expectEqualStrings("API_KEY=FAKEVALUE1 python3 ./rexboard/board.py send 925 \"hi\"", row.display);
+            try std.testing.expectEqualStrings("Ran", row.action_label);
+        },
+        .no_command, .unnamed => return error.TestExpectedNamedRow,
+    }
+    const interact: ToolCall = .{ .id = "interact", .name = "shell", .arguments_json = "{\"action\":\"interact\",\"session_id\":\"shell-1\"}" };
+    try std.testing.expect(startedCommandRow(alloc, registry, "/work", 1, interact) == .no_command);
+    const cut: ToolCall = .{ .id = "cut", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls" };
+    try std.testing.expect(startedCommandRow(alloc, registry, "/work", 1, cut) == .unnamed);
 }
 
 test "a row's line leaves only itself in the caller's arena, not the parse of the call" {
@@ -1488,6 +1509,59 @@ pub fn runCommandCompletedActionLabel(
         matched.tool.completed_action_label
     else
         "Ran";
+}
+
+/// What a started call's transcript row says of its command. Every view
+/// that draws live rows reads it the same way (R1.4), and a resumed session
+/// reads the saved call alike (`attachCommandDisplay` in
+/// src/core/app/app_session_runtime.zig).
+pub const StartedCommandRow = union(enum) {
+    /// The arguments hold no `command`, as for a terminal session's
+    /// interact, whose row its caller may name from the session.
+    no_command,
+    /// The command has no name the row can use; the trace says why.
+    unnamed,
+    /// `display`, owned by the caller, is the command as its status line
+    /// shows it, bounded for reflow; `action_label`, static, is the verb
+    /// its finished row puts first, such as "Ran".
+    named: struct { display: []u8, action_label: []const u8 },
+};
+
+/// The row a started `call` names, read from its own arguments, as core's
+/// status line reads them: a masked command never ends that line, so the
+/// row would keep the raw line. `turn_id` only names the call in the trace.
+pub fn startedCommandRow(
+    alloc: Allocator,
+    registry: tool_dispatch.Registry,
+    workspace_root: []const u8,
+    turn_id: u64,
+    call: ToolCall,
+) StartedCommandRow {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| {
+        debug_trace.logf("ui_activity", "command metadata parse failed turn_id={d} err={s}", .{ turn_id, @errorName(err) });
+        return .unnamed;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return .unnamed;
+    const command = parsed.value.object.get("command") orelse return .no_command;
+    if (command != .string) return .unnamed;
+    const display = formatRunCommandDetailBounded(alloc, command.string, workspace_root, max_run_command_reflow_bytes) catch |err| {
+        debug_trace.logf("ui_activity", "command display unavailable turn_id={d} err={s}", .{ turn_id, @errorName(err) });
+        return .unnamed;
+    } orelse {
+        debug_trace.logf("ui_activity", "command display withheld turn_id={d}", .{turn_id});
+        return .unnamed;
+    };
+    const action_label = runCommandCompletedActionLabel(alloc, registry, call) catch |err| {
+        alloc.free(display);
+        debug_trace.logf("ui_activity", "command action label unavailable turn_id={d} err={s}", .{ turn_id, @errorName(err) });
+        return .unnamed;
+    } orelse {
+        alloc.free(display);
+        debug_trace.logf("ui_activity", "command action label withheld turn_id={d}", .{turn_id});
+        return .unnamed;
+    };
+    return .{ .named = .{ .display = display, .action_label = action_label } };
 }
 
 pub fn formatRunCommandActivity(

@@ -28,7 +28,6 @@ const command_output_content = @import("../../core/tooling/command_output_conten
 const command_output_runtime = @import("command_output_runtime.zig");
 const render_engine = @import("../render_engine.zig");
 const question_resolution = render_engine.question_resolution;
-const assistant_wrap = @import("../render_engine/assistant_wrap.zig");
 const source_preparation = @import("source_preparation.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
@@ -973,12 +972,16 @@ pub fn appendSemanticNoticeAtomic(
 }
 
 /// Appends a notice that shows only in the full transcript, such as a model
-/// call's line. One that comes after a turn's cancellation line, which fx
-/// writes as the person presses Esc, belongs to that turn, as the line of
-/// a call that settled as it stopped does, so it goes just above that line:
-/// every line of a stopped turn shows above its end, as a resume shows them
-/// (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved). It
-/// shows nothing inline, so no row the terminal holds moves.
+/// call's line. fx writes a turn's cancellation line as the person presses
+/// Esc, and a line of that turn can come after it, as the line of a call
+/// that settled as the turn stopped does (`SemanticNotice.of_stopped_turn`).
+/// Such a line goes just above the cancellation line, even when a command
+/// wrote notices after it as the turn stopped: every line of a stopped turn
+/// shows above its end, as a resume shows them. Any other notice, such as a
+/// later command's, stays after it
+/// (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved,
+/// NoticeAfterEnd). A notice shown only in the full transcript draws nothing
+/// inline, so no row the terminal holds moves.
 fn appendFullOnlyNoticeAtomic(
     self: anytype,
     alloc: Allocator,
@@ -992,8 +995,10 @@ fn appendFullOnlyNoticeAtomic(
 
     const entry_id = try appendSemanticNoticeEntry(&shadow, alloc, notice, false);
     const entries = shadow.notebook.entries.items;
-    if (entries.len >= 2 and isTurnCancellation(entries[entries.len - 2])) {
-        std.mem.swap(TranscriptEntry, &entries[entries.len - 2], &entries[entries.len - 1]);
+    if (notice.of_stopped_turn) {
+        if (stoppedTurnEnd(entries[0 .. entries.len - 1])) |end| {
+            std.mem.rotate(TranscriptEntry, entries[end..], entries.len - 1 - end);
+        }
     }
     try pruneOrphanedCommandState(&shadow, alloc);
     try rebuildTranscriptCacheFromEntries(
@@ -1012,6 +1017,19 @@ fn appendFullOnlyNoticeAtomic(
         .preserve_same_epoch,
     );
     return entry_id;
+}
+
+/// The index of the stopped turn's cancellation line, which a line of that
+/// turn goes above: the newest entry that is not a notice, when it is that
+/// line. A notice after it came after the turn ended, as a command's does.
+fn stoppedTurnEnd(entries: []const TranscriptEntry) ?usize {
+    var index = entries.len;
+    while (index > 0) {
+        index -= 1;
+        if (isTurnCancellation(entries[index])) return index;
+        if (entries[index] != .semantic_notice) return null;
+    }
+    return null;
 }
 
 fn isTurnCancellation(entry: TranscriptEntry) bool {

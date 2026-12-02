@@ -612,7 +612,7 @@ pub fn PasteEditRuntime(comptime App: type) type {
         /// attached there would outlive the query, so image input stays out.
         pub fn composerBorrowedAsQuery(app: *App) bool {
             if (catalogMenuOwnsComposer(app)) return true;
-            return app.input_runtime.model_picker_draft != null or app.input_runtime.card_model_picker_draft != null;
+            return app.input_runtime.modelPickerHoldingDraft() != null;
         }
 
         /// xterm.js terminals send an empty paste for Cmd+V when the clipboard holds only an image.

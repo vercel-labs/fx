@@ -181,6 +181,8 @@ async function isBehavior(dir: string, live: Item[], replay: Item[]): Promise<bo
       "    SplitFailures = TRUE",
       "    FailedTextAbove = FALSE",
       "    RowsAfterCancel = FALSE",
+      "    TailOnly = FALSE",
+      "    NoticeAboveEnd = FALSE",
       "INIT Init",
       "NEXT Next",
       "CONSTRAINT OnObservedRun",
