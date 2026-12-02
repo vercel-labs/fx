@@ -3303,7 +3303,8 @@ fn writeConfigDiagnostics(
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (note) |text| {
-            try notice_writer.writer.print("fx: note: {s}", .{text});
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx: config {s}: {s}",

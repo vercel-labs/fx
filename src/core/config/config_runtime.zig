@@ -293,7 +293,10 @@ pub const ConfigDiagnostic = struct {
 
     /// Whether `note()` is a warning that a setting or variable was ignored, not a plain note.
     pub fn isWarning(self: ConfigDiagnostic) bool {
-        return self.cause == .refused_gateway_base_url;
+        return switch (self.cause) {
+            .refused_gateway_base_url, .unsupported_proxy => true,
+            else => false,
+        };
     }
 
     /// A one-line note for the user instead of a configuration issue.
@@ -6093,11 +6096,13 @@ fn installFixtureMod(
     try std.testing.expectEqual(mods.Outcome.ok, outcome);
 }
 
-test "only a refused gateway base URL is a warning diagnostic" {
+test "a refused gateway base URL and an ignored proxy are warning diagnostics" {
     const warning: ConfigDiagnostic = .{ .layer = .user, .cause = .refused_gateway_base_url };
     const proxy: ConfigDiagnostic = .{ .layer = .user, .cause = .unsupported_proxy };
+    const tightened: ConfigDiagnostic = .{ .layer = .user, .cause = .private_state_permissions_tightened };
     try std.testing.expect(warning.isWarning());
-    try std.testing.expect(!proxy.isWarning());
+    try std.testing.expect(proxy.isWarning());
+    try std.testing.expect(!tightened.isWarning());
 }
 
 fn hasDiagnosticContaining(diagnostics: []const ConfigDiagnostic, needle: []const u8) bool {
