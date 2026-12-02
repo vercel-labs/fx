@@ -211,8 +211,10 @@ fn decode(
     ctx: tool_dispatch.DispatchContext,
     arguments_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, arguments_json, .{}) catch
-        return error.InvalidToolArguments;
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolArguments,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidToolArguments;
 
@@ -407,6 +409,19 @@ test "host tool runtime rejects duplicate and invalid names" {
             Runtime.init(alloc, parsed.value),
         );
     }
+}
+
+test "a host tool's decode returns OutOfMemory when the parse runs out of memory, and InvalidToolArguments only for bad JSON" {
+    var failing: std.testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        decode(.{ .allocator = std.testing.allocator, .scratch_allocator = failing.allocator() }, "{\"note\":\"x\"}"),
+    );
+    try std.testing.expect(failing.has_induced_failure);
+
+    const scratch: tool_dispatch.DispatchContext = .{ .allocator = std.testing.allocator, .scratch_allocator = std.testing.allocator };
+    try std.testing.expectError(error.InvalidToolArguments, decode(scratch, "{\"note\":"));
+    try std.testing.expectError(error.InvalidToolArguments, decode(scratch, "[1]"));
 }
 
 test "a host tool's decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
