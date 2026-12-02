@@ -2,7 +2,7 @@
 // output reaches it as messages from the command, with no model call while the
 // command is quiet. The fake gateway scripts the model; the commands are real.
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
@@ -13,6 +13,17 @@ import { fakeGatewayFinalText, fakeGatewayToolCall, startUpgradeServer, tmuxAvai
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
 const POLLER = "echo $$ > pid.txt; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 1; done";
+// A command that starts with this prints nothing until the test opens the gate.
+// The scripted answers go out in order, one for each request. A first line that
+// came while the start turn still ran would ride in that turn's next request
+// and use up one answer early, so a test opens the gate only after the start
+// turn's answer shows, and the first line then starts a turn of its own.
+const GATE = "while [ ! -e go ]; do sleep 0.1; done";
+const GATED_POLLER = `echo $$ > pid.txt; ${GATE}; i=0; while true; do i=$((i+1)); echo tick-$i; sleep 1; done`;
+
+function openGate(profile: Profile) {
+  writeFileSync(join(profile.workspace, "go"), "");
+}
 
 function scenario(name: string, body: (profile: Profile) => Promise<void>, bin: string = FX_BIN) {
   test.skipIf(!tmuxAvailable())(name, async () => {
@@ -120,7 +131,7 @@ for (const enabled of [false, true]) {
 
 scenario("a monitor's output wakes an idle agent, at most once every ten seconds, and stop ends it", async (profile) => {
   profile.script("Watch the poller.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: POLLER, label: "poll" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: GATED_POLLER, label: "poll" }),
     () => fakeGatewayFinalText("WATCHING_STARTED"),
     () => fakeGatewayFinalText("SAW_FIRST_EVENT"),
     () => fakeGatewayFinalText("SAW_SECOND_EVENT"),
@@ -133,6 +144,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   const started = await shell.session.waitForText(/\b1 monitor\b/, 10_000);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
+  openGate(profile);
   const firstAt = Date.now();
   await shell.session.waitForText("SAW_FIRST_EVENT", 30_000);
   expect(monitorTrace(profile, "event=event")).toHaveLength(1);
@@ -190,13 +202,15 @@ scenario("a command that ends at once starts no monitor, and the agent hears why
 
 scenario("a quiet monitor costs no model request, and a command that ends sends one last event", async (profile) => {
   profile.script("Wait for the job.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo started; sleep 5; echo done; exit 3", label: "job" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo started; sleep 5; echo done; exit 3`, label: "job" }),
     () => fakeGatewayFinalText("JOB_STARTED"),
     () => fakeGatewayFinalText("SAW_STARTED"),
     () => fakeGatewayFinalText("SAW_END"),
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Wait for the job.");
+  await shell.session.waitForText("JOB_STARTED", 30_000);
+  openGate(profile);
   await shell.session.waitForText("SAW_STARTED", 30_000);
   const quietFrom = profile.gateway.requests.length;
   await shell.session.waitForText("SAW_END", 30_000);
@@ -210,13 +224,15 @@ scenario("a quiet monitor costs no model request, and a command that ends sends 
 
 scenario("a monitor that repeats its last words wakes no one", async (profile) => {
   profile.script("Watch the heartbeat.", [
-    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "echo alive; sleep 12; echo alive; sleep 12; echo alive; sleep 1; echo finished", label: "beat" }),
+    () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: `${GATE}; echo alive; sleep 12; echo alive; sleep 12; echo alive; sleep 1; echo finished`, label: "beat" }),
     () => fakeGatewayFinalText("BEAT_STARTED"),
     () => fakeGatewayFinalText("SAW_ALIVE"),
     () => fakeGatewayFinalText("SAW_FINISHED"),
   ]);
   const shell = await profile.launch({ env: TRACED });
   await shell.session.sendText("Watch the heartbeat.");
+  await shell.session.waitForText("BEAT_STARTED", 30_000);
+  openGate(profile);
   await shell.session.waitForText("SAW_FINISHED", 60_000);
   // The second and third "alive" were the same as the first: two events in all.
   expect(monitorTrace(profile, "event=event")).toHaveLength(2);
