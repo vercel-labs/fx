@@ -2572,7 +2572,7 @@ fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: Fo
         };
     }
     // Under the audience lock: this write takes only the log's own locks.
-    withdrawLeavingSteers(session, taken.late.items);
+    withdrawLeavingInputs(session, taken.late.items, taken.queue.items);
     for (taken.late.items) |steer| {
         traceWaitingInputDropped(session, steer.request_id, leave);
         if (leave == .closed) writeCancelledAnswer(state, steer.request_id);
@@ -4313,12 +4313,12 @@ fn withdrawQueuedSteer(state: *ServerState, session: *ActiveSessionState, from: 
 }
 
 /// Withdraws the late steer or queued prompt that `from` sent as `requested` from the line, and
-/// first marks withdrawn the session log record a late steer carries, as `withdrawQueuedSteer`
-/// does: a log write that fails keeps it waiting. The caller holds the line lock, which keeps the
-/// steer from the next turn while the record is written, so no other lock is taken.
+/// first marks its session log record withdrawn, as `withdrawQueuedSteer` does: a log write that
+/// fails keeps it waiting. The caller holds the line lock, which keeps the input from the next
+/// turn while the record is written, so no other lock is taken.
 fn withdrawWaitingLocked(state: *ServerState, session: *ActiveSessionState, from: ConnectionId, requested: jsonrpc.RequestId) bool {
     if (comptime has_v2_session_store) {
-        if (session.waiting_prompts.lateInputIdLocked(from, requested)) |input_id| {
+        if (session.waiting_prompts.waitingInputIdLocked(from, requested)) |input_id| {
             if (session.v2) |v2| {
                 v2.recordInputWithdrawn(input_id) catch |err| {
                     debug_trace.logf("session", "event=input_withdrawn_write_failed surface=acp id={d} err={s}", .{ input_id, @errorName(err) });
@@ -4639,13 +4639,15 @@ fn decideLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Messa
     defer if (delivery == .steer) alloc.free(text);
     var queued: ?jsonrpc.Message = if (delivery == .queue) try cloneMessage(state.alloc, msg) else null;
     defer if (queued) |*copy| jsonrpc.freeMessage(state.alloc, copy);
+    const queued_text: []u8 = if (delivery == .queue) try queuedPromptText(alloc, parsed.value.object) else &.{};
+    defer if (delivery == .queue) alloc.free(queued_text);
     // AcpSessionReaders ClaimReap: a finished turn is reaped first, then the prompt is decided again.
     if (!line.worker_running) return null;
     // AcpSessionReaders ClaimDeliver: a running turn takes the prompt.
     const outcome: DeliveryOutcome = switch (delivery) {
         .none => .in_progress,
         .steer => try deliverSteerLocked(state, session, msg.id, text),
-        .queue => try deliverQueueLocked(state, session, &queued),
+        .queue => try deliverQueueLocked(state, session, &queued, queued_text),
     };
     return deliveredDecision(outcome);
 }
@@ -4718,7 +4720,7 @@ fn startClaimedTurn(session: *ActiveSessionState, active: *ActivePrompt) !void {
         freeActivePrompt(active);
         if (collected) |finished| {
             defer finished.deinit(alloc);
-            withdrawLeavingSteers(session, finished.untaken);
+            withdrawLeavingInputs(session, finished.untaken, &.{});
             answerSpawnFailedSteers(session, alloc, finished.untaken, err);
         }
         return err;
@@ -4789,15 +4791,20 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
 }
 
 /// Puts a steer that arrived after the running turn stopped taking input on the line: it runs
-/// next. The caller holds the line lock.
+/// next. The session log accepts it first, so a crash before its turn is saved loses nothing
+/// (`tests/tla/session/AcceptedInput.tla` Submit). The caller holds the line lock.
 fn deliverLateSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?jsonrpc.RequestId, text: []const u8) !DeliveryOutcome {
     const own_member = ownMember(state, session);
-    session.waiting_prompts.addLateLocked(state.alloc, text, id.?, own_member.connection_id) catch |late_err| switch (late_err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.SteeringQueueFull => return .{ .failed = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Steering queue is full",
-        } },
+    const accepted_id = recordWaitingAcceptedLocked(session, "late_steer", text);
+    session.waiting_prompts.addLateLocked(state.alloc, text, id.?, own_member.connection_id, accepted_id) catch |late_err| {
+        if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
+        switch (late_err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.SteeringQueueFull => return .{ .failed = .{
+                .code = ErrorCode.invalid_request,
+                .message = "Steering queue is full",
+            } },
+        }
     };
     return .{ .late = text.len };
 }
@@ -4812,17 +4819,29 @@ fn sessionInputsDurable(session: *const ActiveSessionState) bool {
 /// session has no log, its journal keeps the inputs, or the write fails (traced). The caller
 /// holds `session_write_mutex`.
 fn recordSteerAcceptedLocked(session: *ActiveSessionState, text: []const u8) ?u64 {
+    return recordAcceptedInput(session, "steer", text);
+}
+
+/// As `recordSteerAcceptedLocked`, for a late steer or a queued prompt that waits on the line.
+/// The caller holds the line lock, and the input joins the line in the same hold, so no turn
+/// takes it before its record exists. No other lock is taken, only the log's own.
+fn recordWaitingAcceptedLocked(session: *ActiveSessionState, kind: []const u8, text: []const u8) ?u64 {
+    return recordAcceptedInput(session, kind, text);
+}
+
+fn recordAcceptedInput(session: *ActiveSessionState, kind: []const u8, text: []const u8) ?u64 {
     if (comptime !has_v2_session_store) return null;
     if (sessionInputsDurable(session)) return null;
     const v2 = session.v2 orelse return null;
     return v2.recordInputAccepted(text) catch |err| {
-        debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind=steer bytes={d} err={s}", .{ text.len, @errorName(err) });
+        debug_trace.logf("session", "event=input_accepted_write_failed surface=acp kind={s} bytes={d} err={s}", .{ kind, text.len, @errorName(err) });
         return null;
     };
 }
 
 /// Marks the accepted input `input_id` withdrawn in the session log. A failed write is traced.
-/// The caller holds `session_write_mutex`.
+/// The caller holds `session_write_mutex` or the line lock, whichever kept the input from a turn;
+/// the write takes only the log's own locks.
 fn recordInputWithdrawnLocked(session: *ActiveSessionState, input_id: u64) void {
     if (comptime !has_v2_session_store) return;
     const v2 = session.v2 orelse return;
@@ -4852,20 +4871,43 @@ fn steeringEnqueueFailure(err: libfx_steering.EnqueueError) !DeliveryOutcome {
     }
 }
 
-/// Queues a prompt for a turn of its own. The caller holds the line lock. The
-/// line takes the copy, and `queued` is cleared once it does.
-fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued: *?jsonrpc.Message) !DeliveryOutcome {
+/// Queues a prompt for a turn of its own. The session log accepts its `text` first, so a crash
+/// before its turn is saved loses nothing (`tests/tla/session/AcceptedInput.tla` Submit). The
+/// caller holds the line lock. The line takes the copy, and `queued` is cleared once it does.
+fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued: *?jsonrpc.Message, text: []const u8) !DeliveryOutcome {
     // AcpSessionReaders Deliver: the queued prompt touches the session, not a turn it holds.
     const own_member = ownMember(state, session);
-    session.waiting_prompts.addQueuedLocked(state.alloc, queued.*.?, own_member.connection_id) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.PromptQueueFull => return .{ .failed = .{
-            .code = ErrorCode.invalid_request,
-            .message = "Prompt queue is full",
-        } },
+    const accepted_id = recordWaitingAcceptedLocked(session, "queued_prompt", text);
+    session.waiting_prompts.addQueuedLocked(state.alloc, queued.*.?, own_member.connection_id, accepted_id) catch |err| {
+        if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
+        switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.PromptQueueFull => return .{ .failed = .{
+                .code = ErrorCode.invalid_request,
+                .message = "Prompt queue is full",
+            } },
+        }
     };
     queued.* = null;
     return .queued;
+}
+
+/// The text a queued prompt's accepted record keeps: its text blocks, joined with a newline as a
+/// turn joins them. Other blocks, such as images and resources, are not kept. Caller owns it.
+fn queuedPromptText(alloc: Allocator, params: std.json.ObjectMap) Allocator.Error![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    const prompt = params.get("prompt") orelse return text.toOwnedSlice(alloc);
+    if (prompt != .array) return text.toOwnedSlice(alloc);
+    for (prompt.array.items) |block| {
+        if (block != .object) continue;
+        const kind = block.object.get("type") orelse continue;
+        const value = block.object.get("text") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text") or value != .string) continue;
+        if (text.items.len > 0) try text.append(alloc, '\n');
+        try text.appendSlice(alloc, value.string);
+    }
+    return text.toOwnedSlice(alloc);
 }
 
 /// Joins the text blocks of a steering prompt. Caller owns the result.
@@ -5812,10 +5854,13 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         };
 
         publishTurnOutcome(active, ended_from, ended_msg.id, ended_group, outcome, finished);
-        withdrawLeavingSteers(session, cancelled_steers);
+        withdrawLeavingInputs(session, cancelled_steers, &.{});
         for (cancelled_steers) |steer| answerCancelled(host, session, steer.from, steer.request_id);
         if (dropped_waiting) |*dropped| {
-            if (dropped.input == .steers) withdrawLeavingSteers(session, dropped.input.steers.items);
+            switch (dropped.input) {
+                .steers => |steers| withdrawLeavingInputs(session, steers.items, &.{}),
+                .prompt => |queued| withdrawLeavingInputs(session, &.{}, &.{queued}),
+            }
             answerDroppedWaiting(session, host.alloc, dropped);
             dropped.input.deinit(host.alloc);
         }
@@ -5829,9 +5874,13 @@ fn promptWorkerMain(active: *ActivePrompt) void {
             }
             var waiting = taken;
             defer waiting.deinit(host.alloc);
-            if (waiting == .steers) {
-                active.input_id = acceptedInputForNextTurn(active.alloc, session, waiting.steers.items);
-                publishStartingSteers(session, active.alloc, waiting.steers.items);
+            switch (waiting) {
+                .steers => |steers| {
+                    active.input_id = acceptedInputForNextTurn(active.alloc, session, steers.items);
+                    publishStartingSteers(session, active.alloc, steers.items);
+                },
+                // The queued prompt runs with the record it got as it arrived, which its save delivers.
+                .prompt => |queued| active.input_id = queued.v2_input_id,
             }
             // The ended turn's answer carried its usage; the next one sums its own.
             active.usage = .{};
@@ -5849,33 +5898,46 @@ fn clearYieldRequest(session: *ActiveSessionState) void {
     }
 }
 
-/// Marks withdrawn, in the session log, the accepted records of `steers`, which leave without
-/// running: a closing session's, ones dropped for lack of memory, and ones whose turn could not
-/// start or whose sender left. A failed write is traced; the steer's answer still says it never
-/// ran, and a later load at worst reports it again. Writes in chunks, so it allocates nothing.
+/// Marks withdrawn, in the session log, the accepted records of `steers` and `queued`, which
+/// leave without running: a closing session's, ones dropped for lack of memory, and ones whose
+/// turn could not start or whose sender left. A failed write is traced; the input's answer still
+/// says it never ran, and a later load at worst reports it again. Writes in chunks, so it
+/// allocates nothing.
 ///
 /// It takes no lock of the session's own, only the log's (`session_adapter.Session` orders its
-/// writes). Each steer has already left the steering runtime or the line under their locks, so no
+/// writes). Each input has already left the steering runtime or the line under their locks, so no
 /// turn can deliver it. A follower's leave calls this under the audience lock, which is taken after
 /// `session_write_mutex` (a load's replay holds both), so taking `session_write_mutex` here could
 /// wait on itself.
-fn withdrawLeavingSteers(session: *ActiveSessionState, steers: []const libfx_steering.Steer) void {
+fn withdrawLeavingInputs(session: *ActiveSessionState, steers: []const libfx_steering.Steer, queued: []const prompt_line.Queued) void {
     if (comptime !has_v2_session_store) return;
-    const v2 = session.v2 orelse return;
-    var chunk_buf: [32]u64 = undefined;
-    var count: usize = 0;
-    for (steers, 0..) |steer, index| {
-        if (steer.v2_input_id) |id| {
-            chunk_buf[count] = id;
-            count += 1;
-        }
-        if (count == 0 or (count < chunk_buf.len and index + 1 < steers.len)) continue;
-        v2.recordInputsWithdrawn(chunk_buf[0..count]) catch |err| {
-            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ count, @errorName(err) });
-        };
-        count = 0;
-    }
+    var chunk: WithdrawChunk = .{ .v2 = session.v2 orelse return };
+    for (steers) |steer| if (steer.v2_input_id) |id| chunk.add(id);
+    for (queued) |prompt| if (prompt.v2_input_id) |id| chunk.add(id);
+    chunk.flush();
 }
+
+/// Up to 32 accepted ids that leave together, written as one `input_withdrawn` batch when full
+/// and at the end.
+const WithdrawChunk = struct {
+    v2: *session_adapter.Session,
+    ids: [32]u64 = undefined,
+    count: usize = 0,
+
+    fn add(self: *WithdrawChunk, id: u64) void {
+        self.ids[self.count] = id;
+        self.count += 1;
+        if (self.count == self.ids.len) self.flush();
+    }
+
+    fn flush(self: *WithdrawChunk) void {
+        if (self.count == 0) return;
+        self.v2.recordInputsWithdrawn(self.ids[0..self.count]) catch |err| {
+            debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ self.count, @errorName(err) });
+        };
+        self.count = 0;
+    }
+};
 
 /// The session log record that the turn the waiting `steers` start runs as: one steer's own,
 /// or, for several, one new record for their joined text (text blocks join with a newline, as a
@@ -7821,7 +7883,7 @@ pub fn cancelAndReapPrompt(state: *ServerState, session: *ActiveSessionState) vo
             break :drained session.waiting_prompts.drainLocked();
         };
         defer drained.deinit(state.alloc);
-        withdrawLeavingSteers(session, drained.late.items);
+        withdrawLeavingInputs(session, drained.late.items, drained.queue.items);
         for (drained.late.items) |steer| answerCancelled(state.host, session, steer.from, steer.request_id);
         for (drained.queue.items) |queued| if (queued.msg.id) |id| answerCancelled(state.host, session, queued.from, id);
     }
@@ -13567,7 +13629,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     try v2.beginTurn();
     session.steering.open(alloc);
 
-    // More steers than one chunk of `withdrawLeavingSteers` holds.
+    // More steers than one chunk of `withdrawLeavingInputs` holds.
     const queued_count: usize = 40;
     for (0..queued_count) |i| {
         var text_buf: [24]u8 = undefined;
@@ -13605,7 +13667,7 @@ test "a turn's end keeps the accepted records of the steers it hands back, and t
     }
 
     // Steers that leave without running are withdrawn, in chunks, with no allocation.
-    withdrawLeavingSteers(session, finished.untaken[3..]);
+    withdrawLeavingInputs(session, finished.untaken[3..], &.{});
     var pending = try v2.pendingAcceptedInputs(alloc);
     defer pending.deinit(alloc);
     try std.testing.expectEqualSlices(u64, &.{joined}, pending.ids);
@@ -13742,6 +13804,70 @@ test "$/cancel_request withdraws a late steer's record without session_write_mut
         try std.testing.expect(withdrawWaitingLocked(&state, session, from, .{ .integer = 9 }));
     }
     try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
+}
+
+// X93: a late steer and a queued prompt wait on the line, so each gets an accepted record as it
+// arrives (`tests/tla/session/AcceptedInput.tla` Submit), and a follower's leave withdraws both.
+test "a late steer and a queued prompt get accepted records as they arrive, and a follower's leave withdraws them" {
+    if (comptime host_target.is_wasm or !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var log: LockTestLog = undefined;
+    try log.init(alloc);
+    defer log.deinit(alloc);
+
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var follower = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    const session = try openSession(&state, try acceptedInputTestSession(alloc, log.v2.id(), log.v2), null);
+    try joinMemberForTest(session, &follower);
+    try log.v2.beginTurn();
+    // The turn takes no steering, so a steer goes to the line as a late one.
+    try std.testing.expect(try deliverSteerForTest(&follower, session, 5, "late steer") == .late);
+    {
+        session.waiting_prompts.lock();
+        defer session.waiting_prompts.unlock();
+        var queued: ?jsonrpc.Message = .{
+            .method = try follower.alloc.dupe(u8, "session/prompt"),
+            .id = .{ .integer = 6 },
+            .params_raw = try follower.alloc.dupe(u8, "{\"prompt\":[{\"type\":\"text\",\"text\":\"queued text\"}]}"),
+        };
+        defer if (queued) |*msg| jsonrpc.freeMessage(follower.alloc, msg);
+        try std.testing.expect(try deliverQueueLocked(&follower, session, &queued, "queued text") == .queued);
+    }
+    {
+        var pending = try log.v2.pendingAcceptedInputs(alloc);
+        defer pending.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 2), pending.ids.len);
+        try std.testing.expectEqualStrings("late steer", pending.texts[0]);
+        try std.testing.expectEqualStrings("queued text", pending.texts[1]);
+    }
+
+    try std.testing.expect(leaveMember(&follower, session, .left));
+    try std.testing.expectEqual(@as(usize, 0), try log.pendingCount(alloc));
+}
+
+test "a queued prompt's accepted record keeps its text blocks only" {
+    const alloc = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"prompt":[{"type":"text","text":"one"},{"type":"image","data":"AA==","mimeType":"image/png"},{"type":"text","text":"two"}]}
+    , .{});
+    defer parsed.deinit();
+    const text = try queuedPromptText(alloc, parsed.value.object);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("one\ntwo", text);
 }
 
 test "eb03: $/cancel_request traces unqueued steering cancellation" {
