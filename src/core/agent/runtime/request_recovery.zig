@@ -417,6 +417,10 @@ pub const RequestRecovery = struct {
     /// request it belongs to (`tests/tla/recovery/Resume.tla` CancelRestart).
     /// Writes nothing. Called on the request's own thread.
     pub fn reopenForRebuild(self: *RequestRecovery) ReopenError!void {
+        // As in `reopenAfterYield`: a restart cancelled while fx closes reopens
+        // nothing, or the rebuilt request's send record would replace the clean
+        // one the close kept (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+        holdWhileClosing();
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -1890,6 +1894,52 @@ test "a reopen whose send record does not land fails and keeps the request close
     try std.testing.expectError(error.RecordNotSaved, request.reopenAfterYield());
     try std.testing.expect(!request.recordSaved());
     try std.testing.expectEqual(clean, fake.recovery_record.?);
+}
+
+/// Reopens `request` for a rebuild on its own thread, as the turn's thread does when a steer cancels a held restart.
+const RebuildReopen = struct {
+    request: *RequestRecovery,
+    done: std.atomic.Value(bool) = .init(false),
+    result: RequestRecovery.ReopenError!void = {},
+
+    fn run(self: *RebuildReopen) void {
+        self.result = self.request.reopenForRebuild();
+        self.done.store(true, .seq_cst);
+    }
+};
+
+test "a steer that cancels a held restart while fx closes reopens nothing until the close ends" {
+    defer RequestRecovery.resetClosingForTest();
+    var fake = recordingFake();
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = (try request.start(false, null)).?;
+    try std.testing.expect(request.sendRecord() == .save);
+    try std.testing.expect(request.closeForYield());
+    const clean = fake.recovery_record.?;
+    // A SIGTERM, SIGHUP, or hangup closes fx while the turn is held; the held request keeps its clean record.
+    try std.testing.expectEqual(@as(usize, 0), RequestRecovery.closeActive());
+
+    var reopen: RebuildReopen = .{ .request = &request };
+    const thread = try std.Thread.spawn(.{}, RebuildReopen.run, .{&reopen});
+    const deadline_ms = io_mod.milliTimestamp() + 5000;
+    while (RequestRecovery.heldTurnsForTest() == 0 and !reopen.done.load(.seq_cst) and io_mod.milliTimestamp() < deadline_ms) {
+        std.Thread.yield() catch {};
+    }
+    const held = RequestRecovery.heldTurnsForTest() == 1 and !reopen.done.load(.seq_cst);
+    // Still closed: the rebuilt request would write no send record over the clean one.
+    const write_while_closing = request.sendRecord();
+    RequestRecovery.resetClosingForTest();
+    thread.join();
+
+    try std.testing.expect(held);
+    try std.testing.expect(write_while_closing == .keep);
+    try std.testing.expectEqual(clean, fake.recovery_record.?);
+    try reopen.result;
 }
 
 test "a request that never yielded cannot be reopened" {
