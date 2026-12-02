@@ -1,0 +1,78 @@
+#!/bin/sh
+# Model-check libfx's socket model with TLC and require each config's expected
+# verdict.
+#
+# sockets.cfg is the design: every rule must hold.
+#
+# sockets-today.cfg is libfx as it runs now, in its default auto mode. With no
+# host policy, a dynamic tool runs after an automatic review, with no question
+# to the host, so AskWithoutPolicy must fail. sockets-today-sdk.cfg shows the
+# SDK's "cancelled" answer (sdk/engine.js:1782-1786) once a question reaches it;
+# SdkAnswersYes must fail there. Every other rule holds in both.
+#
+# Each sockets-mutation-*.cfg plants one defect, a single guarded branch in
+# Sockets.tla (see mutations.json). The named rule must catch it:
+#
+#   empty-at-start         a provider tool on at the start             EmptyAtStart
+#   only-host-tools        a tool libfx ships, never registered        OnlyHostTools
+#   ask-without-policy     a call runs before the host answers yes     AskWithoutPolicy
+#   sdk-answers-no         the SDK answers no with no policy           SdkAnswersYes
+#   unregistered-no-error  an unknown name never gets the tool error   UnregisteredIsToolError
+#   provider-offered       a provider tool offered before it is on     ProviderToolsOffUntilOn
+#   own-effect             libfx writes a file on its own              NoOwnEffects
+#   power-off-runs         a call runs after power is off              PowerOffStops
+#
+# UnregisteredIsToolError is temporal: its tool-error part is liveness under the
+# weak fairness of ToolError in Spec, so its mutation reports a temporal
+# violation.
+#
+# --driver also runs drivers/libfx/sockets.ts: it runs each case on the built
+# artifacts (zig-out/lib/libfx.node, zig-out/bin/fx-core.wasm, zig-out/bin/fx)
+# and has TLC check each trace against SocketsTrace.tla. It needs the builds
+# first, and it is the one part of this check that runs the real code. The
+# flag stays until the design lands, as tests/AGENTS.md describes for drivers
+# that need code not yet in the tree.
+#
+# Needs Java 11+ and tla2tools.jar, as ../README.md describes.
+#
+# Usage:
+#   ./check.sh
+#   ./check.sh sockets sockets-today
+#   ./check.sh --driver
+#   TLA2TOOLS_JAR=/path/tla2tools.jar ./check.sh
+set -eu
+
+cd "$(dirname "$0")"
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
+. ../lib/tlc.sh
+
+run_driver=0
+configs=""
+for arg in "$@"; do
+    case "$arg" in
+    --driver) run_driver=1 ;;
+    *) configs="$configs $arg" ;;
+    esac
+done
+# shellcheck disable=SC2086
+set -- $configs
+
+tlc_verdicts "$@" <<'EOF'
+MCSockets sockets -
+MCSockets sockets-today AskWithoutPolicy
+MCSockets sockets-today-sdk SdkAnswersYes
+MCSockets sockets-mutation-empty-at-start EmptyAtStart
+MCSockets sockets-mutation-only-host-tools OnlyHostTools
+MCSockets sockets-mutation-ask-without-policy AskWithoutPolicy
+MCSockets sockets-mutation-sdk-answers-no SdkAnswersYes
+MCSockets sockets-mutation-unregistered-no-error temporal
+MCSockets sockets-mutation-provider-offered ProviderToolsOffUntilOn
+MCSockets sockets-mutation-own-effect NoOwnEffects
+MCSockets sockets-mutation-power-off-runs PowerOffStops
+MCSockets sockets-mutation-answer-reused AskWithoutPolicy
+EOF
+
+if [ "$run_driver" -eq 1 ]; then
+    cd ../../..
+    bun tests/tla/drivers/libfx/sockets.ts
+fi
