@@ -1663,3 +1663,135 @@ class CompactErrorNameTests(LlvmCase):
         self.assertEqual(0, result.returncode, result.stderr)
         self.assertIn('"skipped": "no error name table"', result.stdout)
         self.assertNotIn("pgso.error_name", self.text(output))
+
+
+@unittest.skipUnless(AVAILABLE, "pinned LLVM 22 with libLLVM is not installed")
+class ColdMemopsTests(LlvmCase):
+    MEMOPS_DECLS = (
+        "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n"
+        "declare void @llvm.memmove.p0.p0.i64(ptr, ptr, i64, i1)\n"
+        "declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n"
+        "declare void @llvm.memcpy.inline.p0.p0.i64(ptr, ptr, i64, i1)\n"
+    )
+
+    def run_cold_memops(
+        self, source: pathlib.Path, *extra: str
+    ) -> tuple[subprocess.CompletedProcess, pathlib.Path]:
+        output = self.root / f"{source.stem}.cold-memops.bc"
+        result = subprocess.run(
+            [
+                sys.executable,
+                str(IR_SIZE_SCRIPT),
+                "--libllvm",
+                str(LIBLLVM),
+                "cold-memops",
+                *extra,
+                str(source),
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+        )
+        return result, output
+
+    def test_rewrites_cold_memops_above_threshold_and_keeps_hot_untouched(self) -> None:
+        ir = (
+            self.MEMOPS_DECLS
+            + "define void @cold_fn(ptr align 16 %dst, ptr align 16 %src, i8 %val) minsize optsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %dst, ptr align 16 %src, i64 48, i1 false)\n"
+            "  call void @llvm.memmove.p0.p0.i64(ptr align 8 %dst, ptr align 8 %src, i64 64, i1 false)\n"
+            "  call void @llvm.memset.p0.i64(ptr align 8 %dst, i8 255, i64 40, i1 false)\n"
+            "  call void @llvm.memset.p0.i64(ptr align 1 %dst, i8 %val, i64 33, i1 false)\n"
+            "  ret void\n}\n"
+            "define void @hot_fn(ptr align 16 %dst, ptr align 16 %src) {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 16 %dst, ptr align 16 %src, i64 48, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("cold_and_hot", ir), "--min-bytes", "32")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual("", result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("cold-memops", summary["pass"])
+        self.assertEqual(32, summary["min_bytes"])
+        self.assertEqual(1, summary["minsize_functions"])
+        self.assertEqual(1, summary["rewritten_memcpy"])
+        self.assertEqual(1, summary["rewritten_memmove"])
+        self.assertEqual(2, summary["rewritten_memset"])
+        self.assertEqual(4, summary["rewritten_calls"])
+        self.assertEqual(48 + 64 + 40 + 33, summary["rewritten_bytes"])
+        self.assertEqual(1, summary["skipped_non_minsize"])
+
+        cleaned = self.cleaned_ir(output)
+        cold_body = cleaned.split("define void @cold_fn")[1].split("}")[0]
+        hot_body = cleaned.split("define void @hot_fn")[1].split("}")[0]
+        self.assertNotIn("llvm.mem", cold_body)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 48)", cold_body)
+        self.assertIn("call ptr @memmove(ptr %dst, ptr %src, i64 64)", cold_body)
+        self.assertIn("call ptr @memset(ptr %dst, i32 255, i64 40)", cold_body)
+        self.assertIn("zext i8 %val to i32", cold_body)
+        self.assertIn("nobuiltin", cleaned)
+        self.assertIn("llvm.memcpy.p0.p0.i64", hot_body)
+        self.assertNotIn("@memcpy(", hot_body)
+
+        # Verify llc emits real calls for cold_fn and keeps hot_fn inline.
+        asm = subprocess.check_output(
+            [str(LLVM_BIN / "llc"), "-filetype=asm", "-O=2", str(output), "-o", "-"],
+            text=True,
+        )
+        cold_asm = asm.split("_cold_fn:")[1].split("_hot_fn:")[0]
+        hot_asm = asm.split("_hot_fn:")[1]
+        self.assertIn("bl\t_memcpy", cold_asm)
+        self.assertIn("bl\t_memmove", cold_asm)
+        self.assertIn("bl\t_memset", cold_asm)
+        self.assertNotIn("bl\t_memcpy", hot_asm)
+
+    def test_skips_volatile_small_boundary_variable_inline_and_libc_self(self) -> None:
+        ir = (
+            self.MEMOPS_DECLS
+            + "define void @cold_edges(ptr %dst, ptr %src, i64 %n) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 true)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 %n, i1 false)\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 32, i1 false)\n"
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 16, i1 false)\n"
+            "  call void @llvm.memcpy.inline.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+            "define ptr @memcpy(ptr %dst, ptr %src, i64 %n) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  ret ptr %dst\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("edges", ir), "--min-bytes", "32")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(0, summary["rewritten_calls"])
+        self.assertEqual(1, summary["skipped_volatile"])
+        self.assertEqual(1, summary["skipped_non_constant"])
+        self.assertEqual(2, summary["skipped_small"])
+        self.assertEqual(1, summary["minsize_functions"])
+        cleaned = self.cleaned_ir(output)
+        self.assertNotIn("nobuiltin", cleaned)
+
+    def test_reuses_matching_declaration_and_skips_mismatched_signature(self) -> None:
+        ir = (
+            self.MEMOPS_DECLS
+            + "declare ptr @memcpy(ptr, ptr, i64)\n"
+            "declare void @memset(ptr, i8, i64)\n"
+            "define void @cold_decl(ptr %dst, ptr %src) minsize {\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr %dst, ptr %src, i64 64, i1 false)\n"
+            "  call void @llvm.memset.p0.i64(ptr %dst, i8 0, i64 64, i1 false)\n"
+            "  ret void\n}\n"
+        )
+        result, output = self.run_cold_memops(self.assemble("decls", ir), "--min-bytes", "32")
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(1, summary["rewritten_memcpy"])
+        self.assertEqual(0, summary["rewritten_memset"])
+        self.assertEqual(1, summary["skipped_signature"])
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("call ptr @memcpy(ptr %dst, ptr %src, i64 64)", cleaned)
+        self.assertIn("llvm.memset.p0.i64", cleaned)
+
+    def test_rejects_negative_threshold(self) -> None:
+        source = self.assemble("neg", "define void @f() minsize {\n  ret void\n}\n")
+        result, _ = self.run_cold_memops(source, "--min-bytes", "-1")
+        self.assertNotEqual(0, result.returncode)
+        self.assertIn("--min-bytes must be non-negative", result.stderr)

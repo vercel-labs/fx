@@ -1570,7 +1570,7 @@ print('_main T ---------------- 0')""",
         )
 
         lines = actions.read_text().splitlines()
-        self.assertEqual(16, len(lines))
+        self.assertEqual(17, len(lines))
         self.assertTrue(lines[0].startswith("opt "))
         marked = self.paths.profile_use_base_bitcode.with_name(
             self.paths.profile_use_base_bitcode.name + ".no-outline.bc"
@@ -1599,7 +1599,7 @@ print('_main T ---------------- 0')""",
         self.assertEqual(self.paths.profile_use_bitcode, result)
         self.assertEqual(b"bitcode", result.read_bytes())
         lines = actions.read_text().splitlines()
-        self.assertEqual(15, len(lines))
+        self.assertEqual(16, len(lines))
         self.assertIn("-passes=function(sroa,instcombine<no-verify-fixpoint>,loop-unroll-full,instcombine<no-verify-fixpoint>,simplifycfg),default<O2>,mergefunc", lines[0])
         self.assertNotIn("iroutliner", lines[0])
         self.assertEqual("nm", lines[1])
@@ -1629,10 +1629,11 @@ print('_main T ---------------- 0')""",
         self.assertIn("overlay-constants ", lines[10])
         self.assertIn("zero-fill-globals ", lines[11])
         self.assertIn("compact-error-names ", lines[12])
-        self.assertIn("-passes=globaldce,verify", lines[13])
-        self.assertTrue(lines[13].endswith(f"-o {self.paths.profile_use_bitcode}"))
-        self.assertEqual("nm", lines[14])
-        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted"):
+        self.assertIn("cold-memops ", lines[13])
+        self.assertIn("-passes=globaldce,verify", lines[14])
+        self.assertTrue(lines[14].endswith(f"-o {self.paths.profile_use_bitcode}"))
+        self.assertEqual("nm", lines[15])
+        for suffix in (".sparse", ".overlaid", ".zero-filled", ".compacted", ".memops"):
             self.assertFalse(
                 self.paths.profile_use_bitcode.with_name(
                     self.paths.profile_use_bitcode.name + suffix
