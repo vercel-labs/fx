@@ -40,6 +40,7 @@ import { paddedPng, pngPixelSize, solidPng } from "./fixtures/image-encoding";
 import { childLines, childWork, copyV1Fixture, logLines, logLinesWithCopies, parseCompleteJsonlLines, parseEndedJsonlLines, rebuildLog, savedSessionIds, savedText, sessionDir } from "./saved-sessions";
 import { bearer, rotateFxLogin, startFakeIssuer, storedFxLoginToken, unauthorized, writeFxLogin } from "./fx-login-fakes";
 import { ignoresFileModes } from "./file-modes";
+import { processAlive } from "./process-alive";
 import {
   canonicalSubagentIdForStore,
   FAKE_GATEWAY_MODEL,
@@ -2418,9 +2419,10 @@ describe("acp: model-independent", () => {
             await client.waitForExit(8_000);
           }
           // A reader blocked by the wait reads the cancel only once the
-          // wait runs out, 2 s after the check started.
+          // wait runs out, 2 s after the check started. The end of input
+          // closes fx at once instead, which ends the wait with the process.
           expect(Date.now() - sentAt).toBeLessThan(1_000);
-          expect(trace()).toContain("check wait stopped reason=cancelled");
+          if (way === "session/cancel") expect(trace()).toContain("check wait stopped reason=cancelled");
           expect(trace()).not.toContain("check wait ended");
           expect(client.stderr).toBe("");
         } finally {
@@ -11091,9 +11093,12 @@ describe("acp: model-independent", () => {
         expect(sawDirectRequest).toBe(true);
         expect(directRequests).toHaveLength(1);
 
+        // The end of input while the prompt runs closes fx at once
+        // (`tests/tla/acp_eof/AcpEof.tla` EofLeavesRunningTurnOpen), and the
+        // MCP server does not outlive it.
         client.endStdin();
         expect(await client.waitForExit(TIMEOUT)).toBe(0);
-        expect(client.hookEvents.find(event => event.type === "wait.end")?.data.outcome).toBe("cancelled");
+        expect(client.hookEvents.some(event => event.type === "wait.end")).toBe(false);
         await expectMcpProcessExited(pidPath);
       } finally {
         await client?.close();
@@ -11127,10 +11132,10 @@ describe("acp: model-independent", () => {
         sendPrompt(client, 5, "Write a file that requires permission.");
         await waitForPath(boundary.permissionReady, 5_000);
 
+        // The end of input while the prompt runs closes fx at once, before
+        // the held permission request begins (`tests/tla/acp_eof/AcpEof.tla`
+        // EofLeavesRunningTurnOpen).
         client.endStdin();
-        await waitForPath(boundary.reapReady, 5_000);
-        releasePromptBoundary(boundary);
-
         expect(await client.waitForExit(5_000)).toBe(0);
         expect(client.stderr).toBe("");
         expect(
@@ -12608,7 +12613,7 @@ describe("acp: model-independent", () => {
           env: {
             ...fakeGatewayEnv(root, gateway),
             FX_TRACE_LOG: tracePath,
-            FX_TRACE_SCOPES: "interrupt,mcp",
+            FX_TRACE_SCOPES: "interrupt,mcp,acp",
           },
         });
         await client.request("initialize", { protocolVersion: 1 }, 1);
@@ -12638,13 +12643,12 @@ describe("acp: model-independent", () => {
         client.endStdin();
         expect(await client.waitForExit(LIVE_TIMEOUT)).toBe(0);
         await expectMcpProcessExited(pidPath);
-        // The stalled call is cancelled and saved as aborted; the server's
-        // exit above shows nothing was left running.
+        // The end of input while the call runs closes fx, which leaves the
+        // turn open for the next launch; the server's exit above shows
+        // nothing was left running.
         const trace = readFileSync(tracePath, "utf8");
-        expect(trace).toContain("cancel_requested source=acp");
-        expect(trace).toContain("event=cancel_observed");
-        // The aborted call is the model's toolbox call that ran the MCP tool.
-        expect(trace).toContain("event=aborted_tool_persisted turn_id=1 step_id=2 call_id=call_eof_slow name=toolbox");
+        expect(trace).toContain("event=closing cause=end_of_input");
+        expect(trace).not.toContain("cancel_requested source=acp");
         expect(client.stderr).toBe("");
       } finally {
         await client?.close();
@@ -19342,7 +19346,7 @@ describe("acp: model-independent", () => {
         const root = createIsolatedRoot("fx-acp-stdin-close-shell-");
         const started = join(root.root, "shell-started");
         const gateway = startDynamicFakeGateway((body) => {
-          if (!body.includes('"name":"subagent"')) return fakeShellRun("stdin_close_shell", `touch '${started}'; sleep 30`);
+          if (!body.includes('"name":"subagent"')) return fakeShellRun("stdin_close_shell", `echo $$ > '${started}.tmp' && mv '${started}.tmp' '${started}'; sleep 30`);
           if (body.includes("stdin_close_call")) return finalText("ACP_STDIN_CLOSE_PARENT_DONE");
           return fakeGatewayToolCall("stdin_close_call", "subagent", {
             request: { action: "message", agent: "sheller", message: "Run the command." },
@@ -19364,11 +19368,17 @@ describe("acp: model-independent", () => {
             expect(childOutcomes(sessionId)).toEqual([]);
           }
 
+          const shellPid = Number(readFileSync(started, "utf8").trim());
           client.endStdin();
           const code = await client.waitForExit(TIMEOUT);
           // The exit code and stderr together, so a failure shows what the process said.
           expect({ code, stderr: client.stderr }).toEqual({ code: 0, stderr: "" });
-          expect(childOutcomes(sessionId)).toEqual(["interrupted"]);
+          // While the prompt runs, the end of input closes fx: the subagent's
+          // work stays open for the next launch to repair, and its command
+          // does not outlive fx. After session/cancel no prompt runs, and fx
+          // stops the subagent as before.
+          expect(childOutcomes(sessionId)).toEqual(after === "while the prompt runs" ? [] : ["interrupted"]);
+          await waitForCondition("the subagent's command to end", () => !processAlive(shellPid), TIMEOUT);
         } finally {
           await client?.close();
           gateway.stop();
@@ -19392,8 +19402,8 @@ describe("acp: model-independent", () => {
       const gateway = startDynamicFakeGateway((body) => {
         if (!body.includes('"name":"subagent"')) {
           return body.includes("RUN_COMMAND_ONE")
-            ? fakeShellRun("two_close_shell_one", `touch '${startedOne}'; sleep 30`)
-            : fakeShellRun("two_close_shell_two", `trap '' TERM; touch '${startedTwo}'; sleep 30`);
+            ? fakeShellRun("two_close_shell_one", `echo $$ > '${startedOne}.tmp' && mv '${startedOne}.tmp' '${startedOne}'; sleep 30`)
+            : fakeShellRun("two_close_shell_two", `trap '' TERM; echo $$ > '${startedTwo}.tmp' && mv '${startedTwo}.tmp' '${startedTwo}'; sleep 30`);
         }
         if (body.includes("two_close_call_two")) return finalText("ACP_TWO_CLOSE_PARENT_DONE");
         if (body.includes("two_close_call_one")) {
@@ -19415,11 +19425,16 @@ describe("acp: model-independent", () => {
         await waitForPath(startedOne, TIMEOUT);
         await waitForPath(startedTwo, TIMEOUT);
 
+        const shellPids = [startedOne, startedTwo].map((path) => Number(readFileSync(path, "utf8").trim()));
         client.endStdin();
         const code = await client.waitForExit(TIMEOUT);
         // The exit code and stderr together, so a failure shows what the process said.
         expect({ code, stderr: client.stderr }).toEqual({ code: 0, stderr: "" });
-        expect(childOutcomes(sessionId)).toEqual(["interrupted", "interrupted"]);
+        // The end of input while the prompt runs closes fx: both subagents'
+        // work stays open for the next launch to repair, and neither command,
+        // the one that ignores SIGTERM too, outlives fx.
+        expect(childOutcomes(sessionId)).toEqual([]);
+        await waitForCondition("both commands to end", () => shellPids.every((pid) => !processAlive(pid)), TIMEOUT);
       } finally {
         await client?.close();
         gateway.stop();

@@ -25,10 +25,14 @@
 (* (FilterBounded). The interactive app then waits for the user            *)
 (* (AskingHostWaits). A host that cannot ask (`unattended`), such as       *)
 (* `fx ask`, ACP, a subagent, or libfx, has nobody to answer, so fx ends   *)
-(* the turn on its own error (HostEnds, CannotAskEnds). Such a host keeps  *)
-(* no record and never resumes a request, and the turn loop ends a sign-in *)
-(* or quota failure there before the module hears of it, so this model     *)
-(* gives it neither process deaths nor that trouble.                       *)
+(* the turn on its own error (HostEnds, CannotAskEnds). `fx acp` keeps the *)
+(* record, so a death there counts when the session opens in the           *)
+(* interactive app, and libfx keeps its own journal; but a client's        *)
+(* `continueRecovery` starts the request without a record that would ask   *)
+(* first (`src/acp/prompt.zig` `resumeRecord`), so the module never asks   *)
+(* such a host after a death. The turn loop ends a sign-in or quota        *)
+(* failure there before the module hears of it, so this model gives it     *)
+(* neither process deaths nor that trouble.                                *)
 (*                                                                         *)
 (* The turn loop routes each request's network, gateway, and rate-limit    *)
 (* failures through the module, and fx saves the module's record with the  *)
@@ -570,8 +574,8 @@ RefusalClears ==
 
 -----------------------------------------------------------------------------
 (* Process death and relaunch. The saved record survives; the in-flight    *)
-(* send and the screen do not. Only a host that can ask keeps the record   *)
-(* and resumes a request.                                                  *)
+(* send and the screen do not. Only a host that can ask resumes a request  *)
+(* from its record; `fx acp` keeps one too, for the interactive app.       *)
 
 \* A crash: no event reaches the module. Counts as an abrupt death in any
 \* active phase (sending, waiting, or waiting for the user).
