@@ -448,6 +448,20 @@ pub const ActiveSessionState = struct {
     turn_capture: turn_capture.TurnCapture = .{},
     wasm_state: ?session_codec.DurableSessionState = null,
     wasm_revision: ?[]u8 = null,
+    /// A session's locks, in the one order every path takes them; a section that holds one takes
+    /// only later ones:
+    ///
+    ///   1. `settings_mutex`
+    ///   2. the line, `waiting_prompts` (`lockLine`)
+    ///   3. the host's `subagent_authority_mutex`
+    ///   4. `session_write_mutex`
+    ///   5. `audience_mutex` (`lockAudience`)
+    ///   6. the steering runtime's lock (`steering`), and `left_waiting`'s
+    ///
+    /// Below all of them: the host's `catalog_mutex`, a member's writer and outbound locks, and the
+    /// session log's own locks (`session_adapter.Session`); none of them takes a lock above. So a
+    /// follower dropped under the audience lock leaves its line input for the line's next hold
+    /// (`dropFollowerInputLocked`).
     session_write_mutex: std.Io.Mutex = .init,
     /// The writer a turn sends its updates and requests through. Its callback hands
     /// each frame to the session's main connection, so a turn holds no connection.
@@ -456,8 +470,10 @@ pub const ActiveSessionState = struct {
     /// The client requests this session's turns have open, with their answers.
     outbound: SessionOutbound = .{},
     /// Guards `members`, and keeps one turn's updates in order across every
-    /// member of the audience. Taken after `session_write_mutex`; nothing else
-    /// is taken while it is held, except a member's writer lock.
+    /// member of the audience. Taken after the line and `session_write_mutex`
+    /// (see `session_write_mutex`); while it is held, only the steering
+    /// runtime's lock, `left_waiting`'s, a member's writer lock, and the log's
+    /// locks are taken.
     audience_mutex: std.Io.Mutex = .init,
     /// What a client that joins the running turn needs to see of it. Guarded by
     /// `audience_mutex`, so it has the order the audience saw.
@@ -533,8 +549,12 @@ pub const ActiveSessionState = struct {
     pending_prompt_id: ?jsonrpc.RequestId,
     steering: libfx_steering.Runtime = .{},
     /// The steers for the next turn and the queued prompts, which wait for
-    /// the running turn to end.
+    /// the running turn to end. Taken with `lockLine`, before every other lock
+    /// of the session but `settings_mutex` (see `session_write_mutex`).
     waiting_prompts: prompt_line.Line = .{},
+    /// The connections dropped from the audience whose late steers and queued
+    /// prompts the line may still hold. The next `lockLine` takes them out.
+    left_waiting: LeftWaiting = .{},
     /// Uses of this session that `SharedSessions.retain` took. A close waits for
     /// them to end. Guarded by the shared table's `mutex`.
     uses: usize = 0,
@@ -1410,7 +1430,7 @@ pub const Audience = struct {
         }
         _ = removeMemberLocked(self.session, member.connection_id);
         // The member can no longer hear the session, so its waiting input leaves with it.
-        withdrawFollowerInput(member, self.session, .left);
+        dropFollowerInputLocked(member, self.session);
         switch (reason) {
             .write_failed => |err| debug_trace.logf(
                 "acp",
@@ -1504,6 +1524,84 @@ pub fn releaseOpenerListHold(state: *ServerState, session: *ActiveSessionState) 
         }
     }
     audience.unlock();
+}
+
+/// The connections that left a session's audience by a drop (`dropFollowerInputLocked`), whose
+/// late steers and queued prompts the line may still hold. A drop adds under the audience lock,
+/// and `lockLine` takes them under the line lock, so its own lock is taken last of all. Each
+/// listed member reserves its place (`reserveMemberLocked`), so a drop does not allocate.
+pub const LeftWaiting = struct {
+    mutex: std.Io.Mutex = .init,
+    /// Whether `left` is not empty, read without the lock by each line hold.
+    pending: std.atomic.Value(bool) = .init(false),
+    left: std.ArrayList(Left) = .empty,
+
+    pub const Left = struct {
+        connection_id: ConnectionId,
+        /// The member's allocator, which owns its waiting input.
+        alloc: Allocator,
+    };
+
+    fn reserve(self: *LeftWaiting, alloc: Allocator, members: usize) Allocator.Error!void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        try self.left.ensureTotalCapacity(alloc, self.left.items.len + members + 1);
+    }
+
+    /// Lists a dropped connection. False when it has no room left, which a drop traces.
+    fn add(self: *LeftWaiting, left: Left) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.left.unusedCapacitySlice().len == 0) return false;
+        self.left.appendAssumeCapacity(left);
+        self.pending.store(true, .release);
+        return true;
+    }
+
+    /// Moves up to `out.len` listed connections into `out`, oldest first, and returns how many.
+    fn take(self: *LeftWaiting, out: []Left) usize {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const count = @min(out.len, self.left.items.len);
+        @memcpy(out[0..count], self.left.items[0..count]);
+        self.left.replaceRangeAssumeCapacity(0, count, &.{});
+        self.pending.store(self.left.items.len > 0, .release);
+        return count;
+    }
+
+    fn deinit(self: *LeftWaiting, alloc: Allocator) void {
+        self.left.deinit(alloc);
+    }
+};
+
+/// Takes `session`'s line lock (see `session_write_mutex` for the order). The hold first takes out
+/// of the line the late steers and queued prompts of the connections dropped from the audience
+/// since the last hold, so no hold sees them. The caller holds none of the session's locks but
+/// `settings_mutex`; it unlocks with `session.waiting_prompts.unlock()`.
+pub fn lockLine(session: *ActiveSessionState) void {
+    session.waiting_prompts.lock();
+    if (comptime follow_supported) settleLeftWaitingLocked(session);
+}
+
+/// Withdraws, as `withdrawFollowerInput` does for a follower that `left`, the input the line holds
+/// for each connection in `left_waiting`. The caller holds the line lock.
+fn settleLeftWaitingLocked(session: *ActiveSessionState) void {
+    if (!session.left_waiting.pending.load(.acquire)) return;
+    var batch: [8]LeftWaiting.Left = undefined;
+    while (true) {
+        const count = session.left_waiting.take(&batch);
+        if (count == 0) return;
+        for (batch[0..count]) |left| {
+            var taken = session.waiting_prompts.takeFromLocked(left.alloc, left.connection_id) catch |err| {
+                debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
+                continue;
+            };
+            defer taken.deinit(left.alloc);
+            withdrawLeavingInputs(session, taken.late.items, taken.queue.items);
+            for (taken.late.items) |steer| traceWaitingInputDropped(session, steer.request_id, .left);
+            for (taken.queue.items) |queued| traceWaitingInputDropped(session, queued.msg.id, .left);
+        }
+    }
 }
 
 /// Takes a session's audience. The caller sends through `next`, then `unlock`.
@@ -1934,6 +2032,7 @@ pub fn openSession(state: *ServerState, value: ActiveSessionState, binding: ?*wo
     session.* = value;
     session.host = state.host;
     try reserveMemberLocked(session, state.host.alloc);
+    errdefer session.left_waiting.deinit(state.host.alloc);
     const opener = try takePendingMember(state);
     errdefer opener.drop();
     session.client_writer = transport.Writer.initCallback(session, forwardToMain);
@@ -2217,6 +2316,8 @@ pub fn newMember(alloc: Allocator, state: *ServerState) !*Member {
 /// listing it cannot fail.
 pub fn reserveMemberLocked(session: *ActiveSessionState, alloc: Allocator) Allocator.Error!void {
     try session.members.ensureUnusedCapacity(alloc, 1);
+    // Each listed member may be dropped once, so the drop has its place in `left_waiting`.
+    try session.left_waiting.reserve(alloc, session.members.items.len);
 }
 
 /// Lists `member` as the newest member of `session`, and takes over the list's reference to it.
@@ -2269,6 +2370,7 @@ pub fn attachOpenerForTest(session: *ActiveSessionState, state: *ServerState) !v
     session.last_main = null;
     session.holders = 0;
     session.closed = false;
+    session.left_waiting = .{};
     try reserveMemberLocked(session, state.host.alloc);
     try state.memberships.ensureUnusedCapacity(state.alloc, 1);
     const opener = try newMember(state.host.alloc, state);
@@ -2359,19 +2461,26 @@ fn isOnlyMember(session: *ActiveSessionState, connection_id: ConnectionId) bool 
 /// Its record leaves the audience under `audience_mutex`. Returns whether a member remains. The caller
 /// removes the session from its own lists, on its own thread.
 pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: FollowerLeave) bool {
-    var audience = lockAudience(session);
-    defer audience.unlock();
     // The leaver's waiting input is withdrawn only when another member remains to take the turn. A close
     // answers it, because the client is still there to read the answer; an ended input has no reader.
-    if (session.members.items.len > 1) {
-        if (findMemberLocked(session, state.connection_id)) |member| withdrawFollowerInput(member, session, leave);
-    }
+    // The withdrawal takes the line lock, so it runs before the audience hold. A member that leaves in
+    // between makes this leaver the last one, and the close then answers its input the same way.
+    if (othersRemain(session, state.connection_id)) withdrawFollowerInput(ownMember(state, session), session, leave);
+    var audience = lockAudience(session);
+    defer audience.unlock();
     // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
     // the record that left last (`mainLocked`), so its input must already say that it has ended.
     if (leave == .left) {
         if (findMemberLocked(session, state.connection_id)) |member| markInputEndedLocked(member);
     }
     return removeMemberLocked(session, state.connection_id);
+}
+
+/// Whether `session` lists `connection_id` and at least one other member. Takes `audience_mutex`.
+fn othersRemain(session: *ActiveSessionState, connection_id: ConnectionId) bool {
+    var audience = lockAudience(session);
+    defer audience.unlock();
+    return session.members.items.len > 1 and findMemberLocked(session, connection_id) != null;
 }
 
 /// Answers each request that `leaver` still owes `session` and nobody has answered yet with `no_client`, and
@@ -2487,10 +2596,12 @@ fn detachFollowerAt(state: *ServerState, index: usize, leave: FollowerLeave) voi
         },
     });
     if (leave == .closed) answerClosingTurn(state, membership.session);
+    // Before the audience hold, since the withdrawal takes the line lock. A record that a drop
+    // already took out has nothing left to withdraw.
+    withdrawFollowerInput(membership.member, membership.session, leave);
     {
         var audience = lockAudience(membership.session);
         defer audience.unlock();
-        if (findMemberLocked(membership.session, state.connection_id)) |member| withdrawFollowerInput(member, membership.session, leave);
         _ = removeMemberLocked(membership.session, state.connection_id);
     }
     releaseMembershipAt(state, index, leave);
@@ -2537,6 +2648,8 @@ pub fn findMemberLocked(session: *ActiveSessionState, connection_id: ConnectionI
 pub fn freeMembers(session: *ActiveSessionState, alloc: Allocator) void {
     for (session.members.items) |member| member.drop();
     session.members.deinit(alloc);
+    session.left_waiting.deinit(alloc);
+    session.left_waiting = .{};
     if (session.last_main) |last| last.drop();
     session.last_main = null;
 }
@@ -2549,17 +2662,16 @@ pub fn freeMembers(session: *ActiveSessionState, alloc: Allocator) void {
 /// answers are written before the close's own answer. A follower that `left` gets no
 /// write.
 ///
-/// The caller holds the session's audience lock. This takes the line lock inside it,
-/// and the steering runtime's lock inside that. Nothing takes the line lock and then
-/// the audience or shared lock: the line lock's sections call neither, and the
-/// subagent authority lock's sections reach neither, so this order cannot cycle.
+/// The caller holds none of the session's locks: this takes the line lock, and the
+/// steering runtime's lock inside it (see `session_write_mutex` for the order). A
+/// member dropped under the audience lock goes through `dropFollowerInputLocked`.
 fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: FollowerLeave) void {
     // A follower can exist only where `follow_supported` holds.
     if (comptime !follow_supported) return;
     var taken: prompt_line.Drained = .{};
     defer taken.deinit(state.alloc);
     {
-        session.waiting_prompts.lock();
+        lockLine(session);
         defer session.waiting_prompts.unlock();
         // Both moves allocate before they remove anything, so a failure leaves that
         // part of the input where it was, and it is traced.
@@ -2571,7 +2683,6 @@ fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: Fo
             debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
         };
     }
-    // Under the audience lock: this write takes only the log's own locks.
     withdrawLeavingInputs(session, taken.late.items, taken.queue.items);
     for (taken.late.items) |steer| {
         traceWaitingInputDropped(session, steer.request_id, leave);
@@ -2580,6 +2691,28 @@ fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: Fo
     for (taken.queue.items) |queued| {
         traceWaitingInputDropped(session, queued.msg.id, leave);
         if (leave == .closed) if (queued.msg.id) |id| writeCancelledAnswer(state, id);
+    }
+}
+
+/// Withdraws what a member that the audience dropped (a failed write, or a client that is gone)
+/// still has waiting, as `withdrawFollowerInput` does for one that `left`. The caller holds the
+/// audience lock, which comes after the line lock, so the member's steers in the running turn
+/// leave now, and its late steers and queued prompts leave the line at the line's next hold
+/// (`left_waiting`, `lockLine`), before anything can take them.
+fn dropFollowerInputLocked(member: *Member, session: *ActiveSessionState) void {
+    if (comptime !follow_supported) return;
+    var steers: std.ArrayList(libfx_steering.Steer) = .empty;
+    defer {
+        libfx_steering.freeSteers(member.alloc, steers.items);
+        steers.deinit(member.alloc);
+    }
+    session.steering.takeRequestsFrom(member.alloc, member.connection_id, &steers) catch |err| {
+        debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
+    };
+    withdrawLeavingInputs(session, steers.items, &.{});
+    for (steers.items) |steer| traceWaitingInputDropped(session, steer.request_id, .left);
+    if (!session.left_waiting.add(.{ .connection_id = member.connection_id, .alloc = member.alloc })) {
+        debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=no_room", .{session.session_id});
     }
 }
 
@@ -2714,6 +2847,7 @@ fn destroySession(state: *ServerState, active: *ActiveSessionState) void {
         }
     }
     active.waiting_prompts.deinit(state.alloc);
+    active.left_waiting.deinit(state.host.alloc);
     if (active.journal) |*journal| journal.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
@@ -4261,7 +4395,7 @@ fn withdrawSessionRequest(
     const outcome: enum { stop_turn, withdrawn, none } = outcome: {
         // AcpSessionReaders WithdrawLocked: the slot and the turn it holds are read
         // under the line lock, so a reap cannot free the turn while this reads it.
-        session.waiting_prompts.lock();
+        lockLine(session);
         defer session.waiting_prompts.unlock();
         const active = session.prompt orelse break :outcome .none;
         if (active.group_ids.len == 0) {
@@ -4588,7 +4722,7 @@ fn decideSessionPrompt(state: *ServerState, alloc: Allocator, msg: *const jsonrp
     while (true) {
         const line = &session.waiting_prompts;
         prompt_test_controls.noteDecisionCheck();
-        line.lock();
+        lockLine(session);
         const decided = decideLocked(state, alloc, msg, session) catch |err| {
             line.unlock();
             return err;
@@ -4707,7 +4841,7 @@ fn startClaimedTurn(session: *ActiveSessionState, active: *ActivePrompt) !void {
         // so they leave with it, and each is answered once the line is unlocked.
         const alloc = active.alloc;
         const collected: ?libfx_steering.Finished = collected: {
-            session.waiting_prompts.lock();
+            lockLine(session);
             defer session.waiting_prompts.unlock();
             session.prompt = null;
             session.waiting_prompts.worker_running = false;
@@ -5536,7 +5670,7 @@ fn parsedSessionTarget(state: *ServerState, root: std.json.Value) ?*ActiveSessio
 /// names, so the slot is read under the line lock. A caller that acts on the answer
 /// more than once checks again under the lock.
 pub fn sessionPromptRunning(session: *ActiveSessionState) bool {
-    session.waiting_prompts.lock();
+    lockLine(session);
     defer session.waiting_prompts.unlock();
     return session.prompt != null;
 }
@@ -5810,7 +5944,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         var dropped_waiting: ?DroppedWaiting = null;
         const next = next: {
             const line = &session.waiting_prompts;
-            line.lock();
+            lockLine(session);
             defer line.unlock();
             if (finished) |*value| handBack: {
                 if (line.closing) {
@@ -6136,13 +6270,17 @@ fn answerTurnPrompt(
 /// prompt is left alone.
 fn answerClosingTurn(state: *ServerState, session: *ActiveSessionState) void {
     if (comptime !follow_supported) return;
+    // The line comes before the audience (see `session_write_mutex`). The turn and its steering
+    // are read under the line lock, as the cancel path reads them. The writes run after that lock
+    // is released, as the other line-lock paths do. The turn cannot finish while this holds
+    // `audience_mutex`, because its own answers need that lock, so the request ids named here
+    // stay valid.
+    lockLine(session);
+    var line_held = true;
+    defer if (line_held) session.waiting_prompts.unlock();
     var audience = lockAudience(session);
     defer audience.unlock();
     if (session.members.items.len <= 1) return;
-    // The turn and its steering are read under the line lock, as the cancel path reads them. The
-    // writes run after that lock is released, as the other line-lock paths do. The turn cannot
-    // finish while this holds `audience_mutex`, because its own answers need that lock, so the
-    // request ids named here stay valid.
     var taken: std.ArrayList(libfx_steering.Sender) = .empty;
     defer {
         libfx_steering.freeSenders(state.alloc, taken.items);
@@ -6151,8 +6289,6 @@ fn answerClosingTurn(state: *ServerState, session: *ActiveSessionState) void {
     var started: std.ArrayList(jsonrpc.RequestId) = .empty;
     defer started.deinit(state.alloc);
     const owed: ?jsonrpc.RequestId = blk: {
-        session.waiting_prompts.lock();
-        defer session.waiting_prompts.unlock();
         session.steering.takeAbsorbedFrom(state.alloc, state.connection_id, &taken) catch |err|
             debug_trace.logf("acp", "failed to take the closing client's taken steers err={s}", .{@errorName(err)});
         const active = session.prompt orelse break :blk null;
@@ -6166,6 +6302,8 @@ fn answerClosingTurn(state: *ServerState, session: *ActiveSessionState) void {
         active.answered = true;
         break :blk request_id;
     };
+    session.waiting_prompts.unlock();
+    line_held = false;
     if (owed == null and taken.items.len == 0 and started.items.len == 0) return;
     var body: std.Io.Writer.Allocating = .init(state.alloc);
     defer body.deinit();
@@ -6314,7 +6452,7 @@ fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
     if (comptime host_target.is_wasm) return;
     const line = &session.waiting_prompts;
     const active = taken: {
-        line.lock();
+        lockLine(session);
         defer line.unlock();
         const was_joining = line.joining;
         line.waitWhileJoiningLocked(false);
@@ -6333,7 +6471,7 @@ fn reapSessionPrompt(session: *ActiveSessionState, wait: bool) void {
     // AcpSessionReaders FreeOwn: the free runs outside the lock; then joining is
     // cleared under the lock, and the waiters wake.
     freeActivePrompt(active);
-    line.lock();
+    lockLine(session);
     line.joining = false;
     line.wakeWaitersLocked();
     line.unlock();
@@ -7827,7 +7965,7 @@ test "ACP keeps its model catalog when a due refresh cannot connect" {
 /// session's turn runs on (`tests/tla/acp/AcpSessions.tla` OthersUntouched).
 fn handleCancel(session: *ActiveSessionState, notify_client: bool) void {
     debug_trace.eventf("interrupt", "cancel_requested", .{}, "source=acp active_tool_known=false", .{});
-    session.waiting_prompts.lock();
+    lockLine(session);
     // The flag is set under the line lock, together with the cancel. A claim
     // takes the same lock, so this cancel either lands before the claim, which
     // then clears the flag, or after it, which stops that turn. If the flag were
@@ -7866,7 +8004,7 @@ fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
 fn beginClose(session: *ActiveSessionState) void {
-    session.waiting_prompts.lock();
+    lockLine(session);
     defer session.waiting_prompts.unlock();
     session.waiting_prompts.closing = true;
     session.waiting_prompts.wakeWaitersLocked();
@@ -7878,7 +8016,7 @@ fn beginClose(session: *ActiveSessionState) void {
 pub fn cancelAndReapPrompt(state: *ServerState, session: *ActiveSessionState) void {
     {
         var drained = drained: {
-            session.waiting_prompts.lock();
+            lockLine(session);
             defer session.waiting_prompts.unlock();
             break :drained session.waiting_prompts.drainLocked();
         };
