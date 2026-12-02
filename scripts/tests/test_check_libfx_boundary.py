@@ -241,6 +241,21 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
     def test_hex_escapes_are_bytes_as_zig_reads_them(self) -> None:
         self.assertEqual([(1, "\u00e9.zig")], check_libfx_boundary.import_paths('const e = @import("\\xc3\\xa9.zig");\n'))
 
+    def test_escapes_zig_rejects_read_as_written(self) -> None:
+        cases = {
+            '"\\xZZ.zig"': "\\xZZ.zig",
+            '"a\\x"': "a\\x",
+            '"\\u{D800}.zig"': "\\u{D800}.zig",
+            '"\\u{DFFF}.zig"': "\\u{DFFF}.zig",
+        }
+        for literal, path in cases.items():
+            with self.subTest(literal):
+                self.assertEqual([(1, path)], check_libfx_boundary.import_paths("const a = @import(" + literal + ");\n"))
+
+    def test_a_hex_escape_that_is_not_utf8_keeps_its_byte(self) -> None:
+        [(line, path)] = check_libfx_boundary.import_paths('const a = @import("\\xff.zig");\n')
+        self.assertEqual((1, b"\xff.zig"), (line, os.fsencode(path)))
+
     def test_an_unclosed_string_hides_no_import_on_a_later_line(self) -> None:
         for opener in ('"abc\\', '"abc', "'\\", "@\"abc"):
             with self.subTest(opener=opener):
@@ -262,6 +277,27 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
                 check_libfx_boundary.import_paths(text)
                 elapsed = time.perf_counter() - start
                 self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
+
+    def test_reading_is_linear_on_a_long_gap_after_an_import_path(self) -> None:
+        # An import call that never closes, with a long gap after its path.
+        # Two gaps side by side, one before and one after an optional comma,
+        # can split that gap in every way, which is quadratic: many seconds at
+        # these sizes, and far under the bound when read in one pass.
+        cases = {
+            "spaces": '@import("a.zig"' + " " * 40_000 + "x\n",
+            "line comments": '@import("a.zig"' + "//\n" * 20_000 + "x\n",
+            "spaces after a comma": '@import("a.zig",' + " " * 20_000 + "x\n",
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                self.assertEqual([], check_libfx_boundary.import_paths(text))
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f} s")
+
+    def test_a_gap_and_a_trailing_comma_still_close_an_import(self) -> None:
+        text = 'const a = @import( // a\n    "a.zig" // b\n    ,\n    // c\n);\nconst b = @import("b.zig" , );\n'
+        self.assertEqual([(1, "a.zig"), (6, "b.zig")], check_libfx_boundary.import_paths(text))
 
     def test_a_carriage_return_alone_does_not_start_a_line_as_zig_reads_it(self) -> None:
         found = self.crossings(

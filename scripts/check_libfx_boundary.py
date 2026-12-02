@@ -38,7 +38,8 @@ BANNED = ("src/ui/", "src/core/app/")
 
 # What Zig allows between two tokens: space and line comments. A comment runs
 # to the end of its line, so the import below can't end one early and match
-# text inside it.
+# text inside it. Two gaps never sit side by side, as in `{GAP},?{GAP}`: a run
+# of space could then be split between them in every way, which is quadratic.
 GAP = r"(?:\s|//[^\n]*(?![^\n]))*"
 STRING = r'"(?:[^"\\\n]|\\.)*"'
 # A string, char literal, or quoted name that is not closed on its line runs
@@ -54,7 +55,7 @@ OPEN_CHAR = r"'(?:[^'\\\n]|\\.?)*(?:'|$)"
 # literal, or comment runs past its line.
 SOURCE = re.compile(
     rf"""
-    (?P<import>@import(?![A-Za-z0-9_]){GAP}\({GAP}(?P<path>{STRING}){GAP},?{GAP}\))
+    (?P<import>@import(?![A-Za-z0-9_]){GAP}\({GAP}(?P<path>{STRING}){GAP}(?:,{GAP})?\))
     | //[^\n]*
     | \\\\[^\n]*
     | {OPEN_STRING}
