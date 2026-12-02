@@ -790,15 +790,14 @@ pub const ServerState = struct {
             if (!endsSession(membership)) continue;
             reapSessionPrompt(membership.session, true);
         }
-        // A subagent inside a command uses the host's managed executions until it stops, so the
-        // subagents stop first, as in `fx ask`. The host ends its runtimes only after every session
-        // has closed, when `closeAllSessions` no longer waits for a subagent.
-        for (self.memberships.items) |membership| {
-            if (!endsSession(membership)) continue;
-            disableSubagentHost(membership.session);
-        }
-        if (self.host.cfg.allowsNativeTools()) self.terminal_client.deinit();
+        // A session's subagents stop only in its close (`closeSession`), after the close began and its
+        // turn was reaped. A look here is not a close: a client can join the session after it, and
+        // then this end only lets go, so the session keeps its subagent host for that client. A
+        // subagent inside a command uses the process host's managed executions until it stops, and
+        // the process host ends them only after every session has closed. The terminals end after
+        // the closes, which stop the subagents that may still run in one.
         closeAllSessions(self);
+        if (self.host.cfg.allowsNativeTools()) self.terminal_client.deinit();
         self.memberships.deinit(self.alloc);
         if (self.session_listing) |*listing| listing.deinit(self.alloc);
         self.launch.deinit(self.alloc);
@@ -2864,9 +2863,7 @@ fn closeMembers(session: *ActiveSessionState) void {
 /// many: every other session keeps its subagents. Call this before
 /// `closeSession`.
 pub fn stopSubagentsForSwitch(session: *ActiveSessionState) void {
-    // libfx's kernel starts no subagent, so its build leaves the tree out.
-    if (comptime !build_options.libfx_kernel) if (session.subagent_host) |host| host.closeTree();
-    disableSubagentHost(session);
+    stopSubagentHost(session, .close_tree);
     dropQueuedMail(session, "session_switch");
 }
 
@@ -3196,6 +3193,17 @@ fn resolveSubagentAuthority(
 /// children leave the session in one hold of `audience_mutex`, taken alone, so only
 /// the first caller stops them, outside the lock, and the other finds none.
 pub fn disableSubagentHost(session: *ActiveSessionState) void {
+    stopSubagentHost(session, .keep_tree);
+}
+
+/// Whether a stop closes the subagent tree before it joins the host: a close or a switch ends the
+/// children's work as cancelled (`stopSubagentsForSwitch`).
+const TreeStop = enum { keep_tree, close_tree };
+
+/// Takes the host and its children from the session in one hold of `audience_mutex`, then stops what it
+/// took outside the lock. Every caller that stops a session's host comes here, so no caller holds the
+/// host outside that hold, and the one that takes it is the only one that uses it after.
+fn stopSubagentHost(session: *ActiveSessionState, tree: TreeStop) void {
     // The host is never created when native tools are off, so libfx's kernel has nothing to free.
     if (comptime build_options.libfx_kernel) return;
     const host, const children = taken: {
@@ -3208,7 +3216,8 @@ pub fn disableSubagentHost(session: *ActiveSessionState) void {
         break :taken .{ host, children };
     };
     if (host) |stopped| {
-        prompt_test_controls.noteSubagentHostTaken();
+        prompt_test_controls.noteSubagentHostTaken(stopped, if (comptime builtin.is_test) closeBegun(session) else true);
+        if (tree == .close_tree) stopped.closeTree();
         stopped.deinit();
     }
     if (children) |owned| {
@@ -8186,6 +8195,13 @@ fn startClose(state: *ServerState, session: *ActiveSessionState) void {
 /// Begins a close (AcpSessionReaders BeginClose), under the line lock. From here
 /// no prompt starts a turn, and a claim that waits for a join wakes and is
 /// refused. `startClose` calls it first.
+/// Whether the session's close has begun (`beginClose`). Takes the line lock.
+fn closeBegun(session: *ActiveSessionState) bool {
+    lockLine(session);
+    defer session.waiting_prompts.unlock();
+    return session.waiting_prompts.closing;
+}
+
 fn beginClose(session: *ActiveSessionState) void {
     lockLine(session);
     defer session.waiting_prompts.unlock();
