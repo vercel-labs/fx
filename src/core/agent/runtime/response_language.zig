@@ -65,7 +65,7 @@ fn unclear(profile: Evidence) Evidence {
 fn latin_evidence(letters: usize, dominant_letters: usize) Evidence {
     const whole_fifths = letters / 5;
     const remainder = letters % 5;
-    const required = whole_fifths * 3 + (remainder * 3 + 4) / 5;
+    const required = whole_fifths * 3 + @divCeil(remainder * 3, 5);
     return .{
         .script = if (dominant_letters >= required) Script.latin else null,
         .letters = letters,
@@ -777,6 +777,24 @@ fn fuzzInferExpectation(_: void, smith: *std.testing.Smith) anyerror!void {
     // A reply whose prose holds an English word is never in another script.
     if (evidence(prompt).script) |script| {
         if (script != .latin) try std.testing.expect(!language_script.prose_word_matches(prompt, &is_english_word));
+    }
+    // A cut 4-byte lead before the text hides none of it: the letter counter and
+    // the word matcher step one byte past invalid UTF-8 (`language_script.zig`
+    // test "language script counts the letters around a bad lead byte"). The
+    // text must not start with a continuation byte, which the lead could take.
+    if (prompt.len == 0 or prompt[0] & 0xc0 != 0x80) {
+        var led: [fuzz_prompt_capacity + 1]u8 = undefined;
+        led[0] = 0xf0;
+        @memcpy(led[1..][0..len], prompt);
+        const after_lead = led[0 .. len + 1];
+        const plain = language_script.profile(prompt);
+        const with_lead = language_script.profile(after_lead);
+        try std.testing.expectEqual(plain.letters, with_lead.letters);
+        try std.testing.expectEqual(plain.script, with_lead.script);
+        try std.testing.expectEqual(
+            language_script.prose_word_matches(prompt, &is_english_word),
+            language_script.prose_word_matches(after_lead, &is_english_word),
+        );
     }
 }
 
