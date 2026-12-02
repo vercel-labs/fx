@@ -1387,8 +1387,9 @@ jobs:
         if: needs.ci-need.outputs.acp == 'true'
         uses: ./.github/actions/setup-zig
         with:
-          version: "0.17.0"
-          cache-key: ci-tla-acp
+          version: "0.17.1"
+          # The linux-x64 SDK build saves this cache from the same addon build.
+          cache-key: ci-sdk-napi-linux-x64
       - name: Build the N-API addon
         if: needs.ci-need.outputs.acp == 'true'
         run: zig build libfx-napi -Dnapi-surface=core
