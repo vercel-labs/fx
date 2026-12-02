@@ -776,7 +776,7 @@ pub const Catalog = struct {
                 .original_name = parsed.name,
                 .prefixed_name = prefixed,
                 .title = parsed.title,
-                .description = if (parsed.description.len > 0) parsed.description else try a.dupe(u8, "MCP tool"),
+                .description = if (std.mem.trim(u8, parsed.description, &std.ascii.whitespace).len > 0) parsed.description else try a.dupe(u8, "MCP tool"),
                 .input_schema_json = parsed.input_schema_json,
                 .output_schema_json = parsed.output_schema_json,
                 .icons_json = parsed.icons_json,
@@ -2134,6 +2134,33 @@ test "a tool the engine skips for its inputSchema takes no name: the model gets 
         try testing.expectEqualStrings("a", built[0].original_name);
         try testing.expectEqualStrings("the good one", built[0].description);
     }
+}
+
+test "a tool whose description is only whitespace gets the placeholder, as a tool with none does" {
+    const gpa = testing.allocator;
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var list = try dropped_tools.listOf(gpa, &.{
+        "{\"name\":\"none\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"spaces\",\"description\":\"   \",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"breaks\",\"description\":\"\\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"mixed\",\"description\":\"\\t\\r\\n\\u000c \",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"words\",\"description\":\" Reads a file.\\n\",\"inputSchema\":{\"type\":\"object\"}}",
+    });
+    defer list.deinit(gpa);
+    var listed: [5]runtime_mod.Tool = undefined;
+    try testing.expectEqual(listed.len, list.len());
+    for (&listed, 0..) |*item, k| item.* = .{ .name = list.get(k).name, .raw = list.get(k).raw };
+    var c: Catalog = undefined;
+    c.names = .init(gpa);
+    defer c.names.deinit();
+    c.builtins = .{};
+    const built = try c.build(a, "srv", &listed);
+    try testing.expectEqual(@as(usize, 5), built.len);
+    for (built[0..4]) |tool| try testing.expectEqualStrings("MCP tool", tool.description);
+    // A description with words keeps its own text; help and the model's schema trim it where they show it.
+    try testing.expectEqualStrings(" Reads a file.\n", built[4].description);
 }
 
 test "a call the server answers with a 401 tells the model it refused the login, in the server's quoted words" {
