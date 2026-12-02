@@ -3224,8 +3224,10 @@ fn parseInitializeRequest(
     allow_libfx: bool,
 ) !InitializeRequest {
     const raw = params orelse return error.InvalidInitializeParams;
-    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch
-        return error.InvalidInitializeParams;
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, raw, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidInitializeParams,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidInitializeParams;
 
@@ -5858,6 +5860,19 @@ test "ACP initialize request validation requires a uint16 protocol version" {
             parseInitializeRequest(alloc, case.params, false),
         );
     }
+}
+
+test "FXC-2206: ACP initialize params return OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    try std.testing.expectError(
+        error.OutOfMemory,
+        parseInitializeRequest(once.allocator(), "{\"protocolVersion\":1}", false),
+    );
+    try std.testing.expect(once.induced);
+    try std.testing.expectError(
+        error.InvalidInitializeParams,
+        parseInitializeRequest(std.testing.allocator, "{", false),
+    );
 }
 
 test "ACP initialize reads session.notices as advertised only for an object" {

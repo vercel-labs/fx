@@ -1483,6 +1483,7 @@ pub fn Runtime(comptime App: type) type {
             if (alternateScreenOwned(app)) return;
             const borrower = instanceOnScreen(app) orelse return;
             if (viewPickerHoldsItem(app)) return;
+            if (viewHookHoldsPick(app, borrower)) return;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive() or borrower.wait_card_prompt.isActive()) return;
             var oldest: ?struct { child: *ChildAgent, kind: PromptKind, asked: u64 } = null;
             for (app.child_agents.items) |child| {
@@ -1596,6 +1597,22 @@ pub fn Runtime(comptime App: type) type {
             return modelPickerHolds(app);
         }
 
+        /// Whether a hook check holds a pick the person submitted in this view:
+        /// for the view's own agent, or for a subagent whose items it shows.
+        /// The pick stands where its picker stood, so it is the view's one
+        /// modal until the hooks decide: nothing is lent beside it, and Esc
+        /// twice reaches the check (`tests/tla/subagent/ViewWaits.tla`
+        /// OneAtATime, CardYieldsToHeldPick).
+        fn viewHookHoldsPick(app: *App, borrower: *const AppAgent) bool {
+            if (comptime !@hasField(App, "hook_gate")) return false;
+            const key = app.hook_gate.heldPickAgent() orelse return false;
+            if (key == @intFromPtr(borrower)) return true;
+            for (app.child_agents.items) |child| {
+                if (@intFromPtr(&child.agent) == key) return lendsTo(app, child, borrower);
+            }
+            return false;
+        }
+
         /// Whether the `/model` picker the view opened for `child`'s wait is
         /// still open. It stands where the card would, so the card is not
         /// lent over it, and the view keeps its wait as it does a card.
@@ -1665,6 +1682,8 @@ pub fn Runtime(comptime App: type) type {
             // closes, oldest item first.
             if (viewPickerHoldsItem(app)) return false;
             const borrower = rootInstance(app, child);
+            // So does a pick its hook check still holds.
+            if (viewHookHoldsPick(app, borrower)) return false;
             if (instanceOnScreen(app) != borrower) return false;
             if (borrower.approval_prompt.isActive() or borrower.question_prompt.isActive()) return false;
             if (borrower.wait_card_prompt.asked != child.wait_asked) return false;
@@ -1678,9 +1697,6 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "model_choice_target")) return;
             if (app.model_choice_target == null) return;
             if (modelPickerHolds(app)) return;
-            if (comptime @hasField(App, "hook_gate")) {
-                if (app.hook_gate.holdsPickerChoice()) return;
-            }
             app.model_choice_target = null;
             // The person left the picker without a choice: the card comes
             // back, and so does the draft the picker borrowed the composer for.
@@ -2242,9 +2258,12 @@ pub fn Runtime(comptime App: type) type {
             }
             for (app.child_agents.items) |child| {
                 if (child != app.agent_on_screen and child.agent.worker.queuedPromptCount() > 0) return noteName(app, child, buf);
+                // A listed subagent goes by its own name, whatever its length.
+                if (hostOf(app, child)) |host| if (host.hasWaitingMessage(child.id)) return noteName(app, child, buf);
             }
-            // Every host: main's, the one each listed subagent runs on, and
-            // each listed agent's own.
+            // Then every host, for a subagent the app does not list yet:
+            // main's, the one each listed subagent runs on, and each listed
+            // agent's own.
             if (app_session_runtime.Runtime(App).subagentHost(app)) |host| if (host.waitingMessageAgent(buf)) |name| return name;
             for (app.child_agents.items) |child| {
                 if (child.parent_host) |host| if (host.waitingMessageAgent(buf)) |name| return name;
@@ -3567,6 +3586,12 @@ pub fn Runtime(comptime App: type) type {
         /// shows a request that waits for the user: the screen's row for the
         /// agent on it, the one kept with its transcript for a hidden one.
         fn requestWaitsForUser(app: *App, target: ?*ChildAgent) bool {
+            // A request whose model pick a hook check holds is being answered, not waiting for the person, until the
+            // hooks decide: so no card is lent for it, the footer and the list do not ask for it, and the keys stay
+            // with the composer and the check (`tests/tla/subagent/ViewWaits.tla` CardYieldsToHeldPick).
+            if (comptime @hasField(App, "hook_gate")) {
+                if (app.hook_gate.holdsPickFor(@intFromPtr(targetAgent(app, target)))) return false;
+            }
             if (target == app.agent_on_screen) {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForUser();

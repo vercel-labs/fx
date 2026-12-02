@@ -1597,10 +1597,13 @@ fn repair(session: *Session, workspace: []const u8) AppendError!void {
         }
         try session.writeBodies(live, finished.items, ts, .child_repair);
     }
-    // Resumed from another workspace: record it.
+    // Resumed from another workspace, or the saved one is not text: record
+    // the workspace in effect.
     var scratch = std.heap.ArenaAllocator.init(gpa);
     defer scratch.deinit();
-    if (!std.mem.eql(u8, try currentWorkspace(&session.state, session.identity.workspace, scratch.allocator()), workspace)) {
+    const saved = try savedWorkspace(&session.state, scratch.allocator());
+    const unreadable = saved == null and session.state.workspace != null;
+    if (unreadable or !std.mem.eql(u8, saved orelse session.identity.workspace, workspace)) {
         var value: std.ArrayList(u8) = .empty;
         defer value.deinit(gpa);
         try schema.appendJsonString(gpa, &value, workspace);
@@ -1610,16 +1613,33 @@ fn repair(session: *Session, workspace: []const u8) AppendError!void {
 }
 
 /// The workspace in effect in `state`: the newest `set workspace`, else
-/// line 1's (`created_in`). Once other threads can append, pass a copy
-/// from `stateCopy`. The result may point into `arena`, `state`, or
-/// `created_in`.
+/// line 1's (`created_in`), as when the saved one is not text. Once other
+/// threads can append, pass a copy from `stateCopy`. The result may point
+/// into `arena`, `state`, or `created_in`.
 pub fn currentWorkspace(state: *const fold.State, created_in: []const u8, arena: std.mem.Allocator) error{OutOfMemory}![]const u8 {
-    const raw = state.workspace orelse return created_in;
-    return std.json.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        // Not a JSON string: compare the raw bytes, which never match a path.
-        else => raw,
-    };
+    return (try savedWorkspace(state, arena)) orelse created_in;
+}
+
+/// The newest `set workspace`'s text, or null when there is none or it is
+/// not text (`schema.jsonText`). It may point into `arena` or `state`.
+fn savedWorkspace(state: *const fold.State, arena: std.mem.Allocator) error{OutOfMemory}!?[]const u8 {
+    const raw = state.workspace orelse return null;
+    return schema.jsonText(arena, raw);
+}
+
+test "a saved workspace that is not text leaves line 1's workspace in effect" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var state: fold.State = .{};
+    // An array of numbers, and a JSON string with bytes that are not UTF-8:
+    // neither is a path fx can show or write to the index again.
+    for ([_][]const u8{ "[255]", "[47,120]", "\"/w\x8f\"" }) |raw| {
+        state.workspace = try arena.dupe(u8, raw);
+        try std.testing.expectEqualStrings("/w", try currentWorkspace(&state, "/w", arena));
+    }
+    state.workspace = try arena.dupe(u8, "\"/elsewhere\"");
+    try std.testing.expectEqualStrings("/elsewhere", try currentWorkspace(&state, "/w", arena));
 }
 
 fn childHasLog(env: *const Env, child: []const u8) bool {

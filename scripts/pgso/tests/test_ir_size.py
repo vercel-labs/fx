@@ -357,6 +357,80 @@ class ZeroFilledCopyTests(LlvmCase):
         self.assertNotIn("llvm.memset", ir)
         self.assertIn("store i64 0, ptr %out, align 8", ir)
 
+    def test_zero_filled_copy_coalesces_nonzero_byte_array_runs(self) -> None:
+        url = b"https://ai-gateway.vercel.sh/v4/ai/language-model"
+        assert len(url) == 49
+        padded = url + b"\x00" * (512 - len(url))
+        ir_bytes = "".join(f"\\{b:02X}" if b < 32 or b >= 127 or b in (34, 92) else chr(b) for b in padded)
+        source = self.assemble(
+            "url_default",
+            f'@default = internal unnamed_addr constant {{ [4096 x i8], i64, [512 x i8] }} '
+            f'{{ [4096 x i8] zeroinitializer, i64 49, [512 x i8] c"{ir_bytes}" }}, align 8\n'
+            + MEMCPY
+            + "define i32 @main() {\n"
+            "  %dst = alloca [4616 x i8], align 8\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 @default, i64 4616, i1 false)\n"
+            "  %len_p = getelementptr inbounds i8, ptr %dst, i64 4096\n"
+            "  %len = load i64, ptr %len_p, align 8\n"
+            "  %ok_len = icmp eq i64 %len, 49\n"
+            "  %first_p = getelementptr inbounds i8, ptr %dst, i64 4104\n"
+            "  %first = load i8, ptr %first_p, align 1\n"
+            "  %ok_first = icmp eq i8 %first, 104\n"
+            "  %last_p = getelementptr inbounds i8, ptr %dst, i64 4152\n"
+            "  %last = load i8, ptr %last_p, align 1\n"
+            "  %ok_last = icmp eq i8 %last, 108\n"
+            "  %zero_p = getelementptr inbounds i8, ptr %dst, i64 4153\n"
+            "  %zero = load i8, ptr %zero_p, align 1\n"
+            "  %ok_zero = icmp eq i8 %zero, 0\n"
+            "  %a = and i1 %ok_len, %ok_first\n"
+            "  %b = and i1 %ok_last, %ok_zero\n"
+            "  %all = and i1 %a, %b\n"
+            "  %rc = select i1 %all, i32 0, i32 1\n"
+            "  ret i32 %rc\n}\n",
+        )
+        self.assertEqual(0, self.exit_code(source))
+        result, output = self.run_pass("sparse-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, json.loads(result.stdout)["zero_filled_constants"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@default", ir)
+        body = ir.split("define i32 @main", 1)[1].split("\n}", 1)[0]
+        stores = [line.strip() for line in body.splitlines() if line.strip().startswith("store ")]
+        # 1 i64 for len + 6 i64 + 1 i8 for the 49-byte URL = 8 stores (not 50).
+        self.assertEqual(8, len(stores), stores)
+        self.assertEqual(0, self.exit_code(output))
+
+    def test_large_mostly_zero_struct_with_over_64_small_leaves_is_zero_filled(self) -> None:
+        # 70 nonzero i32 leaves = 280 bytes (<= 512) inside a 40 KiB constant.
+        values = ", ".join(f"i32 {n + 1}" for n in range(70))
+        source = self.assemble(
+            "many_leaves",
+            f"@large = internal unnamed_addr constant {{ [70 x i32], [40960 x i8] }} "
+            f"{{ [70 x i32] [{values}], [40960 x i8] zeroinitializer }}, align 8\n"
+            + MEMCPY
+            + "define i32 @main() {\n"
+            "  %dst = alloca [41240 x i8], align 8\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 @large, i64 41240, i1 false)\n"
+            "  %p0 = load i32, ptr %dst, align 4\n"
+            "  %p69_ptr = getelementptr inbounds i8, ptr %dst, i64 276\n"
+            "  %p69 = load i32, ptr %p69_ptr, align 4\n"
+            "  %tail_ptr = getelementptr inbounds i8, ptr %dst, i64 41239\n"
+            "  %tail = load i8, ptr %tail_ptr, align 1\n"
+            "  %ok0 = icmp eq i32 %p0, 1\n"
+            "  %ok69 = icmp eq i32 %p69, 70\n"
+            "  %okt = icmp eq i8 %tail, 0\n"
+            "  %all = and i1 %ok0, %ok69\n"
+            "  %all2 = and i1 %all, %okt\n"
+            "  %rc = select i1 %all2, i32 0, i32 1\n"
+            "  ret i32 %rc\n}\n",
+        )
+        self.assertEqual(0, self.exit_code(source))
+        result, output = self.run_pass("sparse-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, json.loads(result.stdout)["zero_filled_constants"])
+        self.assertNotIn("@large", self.cleaned_ir(output))
+        self.assertEqual(0, self.exit_code(output))
+
 
 def _blob_layout(ir: str) -> tuple[bytes, dict[str, int]]:
     """The overlaid blob's bytes and each alias's offset into it."""
@@ -1271,6 +1345,180 @@ class CompactErrorNameTests(LlvmCase):
         self.assertEqual(219, self.exit_code(source))
         self.assertEqual(self.exit_code(source), self.exit_code(output))
 
+    def test_an_entry_chosen_by_select_goes_through_a_slot_with_guarded_index(self) -> None:
+        selected = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @choose(i1 %use_alt, i64 %e) {\n"
+            "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+            "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+            "  %alt_len_at = getelementptr inbounds nuw i8, ptr @alt_pair, i64 8\n"
+            "  %ptr_src = select i1 %use_alt, ptr @alt_pair, ptr %entry\n"
+            "  %len_src = select i1 %use_alt, ptr %alt_len_at, ptr %len_at\n"
+            "  %len = load i64, ptr %len_src, align 8\n"
+            "  %ptr = load ptr, ptr %ptr_src, align 8\n"
+            "  %first = load i8, ptr %ptr, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @choose(i1 false, i64 2)\n"
+            "  ; When %use_alt is true the table entry is not read, even for an out-of-bounds index.\n"
+            "  %b = call i64 @choose(i1 true, i64 99999)\n"
+            "  %sum = add i64 %a, %b\n"
+            "  %res = trunc i64 %sum to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("selected", ERROR_NAMES + selected)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('"rewritten_reads": 0', result.stdout)
+        self.assertIn('"spilled_reads": 1', result.stdout)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertEqual(1, ir.count("call { ptr, i64 } @pgso.error_name("))
+        self.assertIn("select i1 %use_alt, i64 0, i64 %e", ir)
+        # "BarBaz" (len 6, 'B' 66 = 72) + "Alt!" (len 4, 'A' 65 = 69) = 141
+        self.assertEqual(141, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
+    def test_a_length_field_merged_through_a_phi_goes_through_a_slot(self) -> None:
+        merged_len = (
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            "@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 8\n"
+            "define internal i64 @choose(i32 %which, i64 %e1, i64 %e2) {\n"
+            "entry:\n"
+            "  switch i32 %which, label %alt [ i32 0, label %arm1 i32 1, label %arm2 ]\n"
+            "arm1:\n"
+            "  %p1 = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e1\n"
+            "  %l1 = getelementptr inbounds nuw i8, ptr %p1, i64 8\n"
+            "  br label %join\n"
+            "arm2:\n"
+            "  %p2 = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e2\n"
+            "  %l2 = getelementptr inbounds nuw i8, ptr %p2, i64 8\n"
+            "  br label %join\n"
+            "alt:\n"
+            "  %la = getelementptr inbounds nuw i8, ptr @alt_pair, i64 8\n"
+            "  br label %join\n"
+            "join:\n"
+            "  %ptr_src = phi ptr [ %p1, %arm1 ], [ %p2, %arm2 ], [ @alt_pair, %alt ]\n"
+            "  %len_src = phi ptr [ %l1, %arm1 ], [ %l2, %arm2 ], [ %la, %alt ]\n"
+            "  %ptr = load ptr, ptr %ptr_src, align 8\n"
+            "  %len = load i64, ptr %len_src, align 8\n"
+            "  %first = load i8, ptr %ptr, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %a = call i64 @choose(i32 0, i64 1, i64 3)\n"
+            "  %b = call i64 @choose(i32 1, i64 1, i64 2)\n"
+            "  %c = call i64 @choose(i32 2, i64 1, i64 2)\n"
+            "  %ab = add i64 %a, %b\n"
+            "  %all = add i64 %ab, %c\n"
+            "  %res = trunc i64 %all to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("length_phi", ERROR_NAMES + merged_len)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('"rewritten_reads": 0', result.stdout)
+        self.assertIn('"spilled_reads": 2', result.stdout)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertEqual(2, ir.count("call { ptr, i64 } @pgso.error_name("))
+        # "Foo" (3 + 70 = 73) + "BarBaz" (6 + 66 = 72) + "Alt!" (4 + 65 = 69) = 214
+        self.assertEqual(214, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
+    def test_a_length_field_passed_to_a_read_only_callee_goes_through_a_slot(self) -> None:
+        len_call = (
+            "define internal i64 @read_split(ptr %name_slot, ptr %len_slot) {\n"
+            "  %ptr = load ptr, ptr %name_slot, align 8\n"
+            "  %len = load i64, ptr %len_slot, align 8\n"
+            "  %first = load i8, ptr %ptr, align 1\n"
+            "  %ch = zext i8 %first to i64\n"
+            "  %sum = add i64 %len, %ch\n"
+            "  ret i64 %sum\n"
+            "}\n"
+            "define internal i64 @read_len_only(ptr %len_slot) {\n"
+            "  %len = load i64, ptr %len_slot, align 8\n"
+            "  ret i64 %len\n"
+            "}\n"
+            "define i32 @main() {\n"
+            "  %e1 = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 2\n"
+            "  %l1 = getelementptr inbounds nuw i8, ptr %e1, i64 8\n"
+            "  %a = call i64 @read_split(ptr %e1, ptr %l1)\n"
+            "  %e2 = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 1\n"
+            "  %l2 = getelementptr inbounds nuw i8, ptr %e2, i64 8\n"
+            "  %b = call i64 @read_len_only(ptr %l2)\n"
+            "  %sum = add i64 %a, %b\n"
+            "  %res = trunc i64 %sum to i32\n"
+            "  ret i32 %res\n"
+            "}\n"
+        )
+        source = self.assemble("length_call", ERROR_NAMES + len_call)
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertIn('"rewritten_reads": 0', result.stdout)
+        self.assertIn('"spilled_reads": 2', result.stdout)
+
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertEqual(2, ir.count("call { ptr, i64 } @pgso.error_name("))
+        # "BarBaz" (6 + 66 = 72) + len("Foo") (3) = 75
+        self.assertEqual(75, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
+    def test_constant_gep_phi_from_ipsccp_is_compacted(self) -> None:
+        source = self.assemble(
+            "const_gep_phi",
+            ERROR_NAMES
+            + """
+            define i32 @pick(i1 %is_const, i64 %e) {
+            entry:
+              br i1 %is_const, label %const_arm, label %dyn_arm
+            const_arm:
+              br label %join
+            dyn_arm:
+              %dyn = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e
+              %dyn_len_at = getelementptr inbounds nuw i8, ptr %dyn, i64 8
+              br label %join
+            join:
+              %name_at = phi ptr [ getelementptr inbounds nuw (i8, ptr @__zig_error_name_table, i64 32), %const_arm ], [ %dyn, %dyn_arm ]
+              %len_at = phi ptr [ getelementptr inbounds nuw (i8, ptr @__zig_error_name_table, i64 40), %const_arm ], [ %dyn_len_at, %dyn_arm ]
+              %name = load ptr, ptr %name_at, align 8
+              %len = load i64, ptr %len_at, align 8
+              %ch = load i8, ptr %name, align 1
+              %ch32 = zext i8 %ch to i32
+              %len32 = trunc i64 %len to i32
+              %sum = add i32 %ch32, %len32
+              ret i32 %sum
+            }
+
+            define i32 @main() {
+              %a = call i32 @pick(i1 true, i64 0)
+              %b = call i32 @pick(i1 false, i64 1)
+              %sum = add i32 %a, %b
+              ret i32 %sum
+            }
+            """,
+        )
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["spilled_reads"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        # const arm index 2 -> "BarBaz" ('B'=66 + len 6 = 72); dyn arm index 1 -> "Foo" ('F'=70 + len 3 = 73) => 145
+        self.assertEqual(145, self.exit_code(source))
+        self.assertEqual(self.exit_code(source), self.exit_code(output))
+
     def test_unrecognized_uses_leave_the_table_in_place(self) -> None:
         cases = {
             "escaping": (
@@ -1279,6 +1527,108 @@ class CompactErrorNameTests(LlvmCase):
                 "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
                 "  call void @keep(ptr %entry)\n"
                 "  ret void\n}\n",
+                "error name entry used other than by reading it",
+            ),
+            "length_phi_escaping": (
+                "declare void @keep(ptr)\n"
+                "define void @use(i1 %c, ptr %other, i64 %e) {\n"
+                "entry:\n"
+                "  br i1 %c, label %t, label %f\n"
+                "t:\n"
+                "  %gep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %gep, i64 8\n"
+                "  br label %join\n"
+                "f:\n"
+                "  br label %join\n"
+                "join:\n"
+                "  %p = phi ptr [ %len_at, %t ], [ %other, %f ]\n"
+                "  call void @keep(ptr %p)\n"
+                "  ret void\n}\n",
+                "error name length used other than by a load",
+            ),
+            "length_call_escaping": (
+                "@kept = internal global ptr null\n"
+                "define internal void @remember(ptr %p) {\n"
+                "  store ptr %p, ptr @kept, align 8\n"
+                "  ret void\n}\n"
+                "define void @use(i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+                "  call void @remember(ptr %len_at)\n"
+                "  ret void\n}\n",
+                "error name length used other than by a load",
+            ),
+            "length_phi_wrong_width": (
+                "define i32 @use(i1 %c, ptr %other, i64 %e) {\n"
+                "entry:\n"
+                "  br i1 %c, label %t, label %f\n"
+                "t:\n"
+                "  %gep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %gep, i64 8\n"
+                "  br label %join\n"
+                "f:\n"
+                "  br label %join\n"
+                "join:\n"
+                "  %p = phi ptr [ %len_at, %t ], [ %other, %f ]\n"
+                "  %v = load i32, ptr %p, align 4\n"
+                "  ret i32 %v\n}\n",
+                "error name length used other than by a load",
+            ),
+            "loop_carried_entry_phi": (
+                "@fb_name = private constant [2 x i8] c\"X\\00\"\n"
+                "@fb_entry = private constant { ptr, i64 } { ptr @fb_name, i64 1 }\n"
+                "define i64 @use() {\n"
+                "entry:\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+                "  %saved = phi ptr [ @fb_entry, %entry ], [ %gep, %loop ]\n"
+                "  %gep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %i\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %saved, i64 8\n"
+                "  %len = load i64, ptr %len_at, align 8\n"
+                "  %next = add i64 %i, 1\n"
+                "  %done = icmp eq i64 %next, 3\n"
+                "  br i1 %done, label %exit, label %loop\n"
+                "exit:\n"
+                "  ret i64 %len\n}\n",
+                "error name entry used other than by reading it",
+            ),
+            "loop_carried_length_phi": (
+                "@fb_len = private constant i64 1\n"
+                "define i64 @use() {\n"
+                "entry:\n"
+                "  br label %loop\n"
+                "loop:\n"
+                "  %i = phi i64 [ 0, %entry ], [ %next, %loop ]\n"
+                "  %saved = phi ptr [ @fb_len, %entry ], [ %len_at, %loop ]\n"
+                "  %gep = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %i\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %gep, i64 8\n"
+                "  %len = load i64, ptr %saved, align 8\n"
+                "  %next = add i64 %i, 1\n"
+                "  %done = icmp eq i64 %next, 3\n"
+                "  br i1 %done, label %exit, label %loop\n"
+                "exit:\n"
+                "  ret i64 %len\n}\n",
+                "error name length used other than by a load",
+            ),
+            "select_escaping": (
+                "declare void @keep(ptr)\n"
+                "define void @use(i1 %c, ptr %other, i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %sel = select i1 %c, ptr %other, ptr %entry\n"
+                "  call void @keep(ptr %sel)\n"
+                "  ret void\n}\n",
+                "error name entry used other than by reading it",
+            ),
+            "select_mismatched_cond": (
+                "define i64 @use(i1 %c1, i1 %c2, ptr %other, ptr %other_len, i64 %e) {\n"
+                "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n"
+                "  %len_at = getelementptr inbounds nuw i8, ptr %entry, i64 8\n"
+                "  %p = select i1 %c1, ptr %other, ptr %entry\n"
+                "  %l = select i1 %c2, ptr %other_len, ptr %len_at\n"
+                "  %v1 = load ptr, ptr %p, align 8\n"
+                "  %v2 = load i64, ptr %l, align 8\n"
+                "  ret i64 %v2\n}\n",
                 "error name entry used other than by reading it",
             ),
             "kept": (
@@ -1306,6 +1656,19 @@ class CompactErrorNameTests(LlvmCase):
                 "  ret void\n}\n",
                 "error name table used other than by indexing it",
             ),
+            "const_gep": (
+                "define ptr @use() {\n"
+                "  %name = load ptr, ptr getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 4), align 8\n"
+                "  ret ptr %name\n}\n",
+                "error name table used other than by indexing it",
+            ),
+            "const_gep_global": (
+                "@escaped = internal constant ptr getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 16)\n"
+                "define ptr @use() {\n"
+                "  %p = load ptr, ptr @escaped, align 8\n"
+                "  ret ptr %p\n}\n",
+                "error name table used other than by indexing it",
+            ),
             "narrow": (
                 "define ptr @use(i32 %e) {\n"
                 "  %entry = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i32 %e\n"
@@ -1318,10 +1681,141 @@ class CompactErrorNameTests(LlvmCase):
             with self.subTest(name):
                 result, output = self.run_pass("compact-error-names", self.assemble(name, ERROR_NAMES + use))
                 self.assertEqual(0, result.returncode, result.stderr)
-                self.assertIn(f'"skipped": "{reason}"', result.stdout)
+                summary = json.loads(result.stdout)
+                self.assertEqual(reason, summary.get("skipped"))
+                if name == "stored":
+                    self.assertEqual("use", summary.get("function"))
+                    self.assertEqual("store", summary.get("user_kind"))
+                elif name == "const_gep":
+                    self.assertEqual("use", summary.get("function"))
+                    self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
+                elif name == "const_gep_global":
+                    self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
                 ir = self.text(output)
                 self.assertIn("@__zig_error_name_table = internal", ir)
                 self.assertNotIn("pgso.error_name", ir)
+
+    def test_spilled_slot_preserves_align_16_for_x86_64_select_and_phi(self) -> None:
+        source_ll = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@n2 = private unnamed_addr constant [7 x i8] c"BarBaz\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [3 x { ptr, i64 }] [\n'
+            '  { ptr, i64 } undef,\n'
+            '  { ptr, i64 } { ptr @n1, i64 3 },\n'
+            '  { ptr, i64 } { ptr @n2, i64 6 }\n'
+            '], align 16\n'
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            '@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 16\n'
+            'define void @use_buf(ptr %p) noinline {\n'
+            '  store volatile i64 1, ptr %p, align 8\n'
+            '  ret void\n'
+            '}\n'
+            'define void @choose_select(i1 %c, i64 %e, ptr align 16 %out) noinline {\n'
+            '  %pad = alloca i64, align 8\n'
+            '  call void @use_buf(ptr %pad)\n'
+            '  %ent = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n'
+            '  %sel = select i1 %c, ptr @alt_pair, ptr %ent\n'
+            '  %p = load ptr, ptr %sel, align 16\n'
+            '  %la = getelementptr inbounds nuw i8, ptr %sel, i64 8\n'
+            '  %l = load i64, ptr %la, align 8\n'
+            '  store ptr %p, ptr %out, align 16\n'
+            '  %out8 = getelementptr inbounds nuw i8, ptr %out, i64 8\n'
+            '  store i64 %l, ptr %out8, align 8\n'
+            '  ret void\n'
+            '}\n'
+            'define void @choose_phi(i1 %c, i64 %e, ptr align 16 %out) noinline {\n'
+            'entry:\n'
+            '  %pad = alloca i64, align 8\n'
+            '  call void @use_buf(ptr %pad)\n'
+            '  br i1 %c, label %t, label %f\n'
+            't:\n'
+            '  br label %join\n'
+            'f:\n'
+            '  %ent = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n'
+            '  br label %join\n'
+            'join:\n'
+            '  %sel = phi ptr [ @alt_pair, %t ], [ %ent, %f ]\n'
+            '  %p = load ptr, ptr %sel, align 16\n'
+            '  %la = getelementptr inbounds nuw i8, ptr %sel, i64 8\n'
+            '  %l = load i64, ptr %la, align 8\n'
+            '  store ptr %p, ptr %out, align 16\n'
+            '  %out8 = getelementptr inbounds nuw i8, ptr %out, i64 8\n'
+            '  store i64 %l, ptr %out8, align 8\n'
+            '  ret void\n'
+            '}\n'
+            'define i32 @main() {\n'
+            '  %out1 = alloca { ptr, i64 }, align 16\n'
+            '  %out2 = alloca { ptr, i64 }, align 16\n'
+            '  call void @choose_select(i1 false, i64 1, ptr align 16 %out1)\n'
+            '  call void @choose_phi(i1 false, i64 2, ptr align 16 %out2)\n'
+            '  %l1p = getelementptr inbounds nuw i8, ptr %out1, i64 8\n'
+            '  %l2p = getelementptr inbounds nuw i8, ptr %out2, i64 8\n'
+            '  %l1 = load i64, ptr %l1p, align 8\n'
+            '  %l2 = load i64, ptr %l2p, align 8\n'
+            '  %sum = add i64 %l1, %l2\n'
+            '  %ok = icmp eq i64 %sum, 9\n'
+            '  %rc = select i1 %ok, i32 0, i32 1\n'
+            '  ret i32 %rc\n'
+            '}\n'
+        )
+        ll_path = self.root / "align16_x64.ll"
+        bc_path = self.root / "align16_x64.bc"
+        ll_path.write_text(source_ll, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_pass("compact-error-names", bc_path)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["spilled_reads"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertEqual(4, ir.count("alloca { ptr, i64 }, align 16"), ir)
+        self.assertNotIn("alloca { ptr, i64 }, align 8", ir)
+        self.assertEqual(0, self.exit_code(bc_path))
+        self.assertEqual(0, self.exit_code(output))
+        asm_path = self.root / "align16_x64.s"
+        subprocess.run(
+            [str(LLVM_BIN / "llc"), "-O=2", "-filetype=asm", str(output), "-o", str(asm_path)],
+            check=True,
+        )
+        asm = asm_path.read_text(encoding="utf-8")
+        # Both spill slots must be 16-byte aligned in x86_64 codegen, never placed at 8(%rsp).
+        self.assertNotIn("leaq\t8(%rsp),", asm)
+
+    def test_catchswitch_phi_predecessor_skips_safely_and_verifies(self) -> None:
+        source = self.assemble(
+            "catchswitch_phi",
+            ERROR_NAMES
+            + """
+            declare void @may_throw()
+            declare i32 @__CxxFrameHandler3(...)
+            define ptr @f() personality ptr @__CxxFrameHandler3 {
+            entry:
+              invoke void @may_throw() to label %ok unwind label %cs
+            ok:
+              ret ptr null
+            cs:
+              %switch = catchswitch within none [label %handler] unwind to caller
+            handler:
+              %p = phi ptr [ getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 16), %cs ]
+              %cp = catchpad within %switch [ptr null, i32 0, ptr null]
+              %name = load ptr, ptr %p, align 8
+              catchret from %cp to label %done
+            done:
+              ret ptr %name
+            }
+            """,
+        )
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("error name table used other than by indexing it", summary.get("skipped"))
+        self.assertEqual("f", summary.get("function"))
+        self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("@__zig_error_name_table = internal", cleaned)
+        self.assertNotIn("pgso.error_name", cleaned)
 
     def test_a_module_without_an_error_table_is_unchanged(self) -> None:
         result, output = self.run_pass("compact-error-names", self.assemble("plain", "define i32 @main() {\n  ret i32 0\n}\n"))

@@ -9403,7 +9403,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
             var entries: std.ArrayList(model_catalog.ModelCatalogEntry) = .empty;
             errdefer model_catalog.freeModelCatalog(a, &entries);
             try entries.append(a, .{
-                .id = try a.dupe(u8, "spacexai/grok-4.7"),
+                .id = try a.dupe(u8, "google/gemini-4-neon"),
                 .model_type = try a.dupe(u8, "language"),
             });
             return .{ .catalog = entries };
@@ -9430,7 +9430,7 @@ test "activateProviderSelection reports switch notice when switching back to gat
         &notice1,
     ));
     try std.testing.expectEqualStrings(
-        "New chats now use Vercel AI Gateway with spacexai/grok-4.7. To go back, run fx provider google.",
+        "New chats now use Vercel AI Gateway with google/gemini-4-neon. To go back, run fx provider google.",
         notice1.line.?,
     );
 

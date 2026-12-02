@@ -84,8 +84,15 @@ HAND_COMPARE_FIRST = re.compile(r'(?:eql|startsWith)\(u8,\s*"' + HAND_FLAG + r'"
 # A flag kept in a named constant, such as `const resume_short_flag = "-r";`.
 FLAG_CONSTANT = re.compile(r'\bconst\s+(\w+)\s*=\s*"' + HAND_FLAG + '";')
 CLI_DIR = "src/core/cli"
-STRING = re.compile(r'"(?:\\.|[^"\\])*"')
-CHAR = re.compile(r"'(?:\\.|[^'\\])+'")
+# A string, a char literal, a multiline string line, or a line comment, read
+# left to right in one pass so a quote inside one cannot start another. None
+# runs past its line. A string or char literal that is not closed runs to the
+# line's end: a closed-only pattern would retry from each quote in the line,
+# which is quadratic.
+LITERAL_OR_COMMENT = re.compile(
+    r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|\\\\.*|//.*',
+    re.MULTILINE,
+)
 
 
 @dataclass(frozen=True)
@@ -112,11 +119,12 @@ class ShapeSourceError(Exception):
 
 
 def code_only(text: str) -> str:
-    """Drop strings, character literals, and comments so braces can be counted."""
-    if text.lstrip().startswith("\\\\"):
-        return ""
-    without_strings = CHAR.sub("' '", STRING.sub('""', text))
-    return without_strings.split("//", 1)[0]
+    """Drop strings, character literals, multiline string lines, and comments
+    so braces can be counted."""
+    def blank(match: re.Match[str]) -> str:
+        return {'"': '""', "'": "' '"}.get(match.group(0)[0], "")
+
+    return LITERAL_OR_COMMENT.sub(blank, text)
 
 
 def non_test_lines(path: str, text: str) -> list[Line]:

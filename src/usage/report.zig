@@ -404,6 +404,29 @@ test "nextMonthStart after December 9999 is 10000-01-01 and returns" {
     try testing.expectEqual(@as(i64, 2_932_897), nextMonthStart(2_932_896));
 }
 
+fn modelRowBody(alloc: Allocator, name_len: usize) ![]u8 {
+    const name = try alloc.alloc(u8, name_len);
+    defer alloc.free(name);
+    @memset(name, 'm');
+    return alloc.print("{{\"results\":[{{\"model\":\"{s}\",\"request_count\":1,\"total_cost\":1}}]}}", .{name});
+}
+
+test "usage report keeps a model name of 300 and 1024 bytes" {
+    inline for (.{ 300, 1024 }) |len| {
+        const body = try modelRowBody(testing.allocator, len);
+        defer testing.allocator.free(body);
+        var rows = try parseModelRows(testing.allocator, body);
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, len), rows.models[0].model.len);
+    }
+}
+
+test "usage report refuses a model name of 1025 bytes" {
+    const body = try modelRowBody(testing.allocator, 1025);
+    defer testing.allocator.free(body);
+    try testing.expectError(error.InvalidResponse, parseModelRows(testing.allocator, body));
+}
+
 test "model rows parse, merge duplicates and sort by cost" {
     const body =
         \\{"results":[

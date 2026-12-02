@@ -4,7 +4,7 @@ Everything needed to reach 100% as `GOAL.md` defines it, by phase. Each item has
 
 ## A. Design workspace (this worktree)
 
-- [x] **A1** Model check: TLC on `McpCall.tla` with `MCMcpCall.cfg` passes on the pinned TLC 1.7.4. Done when the `model check` stage of `bun run verify` prints PASS.
+- [x] **A1** Model check: TLC on `McpCall.tla` with `MCMcpCall.cfg`, `MCQueue.cfg`, and `MCDrained.cfg` passes on the pinned TLC 1.7.4. Done when the `model check` stage of `bun run verify` prints PASS.
 - [x] **A2** Core tests: done when the `core tests` stage prints PASS (`zig test src/core/mcp_host/mcp_call.zig`).
 - [x] **A3** Spec to code: every distinct transition of the state graph is replayed against the real core. Done when the `spec to code` stage prints PASS with all transitions taken.
 - [x] **A4** Code to spec: scripted and random traces with faults pass `TraceMcpCall.cfg`. Done when the `code to spec` stage prints PASS.

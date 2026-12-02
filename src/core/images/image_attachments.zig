@@ -466,7 +466,7 @@ pub fn openVisionRegularFile(canonical_path: []const u8) !VisionRegularFile {
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(cwd.handle, canonical_path, flags, 0) catch |err| switch (err) {
+    const fd = io_mod.openat(cwd.handle, canonical_path, flags, 0) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir => return error.NotRegularFile,
         else => return err,
     };
@@ -1446,10 +1446,7 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
         }) catch |err| return unsafeSnapshotPathError(err);
     }
 
-    var name_buf: [std.Io.Dir.max_name_bytes + 1]u8 = undefined;
     if (name.len > std.Io.Dir.max_name_bytes) return error.NameTooLong;
-    @memcpy(name_buf[0..name.len], name);
-    name_buf[name.len] = 0;
 
     // Nonblocking open prevents a FIFO at the snapshot path from hanging until a writer opens it.
     var flags: std.posix.O = .{
@@ -1461,7 +1458,7 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(parent.handle, name_buf[0..name.len :0], flags, 0) catch |err| switch (err) {
+    const fd = io_mod.openat(parent.handle, name, flags, 0) catch |err| switch (err) {
         error.NoDevice => return error.NotRegularFile,
         else => return unsafeSnapshotPathError(err),
     };
@@ -4191,6 +4188,29 @@ test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses 
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expectEqual(error.NotRegularFile, err);
     }
+}
+
+test "a Unix socket at an image path is NotRegularFile for the Vision and snapshot opens" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const sys = std.posix.system;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // Bound by a path relative to the working folder, which fits macOS's 104-byte socket name. The
+    // absolute path opened below names the same file.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/image.sock", .{&tmp.sub_path});
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const socket_path = try std.Io.Dir.path.join(alloc, &.{ root, "image.sock" });
+    defer alloc.free(socket_path);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(socket_path));
+    try std.testing.expectError(error.NotRegularFile, openSnapshotFileNoFollow(socket_path));
 }
 
 test "capture keeps the original PNG even above the absolute pixel limit" {

@@ -386,7 +386,7 @@ pub const Store = struct {
         const raw = peeked.state.title orelse return null;
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
-        return try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, scratch.allocator(), raw, .{}));
+        return try alloc.dupe(u8, try decodeSavedText(scratch.allocator(), raw));
     }
 
     /// Every saved session's id, children included, owned by `arena`; null
@@ -856,7 +856,37 @@ fn savedModel(arena: Allocator, prefs: ?[]const u8) Allocator.Error!?[]const u8 
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
-    return saved.model;
+    // A parse of text also takes an array of numbers as its bytes.
+    const model = saved.model orelse return null;
+    return if (std.unicode.utf8ValidateSlice(model)) model else null;
+}
+
+/// The totals a `set usage` value holds. A newer fx's extra fields are
+/// ignored. The caller decides what a value fx cannot read means.
+fn decodeUsage(a: Allocator, raw: []const u8) !types.Usage {
+    return json_decode.parseFromSliceLeaky(types.Usage, a, raw, .{ .ignore_unknown_fields = true });
+}
+
+/// The blob a `moved_files` or `compaction_records` value names,
+/// `{"map":<digest>}`. A newer fx's extra fields are ignored. Borrows from
+/// `a` or `raw`.
+fn decodeMapRef(a: Allocator, raw: []const u8) error{ OutOfMemory, InvalidSessionFormat }![]const u8 {
+    const Value = struct { map: []const u8 };
+    const value = json_decode.parseFromSliceLeaky(Value, a, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
+    return value.map;
+}
+
+/// The names and blob digests a map blob holds, as a moved session's and
+/// the compactor's records keep them. The caller checks each entry.
+/// Strings are in `a` or `bytes`.
+fn decodeBlobMap(a: Allocator, bytes: []const u8) error{ OutOfMemory, InvalidSessionFormat }!std.json.ArrayHashMap([]const u8) {
+    return json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), a, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
 }
 
 /// A folded child as the subagent code reads it, borrowing `child`.
@@ -1318,7 +1348,7 @@ fn latestForkTurn(state: sm.State) u64 {
 /// else the one its first line names. Borrows from its arguments and `arena`.
 fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_workspace: ?[]const u8) ![]const u8 {
     const raw = state_workspace orelse return line1_workspace;
-    const saved = json_decode.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
+    const saved = decodeSavedText(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return line1_workspace,
     };
@@ -1326,10 +1356,20 @@ fn resolveSessionWorkspace(arena: Allocator, line1_workspace: []const u8, state_
     return saved;
 }
 
+/// The text a `set` title, workspace, client prompt or language value
+/// holds. fx writes each as a JSON string, and only a JSON string is read:
+/// a typed parse of text would also take an array of numbers as its bytes,
+/// which can be invalid UTF-8. Strings are in `a` or `raw`.
+fn decodeSavedText(a: Allocator, raw: []const u8) ![]const u8 {
+    const start = std.mem.trimStart(u8, raw, " \t\r\n");
+    if (start.len == 0 or start[0] != '"') return error.UnexpectedToken;
+    return json_decode.parseFromSliceLeaky([]const u8, a, raw, .{});
+}
+
 /// The saved title as text, or null when there is none or it cannot be read.
 fn decodeOptionalTitle(arena: Allocator, raw_title: ?[]const u8) error{OutOfMemory}!?[]const u8 {
     const raw = raw_title orelse return null;
-    return json_decode.parseFromSliceLeaky([]const u8, arena, raw, .{}) catch |err| switch (err) {
+    return decodeSavedText(arena, raw) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
@@ -3399,7 +3439,7 @@ pub const Session = struct {
     fn appendRecoveryItems(self: *Session, a: Allocator, items: *std.ArrayList(sm.Event), record: types.RecoveryRecordWrite) !void {
         const bytes: []u8 = switch (record) {
             .keep => return,
-            .save => |value| try a.print("{{\"record\":\"{x}\"}}", .{&value.record}),
+            .save => |value| try recoveryRecordData(a, value.record),
             .clear => try a.dupe(u8, "{\"record\":null}"),
         };
         try items.append(a, .{ .item = try self.itemAs(a, recovery_type, bytes) });
@@ -3488,13 +3528,10 @@ pub const Session = struct {
         if (text.len > max_inline_piece_bytes) {
             if (!std.unicode.utf8ValidateSlice(text)) return error.InvalidArgument;
             if (self.handle.putBlob(text)) |hash| {
-                var ref_buf: [128]u8 = undefined;
-                var w = std.Io.Writer.fixed(&ref_buf);
-                try w.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, &hash });
                 const refs = [_][]const u8{&hash};
                 _ = try self.write(&.{.{ .input_accepted = .{
                     .id = input_id,
-                    .text = w.buffered(),
+                    .text = try blobRefData(a, &hash),
                     .blobs = &refs,
                     .images = image_refs,
                 } }});
@@ -4263,7 +4300,7 @@ pub const Session = struct {
         refs[0] = hash_copy;
         return .{
             .type = item_type,
-            .data = try a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash_copy }),
+            .data = try blobRefData(a, hash_copy),
             .blobs = refs,
         };
     }
@@ -4432,7 +4469,7 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).client_prompt orelse return null;
-        return try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, sa, raw, .{}));
+        return try alloc.dupe(u8, try decodeSavedText(sa, raw));
     }
 
     /// Keeps the ACP client's system prompt with the session; the same
@@ -4496,7 +4533,7 @@ pub const Session = struct {
     /// before D92, or one fx cannot read, counts from zero.
     fn savedUsage(self: *Session, sa: Allocator) !types.Usage {
         const raw = (try self.handle.state(sa)).usage orelse return .{};
-        return json_decode.parseFromSliceLeaky(types.Usage, sa, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        return decodeUsage(sa, raw) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => {
                 debug_trace.logf("session", "event=sessions_v2_usage_reset session={s} reason={s} dropped=saved_usage", .{ self.id(), @errorName(err) });
@@ -4527,7 +4564,7 @@ pub const Session = struct {
         var state = try self.handle.state(a);
         defer state.deinit(a);
         if (state.title) |raw| {
-            const current = try json_decode.parseFromSliceLeaky([]const u8, a, raw, .{});
+            const current = try decodeSavedText(a, raw);
             var display = try session_display_metadata.deriveFromHistory(a, history);
             defer display.deinit(a);
             if (!display.present or !std.mem.eql(u8, current, display.title)) {
@@ -4740,12 +4777,9 @@ pub const Session = struct {
                     .item => |piece| {
                         if (!std.mem.eql(u8, piece.type, child_report_type)) continue;
                         const data = try src.pieceData(arena, piece);
-                        const taken = std.json.parseFromSliceLeaky(ChildReportData, arena, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
-                            error.OutOfMemory => return error.OutOfMemory,
-                            else => {
-                                debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
-                                continue;
-                            },
+                        const taken = (try decodeChildReport(arena, data)) orelse {
+                            debug_trace.logf("session", "event=sessions_v2_child_report_unreadable session={s}", .{src.id});
+                            continue;
                         };
                         try lines.append(arena, .{ .taken = .{ .child = taken.child, .work_id = taken.work_id } });
                     },
@@ -4864,7 +4898,7 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const st = try self.handle.state(sa);
-        const title = if (st.title) |raw| try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, sa, raw, .{})) else null;
+        const title = if (st.title) |raw| try alloc.dupe(u8, try decodeSavedText(sa, raw)) else null;
         return .{ .title = title, .updated_ms = std.math.cast(i64, st.updated_ms) orelse 0 };
     }
 
@@ -4951,12 +4985,8 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).moved_files orelse return;
-        const Value = struct { map: []const u8 };
-        const value = json_decode.parseFromSliceLeaky(Value, sa, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidSessionFormat,
-        };
-        const bytes = self.store.manager.getBlob(sa, self.id(), value.map) catch |err| switch (err) {
+        const map_hash = try decodeMapRef(sa, raw);
+        const bytes = self.store.manager.getBlob(sa, self.id(), map_hash) catch |err| switch (err) {
             // A lost or damaged map damages the session, as a lost blob
             // does (D39); its old handles read as gone.
             error.NotFound, error.Corrupt, error.InvalidArgument => {
@@ -4965,10 +4995,7 @@ pub const Session = struct {
             },
             else => |e| return e,
         };
-        const map = json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), sa, bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidSessionFormat,
-        };
+        const map = try decodeBlobMap(sa, bytes);
         const host = self.host;
         try host.moved.ensureUnusedCapacity(host.alloc, @intCast(map.map.count()));
         for (map.map.keys(), map.map.values()) |key, hash| {
@@ -4985,12 +5012,8 @@ pub const Session = struct {
         defer scratch.deinit();
         const sa = scratch.allocator();
         const raw = (try self.handle.state(sa)).compaction_records orelse return;
-        const Value = struct { map: []const u8 };
-        const value = json_decode.parseFromSliceLeaky(Value, sa, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidSessionFormat,
-        };
-        const bytes = self.store.manager.getBlob(sa, self.id(), value.map) catch |err| switch (err) {
+        const map_hash = try decodeMapRef(sa, raw);
+        const bytes = self.store.manager.getBlob(sa, self.id(), map_hash) catch |err| switch (err) {
             // A lost or damaged map damages the session, as a lost blob
             // does (D39); its records read as gone.
             error.NotFound, error.Corrupt, error.InvalidArgument => {
@@ -4999,10 +5022,7 @@ pub const Session = struct {
             },
             else => |e| return e,
         };
-        const map = json_decode.parseFromSliceLeaky(std.json.ArrayHashMap([]const u8), sa, bytes, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidSessionFormat,
-        };
+        const map = try decodeBlobMap(sa, bytes);
         const host = self.host;
         host.mutex.lockUncancelable(io_mod.getIo());
         defer host.mutex.unlock(io_mod.getIo());
@@ -6695,7 +6715,7 @@ fn restoreFrom(src: Source, alloc: Allocator, sa: Allocator, state: sm.State, nu
             debug_trace.logf("session", "event=sessions_v2_compaction_unreadable session={s} offset={d}", .{ src.id, offset });
             return error.InvalidSessionFormat;
         };
-        const compacted = try json_decode.parseFromSliceLeaky(CompactedData, sa, data, .{});
+        const compacted = try decodeCompacted(sa, data);
         const line_turn = page.entries[0].body.?.compacted.turn;
         try history.ensureUnusedCapacity(alloc, 1);
         if (numbers) |n| try n.list.append(n.alloc, null);
@@ -6777,7 +6797,7 @@ fn settingsFrom(alloc: Allocator, sa: Allocator, state: sm.State) !Restored {
         .updated_at_ms = std.math.cast(i64, state.updated_ms) orelse 0,
     };
     errdefer restored.deinit(alloc);
-    if (state.title) |raw| restored.title = try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, sa, raw, .{}));
+    if (state.title) |raw| restored.title = try alloc.dupe(u8, try decodeSavedText(sa, raw));
     if (state.prefs) |raw| restored.preferences = try decodePreferences(alloc, raw);
     if (state.permissions) |raw| restored.permission_state = try session_codec.decodePermissionState(alloc, raw);
     return restored;
@@ -6835,9 +6855,10 @@ const DetailSink = struct {
     }
 
     fn summary(sink: *DetailSink, data: []const u8) !void {
-        const parsed = try json_decode.parseFromSlice(CompactedData, sink.alloc, data, .{});
-        defer parsed.deinit();
-        const text = try sink.alloc.dupe(u8, parsed.value.summary);
+        var arena = std.heap.ArenaAllocator.init(sink.alloc);
+        defer arena.deinit();
+        const compacted = try decodeCompacted(arena.allocator(), data);
+        const text = try sink.alloc.dupe(u8, compacted.summary);
         errdefer sink.alloc.free(text);
         try sink.history.append(sink.alloc, .{ .compacted_summary = .{
             .summary = text,
@@ -7851,7 +7872,7 @@ fn summaryOf(alloc: Allocator, scratch: Allocator, item: sm.Summary) !session_st
     const origin = try alloc.dupe(u8, item.workspace);
     errdefer alloc.free(origin);
     const title: ?[]u8 = if (item.title) |raw|
-        try alloc.dupe(u8, try json_decode.parseFromSliceLeaky([]const u8, scratch, raw, .{}))
+        try alloc.dupe(u8, try decodeSavedText(scratch, raw))
     else
         null;
     errdefer if (title) |value| alloc.free(value);
@@ -8011,6 +8032,16 @@ const child_report_type = "child_report";
 
 const ChildReportData = struct { child: []const u8, work_id: []const u8 };
 
+/// The subagent and work a `child_report` item's data names, or null when
+/// it cannot be read. A newer fx's extra fields are ignored. Strings are in
+/// `a`.
+fn decodeChildReport(a: Allocator, data: []const u8) Allocator.Error!?ChildReportData {
+    return json_decode.parseFromSliceLeaky(ChildReportData, a, data, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+}
+
 /// The `child_report` item's data for `event`, or null when the piece
 /// carries no subagent report.
 fn takenReportData(a: Allocator, event: Event, author: types.MessageAuthor) !?[]u8 {
@@ -8038,7 +8069,7 @@ fn encodeAuthor(a: Allocator, author: types.MessageAuthor) ![]u8 {
 /// user's words.
 fn decodeAuthor(a: Allocator, data: []const u8) Allocator.Error!types.MessageAuthor {
     const Wire = struct { by: []const u8 };
-    const wire = std.json.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+    const wire = json_decode.parseFromSliceLeaky(Wire, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return .child,
     };
@@ -8110,6 +8141,12 @@ fn parseOwnResend(arena: Allocator, data: []const u8) Allocator.Error!?u32 {
     };
     return if (parsed.@"try" > 1) parsed.@"try" else null;
 }
+/// A `recovery` item's data for a saved record, in the form
+/// `parseRecoveryRecord` reads. Owned by `a`.
+fn recoveryRecordData(a: Allocator, record: [32]u8) ![]u8 {
+    return a.print("{{\"record\":\"{x}\"}}", .{&record});
+}
+
 /// The bytes of a `recovery` piece's record; null for a cleared one or one
 /// that does not parse, which the recovery module treats as no record.
 fn parseRecoveryRecord(data: []const u8) ?[32]u8 {
@@ -8523,6 +8560,27 @@ fn encodeFileReview(a: Allocator, event: Event) !?[]u8 {
     return try out.toOwnedSlice();
 }
 
+/// What a `file_review` item's data holds: rows that pass the checks a
+/// tool result's rows do, or why it holds none, as the name of the parse
+/// error or the failed check.
+const FileReviewData = union(enum) {
+    review: FileReview,
+    invalid: []const u8,
+};
+
+/// The rows a `file_review` item's data holds. A newer fx's extra fields
+/// are ignored. Strings are in `a` or `data`.
+fn decodeFileReview(a: Allocator, data: []const u8) Allocator.Error!FileReviewData {
+    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .invalid = @errorName(err) },
+    };
+    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
+        return .{ .invalid = @errorName(err) };
+    };
+    return .{ .review = review };
+}
+
 /// Gives a replayed edit the rows its `file_review` item holds. A review
 /// that cannot be read, or matches no edit of the turn, is dropped and the
 /// edit keeps its preview.
@@ -8534,16 +8592,12 @@ fn attachFileReview(src: Source, a: Allocator, builder: *session_log.Conversatio
             return;
         },
     };
-    const review = json_decode.parseFromSliceLeaky(FileReview, a, data, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => {
-            debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, @errorName(err) });
+    const review = switch (try decodeFileReview(a, data)) {
+        .review => |value| value,
+        .invalid => |reason| {
+            debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, reason });
             return;
         },
-    };
-    session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows) catch |err| {
-        debug_trace.logf("session", "event=sessions_v2_file_review_invalid session={s} err={s} dropped=file_review", .{ src.id, @errorName(err) });
-        return;
     };
     if (!try builder.attachReviewLines(review.call_id, review.lifecycle_id, review.rows)) {
         debug_trace.logf("session", "event=sessions_v2_file_review_unmatched session={s} call_id={s} dropped=file_review", .{ src.id, review.call_id });
@@ -8554,12 +8608,28 @@ pub const unfinished_tool_output = continuation_rule.unfinished_call_output;
 const blob_ref_key = "$blob";
 const blob_ref_prefix = "{\"" ++ blob_ref_key ++ "\":\"";
 
+/// A large piece's data in the log: a reference to the blob that holds its
+/// bytes, in the form `blobRefOf` reads. Owned by `a`.
+fn blobRefData(a: Allocator, hash: []const u8) ![]u8 {
+    return a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, hash });
+}
+
 /// The blob a large piece's data refers to (`itemAs`), or null for a piece
 /// held inline. Borrows from `data`.
 fn blobRefOf(data: []const u8) ?[]const u8 {
     if (data.len != blob_ref_prefix.len + artifact_digest.blob_hex_bytes + 2) return null;
     if (!std.mem.startsWith(u8, data, blob_ref_prefix) or !std.mem.endsWith(u8, data, "\"}")) return null;
     return data[blob_ref_prefix.len..][0..artifact_digest.blob_hex_bytes];
+}
+
+/// A `compacted` line's data. A field this fx doesn't know is refused, as
+/// the replay has always done, and so is a summary that is not UTF-8.
+/// Strings are in `a` or `data`.
+fn decodeCompacted(a: Allocator, data: []const u8) !CompactedData {
+    const compacted = try json_decode.parseFromSliceLeaky(CompactedData, a, data, .{});
+    // A parse of text also takes an array of numbers as its bytes.
+    if (!std.unicode.utf8ValidateSlice(compacted.summary)) return error.InvalidSessionFormat;
+    return compacted;
 }
 
 const CompactedData = struct {
@@ -8760,6 +8830,38 @@ test "v2 conversation pieces stay bounded under fuzzed bytes" {
             "{\"try\":4294967296}",
             "{\"try\":true}",
             "[]",
+            // Who wrote a message (`author`), as v2 writes it, one a newer
+            // fx could write, and ones fx reads as a subagent's.
+            "{\"by\":\"user\"}",
+            "{\"by\":\"parent\"}",
+            "{\"by\":\"someone_new\"}",
+            "{\"by\":\"user\",\"by\":\"parent\"}",
+            "{\"by\":\"\\u0075ser\"}",
+            // A request's recovery record, in upper case, cleared, and one
+            // that is not hex.
+            "{\"record\":\"abababababababababababababababababababababababababababababababab\"}",
+            "{\"record\":\"ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB\"}",
+            "{\"record\":null}",
+            "{\"record\":\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz\"}",
+            // A bridge call's record, one with an outcome this fx doesn't
+            // know, and one with a name to refuse.
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"github.search\",\"outcome\":\"completed\"}",
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\",\"outcome\":\"teleported\"}",
+            "{\"call_id\":\"call-shell\",\"request_id\":\"req-1\",\"tool\":\"t\\u001b[2J\",\"outcome\":\"failed\"}",
+            // A cancelled command (D100), with a newer fx's extra field.
+            "{\"call_id\":\"call-cmd\",\"future\":1}",
+            // An edit's review rows, and ones to refuse.
+            "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}]}",
+            "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}",
+            "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"text\":\"\\ud800\"}]}",
+            // A continued turn's marker, and one fx reads as not extending.
+            "{\"extends\":true}",
+            "{\"extends\":\"yes\"}",
+            // A subagent report the history took.
+            "{\"child\":\"child-1\",\"work_id\":\"work-1\"}",
+            // A large piece's blob reference, and one a byte short.
+            "{\"$blob\":\"abababababababababababababababababababababababababababababababab\"}",
+            "{\"$blob\":\"abababababababababababababababababababababababababababababababa\"}",
         }) ++ @import("fuzz_corpus").session_conversation_piece.*),
     });
 }
@@ -8805,6 +8907,36 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
     if (try parseOwnResend(arena_state.allocator(), buffer[0..len])) |try_number| {
         try std.testing.expect(try_number > 1);
     }
+    const a = arena_state.allocator();
+    const data = buffer[0..len];
+    // An author item names a person only in JSON that reads; anything
+    // else is a subagent's.
+    if (try decodeAuthor(a, data) != .child) try std.testing.expect(try std.json.validate(a, data));
+    // A recovery record reads back the same from the form fx writes.
+    if (parseRecoveryRecord(data)) |record| {
+        try std.testing.expectEqual(record, parseRecoveryRecord(try recoveryRecordData(a, record)).?);
+    }
+    // A bridge call's record is one fx may show and could save again.
+    if (try decodeBridgeCall(a, data)) |record| {
+        try std.testing.expect(types.validBridgeCallRecord(record));
+        _ = try encodeBridgeCall(a, record);
+    }
+    // A cancelled command (D100) names one call, within the identity limit.
+    if (try decodeCancelledCommand(a, data)) |call_id| {
+        try std.testing.expect(call_id.len > 0 and call_id.len <= session_event.max_conversation_identity_bytes);
+    }
+    // An edit's review rows pass the checks a tool result's rows do, and a
+    // review fx refuses says why.
+    switch (try decodeFileReview(a, data)) {
+        .review => |review| try session_event.validateCommittedFileReview(review.call_id, review.lifecycle_id, review.rows),
+        .invalid => |reason| try std.testing.expect(reason.len > 0),
+    }
+    // A continued turn's marker extends it, and a subagent's report is
+    // taken, only in JSON that reads.
+    if (try continuedExtends(a, data)) try std.testing.expect(try std.json.validate(a, data));
+    if (try decodeChildReport(a, data) != null) try std.testing.expect(try std.json.validate(a, data));
+    // A blob reference is exactly the form a large piece's data takes.
+    if (blobRefOf(data)) |hash| try std.testing.expectEqualStrings(data, try blobRefData(a, hash));
     if (try decodeModelCall(arena_state.allocator(), buffer[0..len])) |record| {
         try std.testing.expect(types.validModelCallText(record.provider));
         try session_event.validateConversationEventShape(.{ .model_call = record }, session_event.conversation_schema_version);
@@ -8812,6 +8944,136 @@ fn fuzzConversationPiece(_: void, smith: *std.testing.Smith) !void {
             if (text) |value| try std.testing.expect(types.validModelCallText(value));
         }
     }
+}
+
+test "v2 session settings and compaction lines stay bounded under fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzSessionSetting, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "null",
+            "[]",
+            "{}",
+            // A title as v2 writes it, a fork's, an empty one, and text fx
+            // cannot show.
+            "\"Plan\"",
+            "\"Plan (fork)\"",
+            "\"\"",
+            "\"\\ud800\"",
+            // Arrays of numbers, which fx never writes: no text is read from them.
+            "{\"model\":[255]}",
+            "{\"summary\":[255],\"removed_turn_count\":2,\"compaction_count\":1}",
+            "[255]",
+            "[27,91,50,74]",
+            "[101,110]",
+            // A saved workspace.
+            "\"/w/sub\"",
+            // Preferences as fx writes them, with a child's instructions,
+            // and with fields this fx doesn't know or can't read.
+            "{\"provider\":\"gateway\",\"model\":\"anthropic/claude-opus-4.8\",\"effort\":\"auto\",\"fast_mode\":false}",
+            "{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"high\",\"fast_mode\":true,\"ultrafast_mode\":true,\"instructions\":\"be brief\"}",
+            "{\"provider\":\"gateway\",\"model\":\"m\",\"effort\":\"auto\",\"fast_mode\":false,\"instructions\":7,\"future\":1}",
+            // Conversation languages.
+            "\"en\"",
+            "\"pt-BR\"",
+            // Usage totals, and a value written before D92.
+            "{\"input_tokens\":1204,\"output_tokens\":188,\"cache_read_tokens\":0}",
+            "{\"input\":1}",
+            // A compaction's line, an older one, and one with a negative count.
+            "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"keep_from_turn\":3,\"keep_tool_steps\":1,\"keep_steering\":0}",
+            "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1}",
+            "{\"summary\":\"s\",\"removed_turn_count\":-1,\"compaction_count\":1}",
+            // A map's blob, and the names and digests a map blob holds.
+            "{\"map\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+            "{\"a/b.txt\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}",
+            // A conversion's v1 source, and one with a short fingerprint.
+            "{\"fingerprint\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\",\"left_out\":[],\"left_out_total\":0}",
+            "{\"fingerprint\":\"short\"}",
+            // Permission rules as fx writes them.
+            "{\"schema_version\":1,\"next_generation\":1,\"rules\":[]}",
+        }) ++ @import("fuzz_corpus").session_settings.*),
+    });
+}
+
+test "every saved input of the session_settings fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_settings);
+}
+
+/// Reads the bytes as every `set` value and `compacted` line a v2 reader
+/// decodes, as a resume, a fork, a listing and a conversion do. Results fx
+/// owns go through `std.testing.allocator`, so a decoder that leaks when it
+/// fails fails the test.
+fn fuzzSessionSetting(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const data = buffer[0..len];
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    // A title, a client prompt and a saved workspace are JSON text, so what
+    // fx shows of them is valid UTF-8.
+    if (try decodeOptionalTitle(a, data)) |title| try std.testing.expect(std.unicode.utf8ValidateSlice(title));
+    const workspace = try resolveSessionWorkspace(a, "/w", data);
+    try std.testing.expect(workspace.len > 0 and std.unicode.utf8ValidateSlice(workspace));
+    // The prefs value: the model a listing shows, the preferences a resume
+    // restores, and a child's instructions.
+    if (try savedModel(a, data)) |model| try std.testing.expect(std.unicode.utf8ValidateSlice(model));
+    if (decodePreferences(gpa, data)) |preferences| {
+        var owned = preferences;
+        owned.deinit(gpa);
+    } else |err| if (err == error.OutOfMemory) return err;
+    if (decodeInstructions(gpa, data)) |instructions| {
+        if (instructions) |text| gpa.free(text);
+    } else |err| if (err == error.OutOfMemory) return err;
+    // The permission rules a resume restores.
+    if (session_codec.decodePermissionState(gpa, data)) |permissions| {
+        var owned = permissions;
+        owned.deinit(gpa);
+    } else |err| if (err == error.OutOfMemory) return err;
+    // The language, the usage totals, and a compaction's summary.
+    if (decodeLanguage(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
+    if (decodeUsage(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
+    if (decodeCompacted(a, data)) |compacted| {
+        try std.testing.expect(std.unicode.utf8ValidateSlice(compacted.summary));
+    } else |err| if (err == error.OutOfMemory) return err;
+    // A moved session's or the compactor's map: the blob its value names,
+    // and the names and digests that blob holds.
+    if (decodeMapRef(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
+    if (decodeBlobMap(a, data)) |_| {} else |err| if (err == error.OutOfMemory) return err;
+    // A converted session's v1 source keeps its files or names its fingerprint.
+    if (try parseV1Source(a, data)) |source| try std.testing.expect(source.keeps() or source.fingerprint.len == 64);
+    // Every setting a resume restores at once. Each field in turn holds the
+    // bytes while the others hold settings fx writes, so each decode can
+    // fail after the ones before it succeeded, and the whole restore can
+    // succeed; a failure frees what the others decoded.
+    inline for (.{ "language", "title", "prefs", "permissions" }) |field| {
+        var state = try fuzzSavedState(a);
+        @field(state, field) = data;
+        if (settingsFrom(gpa, a, state)) |restored| {
+            var owned = restored;
+            owned.deinit(gpa);
+        } else |err| if (err == error.OutOfMemory) return err;
+    }
+}
+
+/// Settings in the form fx writes them, which `fuzzSessionSetting` keeps in
+/// every field of a restore but the one it fills.
+const fuzz_saved_settings = .{
+    .language = "\"en\"",
+    .title = "\"Plan\"",
+    .prefs = "{\"provider\":\"gateway\",\"model\":\"openai/gpt-5\",\"effort\":\"auto\",\"fast_mode\":false}",
+    .permissions = "{\"schema_version\":2,\"next_generation\":1,\"rules\":[]}",
+};
+
+/// `fuzz_saved_settings` as the state a resume reads, copied into `a`.
+fn fuzzSavedState(a: Allocator) !sm.State {
+    return .{
+        .language = try a.dupe(u8, fuzz_saved_settings.language),
+        .title = try a.dupe(u8, fuzz_saved_settings.title),
+        .prefs = try a.dupe(u8, fuzz_saved_settings.prefs),
+        .permissions = try a.dupe(u8, fuzz_saved_settings.permissions),
+    };
 }
 
 /// A user piece as v2 writes it: `session_event.ConversationUser` field for
@@ -8989,7 +9251,7 @@ fn decodeInstructions(alloc: Allocator, raw: []const u8) !?[]u8 {
 }
 
 fn decodeLanguage(arena: Allocator, raw: []const u8) !types.ConversationLanguage {
-    const tag = try json_decode.parseFromSliceLeaky([]const u8, arena, raw, .{});
+    const tag = try decodeSavedText(arena, raw);
     return session_codec.parseConversationLanguage(tag);
 }
 
@@ -9297,10 +9559,11 @@ test "a child opens under the id its parent names, and its parent folds its line
         try testing.expectEqualStrings("test-model", restored.preferences.?.model);
         try testing.expectEqual(@as(usize, 1), restored.history.len);
     }
-    // Children stay out of the session list.
+    // Children stay out of the session list, and the parent is what is left.
     var page = try t.store.manager.list(alloc, .all, null, 10);
     defer page.deinit();
     try testing.expectEqual(@as(usize, 1), page.items.len);
+    try testing.expectEqualStrings(parent.id(), page.items[0].id);
 }
 
 test "capture retention's catalog lists a child beside its parent (D98)" {
@@ -9572,6 +9835,105 @@ test "an author item a reader cannot read never counts as the user's" {
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "{\"by\":\"someone_new\"}"));
     try testing.expectEqual(types.MessageAuthor.child, try decodeAuthor(a, "not json"));
     try testing.expectEqualStrings("{\"by\":\"child\"}", try encodeAuthor(a, .child));
+}
+
+test "a recovery item and a blob reference read back from the form fx writes, and nothing else" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const record: [32]u8 = @splat(0xab);
+    const written = try recoveryRecordData(a, record);
+    try testing.expectEqualStrings("{\"record\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\"}", written);
+    try testing.expectEqual(record, parseRecoveryRecord(written).?);
+    try testing.expectEqual(@as(?[32]u8, null), parseRecoveryRecord("{\"record\":null}"));
+    try testing.expectEqual(@as(?[32]u8, null), parseRecoveryRecord(written[0 .. written.len - 1]));
+    const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expectEqualStrings(hash, blobRefOf(try blobRefData(a, hash)).?);
+    try testing.expectEqual(@as(?[]const u8, null), blobRefOf("{\"$blob\":\"" ++ hash[1..] ++ "\"}"));
+}
+
+test "a file review item reads as its checked rows, and one fx refuses says why" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const read = try decodeFileReview(a, "{\"call_id\":\"call-edit\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[{\"kind\":\"addition\",\"new_line\":3,\"text\":\"x = 1\"}],\"future\":1}");
+    try testing.expectEqualStrings("call-edit", read.review.call_id);
+    try testing.expectEqual(@as(usize, 1), read.review.rows.len);
+    try testing.expectEqualStrings("x = 1", read.review.rows[0].text);
+    // An empty call id fails its check; bytes that are not JSON fail to parse.
+    const unnamed = try decodeFileReview(a, "{\"call_id\":\"\",\"lifecycle_id\":{\"turn_id\":1,\"call_id\":\"call-edit\"},\"rows\":[]}");
+    try testing.expect(unnamed == .invalid and unnamed.invalid.len > 0);
+    const garbled = try decodeFileReview(a, "not json");
+    try testing.expect(garbled == .invalid and garbled.invalid.len > 0);
+}
+
+test "a saved title, workspace or language that is not a JSON string is not read as its bytes" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // An array of numbers is a typed parse's text too, and can hold bytes
+    // that are not UTF-8, or a terminal's escape sequence.
+    try testing.expect((try decodeOptionalTitle(a, "[255]")) == null);
+    try testing.expect((try decodeOptionalTitle(a, "[27,91,50,74]")) == null);
+    try testing.expectEqualStrings("Plan", (try decodeOptionalTitle(a, " \"Plan\"")).?);
+    try testing.expectEqualStrings("/w", try resolveSessionWorkspace(a, "/w", "[255]"));
+    try testing.expectEqualStrings("/w/sub", try resolveSessionWorkspace(a, "/w", "\"/w/sub\""));
+    try testing.expectError(error.UnexpectedToken, decodeLanguage(a, "[101,110]"));
+    _ = try decodeLanguage(a, "\"en\"");
+}
+
+test "the settings the session_settings fuzz target keeps are the ones fx writes, restore whole, and a failure on any one frees the rest" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings(fuzz_saved_settings.prefs, try encodePreferences(a, .{ .model = try a.dupe(u8, "openai/gpt-5"), .effort = .auto, .fast_mode = false }, null));
+    try testing.expectEqualStrings(fuzz_saved_settings.permissions, try session_codec.encodePermissionState(a, .{}));
+    var restored = try settingsFrom(testing.allocator, a, try fuzzSavedState(a));
+    defer restored.deinit(testing.allocator);
+    try testing.expectEqualStrings("Plan", restored.title.?);
+    try testing.expectEqualStrings("openai/gpt-5", restored.preferences.?.model);
+    try testing.expect(restored.permission_state != null);
+    // Each setting fx cannot read fails the restore after the ones before it
+    // decoded; the testing allocator finds anything left unfreed.
+    inline for (.{ "language", "title", "prefs", "permissions" }) |field| {
+        var state = try fuzzSavedState(a);
+        @field(state, field) = try a.dupe(u8, "[]");
+        if (settingsFrom(testing.allocator, a, state)) |read| {
+            var owned = read;
+            owned.deinit(testing.allocator);
+            return error.TestExpectedRefusal;
+        } else |_| {}
+    }
+}
+
+test "a session's usage, compaction and map values read as fx writes them" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const usage = try decodeUsage(a, "{\"input_tokens\":3,\"future\":1}");
+    try testing.expectEqual(@as(?u64, 3), usage.input_tokens);
+    try testing.expectEqual(@as(?u64, null), usage.output_tokens);
+    const compacted = try decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1}");
+    try testing.expectEqualStrings("s", compacted.summary);
+    try testing.expectEqual(@as(usize, 0), compacted.keep_tool_steps);
+    try testing.expectError(error.UnknownField, decodeCompacted(a, "{\"summary\":\"s\",\"removed_turn_count\":2,\"compaction_count\":1,\"future\":1}"));
+    const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    try testing.expectEqualStrings(hash, try decodeMapRef(a, "{\"map\":\"" ++ hash ++ "\",\"future\":1}"));
+    try testing.expectError(error.InvalidSessionFormat, decodeMapRef(a, "{\"mop\":1}"));
+    const map = try decodeBlobMap(a, "{\"a.txt\":\"" ++ hash ++ "\"}");
+    try testing.expectEqualStrings(hash, map.map.get("a.txt").?);
+    try testing.expectError(error.InvalidSessionFormat, decodeBlobMap(a, "[]"));
+}
+
+test "a child report item names its subagent and work, and one fx cannot read is null" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const report = (try decodeChildReport(a, "{\"child\":\"child-1\",\"work_id\":\"work-1\",\"future\":1}")).?;
+    try testing.expectEqualStrings("child-1", report.child);
+    try testing.expectEqualStrings("work-1", report.work_id);
+    try testing.expectEqual(@as(?ChildReportData, null), try decodeChildReport(a, "{\"child\":\"child-1\"}"));
+    try testing.expectEqual(@as(?ChildReportData, null), try decodeChildReport(a, "[]"));
 }
 
 test "a running tool call is saved once, and resume answers it as possibly run" {
@@ -18190,9 +18552,14 @@ test "the picker's listing tells v2's sessions first, before v1's folders, and t
     try testing.expectEqualStrings("v2-new", first.ids[0]);
     try testing.expectEqualStrings("v2-old", first.ids[1]);
     try testing.expectEqual(@as(usize, 3), list.items.len);
-    var has_v1 = false;
-    for (list.items) |summary| has_v1 = has_v1 or std.mem.eql(u8, summary.id, v1_id);
-    try testing.expect(has_v1);
+    // The merged list names v2's two and v1's one, each once.
+    for ([_][]const u8{ "v2-new", "v2-old", v1_id }) |id| {
+        var seen: usize = 0;
+        for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+            seen += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), seen);
+    }
 }
 
 test "-c says the remembered session cannot be read when v1's bookmark is not a file (D86)" {
@@ -18259,13 +18626,19 @@ test "the listing shows v1 roots, an empty one too, and never a child, by its fl
         list.deinit(alloc);
     }
     try testing.expectEqual(@as(usize, 3), list.items.len);
-    for (list.items) |summary| {
-        try testing.expect(std.mem.eql(u8, summary.id, plain) or std.mem.eql(u8, summary.id, empty) or std.mem.eql(u8, summary.id, family[0]));
+    for ([_][]const u8{ plain, empty, family[0] }) |id| {
+        var seen: usize = 0;
+        for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+            seen += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), seen);
     }
     const Listing = struct {
         fn run(failing: Allocator, home: []const u8) !void {
             var roots = try v1_conversion.listRoots(failing, home, null);
             defer roots.deinit(failing);
+            // The sweep's own oracle is that a failing allocator neither
+            // crashes nor leaks; the test above names these three sessions.
             try testing.expectEqual(@as(usize, 3), roots.summaries.items.len);
         }
     };
@@ -18357,6 +18730,13 @@ test "a FIFO in a v1 session never blocks the listing or its conversion, which r
             list.deinit(alloc);
         }
         try testing.expectEqual(@as(usize, 2), list.items.len);
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+                seen += 1;
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         try testing.expectError(error.InvalidSessionFormat, openConverted(&t, ids[1]));
         try testing.expect(V1Home.exists(&t, ids[1]));
         const s = try openConverted(&t, ids[0]);
@@ -19432,6 +19812,14 @@ test "a v1 folder whose kind cannot be told stays listed and is reported unreada
         list.deinit(alloc);
     }
     try testing.expectEqual(@as(usize, 2), list.items.len);
+    // Both are listed, the unreadable one included, each once.
+    for ([_][]const u8{ roots[0], v1_unknown_id }) |id| {
+        var seen: usize = 0;
+        for (list.items) |summary| if (std.mem.eql(u8, summary.id, id)) {
+            seen += 1;
+        };
+        try testing.expectEqual(@as(usize, 1), seen);
+    }
 
     var report = try convertAll(&t.store, alloc);
     defer report.deinit(alloc);

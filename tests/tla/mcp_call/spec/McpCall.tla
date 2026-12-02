@@ -8,8 +8,10 @@
 (*                                                                         *)
 (* Each core event is one action with the same name: Started, Stopped,     *)
 (* OwnerAdded, Follow, Unfollow, OwnerRemoved, Request, Authorized,        *)
-(* CallFinished, ReplyDone, and ClientGone. The environment acts through   *)
-(* the values those events carry and through Crash:                        *)
+(* CallFinished, ReplyDone, ClientGone, and QueueTimeout. An allowed       *)
+(* request waits its turn in the queue, first in first out, for one of     *)
+(* MaxInFlight calls. The environment acts through the values those events *)
+(* carry and through Crash:                                                *)
 (*   - a client can present any token: the current one, one revoked by a  *)
 (*     restart or a subagent's end, or a forged one, and any version;      *)
 (*   - every answer the shell owes can be late, duplicated, or name a      *)
@@ -28,7 +30,8 @@
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS
-    MaxInFlight,   \* requests the core holds at once, abandoned ones included
+    MaxInFlight,   \* calls in flight at once: calling, replying, abandoned_call
+    MaxEntries,    \* requests the core holds at once, in any stage
     MaxIds         \* the model's bound on requests per process
 
 Owners == {"main", "child"}
@@ -36,9 +39,11 @@ Tokens == {"t1", "t2"}
 Presented == Tokens \cup {"forged"}
 Versions == {1, 2}
 Ids == 0..(MaxIds - 1)
-Stages == {"authorizing", "calling", "replying", "abandoned_auth", "abandoned_call"}
-Outcomes == {"ok", "tool_error", "failed"}
-ReplyOutcomes == Outcomes \cup {"denied"}
+Stages == {"authorizing", "queued", "calling", "replying", "answering", "abandoned_auth", "abandoned_call"}
+\* busy: the call waited its deadline for room on its MCP server, which
+\* already ran its most calls, and never reached it.
+Outcomes == {"ok", "tool_error", "failed", "busy"}
+ReplyOutcomes == {"ok", "tool_error", "failed", "denied", "busy", "ended"}
 Reasons == {"closed", "unauthorized", "unsupported_version", "not_followed", "busy"}
 Drops == {"stale", "result_dropped", "reply_lost"}
 
@@ -61,7 +66,7 @@ Acts == [name: {"Init", "Stopped", "Crash"}]
         \cup [name: {"Authorized"}, id: Ids, allow: BOOLEAN]
         \cup [name: {"CallFinished"}, id: Ids, outcome: Outcomes]
         \cup [name: {"ReplyDone"}, id: Ids, delivered: BOOLEAN]
-        \cup [name: {"ClientGone"}, id: Ids]
+        \cup [name: {"ClientGone", "QueueTimeout"}, id: Ids]
 
 VARIABLES open, registered, followed, next, entries, out, act
 
@@ -79,16 +84,36 @@ TokenOwner(t) == IF \E r \in registered : r.token = t
                  ELSE "main"
 
 SetStage(i, s) == {IF e.id = i THEN [e EXCEPT !.stage = s] ELSE e : e \in entries}
+
+\* A call holds its result in memory from its start until its reply is
+\* written, and an abandoned call still runs, so these count against
+\* MaxInFlight. A short answer (a denial, a busy or ended refusal) does not.
+InFlightStages == {"calling", "replying", "abandoned_call"}
+InFlightCount(E) == Cardinality({e \in E : e.stage \in InFlightStages})
+\* `promote`: the lowest queued ids that fit in the room left, first in first out.
+PromotedIds(E) ==
+    LET q == {e.id : e \in {x \in E : x.stage = "queued"}}
+        room == MaxInFlight - InFlightCount(E)
+    IN {i \in q : Cardinality({j \in q : j < i}) < room}
+Promote(E) == {IF e.id \in PromotedIds(E) THEN [e EXCEPT !.stage = "calling"] ELSE e : e \in E}
+CallsFor(E) == {[kind |-> "call", id |-> e.id, owner |-> e.owner] : e \in {x \in E : x.id \in PromotedIds(E)}}
+\* A step that frees room or queues a request ends by promoting.
+Settle(E, O) ==
+    /\ entries' = Promote(E)
+    /\ out' = O \cup CallsFor(E)
 Remove(i) == {e \in entries : e.id # i}
 Log(i, what) == [kind |-> "log", id |-> i, what |-> what]
 
 \* Work in flight is let go: a waiting prompt is withdrawn and a running call
-\* cancelled. Each keeps its slot until the shell reports it ended.
+\* cancelled. Each keeps its entry until the shell reports it ended. A request
+\* that waits for room ran nothing, and its client hears that it ended.
 Abandon(e) == CASE e.stage = "authorizing" -> [e EXCEPT !.stage = "abandoned_auth"]
                 [] e.stage = "calling" -> [e EXCEPT !.stage = "abandoned_call"]
+                [] e.stage = "queued" -> [e EXCEPT !.stage = "answering"]
                 [] OTHER -> e
 LetGo(e) == CASE e.stage = "authorizing" -> {[kind |-> "withdraw", id |-> e.id]}
               [] e.stage = "calling" -> {[kind |-> "cancel", id |-> e.id]}
+              [] e.stage = "queued" -> {[kind |-> "reply", id |-> e.id, outcome |-> "ended"]}
               [] OTHER -> {}
 AbandonAll(S) ==
     /\ entries' = {IF e \in S THEN Abandon(e) ELSE e : e \in entries}
@@ -102,7 +127,7 @@ FirstRefusal(t, v) ==
       [] t \notin InUse -> "unauthorized"
       [] v # 1 -> "unsupported_version"
       [] ~IsFollowed(TokenOwner(t)) -> "not_followed"
-      [] Cardinality(entries) >= MaxInFlight -> "busy"
+      [] Cardinality(entries) >= MaxEntries -> "busy"
       [] OTHER -> "none"
 
 Init ==
@@ -198,14 +223,14 @@ Request(t, v) ==
             /\ out' = {[kind |-> "authorize", id |-> e.id, owner |-> e.owner]}
             /\ UNCHANGED <<open, registered, followed>>
 
-\* The permission check answered.
+\* The permission check answered. An allowed request joins the queue, and
+\* runs at once only when it is first and a call fits.
 Authorized(i, allow) ==
     /\ act' = [name |-> "Authorized", id |-> i, allow |-> allow]
     /\ CASE Holds(i, {"authorizing"}) ->
               IF allow
-              THEN /\ entries' = SetStage(i, "calling")
-                   /\ out' = {[kind |-> "call", id |-> i, owner |-> Entry(i).owner]}
-              ELSE /\ entries' = SetStage(i, "replying")
+              THEN Settle(SetStage(i, "queued"), {})
+              ELSE /\ entries' = SetStage(i, "answering")
                    /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "denied"]}
          [] Holds(i, {"abandoned_auth"}) ->
               /\ entries' = Remove(i)
@@ -215,15 +240,15 @@ Authorized(i, allow) ==
               /\ out' = {Log(i, "stale")}
     /\ UNCHANGED <<open, registered, followed, next>>
 
-\* The MCP call ended. A call cancelled before it finished ends "failed".
+\* The MCP call ended. A call cancelled before it finished ends "failed",
+\* and one that never found room on its server ends "busy".
 CallFinished(i, o) ==
     /\ act' = [name |-> "CallFinished", id |-> i, outcome |-> o]
     /\ CASE Holds(i, {"calling"}) ->
               /\ entries' = SetStage(i, "replying")
               /\ out' = {[kind |-> "reply", id |-> i, outcome |-> o]}
          [] Holds(i, {"abandoned_call"}) ->
-              /\ entries' = Remove(i)
-              /\ out' = IF o = "failed" THEN {} ELSE {Log(i, "result_dropped")}
+              Settle(Remove(i), IF o \in {"failed", "busy"} THEN {} ELSE {Log(i, "result_dropped")})
          [] OTHER ->
               /\ entries' = entries
               /\ out' = {Log(i, "stale")}
@@ -232,9 +257,8 @@ CallFinished(i, o) ==
 \* The shell finished writing a reply, or could not.
 ReplyDone(i, delivered) ==
     /\ act' = [name |-> "ReplyDone", id |-> i, delivered |-> delivered]
-    /\ IF Holds(i, {"replying"})
-       THEN /\ entries' = Remove(i)
-            /\ out' = IF delivered THEN {} ELSE {Log(i, "reply_lost")}
+    /\ IF Holds(i, {"replying", "answering"})
+       THEN Settle(Remove(i), IF delivered THEN {} ELSE {Log(i, "reply_lost")})
        ELSE /\ entries' = entries
             /\ out' = {Log(i, "stale")}
     /\ UNCHANGED <<open, registered, followed, next>>
@@ -242,11 +266,26 @@ ReplyDone(i, delivered) ==
 \* The client's connection closed: the command ended or was cancelled.
 ClientGone(i) ==
     /\ act' = [name |-> "ClientGone", id |-> i]
-    /\ IF Holds(i, {"authorizing", "calling"})
-       THEN /\ entries' = {IF e.id = i THEN Abandon(e) ELSE e : e \in entries}
-            /\ out' = LetGo(Entry(i))
+    /\ CASE Holds(i, {"authorizing", "calling"}) ->
+              /\ entries' = {IF e.id = i THEN Abandon(e) ELSE e : e \in entries}
+              /\ out' = LetGo(Entry(i))
+         [] Holds(i, {"queued"}) ->
+              /\ entries' = Remove(i)
+              /\ out' = {}
+         [] OTHER ->
+              /\ entries' = entries
+              /\ out' = {}
+    /\ UNCHANGED <<open, registered, followed, next>>
+
+\* A request waited its full time for room: it ran nothing, and its client
+\* hears that fx is busy and why.
+QueueTimeout(i) ==
+    /\ act' = [name |-> "QueueTimeout", id |-> i]
+    /\ IF Holds(i, {"queued"})
+       THEN /\ entries' = SetStage(i, "answering")
+            /\ out' = {[kind |-> "reply", id |-> i, outcome |-> "busy"]}
        ELSE /\ entries' = entries
-            /\ out' = {}
+            /\ out' = {Log(i, "stale")}
     /\ UNCHANGED <<open, registered, followed, next>>
 
 \* The process dies; the next one starts from the core's zero state. Its
@@ -272,6 +311,7 @@ Next ==
     \/ \E i \in Ids, o \in Outcomes : CallFinished(i, o)
     \/ \E i \in Ids, d \in BOOLEAN : ReplyDone(i, d)
     \/ \E i \in Ids : ClientGone(i)
+    \/ \E i \in Ids : QueueTimeout(i)
     \/ Crash
 
 \* What the shell owes for each request it holds: a permission answer (a
@@ -279,8 +319,10 @@ Next ==
 \* cancelled call ends too), and the end of each reply it writes.
 Answer(i) == Holds(i, {"authorizing", "abandoned_auth"}) /\ \E a \in BOOLEAN : Authorized(i, a)
 Finish(i) == Holds(i, {"calling", "abandoned_call"}) /\ \E o \in Outcomes : CallFinished(i, o)
-Deliver(i) == Holds(i, {"replying"}) /\ \E d \in BOOLEAN : ReplyDone(i, d)
+Deliver(i) == Holds(i, {"replying", "answering"}) /\ \E d \in BOOLEAN : ReplyDone(i, d)
 
+\* The queue's deadline is not among them: room frees as calls end, so a
+\* queued request drains without it (Drained).
 Spec == Init /\ [][Next]_vars /\ \A i \in Ids : WF_vars(Answer(i)) /\ WF_vars(Finish(i)) /\ WF_vars(Deliver(i))
 
 -----------------------------------------------------------------------------
@@ -290,16 +332,19 @@ Spec == Init /\ [][Next]_vars /\ \A i \in Ids : WF_vars(Answer(i)) /\ WF_vars(Fi
 
 Live == {"authorizing", "calling"}
 Advances == {<<s, s>> : s \in Stages}
-            \cup {<<"authorizing", "calling">>, <<"authorizing", "replying">>,
-                  <<"authorizing", "abandoned_auth">>, <<"calling", "replying">>,
-                  <<"calling", "abandoned_call">>}
+            \cup {<<"authorizing", "queued">>, <<"authorizing", "calling">>, <<"authorizing", "answering">>,
+                  <<"authorizing", "abandoned_auth">>, <<"queued", "calling">>, <<"queued", "answering">>,
+                  <<"calling", "replying">>, <<"calling", "abandoned_call">>}
 \* The events whose arrival ends an entry, by the stage it ends from.
-Ends == {<<"Authorized", "abandoned_auth">>, <<"CallFinished", "abandoned_call">>, <<"ReplyDone", "replying">>}
+Ends == {<<"Authorized", "abandoned_auth">>, <<"CallFinished", "abandoned_call">>, <<"ReplyDone", "replying">>,
+         <<"ReplyDone", "answering">>, <<"ClientGone", "queued">>}
 \* The events each stage waits for.
 Expected == {<<"Authorized", "authorizing">>, <<"Authorized", "abandoned_auth">>,
              <<"CallFinished", "calling">>, <<"CallFinished", "abandoned_call">>,
-             <<"ReplyDone", "replying">>, <<"ClientGone", "authorizing">>, <<"ClientGone", "calling">>}
-IdEvents == {"Authorized", "CallFinished", "ReplyDone", "ClientGone"}
+             <<"ReplyDone", "replying">>, <<"ReplyDone", "answering">>,
+             <<"ClientGone", "authorizing">>, <<"ClientGone", "calling">>,
+             <<"ClientGone", "queued">>, <<"QueueTimeout", "queued">>}
+IdEvents == {"Authorized", "CallFinished", "ReplyDone", "ClientGone", "QueueTimeout"}
 
 TypeOK ==
     /\ open \in BOOLEAN
@@ -313,9 +358,10 @@ TypeOK ==
 \* L13: the table, the step's effects, and the registrations are bounded and
 \* keyed: one entry per id, one token per owner, one owner per token.
 Bounded ==
-    /\ Cardinality(entries) <= MaxInFlight
-    /\ Cardinality(out) <= MaxInFlight
-    /\ Cardinality(out) > 1 => act.name \in {"Stopped", "Unfollow", "OwnerRemoved"}
+    /\ Cardinality(entries) <= MaxEntries
+    /\ Cardinality({e \in entries : e.stage \in {"calling", "replying", "abandoned_call"}}) <= MaxInFlight
+    /\ Cardinality(out) <= MaxEntries
+    /\ Cardinality(out) > 1 => act.name \in {"Stopped", "Unfollow", "OwnerRemoved", "CallFinished", "ReplyDone"}
     /\ \A i \in EntryIds : Cardinality({e \in entries : e.id = i}) = 1
     /\ \A o \in Owners : Cardinality({r \in registered : r.owner = o}) <= 1
     /\ \A t \in Tokens : Cardinality({r \in registered : r.token = t}) <= 1
@@ -328,8 +374,9 @@ EffectsCarryEntryOwner ==
     \A e \in out : e.kind \in {"authorize", "call"} =>
         \E x \in entries : x.id = e.id /\ x.owner = e.owner
 
-\* L9: no prompt waits and no call runs for an owner whose token is revoked.
-LiveWorkHasOwner == \A x \in entries : x.stage \in Live => x.owner \in {r.owner : r \in registered}
+\* L9: no prompt waits, no call runs, and no request waits for room for an
+\* owner whose token is revoked.
+LiveWorkHasOwner == \A x \in entries : x.stage \in Live \cup {"queued"} => x.owner \in {r.owner : r \in registered}
 
 \* L10: a closed bridge holds no token and starts no prompt or call.
 ClosedIsQuiet == ~open => (registered = {} /\ followed = {} /\ \A e \in out : e.kind \notin {"authorize", "call"})
@@ -338,15 +385,15 @@ ClosedIsQuiet == ~open => (registered = {} /\ followed = {} /\ \A e \in out : e.
 CrashResets == act.name \in {"Init", "Crash"} => (~open /\ registered = {} /\ followed = {} /\ next = 0 /\ entries = {} /\ out = {})
 
 \* L1: a request is admitted only on an open bridge, with a token in force,
-\* the supported version, and a free slot. Its entry waits for the permission
-\* check, as the token's owner.
+\* the supported version, and room for one more entry. Its entry waits for
+\* the permission check, as the token's owner.
 AdmitOnlyValid ==
     [][\A i \in {e.id : e \in entries'} \ EntryIds :
           /\ act'.name = "Request"
           /\ open
           /\ \E r \in registered : r.token = act'.token
           /\ act'.version = 1
-          /\ Cardinality(entries) < MaxInFlight
+          /\ Cardinality(entries) < MaxEntries
           /\ \E e \in entries' : /\ e.id = i
                                  /\ e.stage = "authorizing"
                                  /\ \E r \in registered : r.token = act'.token /\ r.owner = e.owner]_vars
@@ -367,7 +414,7 @@ RefusalsAreQuiet ==
                 /\ (reason = "unauthorized") <=> (open /\ ~known)
                 /\ (reason = "unsupported_version") => (open /\ known /\ act'.version # 1)
                 /\ (reason = "not_followed") => (open /\ known /\ act'.version = 1 /\ ~ok_follow)
-                /\ (reason = "busy") => (open /\ known /\ act'.version = 1 /\ ok_follow /\ Cardinality(entries) >= MaxInFlight)]_vars
+                /\ (reason = "busy") => (open /\ known /\ act'.version = 1 /\ ok_follow /\ Cardinality(entries) >= MaxEntries)]_vars
 
 \* L3: each admission takes the next id, and only an admission or a new
 \* process moves it.
@@ -375,14 +422,16 @@ FreshIds ==
     [][/\ \A e \in out' : e.kind = "authorize" => (e.id = next /\ next' = next + 1 /\ e.id \notin EntryIds)
        /\ next' # next => (act'.name = "Crash" \/ \E e \in out' : e.kind = "authorize")]_vars
 
-\* L4: a call starts only when the permission check allows a request that is
-\* waiting for it, on that step, and the request moves to calling. With
-\* StagesOnlyAdvance and FreshIds, each request id runs at most one call.
-CallOnlyFromAuthorizing ==
+\* L4: a call starts only for a request the permission check allowed: on the
+\* allow itself, or later from the queue. The request moves to calling. With
+\* StagesOnlyAdvance and FreshIds, each request runs at most one call.
+CallOnlyWhenAllowed ==
     [][\A e \in out' : e.kind = "call" =>
-          /\ act'.name = "Authorized" /\ act'.id = e.id /\ act'.allow
-          /\ \E x \in entries : x.id = e.id /\ x.stage = "authorizing"
-          /\ \E y \in entries' : y.id = e.id /\ y.stage = "calling"]_vars
+          /\ \E y \in entries' : y.id = e.id /\ y.stage = "calling"
+          /\ \E x \in entries :
+                /\ x.id = e.id
+                /\ \/ x.stage = "queued"
+                   \/ x.stage = "authorizing" /\ act'.name = "Authorized" /\ act'.id = e.id /\ act'.allow]_vars
 
 \* L5: a request's stage only moves forward, its owner never changes, and it
 \* leaves the table only on the event that ends it, or with its process.
@@ -395,14 +444,17 @@ StagesOnlyAdvance ==
 \* once.
 OneReplyPerRequest ==
     [][\A e \in out' : e.kind = "reply" =>
-          /\ \E x \in entries : x.id = e.id /\ x.stage \in Live
-          /\ \E y \in entries' : y.id = e.id /\ y.stage = "replying"]_vars
+          /\ \E x \in entries : x.id = e.id /\ x.stage \in Live \cup {"queued"}
+          /\ \E y \in entries' : y.id = e.id /\ y.stage \in {"replying", "answering"}]_vars
 
-\* L7: the reply says what happened: the call's own outcome, or a denial.
+\* L7: the reply says what happened: the call's own outcome, a denial, a wait
+\* for room that ran out, or an end that let a waiting request go.
 ReplyMatchesOutcome ==
     [][\A e \in out' : e.kind = "reply" =>
           \/ act'.name = "CallFinished" /\ act'.id = e.id /\ e.outcome = act'.outcome
-          \/ act'.name = "Authorized" /\ act'.id = e.id /\ ~act'.allow /\ e.outcome = "denied"]_vars
+          \/ act'.name = "Authorized" /\ act'.id = e.id /\ ~act'.allow /\ e.outcome = "denied"
+          \/ act'.name = "QueueTimeout" /\ act'.id = e.id /\ e.outcome = "busy"
+          \/ act'.name \in {"Stopped", "OwnerRemoved", "Unfollow"} /\ e.outcome = "ended"]_vars
 
 \* L11: an answer for a request that is gone, or that its stage does not wait
 \* for (late, duplicated, or garbage), changes nothing and is logged. A
@@ -415,7 +467,7 @@ StaleIsQuiet ==
 \* L12: user data the core drops is logged with its request id: a result for
 \* a client that is gone, and a reply that could not be written.
 DroppedStateIsLogged ==
-    [][/\ (act'.name = "CallFinished" /\ act'.outcome # "failed" /\ \E x \in entries : x.id = act'.id /\ x.stage = "abandoned_call")
+    [][/\ (act'.name = "CallFinished" /\ act'.outcome \notin {"failed", "busy"} /\ \E x \in entries : x.id = act'.id /\ x.stage = "abandoned_call")
              => [kind |-> "log", id |-> act'.id, what |-> "result_dropped"] \in out'
        /\ (act'.name = "ReplyDone" /\ ~act'.delivered /\ \E x \in entries : x.id = act'.id /\ x.stage = "replying")
              => [kind |-> "log", id |-> act'.id, what |-> "reply_lost"] \in out']_vars
@@ -433,8 +485,39 @@ AdmitOnlyFollowed ==
 UnfollowKeepsOwner ==
     [][act'.name = "Unfollow" => registered' = registered]_vars
 
-\* L18: after Unfollow with cancel, no entry of that owner is authorizing or calling.
+\* L18: after Unfollow with cancel, no entry of that owner is authorizing,
+\* calling, or waiting for room.
 CancelLetsGo ==
     [][(act'.name = "Unfollow" /\ act'.owner # "main" /\ act'.cancel) =>
-          ~\E e \in entries' : e.owner = act'.owner /\ e.stage \in Live]_vars
+          ~\E e \in entries' : e.owner = act'.owner /\ e.stage \in Live \cup {"queued"}]_vars
+
+\* L19: first in first out: a request that starts its call never passes a
+\* queued request with a lower id, so no request jumps the queue.
+FifoPromotion ==
+    [][\A y \in entries' :
+          (y.stage = "calling" /\ ~\E x \in entries : x.id = y.id /\ x.stage = "calling")
+              => ~\E z \in entries' : z.stage = "queued" /\ z.id < y.id]_vars
+
+\* L20: room is never left idle while a request is queued.
+WorkConserving ==
+    (\E e \in entries : e.stage = "queued")
+        => Cardinality({e \in entries : e.stage \in {"calling", "replying", "abandoned_call"}}) = MaxInFlight
+
+\* L21: a request whose client left starts no more work: after ClientGone its
+\* entry no longer waits for a prompt, a call, or room.
+GoneLetsGo ==
+    [][act'.name = "ClientGone" =>
+          ~\E e \in entries' : e.id = act'.id /\ e.stage \in Live \cup {"queued"}]_vars
+
+-----------------------------------------------------------------------------
+\* MCQueue.cfg's environment. Its three entries let two requests wait at once,
+\* which FifoPromotion needs, and it keeps only the events that move the queue:
+\* the session's own valid requests, each answer the shell owes once, a
+\* disconnect at any stage, and the session's stop and start. MCMcpCall.cfg
+\* checks every other fault with two entries.
+QueueFocus ==
+    /\ act'.name \notin {"OwnerAdded", "Follow", "Unfollow", "OwnerRemoved", "Crash"}
+    /\ act'.name = "Request" => (act'.token \in InUse /\ act'.version = 1)
+    /\ act'.name \in IdEvents \ {"ClientGone"} =>
+           \E x \in entries : x.id = act'.id /\ <<act'.name, x.stage>> \in Expected
 =============================================================================
