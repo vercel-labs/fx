@@ -126,7 +126,7 @@ CloseIfLast(x) ==
 
 \* The two mutants of the last holder's close act on a standing their leaver read before the
 \* leave (ReadStanding), as two clients that end at once can.
-StaleMutant == Mutant \in {"holderKeepsOpen", "staleClose"}
+StaleMutant == Mutant \in {"holderKeepsOpen", "staleClose", "staleFollows"}
 
 \* The next queued prompt starts a turn, or the turn goes idle.
 StartNext(x) ==
@@ -181,7 +181,12 @@ CurrentOwnerLeave(c, kind) ==
 \* leaveKeepsQueue keeps a leaver's queue on an input end while another member remains.
 LeaveOwn(c, kind) ==
   LET rest == Without(s.members, c)
-      lastLeave == rest = <<>>
+      \* The mutant staleFollows is fx before the last leave decided by the members at that
+      \* moment: a leaver that read the session with another member leaves as a follower,
+      \* withdrawing its queued prompts, and then, with nobody left, closes at once unless it or
+      \* the turn's sender keeps (closeAllSessions, detachFollowerAt and releaseMembershipAt).
+      staleOthers == Mutant = "staleFollows" /\ kind = "input" /\ s.saw[c] = "others"
+      lastLeave == rest = <<>> /\ ~staleOthers
       cancelLast == lastLeave /\ s.turn = "running"
                     /\ (kind = "close" \/ (~(s.keep[c] \/ s.keep[s.turnSender]) /\ Mutant # "lastNoCancel"))
                     /\ (Mutant # "leftTurnRuns" \/ s.turnSender = c)
@@ -216,7 +221,12 @@ LeaveOwn(c, kind) ==
       \* session with another member only lets go of it, even when nobody is left. The mutant
       \* staleClose closes the session when its leaver read it with no other member, even when a
       \* client joined since.
-      x4 == IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
+      keepsAny == s.keep[c] \/ (s.turn = "running" /\ s.keep[s.turnSender])
+      x4 == IF staleOthers /\ rest = <<>> /\ ~keepsAny
+            THEN [x3 EXCEPT !.sess = FALSE, !.turn = "idle", !.turnSender = "none",
+                            !.queue = <<>>, !.lastLeft = {}, !.askOpen = FALSE, !.askTo = "none",
+                            !.askEnd = IF x3.askOpen THEN "denied" ELSE x3.askEnd]
+            ELSE IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
             ELSE IF Mutant = "staleClose" /\ s.saw[c] = "alone" THEN [x3 EXCEPT !.sess = FALSE]
             ELSE CloseIfLast(x3)
   IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"]]
@@ -406,6 +416,15 @@ LastLeaveStopsUnkeptTurn ==
          /\ s.turn = "running" /\ ~Queued(s, s.turnSender)
          /\ s'.turn = "running" /\ s'.turnSender = s.turnSender)
           => (s.conn[c] /\ ~s'.conn[c] /\ (s.keep[c] \/ s.keep[s.turnSender])) ]_s
+
+\* The last member's input end keeps its queued prompts: they stay as left work and run, or one
+\* of them starts in the step ("Keeping turns after a disconnect" in src/protocol/spec/sh-fx.md:
+\* with keep and without it, "the prompts it queued still run"). The last member is the one that
+\* leaves no member behind at that moment, whatever standing it read before.
+LastInputEndKeepsQueue ==
+  [][ \A c \in Clients :
+        (s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ ~s'.conn[c] /\ s'.procAlive /\ Queued(s, c))
+          => (Queued(s', c) \/ s'.turnSender = c) ]_s
 
 \* The last member's close ends every queued prompt in the session: its own, and those that an
 \* earlier last leave left to run. None is left, and none starts in the step ("Leaving a
