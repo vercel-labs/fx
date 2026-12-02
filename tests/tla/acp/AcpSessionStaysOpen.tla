@@ -39,16 +39,18 @@ Rules the model checks, in plain words:
   disconnect"): it stops the running turn, whoever started it, saved as
   interrupted, on a close, and on an input end unless the leaver or the turn's
   sender kept (handleCloseSession and closeSession, and runServer's end loop
-  with runningTurnKeeps and releaseMembershipAt, in src/acp/server.zig). A
-  close answers the leaver's own queued prompts as cancelled. After an input
-  end, its queued prompts still run, and a kept turn finishes first
-  (LastLeaveStopsUnkeptTurn).
+  with runningTurnKeeps and releaseMembershipAt, in src/acp/server.zig)
+  (LastLeaveStopsUnkeptTurn). A close ends all work in the session: it also
+  ends every queued prompt, the leaver's and those that an earlier last leave
+  left to run, as closeSession drains the whole line (LastCloseEndsQueuedWork).
+  After an input end, the queued prompts still run, and a kept turn finishes
+  first.
 - Left work: a leave that leaves a member behind never cancels or answers
   another client's turn or queued prompt (LeaveAffectsOnlyOwnInput). Left work
   is a turn or queued prompt that an earlier last leave left behind, or a
   running turn whose sender left while others remained.
 - A queued prompt that a last leave left behind leaves the queue only by
-  starting its turn.
+  starting its turn, or by a last close.
 - A join does not change the queue, so a join never removes left work.
 - The session closes once no member remains and no left work runs or waits.
   No other step closes it: the last holder's leave closes it, or, when left
@@ -170,8 +172,10 @@ CurrentOwnerLeave(c, kind) ==
 \* While another member remains, the leaver's queued prompts are withdrawn, and no turn is
 \* cancelled: the leaver's own running turn goes on. When the last member leaves, it cancels
 \* the running turn, whoever started it, on a close, and on an input end unless the leaver or
-\* the turn's sender kept; a close answers the leaver's queued prompts as cancelled, and after
-\* an input end they stay as left work. The mutant leftTurnRuns is the model before this rule:
+\* the turn's sender kept. A last close also ends every queued prompt, the leaver's and those
+\* that an earlier last leave left to run; after a last input end they stay as left work. The
+\* mutant lastCloseKeepsLeftWork withdraws only the closer's own on a last close, so a left
+\* prompt starts. The mutant leftTurnRuns is the model before the turn rule:
 \* the last leave cancels only the leaver's own turn. The mutant closeCancelsOthers cancels a
 \* running turn of another client on a close that leaves a member behind. The mutant
 \* leaveKeepsQueue keeps a leaver's queue on an input end while another member remains.
@@ -185,7 +189,8 @@ LeaveOwn(c, kind) ==
                      /\ s.turn = "running" /\ s.turnSender # c
       cancelRunning == cancelLast \/ cancelOther
       withdrawn == kind = "close" \/ (~lastLeave /\ Mutant # "leaveKeepsQueue")
-      q1 == IF withdrawn THEN Without(s.queue, c) ELSE s.queue
+      lastClose == lastLeave /\ kind = "close" /\ Mutant # "lastCloseKeepsLeftWork"
+      q1 == IF lastClose THEN <<>> ELSE IF withdrawn THEN Without(s.queue, c) ELSE s.queue
       left1 == Pruned(s.lastLeft, q1)
                \cup (IF lastLeave /\ kind = "input" /\ InQ(q1, c) THEN {c} ELSE {})
       x1 == [s EXCEPT !.members = rest,
@@ -368,10 +373,14 @@ LeftInputNeverRuns ==
            /\ s'.turn = "running" /\ s'.turnSender = d /\ s'.procAlive) ]_s
 
 \* The last member's leave: a queued prompt that it left behind leaves the queue only by
-\* starting its turn. A join, a leave or a close of another client does not remove it. The
-\* name is kept from the keep case that started the rule.
+\* starting its turn, or by a later last close, which ends all work (LastCloseEndsQueuedWork).
+\* A join, or a leave or a close that leaves a member behind, does not remove it. The name is
+\* kept from the keep case that started the rule.
+LastCloseStep == \E c \in Clients : s.members = <<c>> /\ s'.members = <<>> /\ s.conn[c] /\ s'.conn[c]
+
 LastKeepQueueRuns ==
-  [][ \A d \in Clients :
+  [][ LastCloseStep \/
+      \A d \in Clients :
         (d \in s.lastLeft /\ Queued(s, d) /\ ~Queued(s', d) /\ s'.procAlive)
           => s'.turnSender = d ]_s
 
