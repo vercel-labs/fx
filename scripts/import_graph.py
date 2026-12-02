@@ -33,14 +33,13 @@ import json
 import os
 import pathlib
 import posixpath
-import re
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 
 # Run as a script, this file still imports its neighbours as scripts.*.
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from scripts.check_libfx_boundary import BANNED, ROOTS  # noqa: E402
+from scripts.check_libfx_boundary import BANNED, IMPORT, ROOTS, code_of, string_value  # noqa: E402
 from scripts.unit_test_shards import IMPORTS_FILE  # noqa: E402
 
 LIBFX_ROOTS = tuple(sorted(ROOTS))
@@ -58,7 +57,6 @@ DOORS = {
     "src/core/recovery": "src/core/recovery/recovery.zig",
     "src/core/session_manager": "src/core/session_manager/api.zig",
 }
-IMPORT_PATTERN = re.compile(r'@import\("([^"]+\.zig)"\)')
 
 Edge = tuple[str, str]
 
@@ -74,33 +72,17 @@ def module_of(path: str) -> str | None:
     return None
 
 
-def code_part(line: str) -> str:
-    """The line up to its `//` comment or `\\\\` multiline string, if any."""
-    quote = ""
-    index = 0
-    while index < len(line):
-        char = line[index]
-        if quote:
-            if char == "\\":
-                index += 1
-            elif char == quote:
-                quote = ""
-        elif line.startswith("//", index) or line.startswith("\\\\", index):
-            return line[:index]
-        elif char in "\"'":
-            quote = char
-        index += 1
-    return line
-
-
 def import_targets(text: str) -> Iterator[str]:
-    for line in text.splitlines():
-        # code_part reads a line one character at a time, so skip the lines
-        # that cannot hold an import.
-        if "@import(" not in line:
-            continue
-        for match in IMPORT_PATTERN.finditer(code_part(line)):
-            yield match.group(1)
+    """Each `.zig` path that `text` imports, read as scripts/check_libfx_boundary.py reads it."""
+    if "@import(" not in text:
+        return
+    # code_of reads a line one character at a time; a line with no comment
+    # and no multiline string is all code.
+    code = "\n".join(code_of(line) if "//" in line or "\\\\" in line else line for line in text.splitlines())
+    for match in IMPORT.finditer(code):
+        name = string_value(match.group(1))
+        if name.endswith(".zig"):
+            yield name
 
 
 def zig_files(repo_root: pathlib.Path) -> list[str]:
