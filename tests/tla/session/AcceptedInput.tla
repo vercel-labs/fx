@@ -39,7 +39,7 @@ CONSTANTS
     MaxCrashes,   \* upper bound on process crashes
     MaxSwitches,  \* upper bound on session switches
     Design,       \* "current" | "a" | "a2" | "b"
-    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded"
+    Mutant        \* "none" | "a_two_lines" | "a_show_before_write" | "b_no_dedupe" | "a_withdraw_after_drop" | "a2_marker_later" | "a2_withdraw_before_composer" | "a2_handback_withdraws" | "a2_merge_withdraw_first" | "a2_waiting_unrecorded" | "a2_withdraw_unshown"
 
 ASSUME MaxPrompts \in Nat /\ MaxPrompts >= 1
 ASSUME MaxCrashes \in Nat
@@ -55,7 +55,8 @@ ASSUME Mutant \in {
     "a2_withdraw_before_composer",
     "a2_handback_withdraws",
     "a2_merge_withdraw_first",
-    "a2_waiting_unrecorded"
+    "a2_waiting_unrecorded",
+    "a2_withdraw_unshown"
 }
 
 Prompts == 1..MaxPrompts
@@ -97,14 +98,15 @@ VARIABLES
     inFlightWithdraw,       \* SUBSET Prompts: Mutant a_withdraw_after_drop pending write
     pendingRestoreWithdraw, \* Seq(Prompts): Design A2 restored ids awaiting withdrawn batch
     pendingRestoreComposer, \* Seq(Prompts): Mutant a2_withdraw_before_composer awaiting composer fill
-    mergedInto              \* [Prompts -> Prompts \cup {None}]: the record MergeGroup moved each id into
+    mergedInto,             \* [Prompts -> Prompts \cup {None}]: the record MergeGroup moved each id into
+    unshown                 \* SUBSET Prompts: restored ids whose notice never reached the client
 
 vars == <<
     memQueue, composer, log, pendingFile, delivered, screen, everShown,
     withdrawn, restoredToComposer, failedAccept, notices, turnOpen, crashed,
     inSession, afterRestart, submitted, acceptedOrder, crashes, switches,
     ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
-    pendingRestoreWithdraw, pendingRestoreComposer, mergedInto
+    pendingRestoreWithdraw, pendingRestoreComposer, mergedInto, unshown
 >>
 
 -----------------------------------------------------------------------------
@@ -185,6 +187,7 @@ TypeOK ==
     /\ pendingRestoreComposer \in Seq(Prompts)
     /\ Len(pendingRestoreComposer) <= MaxPrompts
     /\ mergedInto \in [Prompts -> Prompts \cup {None}]
+    /\ unshown \subseteq Prompts
 
 Init ==
     /\ memQueue = <<>>
@@ -213,6 +216,7 @@ Init ==
     /\ pendingRestoreWithdraw = <<>>
     /\ pendingRestoreComposer = <<>>
     /\ mergedInto = [id \in Prompts |-> None]
+    /\ unshown = {}
 
 -----------------------------------------------------------------------------
 (* Actions *)
@@ -743,6 +747,33 @@ FinishRestoreWithdraw ==
                    ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
                    pendingRestoreComposer>>
 
+(* fx acp's restore shows the restored ids in a notice, not in a composer.   *)
+(* When that notice cannot be sent, or is dropped for a closed client, they *)
+(* never reach the user. They stay accepted in the log with no withdrawn    *)
+(* record, so the next load restores them again (`src/acp/sessions.zig`     *)
+(* `notifyPendingAcceptedInputs`). The mutant a2_withdraw_unshown writes    *)
+(* the withdrawn batch anyway, as fx did before.                            *)
+RestoreShowFails ==
+    /\ ~crashed
+    /\ inSession
+    /\ inFlight.kind = "none"
+    /\ Design = "a2"
+    /\ pendingRestoreWithdraw # <<>>
+    /\ LET ids == Range(pendingRestoreWithdraw)
+       IN /\ composer' = SelectSeq(composer, LAMBDA e : e \notin ids)
+          /\ notices' = notices \ ids
+          /\ unshown' = unshown \cup ids
+    /\ log' = IF Mutant = "a2_withdraw_unshown"
+                THEN log \o [i \in 1..Len(pendingRestoreWithdraw) |->
+                                LogRec("withdrawn", "none", pendingRestoreWithdraw[i])]
+                ELSE log
+    /\ pendingRestoreWithdraw' = <<>>
+    /\ UNCHANGED <<memQueue, pendingFile, delivered, screen, everShown,
+                   withdrawn, restoredToComposer, failedAccept, turnOpen, crashed,
+                   inSession, afterRestart, submitted, acceptedOrder, crashes,
+                   switches, ambientTurns, inFlight, inFlightAccept, inFlightWithdraw,
+                   pendingRestoreComposer, mergedInto>>
+
 (* Mutant a2_withdraw_before_composer puts text into composer after writing *)
 (* withdrawn records.                                                       *)
 FinishRestoreComposer ==
@@ -782,8 +813,9 @@ InputNext ==
     \/ FinishRestoreComposer
 
 Next ==
-    \/ InputNext /\ UNCHANGED mergedInto
-    \/ \E new \in Prompts : MergeGroup(new)
+    \/ InputNext /\ UNCHANGED <<mergedInto, unshown>>
+    \/ \E new \in Prompts : MergeGroup(new) /\ UNCHANGED unshown
+    \/ RestoreShowFails
 
 Spec == Init /\ [][Next]_vars
 
@@ -794,10 +826,15 @@ Pending(id) == id \in MemIds \/ id \in Range(composer)
 Delivered(id) == delivered[id] > 0
 Withdrawn(id) == id \in withdrawn
 
+\* A restored id whose notice never reached the client stays accepted in the log, and the
+\* next load restores it.
+LogPending(id) == HasAccepted(log, id) /\ ~HasDelivered(log, id) /\ ~HasWithdrawn(log, id)
+
 \* An id MergeGroup replaced lives on in the record it moved into.
 RECURSIVE Covered(_)
 Covered(id) ==
     \/ Delivered(id) \/ Withdrawn(id) \/ Pending(id) \/ (id \in restoredToComposer)
+    \/ (id \in unshown /\ LogPending(id))
     \/ (mergedInto[id] # None /\ Covered(mergedInto[id]))
 
 \* Every id ever shown as accepted is, at every state after a Restart,

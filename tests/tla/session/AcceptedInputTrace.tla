@@ -103,9 +103,10 @@ Step(o) ==
             THEN FinishRestoreWithdraw
             ELSE ResumeSession /\ pendingRestoreWithdraw' = <<>>
 
-\* The TUI never merges prompts (MergeGroup is fx acp's).
+\* The TUI never merges prompts (MergeGroup is fx acp's), and its restore has no notice that
+\* can fail to reach a client (RestoreShowFails is fx acp's).
 TraceNext ==
-    /\ UNCHANGED mergedInto
+    /\ UNCHANGED <<mergedInto, unshown>>
     /\ k < Len(Observed)
     /\ \E o \in {Observed[k + 1]} :
          \/ (Precursor(o) /\ UNCHANGED k)
