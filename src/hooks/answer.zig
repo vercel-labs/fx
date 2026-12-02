@@ -91,6 +91,8 @@ pub const Outcome = struct {
     ran: usize = 0,
     /// How many hooks did not start because they changed since they were trusted.
     changed: usize = 0,
+    /// fx cancelled at least one of the run's hooks, so the run has no decision of its own.
+    cancelled: bool = false,
 
     /// Frees every owned slice and the notices. The value is undefined afterwards.
     pub fn deinit(self: *Outcome, alloc: std.mem.Allocator) void {

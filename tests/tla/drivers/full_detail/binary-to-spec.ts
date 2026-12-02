@@ -179,6 +179,8 @@ async function isBehavior(dir: string, live: Item[], replay: Item[]): Promise<bo
       "    PinTop = FALSE",
       '    RecordsSaved = "always"',
       "    SplitFailures = TRUE",
+      "    FailedTextAbove = FALSE",
+      "    RowsAfterCancel = FALSE",
       "INIT Init",
       "NEXT Next",
       "CONSTRAINT OnObservedRun",

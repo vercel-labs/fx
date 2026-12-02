@@ -773,6 +773,10 @@ test "a toolbox call is carried as a run exactly when its decode reads a run" {
     });
 }
 
+test "every saved input of the toolbox_run_shape fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_run_shape);
+}
+
 /// A runner that describes `glob_files` only, for the search tests.
 const DescribingRunner = struct {
     fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {

@@ -18,7 +18,7 @@ import { ignoresFileModes } from "../../../e2e/file-modes";
 
 const { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } = await import(join(worktree, "tests", "e2e", "tmux-helpers.ts"));
 const { solidPng } = await import(join(worktree, "tests", "e2e", "fixtures", "image-encoding.ts"));
-const { copyV1Fixture, parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
+const { copyV1Fixture, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 const TIMEOUT = 60_000;
 // Tagged for image input, so images go to the model inline.
@@ -133,7 +133,7 @@ function observeRequest(body: string, s: string, asked: string[], sessionDir: st
 /// The session's user item `at`, the last by default: each image by how the
 /// item keeps it, and the blobs the item lists.
 function observeWrite(sessionDir: string, s: string, label: (d: string) => string, at = -1): Line {
-  const records: any[] = parseCompleteJsonlLines(readFileSync(join(sessionDir, "log.jsonl"), "utf8"));
+  const records: any[] = parseEndedJsonlLines(readFileSync(join(sessionDir, "log.jsonl"), "utf8"));
   const items = records.filter(line => line.kind === "item" && line.type === "user");
   const item = items.at(at);
   const refs: string[] = [], inline: string[] = [];

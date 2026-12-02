@@ -17,6 +17,7 @@ const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
@@ -1017,7 +1018,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
-    const payload = std.mem.trimEnd(u8, raw, " \t\r\n");
+    const payload = std.mem.trimEnd(u8, raw, schema.json_space);
     const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
         payload[0 .. payload.len - 1]
     else
@@ -1091,6 +1092,10 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
 
 test "an index record decodes or is refused on fuzzed bytes" {
     try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
+}
+
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_index_record);
 }
 
 const catalog_model_tests = struct {
@@ -1367,8 +1372,10 @@ const catalog_model_tests = struct {
         fault.next_write = .{ .keep = 0, .then = .fail };
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        // The listing still answers from the log it read.
+        // The listing still answers from the log it read, for the session it
+        // is about: a row count alone would let a wrong one pass.
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         try testing.expectEqual(truth.updated, page.items[0].updated_ms);
         try testing.expectEqual(truth.turns, page.items[0].turns);
         // The write failed, so the file still holds the stale line: the
@@ -1504,6 +1511,7 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 1), page.items.len);
+        try testing.expectEqualStrings(id, page.items[0].id);
         // The damaged line is still there: the rewrite did not land.
         const after = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(after);
@@ -1513,6 +1521,7 @@ const catalog_model_tests = struct {
         var healed = try m.list(gpa, .all, null, 10);
         defer healed.deinit();
         try testing.expectEqual(@as(usize, 1), healed.items.len);
+        try testing.expectEqualStrings(id, healed.items[0].id);
         const rewritten = try tmp.dir.readFileAlloc(io, index_path, gpa, .limited(1 << 20));
         defer gpa.free(rewritten);
         try testing.expect(std.mem.find(u8, rewritten, "\"id\":\"abc\"") == null);

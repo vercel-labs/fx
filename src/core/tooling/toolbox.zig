@@ -917,3 +917,7 @@ test "toolbox menu stays bounded and well formed on fuzzed entries" {
         }) ++ @import("fuzz_corpus").toolbox_menu.*),
     });
 }
+
+test "every saved input of the toolbox_menu fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_menu);
+}

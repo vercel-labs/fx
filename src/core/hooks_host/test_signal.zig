@@ -5,6 +5,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const poll_once = @import("../shared/poll_once.zig");
 const signal_storm = @import("../shared/testing_signal_storm.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
 
@@ -18,6 +19,8 @@ const settle_poll_ms = 5;
 /// ProcessNotFound means gone. EPERM is polled again, up to `settle_max_polls`, and
 /// a group that still answers so after that is not gone. Any other answer is not gone.
 pub fn groupGone(group: std.posix.pid_t) bool {
+    // A group of 1 or less names no one group: negated, 1 would ask about every process of the user.
+    _ = testing_pid.group(group) catch return false;
     return groupGoneWith(LibcKill, group);
 }
 

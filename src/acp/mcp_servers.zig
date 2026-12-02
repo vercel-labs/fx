@@ -805,3 +805,7 @@ test "ACP MCP parser handles fuzzed request bytes" {
         }) ++ @import("fuzz_corpus").acp_mcp_servers.*),
     });
 }
+
+test "every saved input of the acp_mcp_servers fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_mcp_servers);
+}

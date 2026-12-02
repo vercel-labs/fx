@@ -182,7 +182,9 @@ fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool
 
 fn test_origin(value: []const u8) bool {
     if (!std.mem.startsWith(u8, value, "http://127.0.0.1:")) return false;
-    const port = std.fmt.parseInt(u16, value[17..], 10) catch return false;
+    const digits = value[17..];
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return false;
     return port >= 1024;
 }
 

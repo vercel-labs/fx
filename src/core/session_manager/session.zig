@@ -22,6 +22,7 @@ const log_mod = @import("log.zig");
 const fold = @import("fold.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 const trace = if (storage.hooks) @import("trace.zig") else struct {};
 
 const hooks = storage.hooks;
@@ -2167,12 +2168,13 @@ pub fn stateAt(env: *const Env, source: []const u8, at: ForkPoint) ForkError!fol
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     // A fork's own source's children before its fork point are not its own.
+    // Only line 1 sets the fork point; a later session_created does not.
     var fork_seq: u64 = 0;
     while (reader.next() catch |err| return mapRead(err)) |line| {
         const kind = line.header.kind orelse continue;
         _ = arena.reset(.retain_capacity);
         const body = schema.parseBody(arena.allocator(), kind, line.body()) catch |err| return corruptBody(err);
-        if (body == .session_created) {
+        if (line.header.seq == 1 and body == .session_created) {
             if (body.session_created.forked_from) |origin| fork_seq = origin.seq;
         }
         try fold.apply(gpa, &state, fork_seq, .{ .seq = line.header.seq, .offset = line.offset, .body = body });
@@ -2520,7 +2522,8 @@ fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8))
     defer arena.deinit();
     const first = (reader.next() catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return,
+        error.Corrupt => return,
+        else => |io_err| return storage.ioFault(io_err),
     }) orelse return;
     if (first.header.kind != .session_created) return;
     const created = schema.parseBody(arena.allocator(), .session_created, first.body()) catch |err| switch (err) {
@@ -2531,7 +2534,9 @@ fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8))
     while (true) {
         const line = (reader.next() catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => break, // a damaged log still deletes; its later children are not found
+            error.Corrupt => break, // a damaged log still deletes; its later children are not found
+            // A read fault is not a damaged log: the delete fails, so no child is orphaned.
+            else => |io_err| return storage.ioFault(io_err),
         }) orelse break;
         if (line.header.kind != .child_spawned or line.header.seq <= fork_seq) continue;
         _ = arena.reset(.retain_capacity);
@@ -2700,7 +2705,9 @@ pub fn verifySession(env: *const Env, id_: []const u8, options: VerifyOptions) O
             if (!try blobs.whole(gpa, hash)) result.bad_blobs += 1;
         }
         switch (body) {
-            .session_created => |c| fork_seq = if (c.forked_from) |o| o.seq else 0,
+            .session_created => |c| if (line.header.seq == 1) {
+                fork_seq = if (c.forked_from) |o| o.seq else 0;
+            },
             .snapshot => |snap| {
                 var decoded = fold.decodeState(gpa, arena.allocator(), snap.state) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
@@ -3874,6 +3881,61 @@ const session_tests = struct {
         try testing.expectEqual(@as(usize, 0), children.len);
     }
 
+    test "stateAt takes the fork point from line 1, so a later session_created does not count the source's child as the fork's" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const id = try closedRootId(&t);
+        defer gpa.free(id);
+        try writeRawLog(&t, id, &.{
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\",\"forked_from\":{\"id\":\"source\",\"seq\":5}" },
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\",\"forked_from\":{\"id\":\"source\",\"seq\":0}" },
+            .{ .kind = .turn_started, .body = ",\"turn\":1" },
+            .{ .kind = .child_spawned, .body = ",\"child\":\"kid\",\"work_id\":\"w1\"" },
+            .{ .kind = .turn_committed, .body = ",\"turn\":1" },
+        });
+        var state = try session_mod.stateAt(&t.env, id, .{ .turn = 1 });
+        defer state.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), state.children.items.len);
+    }
+
+    test "verifySession takes the fork point from line 1, so a later session_created does not move it" {
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const id = try closedRootId(&t);
+        defer gpa.free(id);
+        try writeRawLog(&t, id, &.{
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\",\"forked_from\":{\"id\":\"source\",\"seq\":5}" },
+            .{ .kind = .session_created, .body = ",\"id\":\"fork\",\"workspace\":\"/w\",\"role\":\"root\",\"host\":\"app\",\"forked_from\":{\"id\":\"source\",\"seq\":0}" },
+            .{ .kind = .turn_started, .body = ",\"turn\":1" },
+            .{ .kind = .child_spawned, .body = ",\"child\":\"kid\",\"work_id\":\"w1\"" },
+            .{ .kind = .snapshot, .body = ",\"covers_seq\":4,\"state\":{\"open_turn\":1,\"last_turn\":1,\"committed\":0,\"interrupted\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}" },
+        });
+        const verified = try session_mod.verifySession(&t.env, id, .{});
+        try testing.expectEqual(@as(?u64, null), verified.damaged_at);
+        try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
+    }
+
+    test "a read fault while collecting a parent's children fails the delete, and orphans no child" {
+        if (!hooks) return error.SkipZigTest;
+        var t: TestEnv = undefined;
+        t.init(.{});
+        defer t.deinit();
+        const made = try parentWithChild(&t, false);
+        defer gpa.free(made.parent);
+        defer gpa.free(made.kid);
+
+        t.fault.fail_error = error.Refused;
+        t.fault.fail_next_read = true;
+        try testing.expectError(error.AccessDenied, deleteWithoutIndex(&t.env, made.parent));
+        // The fault was one read: the parent and its child both still read back.
+        const parent_kinds = try t.kinds(made.parent);
+        defer gpa.free(parent_kinds);
+        const kid_kinds = try t.kinds(made.kid);
+        defer gpa.free(kid_kinds);
+    }
+
     test "a fork point inside a fork's copied history offers the fork's copies, and a fork of the fork copies them again (D97)" {
         var t: TestEnv = undefined;
         t.init(.{});
@@ -4501,6 +4563,10 @@ const session_tests = struct {
 
     test "a child copy of a child log with arbitrary bytes after its lines never panics and copies whole lines (D97)" {
         try testing.fuzz({}, fuzzChildCopy, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_child_copy.*) });
+    }
+
+    test "every saved input of the session_child_copy fuzz target starts with the length of the bytes it holds" {
+        try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_child_copy);
     }
 
     fn fuzzChildCopy(_: void, smith: *testing.Smith) anyerror!void {

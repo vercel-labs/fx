@@ -6,6 +6,7 @@ const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const app_agent_runtime = @import("app_agent_runtime.zig");
 const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const app_hook_job_runtime = @import("app_hook_job_runtime.zig");
 const session_display_metadata = @import("../session/session_display_metadata.zig");
 const app_bootstrap_runtime = @import("app_bootstrap_runtime.zig");
 const io_mod = @import("../shared/io.zig");
@@ -21,6 +22,7 @@ const host = @import("../hosts/host.zig");
 const change_tracker_mod = @import("../workspace/change_tracker.zig");
 const command_router = @import("../slash_commands/command_router.zig");
 const copy_targets = @import("copy_targets.zig");
+const picker_state = @import("../input/picker_state.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const runner = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
@@ -42,7 +44,8 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
+// The on/off helpers the settings menu, the statusline, and the typed commands share
+// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
@@ -443,7 +446,8 @@ pub fn Handlers(comptime App: type) type {
             if (comptime !@hasField(App, "hook_job")) return;
             const output = app.hook_job.finished() orelse return;
             defer app.hook_job.finish();
-            try writeHookNotices(app, output.out, .neutral);
+            // A cancelled run has no result, so its output is not shown. Its errors and the cancel notice still are.
+            if (!output.cancelled) try writeHookNotices(app, output.out, .neutral);
             try writeHookNotices(app, output.err, .warning);
             if (output.cancelled) {
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = "/hook test was cancelled. Its hooks were stopped." }, true);
@@ -1470,11 +1474,11 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Gives back the draft that a Ctrl+P model picker flow set aside,
-        /// because another surface takes the composer. What the composer
-        /// still holds is the flow's query, or its effort or fast stage once
-        /// the catalog closed, so it is dropped, with a trace when there is
-        /// any. False when no Ctrl+P flow holds a draft.
-        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+        /// because the flow closes (`closeQueryMenus`). What the composer
+        /// still holds is the flow's effort or fast stage once the catalog
+        /// closed, so it is dropped, with a trace when there is any. False
+        /// when no Ctrl+P flow holds a draft.
+        fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
             if (app.input_runtime.model_picker_draft == null) return false;
@@ -1495,7 +1499,9 @@ pub fn Handlers(comptime App: type) type {
         /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
         /// `agent`'s session picker, whose row's open is dropped too
         /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. Every path
+        /// skill list is not one: its query is part of the draft. A Ctrl+P
+        /// flow, in its catalog or its inline stages, gives back the draft it
+        /// set aside, so no menu closed here leaves state behind. Every path
         /// that replaces such a menu closes it here. True when one closed.
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
@@ -1541,21 +1547,28 @@ pub fn Handlers(comptime App: type) type {
                     closed_count += 1;
                 }
             }
-            if (closed_count == 0) return false;
-            // Sized for all five names and their commas, so it always fits.
-            var names: [query_menu_names_max_len]u8 = undefined;
-            var len: usize = 0;
-            for (closed[0..closed_count], 0..) |menu, index| {
-                const name = @tagName(menu);
-                if (index > 0) {
-                    names[len] = ',';
-                    len += 1;
+            if (closed_count > 0) {
+                // Sized for all five names and their commas, so it always fits.
+                var names: [query_menu_names_max_len]u8 = undefined;
+                var len: usize = 0;
+                for (closed[0..closed_count], 0..) |menu, index| {
+                    const name = @tagName(menu);
+                    if (index > 0) {
+                        names[len] = ',';
+                        len += 1;
+                    }
+                    @memcpy(names[len..][0..name.len], name);
+                    len += name.len;
                 }
-                @memcpy(names[len..][0..name.len], name);
-                len += name.len;
+                clearClosedMenuQuery(app, reason, names[0..len]);
             }
-            clearClosedMenuQuery(app, reason, names[0..len]);
-            return true;
+            // A Ctrl+P flow lent the composer to the catalog or its inline
+            // effort and fast stages, so its draft comes back here, as Esc
+            // gives it back. Left set aside, the next key or paste would be
+            // dropped to restore it (`settleModelPickerDraft`), and Ctrl+C
+            // would back out of a flow that is no longer open.
+            const gave_back = giveBackShortcutModelPickerDraft(app, reason);
+            return closed_count > 0 or gave_back;
         }
 
         const query_menu_names_max_len = blk: {
@@ -1588,7 +1601,7 @@ pub fn Handlers(comptime App: type) type {
 
         fn commandCopyLast(ctx: *anyopaque, target: []const u8) !void {
             const app: *App = @ptrCast(@alignCast(ctx));
-            var buffer: [3][]const u8 = undefined;
+            var buffer: [picker_state.max_copy_replies][]const u8 = undefined;
             const replies = agents.screenAgentOf(app).session.copyReplies(&buffer);
             if (replies.len == 0) {
                 try app.writeDomainNotice(.{
@@ -2731,6 +2744,51 @@ test "quit command requests resume handoff before exit" {
     );
 }
 
+/// The parts of the App that `collectHookVerbFacts` reads and writes. `shown` joins every notice body with a newline.
+const HookJobFakeApp = struct {
+    alloc: std.mem.Allocator,
+    hook_job: app_hook_job_runtime.State = .{},
+    shell: struct { render_requests: RenderRequestsFake = .{} } = .{},
+    shown: std.ArrayList(u8) = .empty,
+
+    const RenderRequestsFake = struct {
+        fn request(_: *RenderRequestsFake, _: anytype) void {}
+    };
+
+    noinline fn writeDomainNotice(self: *HookJobFakeApp, notice: types.SemanticNotice, _: bool) !void {
+        try self.shown.appendSlice(self.alloc, notice.body);
+        try self.shown.append(self.alloc, '\n');
+    }
+
+    fn deinit(self: *HookJobFakeApp) void {
+        self.hook_job.deinit();
+        self.shown.deinit(self.alloc);
+    }
+};
+
+test "a /hook test whose cancel flag lands after its last check shows the cancel notice, not its result" {
+    const alloc = std.testing.allocator;
+    const waitFor = @import("../shared/testing_listener.zig").waitFor;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var app = HookJobFakeApp{ .alloc = alloc };
+    defer app.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try app.hook_job.start(home, home, true, &test_words);
+    const job = app.hook_job.job.?;
+    if (!waitFor(&job.done, 5000)) return error.JobDidNotFinish;
+    // The run printed its result, and Esc's flag arrives before the tick takes the job: the window the fix closes.
+    job.cancel.store(true, .seq_cst);
+    try std.testing.expect(std.mem.find(u8, app.hook_job.finished().?.out, "No hook matched") != null);
+
+    try Handlers(HookJobFakeApp).collectHookVerbFacts(&app);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "No hook matched") == null);
+    try std.testing.expect(std.mem.find(u8, app.shown.items, "/hook test was cancelled. Its hooks were stopped.") != null);
+}
+
 const ClipboardCommandFakeApp = struct {
     const CopyOutcome = enum {
         copied,
@@ -2741,7 +2799,7 @@ const ClipboardCommandFakeApp = struct {
     const Session = struct {
         replies: []const []const u8 = &.{},
 
-        fn copyReplies(self: *const Session, buffer: *[3][]const u8) []const []const u8 {
+        fn copyReplies(self: *const Session, buffer: [][]const u8) []const []const u8 {
             var count: usize = 0;
             var i = self.replies.len;
             while (i > 0 and count < buffer.len) {

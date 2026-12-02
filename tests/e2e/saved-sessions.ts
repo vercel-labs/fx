@@ -53,6 +53,15 @@ export function parseCompleteJsonlLines<T = LogLine>(text: string): T[] {
   return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter((line) => line.trim().length > 0).map((line) => JSON.parse(line));
 }
 
+/// The records of a log fx has stopped writing on its own. Unlike a live read or a read after a kill, a torn last line here is a bug in fx, so it throws.
+export function parseEndedJsonlLines<T = LogLine>(text: string): T[] {
+  if (text.length > 0 && !text.endsWith("\n")) {
+    const tail = text.slice(text.lastIndexOf("\n") + 1);
+    throw new Error(`torn last line in a log fx ended: ${JSON.stringify(tail.slice(0, 80))}`);
+  }
+  return parseCompleteJsonlLines<T>(text);
+}
+
 /// The first complete line of a JSONL text, parsed, or null while line 1 is still being written.
 export function firstCompleteJsonlLine<T = LogLine>(text: string): T | null {
   return parseCompleteJsonlLines<T>(text.slice(0, text.indexOf("\n") + 1))[0] ?? null;

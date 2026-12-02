@@ -3474,10 +3474,11 @@ fn signInFailure(buffer: []u8, why: mcp.auth.client.Failure, message: ?[]const u
         .internal_endpoint => "its sign-in server points at an internal address fx won't contact",
         .metadata_not_json => "its sign-in metadata isn't JSON",
     };
-    // Dots and every byte the terminal-safe encoding turns into a space, cut
-    // again after the 300-byte cut, so the words never end in " )".
+    // Every byte the terminal-safe encoding turns into a space, at either end,
+    // and dots at the end, cut again after the 300-byte cut, so the words
+    // never start with "( " or end in " )".
     const ends = "." ++ std.ascii.whitespace;
-    var said = std.mem.trimEnd(u8, message orelse return what, ends);
+    var said = std.mem.trimEnd(u8, std.mem.trimStart(u8, message orelse return what, &std.ascii.whitespace), ends);
     // At most 300 bytes of it, never inside a character.
     if (said.len > 300) {
         var end: usize = 300;
@@ -3594,7 +3595,10 @@ test "a failed sign-in says why in words, with the server's own" {
     inline for (.{ " ", "\x0b" }) |space| {
         try std.testing.expectEqualStrings("it didn't accept the sign-in (" ++ kept ++ ")", signInFailure(&buffer, .redemption, kept ++ space ++ "more words"));
     }
-    try std.testing.expectEqualStrings("it didn't accept the sign-in", signInFailure(&buffer, .redemption, text_utils.repeat(" ", 300) ++ "x"));
+    // So can the start, and the words after it are kept.
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (x)", signInFailure(&buffer, .redemption, text_utils.repeat(" ", 300) ++ "x"));
+    try std.testing.expectEqualStrings("it didn't accept the sign-in (invalid_grant)", signInFailure(&buffer, .redemption, " invalid_grant"));
+    try std.testing.expectEqualStrings("the sign-in page returned an error (access_denied)", signInFailure(&buffer, .response, "\x0baccess_denied"));
     try std.testing.expectEqualStrings("the answer that came back wasn't for this sign-in", signInFailure(&buffer, .mismatch, null));
     const long = text_utils.repeat("\xc3\xa9", 200);
     const said = signInFailure(&buffer, .redemption, long);
@@ -6244,6 +6248,10 @@ test "a failed call's error data is kept whole or cut at a character, within the
     try std.testing.fuzz({}, fuzzErrorData, .{
         .corpus = &(.{""} ++ @import("fuzz_corpus").mcp_error_data.*),
     });
+}
+
+test "every saved input of the mcp_error_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_error_data);
 }
 
 test "a session past the owner's key limit runs the extra server itself" {

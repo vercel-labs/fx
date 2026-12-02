@@ -1466,3 +1466,7 @@ test "a kept sign-out record parses or is refused on fuzzed bytes, and what pars
         }) ++ @import("fuzz_corpus").kept_sign_outs.*),
     });
 }
+
+test "every saved input of the kept_sign_outs fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_sign_outs);
+}

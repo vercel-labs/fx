@@ -1029,9 +1029,16 @@ test("a listing with a held index lock answers within one wait (D107, R2.3)", as
     const elapsed = Date.now() - started;
     expect(listed.code).toBe(0);
     expect(listed.stderr).toBe("");
-    // One refusal for the damaged line and both gone folders, not three.
+    // The session whose folder is there, and neither of the two whose folders
+    // are gone: a listing that answered with a gone one, or with the wrong
+    // one, would pass a count alone.
+    const parsed = JSON.parse(listed.stdout);
+    expect(parsed.count).toBe(1);
+    expect(parsed.sessions[0]?.id).toBe(ids[2]);
+    // One refusal for the damaged line and both gone folders, not three. And
+    // it did contend for the lock, so a listing that never waited cannot pass.
+    expect(elapsed).toBeGreaterThanOrEqual(1000);
     expect(elapsed).toBeLessThan(3000);
-    expect(JSON.parse(listed.stdout).count).toBe(1);
   } finally {
     holder?.kill("SIGKILL");
     gateway.stop();
@@ -1047,6 +1054,7 @@ test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals
     const created = await ask(fixture, gateway, ["A read-only index question."]);
     expect(created.code).toBe(0);
     expect(created.stderr).toBe("");
+    const id: string = JSON.parse(created.stdout).session_id;
     const indexPath = join(store, "index.jsonl");
     // A line the fold cannot read, which it would rewrite the index to drop.
     appendFileSync(indexPath, '{"op":"put","id":"unreadable","role":"root"}\n');
@@ -1054,17 +1062,24 @@ test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals
     chmodSync(indexPath, 0o400);
     chmodSync(store, 0o500);
 
-    // The listing reads what it has instead of failing.
+    // The listing reads what it has instead of failing, and it is the session
+    // that is really there: a count alone would let a wrong one pass.
     const listed = await command(fixture, gateway, ["sessions", "--json"]);
     expect(listed.code).toBe(0);
     expect(listed.stderr).toBe("");
-    expect(JSON.parse(listed.stdout).count).toBe(1);
+    const readOnly = JSON.parse(listed.stdout);
+    expect(readOnly.count).toBe(1);
+    expect(readOnly.sessions[0]?.id).toBe(id);
 
-    // Once the store can be written, the same listing drops the line.
+    // Once the store can be written, the same listing drops the line and still
+    // answers with that session.
     chmodSync(store, 0o700);
     chmodSync(indexPath, 0o600);
     const healed = await command(fixture, gateway, ["sessions", "--json"]);
     expect(healed.code).toBe(0);
+    const healedListing = JSON.parse(healed.stdout);
+    expect(healedListing.count).toBe(1);
+    expect(healedListing.sessions[0]?.id).toBe(id);
     expect(readFileSync(indexPath, "utf8")).not.toContain('"id":"unreadable"');
   } finally {
     // A failed ask can leave the profile missing, so restoring its modes must
@@ -4549,13 +4564,22 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
     expect(output.output).toContain("MAIN_STOPPED");
     // The stop refused the waiting request before it ended the turn: the trace
     // names the request it refused, and the unit test proves the worker read
-    // the reason. The call never returned a result, so nothing ran.
+    // the reason. The stop ends the child's turn only after the refusal, so a
+    // child that reads the refusal first saves it as the call's result; either
+    // way the call is refused with the stop's reason and nothing runs
+    // (`tests/tla/subagent/ParentApproval.tla` Stop).
     expect(readFileSync(trace, "utf8")).toMatch(/approval requests refused child=\S+ refused=1 gone=0 ids=\S+/);
     const lines = childLines(fixture.home, output.session_id);
-    const childLog = JSON.stringify(logLines(fixture.home, lines[0].child));
-    expect(childLog).toContain("call_child_shell");
-    expect(childLog).toContain("turn_interrupted");
-    expect(childLog).not.toContain("tool_result");
+    const childLog = logLines(fixture.home, lines[0].child);
+    expect(JSON.stringify(childLog)).toContain("call_child_shell");
+    expect(childLog.some((line) => line.kind === "turn_interrupted")).toBe(true);
+    for (const line of childLog as any[]) {
+      if (line.kind !== "item" || line.type !== "tool_result") continue;
+      expect(line.data.call_id).toBe("call_child_shell");
+      expect(line.data.status).toBe("failure");
+      expect(line.data.preview).toContain("tool_permission_denied");
+      expect(line.data.permission_feedback).toEqual(["Your parent stopped you before answering this request. Do not retry it."]);
+    }
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });

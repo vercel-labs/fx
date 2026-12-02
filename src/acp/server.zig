@@ -358,6 +358,8 @@ pub const ServerState = struct {
     cfg: Config,
     writer: jsonrpc.Writer,
     initialized: bool = false,
+    /// The refused `FX_GATEWAY_BASE_URL` warning, owned here, until the first session shows it.
+    gateway_base_url_warning: ?[]u8 = null,
     /// Selects fx's terminal or embedded base prompt for this connection.
     terminal_ui: bool = true,
     client_fs_read: bool = false,
@@ -460,6 +462,8 @@ pub const ServerState = struct {
 
     pub fn deinit(self: *ServerState) void {
         self.ending = true;
+        if (self.gateway_base_url_warning) |text| self.alloc.free(text);
+        self.gateway_base_url_warning = null;
         // Terminals end with this process. Ending them first also releases
         // an active prompt waiting on one.
         if (self.cfg.allowsNativeTools()) self.terminal_client.closeOwnedTerminals();
@@ -3873,6 +3877,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         );
     }
     for (startup.config_diagnostics) |diagnostic| {
+        if (diagnostic.cause == .refused_gateway_base_url) {
+            if (diagnostic.message) |text| {
+                const copy = try state.alloc.dupe(u8, text);
+                if (state.gateway_base_url_warning) |old| state.alloc.free(old);
+                state.gateway_base_url_warning = copy;
+            }
+        }
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
                 @tagName(diagnostic.layer),

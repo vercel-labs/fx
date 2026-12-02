@@ -1111,6 +1111,10 @@ test "paste_framing keeps its laws on fuzzed bytes" {
     });
 }
 
+test "every saved input of the paste_framing fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").paste_framing);
+}
+
 fn readTraceFileForTest(alloc: Allocator, path: []const u8) ![]u8 {
     var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
     defer file.close(io_mod.getIo());

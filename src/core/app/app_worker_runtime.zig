@@ -149,6 +149,9 @@ pub fn writeModelCallNotice(
         .tone = full_transcript_metadata.modelCallTone(record),
         .body = body.written(),
         .visibility = .full_only,
+        // The line can show well after the call settled, once fx knows
+        // what came of it; it keeps the call's time, as a resume shows it.
+        .at_ms = record.at_ms,
     });
 }
 
@@ -1703,7 +1706,6 @@ pub fn Runtime(comptime App: type) type {
                 _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
                 closed = true;
             }
-            if (app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason)) closed = true;
             return closed;
         }
 

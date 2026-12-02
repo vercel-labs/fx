@@ -136,7 +136,7 @@ pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runt
 
 /// The answer as the `result` object the model's envelope holds: its
 /// content, its structured content when it has one, and its error flag.
-fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
     var result: std.json.ObjectMap = .empty;
     try result.put(scratch, "content", try parseAnswerJson(scratch, options.content_json));
     if (options.structured_json) |structured| try result.put(scratch, "structuredContent", try parseAnswerJson(scratch, structured));
@@ -146,11 +146,30 @@ fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMe
 
 /// Numbers stay as the server wrote them, and a string that needs no
 /// unescaping stays in `json`.
-fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
+    // The result object wraps this value, so one level less keeps the whole result within the server limit
+    // that `checkCallResult` applies after the parse.
+    if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth - 1)) {
+        server_json_depth.traceRefused(.result);
+        return error.NestingTooDeep;
+    }
     return std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidEnvelope,
     };
+}
+
+test "fx mcp call's answer content past the server limit is refused before it parses, and content at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    const at = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    if (parseAnswerJson(failing.allocator(), past)) |_| return error.TestUnexpectedResult else |err| {
+        try std.testing.expectEqualStrings("NestingTooDeep", @errorName(err));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseAnswerJson(reached.allocator(), at));
 }
 
 /// The data `commandData` gives, in memory the caller owns.
@@ -2065,6 +2084,10 @@ test "an invalid-params cause keeps its laws on fuzzed messages" {
     });
 }
 
+test "every saved input of the mcp_invalid_params_cause fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_invalid_params_cause);
+}
+
 /// The fuzz target's smallest cap: room for the envelope and marker of a cut result.
 const fuzz_min_cap_bytes = 1024;
 /// A cap no fuzzed response reaches, for the whole envelope of a result.
@@ -2174,6 +2197,10 @@ test "the model's view of a tool result stays within its cap and drops only text
             text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
         }) ++ @import("fuzz_corpus").mcp_model_view.*),
     });
+}
+
+test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_model_view);
 }
 
 /// The first slice is a text. The second picks the cap, from its first two
@@ -2295,4 +2322,8 @@ test "a command's data is the data of the envelope that holds every content item
             text_utils.repeat("q", 2000),
         }) ++ @import("fuzz_corpus").mcp_command_data.*),
     });
+}
+
+test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_command_data);
 }

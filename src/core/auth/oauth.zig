@@ -167,7 +167,7 @@ pub fn pkceChallengeAlloc(alloc: Allocator, verifier: []const u8) ![]u8 {
 }
 
 pub fn isLoopbackHttpUrl(url: []const u8) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -1156,6 +1156,10 @@ test "an OAuth reply gives back no block that still holds its secrets on fuzzed 
             "\x00\x00\x08\x03\x02\x00",
         }) ++ @import("fuzz_corpus").oauth_reply_secrets.*),
     });
+}
+
+test "every saved input of the oauth_reply_secrets fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").oauth_reply_secrets);
 }
 
 /// Builds a reply from a fuzzed recipe, three bytes a field, in which only

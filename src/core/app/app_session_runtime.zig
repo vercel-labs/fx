@@ -13931,6 +13931,10 @@ test "session titles keep their rules on fuzzed input" {
     });
 }
 
+test "every saved input of the session_title fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_title);
+}
+
 fn fuzzSessionTitle(_: void, smith: *std.testing.Smith) !void {
     var bytes: [512]u8 = undefined;
     const raw = bytes[0..@intCast(smith.slice(&bytes))];

@@ -684,7 +684,11 @@ pub fn Bindings(comptime App: type) type {
             else
                 try app.shell.applyToolLifecycle(alloc, event);
             if (comptime @hasField(App, "workspace_root")) switch (event) {
-                .authoritative_started => |started| if (started.arguments_json) |arguments_json| {
+                // The row names the command that core's status line names,
+                // from the call's own arguments, as a resumed session does.
+                // A masked command never ends that line, so the row would
+                // keep the raw line.
+                .authoritative_started => |started| if (started.own_arguments_json orelse started.arguments_json) |arguments_json| {
                     var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| {
                         debug_trace.logf(
                             "ui_activity",
@@ -1940,11 +1944,9 @@ pub fn Bindings(comptime App: type) type {
                     // Main's own Ctrl+P picker already serves main's worker.
                     if (app.input_runtime.model_picker_draft != null and agent.role != .subagent) return;
                 }
-                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 // A hidden subagent's prompt takes the composer, so a Ctrl+P
-                // flow gives its draft back once its query is cleared above,
-                // as `openModelPickerForAgent` does.
-                _ = app_commands.Handlers(App).giveBackShortcutModelPickerDraft(app, reason);
+                // flow gives its draft back as its menus close.
+                input_completion_runtime.CompletionRuntime(App).closeComposerMenusForPicker(app, reason);
                 try provider_picker_runtime.Runtime(App).openGoogleApiKeyPrompt(app);
             }
         }

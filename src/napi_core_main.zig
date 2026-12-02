@@ -1000,7 +1000,7 @@ const CreateError = error{
 const max_provider_bytes = configured_provider.max_id_bytes;
 const max_configured_providers_bytes = 1024 * 1024;
 
-/// Reads the optional `provider` option: "gateway", "google", "codex", "grok", or the name
+/// Reads the optional `provider` option: a built-in provider's name, or the name
 /// of the provider that the `configuredProviders` option defines.
 fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provider.ProviderId {
     const alloc = std.heap.c_allocator;
@@ -1135,12 +1135,23 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     return runtime;
 }
 
+/// The `provider` option's error, naming the built-in providers in catalog order.
+const invalid_provider_message: [:0]const u8 = blk: {
+    var text: []const u8 = "provider must be ";
+    for (provider_catalog.provider_names, 0..) |name, index| {
+        text = text ++ (if (index == 0) "" else ", ") ++ "\"" ++ name ++ "\"";
+    }
+    text = text ++ " or a configured provider's name";
+    const terminated = text ++ "\x00";
+    break :blk terminated[0..text.len :0];
+};
+
 fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
     return switch (err) {
         error.JavaScriptException => null,
         error.TooManyRuntimes => throw(env, "LIBFX_NATIVE_LIMIT", "too many active native runtimes"),
         error.InvalidApiKey => throw(env, "LIBFX_INVALID_ARGUMENT", "apiKey is required and must be a bounded string"),
-        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "provider must be \"gateway\", \"google\", \"codex\", \"grok\" or a configured provider's name"),
+        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", invalid_provider_message.ptr),
         error.InvalidConfiguredProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "configuredProviders must validly define the selected provider, without credentials"),
         error.InvalidModel => throw(env, "LIBFX_INVALID_ARGUMENT", "model must be a bounded string"),
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),
