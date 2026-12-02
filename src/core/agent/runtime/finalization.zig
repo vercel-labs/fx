@@ -2,6 +2,7 @@ const std = @import("std");
 const hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const session_event = @import("../../session/session_event.zig");
 const deps_mod = @import("deps.zig");
 const execution_memory = @import("execution_memory.zig");
 const lifecycle_runtime = @import("lifecycle.zig");
@@ -76,6 +77,23 @@ pub const TurnFinalizationGuard = struct {
     /// whose clean record keeps the turn open for the next launch
     /// (`tests/tla/recovery/Resume.tla` Close).
     request_closed: bool = false,
+    /// Shows the Ctrl+O lines of the running step's calls that still wait,
+    /// so every line of the turn comes before its end, where a resume shows
+    /// them (`tests/tla/full_detail/FullDetailOrder.tla` ReplayMatchesSaved).
+    /// The step sets it while it runs (`orchestrator.zig` `CallRows`).
+    waiting_rows: ?WaitingRows = null,
+
+    pub const WaitingRows = struct {
+        ctx: *anyopaque,
+        show: *const fn (ctx: *anyopaque) void,
+    };
+
+    /// Shows the running step's Ctrl+O lines that still wait, if a step
+    /// runs (`waiting_rows`).
+    pub fn showWaitingRows(self: *TurnFinalizationGuard) void {
+        const rows = self.waiting_rows orelse return;
+        rows.show(rows.ctx);
+    }
 
     pub fn init(
         deps: *const AgentRuntimeDeps,
@@ -128,8 +146,14 @@ pub const TurnFinalizationGuard = struct {
     }
 
     /// Keeps a settled call's record for every later save of the turn. One
-    /// that can't be kept is traced and dropped: it only shows in Ctrl+O.
+    /// that can't be kept is traced and dropped: it only shows in Ctrl+O. A
+    /// record the session would not read back (a model ID it refuses) is one
+    /// of those, so the save never fails on it.
     pub fn recordModelCall(self: *TurnFinalizationGuard, record: types.ModelCallRecord) void {
+        if (!session_event.modelCallRecordReadable(record)) {
+            debug_trace.logf("agent", "model call record dropped turn={d} model_len={d} dropped=saved_call_record reason=session_would_not_read", .{ self.turn_id, record.model.len });
+            return;
+        }
         const owned = types.dupeModelCallRecord(self.lease_allocator, record) catch |err| {
             debug_trace.logf("agent", "model call record dropped turn={d} err={s} dropped=saved_call_record", .{ self.turn_id, @errorName(err) });
             return;
@@ -244,6 +268,7 @@ pub const TurnFinalizationGuard = struct {
             return;
         }
 
+        self.showWaitingRows();
         self.cleanup_agent_terminal_leases();
         // Decided before the report, since a prompt typed once the turn is
         // reported can join its ending as steering. The stops start after
@@ -517,6 +542,22 @@ test "a save that fails keeps the turn's call records, and the next save places 
     try std.testing.expectEqual(@as(usize, 1), saved.model_calls[0].after_tool_step_count);
 }
 
+test "a call record the session would not read back is not kept for a save" {
+    const alloc = std.testing.allocator;
+    var guard: TurnFinalizationGuard = .{
+        .deps = undefined,
+        .turn_id = 1,
+        .lifecycle = undefined,
+        .lease_allocator = alloc,
+        .compacted_execution = .{ .tool_steps = 1 },
+    };
+    defer guard.deinit();
+    guard.recordModelCall(.{ .at_ms = 1_000, .provider = "gateway", .model = "bad\x1b[2J" });
+    guard.recordModelCall(.{ .at_ms = 2_000, .provider = "gateway", .model = "m" });
+    try std.testing.expectEqual(@as(usize, 1), guard.model_calls.items.len);
+    try std.testing.expectEqualStrings("m", guard.model_calls.items[0].model);
+}
+
 test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTurn.input_id" {
     const support = @import("tests/support.zig");
     const alloc = std.testing.allocator;
@@ -529,6 +570,7 @@ test "eb03: finishAssistantTerminalWithExecution carries job.input_id to UserTur
     var summary = TurnSummaryAccumulator.init(0, "hello");
     var trace: PromptFinishTrace = .{ .ctx = .{} };
     const job: QueuedPrompt = .{
+        .author = .user,
         .turn_id = 7,
         .input_id = 88,
         .prompt = @constCast("hello"),

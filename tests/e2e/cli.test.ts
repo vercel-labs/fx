@@ -469,7 +469,7 @@ Options:
   --auto                         Automatically review unresolved permission requests
   --full-access                  Disable fx permission checks
   --yolo                         Alias for --full-access
-  --provider <name>              Override the model provider for this request (gateway, codex, grok, google, or a configured name)
+  --provider <name>              Override the model provider for this request (gateway, google, codex, grok, or a configured name)
   --model <id>                   Override the model for this request
   --effort <level>               Override the reasoning effort for this request
   --fast                         Enable Fast mode for this request when the model supports it
@@ -769,20 +769,30 @@ describe("cli: output errors", () => {
 });
 
 describe("cli: closed output pipe", () => {
-  // The reader exits at once, and the short sleep lets it go before fx
-  // writes, as `| head` leaves a pipe once it has read enough.
+  // stdout is a pipe whose read end is closed before fx starts, as `| head`
+  // leaves a pipe once it has read enough, so fx's first write always fails.
+  // The runner prints fx's exit status as a shell does: 128 plus the signal
+  // when a signal ended it.
+  const readerGoneRunner = [
+    "import os, subprocess, sys",
+    "r, w = os.pipe()",
+    "os.close(r)",
+    "p = subprocess.run(sys.argv[1:], stdin=subprocess.DEVNULL, stdout=w)",
+    "os.close(w)",
+    "print(128 - p.returncode if p.returncode < 0 else p.returncode)",
+  ].join("\n");
+
   async function runWithReaderGone(args: string[], env: Record<string, string | undefined>, cwd?: string) {
-    const statusPath = join(env.HOME!, "fx.status");
-    const proc = Bun.spawn(["sh", "-c", '(sleep 0.2; "$0" "$@"; echo $? > "$FX_STATUS_PATH") | true', FX_BIN, ...args], {
+    const proc = Bun.spawn(["python3", "-c", readerGoneRunner, FX_BIN, ...args], {
       cwd,
       stdin: "ignore",
-      stdout: "ignore",
+      stdout: "pipe",
       stderr: "pipe",
-      env: { ...env, FX_STATUS_PATH: statusPath },
+      env,
     });
-    const stderr = await new Response(proc.stderr).text();
-    await proc.exited;
-    return { status: Number(readFileSync(statusPath, "utf8").trim()), stderr };
+    const [status, stderr] = await Promise.all([new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
+    expect(await proc.exited).toBe(0);
+    return { status: Number(status.trim()), stderr };
   }
 
   test(
@@ -1936,6 +1946,7 @@ describe("cli: status", () => {
         expect(schema.$id).toBe("https://fx.sh/schemas/settings.json");
         expect(schema.additionalProperties).toBe(false);
         expect(schema.properties.fast_mode).toEqual({ description: "Use faster inference when the model supports it", type: "boolean" });
+        expect(schema.properties.provider.description).toBe("The service for model requests: gateway, google, codex, grok, or a name under providers");
         expect(schema.properties.permission_mode.enum).toEqual(["ask", "auto", "full-access", "yolo"]);
         expect(schema.properties.auto_compact_percent).toMatchObject({ type: "integer", minimum: 10, maximum: 80 });
         expect(schema.properties.statusLine).toBeUndefined();
@@ -2174,6 +2185,27 @@ describe("cli: status", () => {
       expect((await config("unset", key)).code).toBe(0);
       expect((await config("unset", "shortcuts.F8")).code).toBe(0);
       expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light" });
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("a hand-written refused shortcut is named at load and keeps the rest of the profile", async () => {
+    const home = mkdtempSync(join(tmpdir(), "fx-shortcut-refused-load-"));
+    try {
+      const profile = join(home, ".fx");
+      mkdirSync(profile);
+      const file = join(profile, "settings.json");
+      writeFileSync(file, JSON.stringify({ theme: "light", shortcuts: { "ctrl+u": "/permissions ask", "alt+m": "/model" } }));
+      const config = (...args: string[]) => runFx(["config", ...args], {
+        cwd: home, env: { ...NO_GATEWAY_AUTH, ...NO_SETTING_ENV, HOME: home, FX_HOME: profile },
+      });
+      const theme = await config("get", "theme");
+      expect([theme.code, theme.stdout.trim()]).toEqual([0, "light"]);
+      expect(theme.stderr).toContain("shortcuts.ctrl+u; /permissions ask is not available from shortcuts");
+      expect((await config("get", "shortcuts.alt+m")).code).toBe(1);
+      expect((await config("unset", "shortcuts.ctrl+u")).code).toBe(0);
+      expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ theme: "light", shortcuts: { "alt+m": "/model" } });
     } finally {
       rmSync(home, { recursive: true, force: true });
     }
@@ -4303,6 +4335,17 @@ describe("cli: logout", () => {
 
 describe("cli: setup", () => {
   test(
+    "fx --provider with a bad name lists the built-in providers, Google second",
+    async () => {
+      const r = await runFx(["--provider", "bad!", "ask", "hi"], { env: { ...NO_GATEWAY_AUTH } });
+      expect(r.code).toBe(2);
+      expect(r.stdout).toBe("");
+      expect(r.stderr.split("\n")[0]).toBe("fx: --provider accepts gateway, google, codex, grok, or a configured provider name");
+    },
+    TIMEOUT,
+  );
+
+  test(
     "fx setup is removed: it exits 2 and names fx login vercel --api-key",
     async () => {
       const r = await runFx(["setup", "--anything"], {
@@ -4329,7 +4372,7 @@ describe("cli: setup", () => {
       expect(noTerminal.code).toBe(1);
       expect(noTerminal.stderr).toBe("fx login: an interactive terminal is required to paste an API key\n");
 
-      const usage = "usage: fx login [vercel|codex|grok|google] [--api-key]\n";
+      const usage = "usage: fx login [vercel|google|codex|grok] [--api-key]\n";
       const cases: [string[], string][] = [
         [["login", "codex", "--api-key"], "fx login: --api-key works only with vercel or google\n"],
         [["login", "--bogus"], "fx login: unknown flag --bogus\n" + usage],
@@ -9139,7 +9182,7 @@ describe("cli: completion", () => {
     [["fx", "sessions", ""], "ls convert"],
     [["fx", "mcp", "add", "--g"], "--global"],
     [["fx", "usage", "--period", ""], "today 7d month"],
-    [["fx", "login", ""], "vercel codex grok google"],
+    [["fx", "login", ""], "vercel google codex grok"],
     [["fx", "completion", ""], "bash zsh fish"],
     [["fx", "-r", ""], "last"],
   ];
@@ -10500,7 +10543,9 @@ describe("cli: ask stream events", () => {
         const exitCode = await proc.exited;
         expect(exitCode).toBe(143);
         expect(proc.signalCode).toBe("SIGTERM");
-        expect(readFileSync(tracePath, "utf8")).toContain("stream result dropped reason=interrupted exit=143");
+        // SIGTERM closes fx: the closer saves the turn and ends fx by the signal
+        // (`tests/tla/recovery/HeadlessClose.tla` CloseResumes).
+        expect(readFileSync(tracePath, "utf8")).toContain("event=closing signal=15");
       } finally {
         proc.kill("SIGKILL");
         gateway.stop();
@@ -10630,7 +10675,7 @@ describe("cli: ask stream events", () => {
             [
               "sh",
               "-c",
-              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n 1 > "$FX_HEAD_OUT"; touch "$FX_HEAD_DONE")',
+              '("$0" "$@" 2>"$FX_ERR_PATH"; echo $? > "$FX_STATUS_PATH") | (head -n 1 > "$FX_HEAD_OUT"; exec <&-; touch "$FX_HEAD_DONE")',
               FX_BIN,
               "ask",
               "--stream-events",

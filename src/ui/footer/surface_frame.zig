@@ -1,5 +1,4 @@
 const std = @import("std");
-const activity_status = @import("../../core/output/activity_status.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const diff_mod = @import("../../core/output/diff.zig");
@@ -535,7 +534,7 @@ fn buildFooterSurfaceProjection(
     else if (show_auth_picker)
         .auth
     else if (show_model_query)
-        .model_stage
+        if (ctx.copy_query_active) .copy_stage else .model_stage
     else if (show_provider_query)
         .provider_stage
     else if (show_file_query)

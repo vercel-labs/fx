@@ -1197,6 +1197,27 @@ test "an instance's server filter allows the tools of its servers and refuses th
     try testing.expectEqual(@as(usize, 0), found.selected_tools.len);
 }
 
+test "a call that names no reader gets the model's envelope, not a command's data" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const configs = [_]mcp_contract.McpServerConfig{.{ .name = "fake", .command = f.server }};
+    var r: Runtime = undefined;
+    try r.start(testing.allocator, testing.io, &configs, &f.inherited, f.options());
+    defer r.deinit();
+    var c: Catalog = undefined;
+    try c.init(testing.allocator, testing.io, &r, .{});
+    defer c.deinit();
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    try testing.expect(c.hasTool("mcp_fake_echo", .unrestricted));
+    const result = (try c.callTool(a, "mcp_fake_echo", "{}", 4096, .{})).?;
+    try testing.expectEqual(tool_mcp_runtime.CallStatus.success, result.status);
+    try testing.expect(std.mem.startsWith(u8, result.model_output, "{\"server\":\"fake\","));
+}
+
 test "an MCP server's tools reach the model under fx's names" {
     var f: Fixture = undefined;
     try f.init();

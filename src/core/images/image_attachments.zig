@@ -12,6 +12,7 @@ const image_data = @import("image_data.zig");
 const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const png_downscale = @import("png_downscale.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
@@ -1223,6 +1224,10 @@ test "image placeholders in a message to a subagent keep their laws on fuzzed te
             "[Image #99999999999999999999] \xe2\x80\xae[Image #2]\x00",
         }) ++ @import("fuzz_corpus").subagent_image_names.*),
     });
+}
+
+test "every saved input of the subagent_image_names fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_image_names);
 }
 
 test "image placeholders keep their laws on seeded random text" {
@@ -5303,7 +5308,7 @@ const ChildClock = struct {
 fn childPid(pid_path: []const u8) ?std.posix.pid_t {
     var buf: [32]u8 = undefined;
     const text = std.Io.Dir.cwd().readFile(std.testing.io, pid_path, &buf) catch return null;
-    return std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, " \n"), 10) catch null;
+    return testing_pid.parse(text) catch null;
 }
 
 fn processAlive(pid: std.posix.pid_t) bool {

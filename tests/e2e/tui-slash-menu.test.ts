@@ -1045,6 +1045,71 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
     TEST_TIMEOUT,
   );
 
+  // The turn context's `model:` line is followed by the turn's provider, effort, and speed.
+  const TURN_CATALOG = [
+    {
+      id: "private-team/current-fast",
+      type: "language",
+      released: 300,
+      tags: ["reasoning", "tool-use"],
+      reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+      fast_options: [{ type: "toggle" }],
+      context_window: 200_000,
+    },
+  ];
+
+  function turnContextOf(body: string): string {
+    const request = JSON.parse(body) as { prompt: Array<{ content: unknown }> };
+    return request.prompt.map((message) => nestedText(message.content)).find((text) => text.includes("<fx-turn-context>")) ?? "";
+  }
+
+  test(
+    "the turn context names the turn's provider, effort, and speed in every request of the turn",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeFileSync(fixture.settingsPath, `${JSON.stringify({ effort: "high", fast_mode: true })}\n`);
+      gateway = startFakeGateway(
+        [
+          fakeShellRun("turn-context-probe", "echo TURN_CONTEXT_PROBE"),
+          fakeGatewayFinalText("TURN_CONTEXT_COMPLETE"),
+        ],
+        { models: TURN_CATALOG },
+      );
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-turn-context-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: "private-team/current-fast",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+        stderrPath: fixture.stderrPath,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendText("Review this change.");
+      await session.waitForPane((pane) => pane.includes("TURN_CONTEXT_COMPLETE") && turnSettled(pane), 15_000);
+
+      expect(gateway.requests).toHaveLength(2);
+      for (const request of gateway.requests) {
+        expect(turnContextOf(request.body)).toContain(
+          "model: private-team/current-fast\nprovider: gateway\neffort: high\nfast_mode: true\nultrafast_mode: false\nhome_directory: ",
+        );
+      }
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "linked workspace skill is visible and usable from the skills menu",
     async () => {
@@ -5280,6 +5345,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
   const ACTIVE_MODEL = "private-team/active-model";
   const TARGET_MODEL = "private-team/target-model";
   const CTRL_2 = ["1b", "5b", "35", "30", "3b", "35", "75"];
+  const CTRL_O = ["0f"];
   const CTRL_3 = ["1b", "5b", "35", "31", "3b", "35", "75"];
   const ALT_M = ["1b", "6d"];
   const TARGET_PRESET = { provider: "gateway", model: TARGET_MODEL, effort: "high", fast_mode: true };
@@ -5440,10 +5506,22 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     const before = readFileSync(fixture.settingsPath, "utf8");
     const fake = startFakeGateway([fakeGatewayFinalText("UNCHANGED")], { models: CATALOG });
     session = await openShell(fixture, fake);
-    await session.sendKeys("Up");
-    const pane = await session.waitForPane(
-      (screen) => screen.includes("not available from shortcuts") && hasEmptyComposer(screen), TIMEOUT,
+
+    // The refused command never loads: the startup footer counts the issue, and ctrl+o names the key and why.
+    await session.waitForPane((screen) => screen.includes("config: 1 configuration issue (ctrl+o to view)"), TIMEOUT);
+    await session.sendHexBytes(CTRL_O);
+    await session.waitForPane(
+      (screen) => screen.includes("invalid_shortcuts") && screen.includes("/permissions ask is not available from shortcuts"),
+      TIMEOUT,
     );
+    await session.sendKeys("Escape");
+    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("invalid_shortcuts"), TIMEOUT);
+
+    // The key does nothing: no command runs, no draft is staged, and the permission mode stays auto.
+    await session.sendKeys("Up");
+    const pane = await session.capturePane();
+    expect(hasEmptyComposer(pane)).toBe(true);
+    expect(pane).toContain("auto · active-model");
     expect(pane).not.toContain("/permissions ask");
     expect(fake.requests).toHaveLength(0);
     await session.sendKeys("Enter");
@@ -5451,6 +5529,26 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     await session.waitForPane((screen) => composerContains(screen, "still editing"), TIMEOUT);
     expect(fake.requests).toHaveLength(0);
     expect(readFileSync(fixture.settingsPath, "utf8")).toBe(before);
+  }, TEST_TIMEOUT);
+
+  test("a refused command edited in mid-session is named at the turn end, and the last map stays", async () => {
+    const fixture = createModelsMenuFixture();
+    writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/fast" } });
+    const fake = startFakeGateway([fakeGatewayFinalText("REFUSED_EDIT")], { models: CATALOG });
+    session = await openShell(fixture, fake);
+
+    // The refused command lands while fx runs; the next turn end reads it and keeps the map it had.
+    writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/fast", up: "/permissions ask" } });
+    await session.sendText("un pedido");
+    await session.waitForPane(replySettled("REFUSED_EDIT"), TIMEOUT);
+    // The notice wraps at 120 columns, so the check reads its named key, reason, and outcome separately.
+    await session.waitForPane(
+      (pane) =>
+        pane.includes('profile shortcut "up" is invalid; /permissions ask is not available from shortcuts;') &&
+        pane.includes("stay active"),
+      TIMEOUT,
+    );
+    expect(session.isAlive()).toBe(true);
   }, TEST_TIMEOUT);
 
   test(

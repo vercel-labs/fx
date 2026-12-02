@@ -1,6 +1,5 @@
 const std = @import("std");
 const toolbox = @import("../tooling/toolbox.zig");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const std_builtin = @import("builtin");
 const command_admission = @import("../permissions/command_admission.zig");
@@ -26,7 +25,6 @@ const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_set = @import("../gateway/provider_set.zig");
 const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
-const pathing = @import("../workspace/pathing.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const process_group = @import("../shared/process_group.zig");
@@ -39,6 +37,7 @@ const image_attachments = @import("../images/image_attachments.zig");
 const hooks = @import("../hooks/hooks.zig");
 const io_mod = @import("../shared/io.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
+const closer = @import("../agent/runtime/closer.zig");
 const select_watch = @import("../shared/select_watch.zig");
 const shell_snapshot = @import("../terminal/shell_snapshot.zig");
 const session_title_generation = @import("../session/session_title_generation.zig");
@@ -58,15 +57,11 @@ const cli_flags = @import("cli_flags.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
 const mcp_elicitation = @import("../mcp/elicitation.zig");
-const mcp_access_policy = @import("../mcp/access_policy.zig");
 const mcp_host = @import("../mcp_host/host.zig");
 const mcp_verbs = @import("../mcp_host/verbs.zig");
-const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mode_registry = @import("../modes/mode_registry.zig");
 const permission_auto_classifier = @import("../permissions/auto_classifier.zig");
 const prompt_policy = @import("../config/prompt_policy.zig");
-const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
-const permission_gate = @import("../permissions/permission_gate.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const permissions = @import("../permissions/permissions.zig");
 const recovery_policy = @import("../recovery/recovery.zig");
@@ -95,7 +90,6 @@ else
     struct {};
 const builtin_tools = @import("../../builtins/tools.zig");
 const shell_projection = @import("../../builtins/shell_projection.zig");
-const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_projection_mod = @import("../tooling/tool_projection.zig");
 const tool_admission = @import("../tooling/tool_admission.zig");
 const tool_args = @import("../tooling/tool_args.zig");
@@ -108,7 +102,6 @@ const tool_runtime = @import("../tooling/tool_runtime.zig");
 const sandbox_policy = @import("../runner/runner.zig");
 const host_target = @import("../hosts/target.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
-const tool_specs = @import("../tooling/tool_specs.zig");
 const web_fetch_runtime = @import("../tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("../tooling/web_search_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -144,40 +137,32 @@ const supports_headless_interrupt = switch (std_builtin.target.os.tag) {
 
 const HeadlessInterruptInstallError = error{HeadlessInterruptBusy};
 const headless_interrupt_exit_code: u8 = 130;
-const headless_termination_exit_code: u8 = 143;
 
+/// SIGINT is the user's Ctrl+C, which cancels the turn as Esc does. SIGTERM
+/// and SIGHUP close fx instead: the closer saves every request in flight
+/// marked clean and leaves the turn open for the next launch, then stops the
+/// hook groups and ends fx by the signal (`closer.zig`,
+/// `tests/tla/recovery/HeadlessClose.tla` CloseResumes, InterruptCancels).
 const headless_interrupt = if (supports_headless_interrupt) struct {
     var coordinator_mutex: std.Io.Mutex = .init;
     var coordinator_active = false;
     var cancel_requested = std.atomic.Value(bool).init(false);
-    var requested_signal = std.atomic.Value(u8).init(0);
     var test_after_reset_before_install: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
     var test_after_restore: if (std_builtin.is_test) ?*const fn () void else void =
         if (std_builtin.is_test) null else {};
 
-    fn handle(signal: std.posix.SIG) callconv(.c) void {
+    fn handle(_: std.posix.SIG) callconv(.c) void {
         // Stops the hook groups too, so a hook that runs after the cancel (SessionEnd) ends with the turn (R3.9).
         hooks_host.killLiveGroups();
-        _ = requested_signal.cmpxchgStrong(
-            0,
-            @intCast(@backingInt(signal)),
-            .seq_cst,
-            .seq_cst,
-        );
         cancel_requested.store(true, .seq_cst);
-    }
-
-    fn exitCode() u8 {
-        return switch (@as(std.posix.SIG, @fromBackingInt(@intCast(requested_signal.load(.seq_cst))))) {
-            std.posix.SIG.TERM => headless_termination_exit_code,
-            else => headless_interrupt_exit_code,
-        };
     }
 
     const Scope = struct {
         old_sigint_action: std.posix.Sigaction = undefined,
         old_sigterm_action: std.posix.Sigaction = undefined,
+        /// Null when SIGHUP started ignored and the install left it so.
+        old_sighup_action: ?std.posix.Sigaction = null,
         installed: bool = false,
 
         fn install(enabled: bool) HeadlessInterruptInstallError!Scope {
@@ -186,21 +171,35 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
             defer coordinator_mutex.unlock(io_mod.getIo());
             if (coordinator_active) return error.HeadlessInterruptBusy;
 
-            const action: std.posix.Sigaction = .{
+            const cancel_action: std.posix.Sigaction = .{
                 .handler = .{ .handler = handle },
                 .mask = std.posix.sigemptyset(),
                 .flags = 0,
             };
+            // Without the closer thread, fx still stops the hook groups and
+            // ends by the signal, but saves nothing marked clean.
+            const finish: closer.Finish = hooks_host.exitBySignal;
+            const close_action: std.posix.Sigaction = .{
+                .handler = .{ .handler = if (closer.start(finish)) closer.handler else finish },
+                .mask = std.posix.sigemptyset(),
+                .flags = 0,
+            };
             var scope = Scope{};
-            requested_signal.store(0, .seq_cst);
             cancel_requested.store(false, .seq_cst);
             if (std_builtin.is_test) {
                 if (test_after_reset_before_install) |hook| hook();
             }
-            std.posix.sigaction(std.posix.SIG.INT, &action, &scope.old_sigint_action);
-            std.posix.sigaction(std.posix.SIG.TERM, &action, &scope.old_sigterm_action);
-            // A hang-up has no turn to cancel: it stops the hook groups and ends the process (R3.9).
-            hooks_host.installExitSignals(&hooks_host.hangup_exit_signals);
+            std.posix.sigaction(std.posix.SIG.INT, &cancel_action, &scope.old_sigint_action);
+            std.posix.sigaction(std.posix.SIG.TERM, &close_action, &scope.old_sigterm_action);
+            // A parent that starts fx with SIGHUP ignored, as `nohup` does,
+            // expects fx not to take it.
+            var hup: std.posix.Sigaction = undefined;
+            std.posix.sigaction(std.posix.SIG.HUP, null, &hup);
+            if (hup.handler.handler != std.posix.SIG.IGN) {
+                var old_hup: std.posix.Sigaction = undefined;
+                std.posix.sigaction(std.posix.SIG.HUP, &close_action, &old_hup);
+                scope.old_sighup_action = old_hup;
+            }
             coordinator_active = true;
             scope.installed = true;
             return scope;
@@ -208,22 +207,25 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
 
         fn restore(self: *Scope, redeliver: bool) void {
             if (!self.installed) return;
+            // A run that ends while fx closes, such as one whose sign-in
+            // helper the closer stopped, waits here for the closer to end fx
+            // by the signal (`tests/tla/recovery/HeadlessClose.tla` Exit).
+            closer.holdWhileClosing();
             coordinator_mutex.lockUncancelable(io_mod.getIo());
             defer coordinator_mutex.unlock(io_mod.getIo());
             std.debug.assert(coordinator_active);
             std.posix.sigaction(std.posix.SIG.INT, &self.old_sigint_action, null);
             std.posix.sigaction(std.posix.SIG.TERM, &self.old_sigterm_action, null);
-            hooks_host.restoreExitSignals(&hooks_host.hangup_exit_signals);
+            if (self.old_sighup_action) |old| std.posix.sigaction(std.posix.SIG.HUP, &old, null);
             if (std_builtin.is_test) {
                 if (test_after_restore) |hook| hook();
             }
             if (redeliver and cancel_requested.load(.seq_cst)) {
-                const signal: std.posix.SIG = @fromBackingInt(@intCast(requested_signal.load(.seq_cst)));
                 // A cancelled sign-in helper may still be stopping in its own
                 // process group (`tests/tla/process_group/ProcessGroup.tla`
                 // `OwnerStop`).
                 process_group.stopAll();
-                _ = std.c.raise(signal);
+                _ = std.c.raise(std.posix.SIG.INT);
                 // A test's restored handler returns and the test binary goes
                 // on, so later tests must be able to start runs again.
                 if (std_builtin.is_test) process_group.resetStopForTest();
@@ -245,10 +247,6 @@ const headless_interrupt = if (supports_headless_interrupt) struct {
         }
     };
 } else struct {
-    fn exitCode() u8 {
-        return headless_interrupt_exit_code;
-    }
-
     const Scope = struct {
         fn install(_: bool) HeadlessInterruptInstallError!Scope {
             return .{};
@@ -1434,7 +1432,7 @@ fn selectAskOutputMode(opts: OutputModeOptions) OutputMode {
 }
 
 fn interruptStreamResultExitCode(stream_events: bool) u8 {
-    const code = headless_interrupt.exitCode();
+    const code = headless_interrupt_exit_code;
     if (stream_events) {
         debug_trace.logf("cli_ask", "stream result dropped reason=interrupted exit={d}", .{code});
     }
@@ -1765,7 +1763,7 @@ fn runWithParsedOptions(
     }
 
     return if (interrupt_scope.requested())
-        headless_interrupt.exitCode()
+        headless_interrupt_exit_code
     else
         result.exit_code;
 }
@@ -1946,7 +1944,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         var notice_writer: std.Io.Writer.Allocating = .init(alloc);
         defer notice_writer.deinit();
         if (diagnostic.note()) |text| {
-            try notice_writer.writer.print("fx ask: note: {s}", .{text});
+            const label: []const u8 = if (diagnostic.isWarning()) "warning" else "note";
+            try notice_writer.writer.print("fx ask: {s}: {s}", .{ label, text });
         } else {
             try notice_writer.writer.print(
                 "fx ask: config {s}: {s}",
@@ -2098,6 +2097,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .fast_mode = ctx.fast_mode,
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
+        presenter.?.command_rows = .{ .registry = ctx.toolRegistry(), .workspace_root = ctx.workspace_root };
         ctx.presenter = &presenter.?;
     }
 
@@ -2262,17 +2262,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     const context_history = try ctx.session.snapshotHistory(alloc);
     defer types.freeHistoryTurnSlice(alloc, context_history);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        ctx.session.agent.history.items,
-    );
-    defer alloc.free(root_user_intent_context);
     ctx.active_turn_id = debug_trace.nextTurnId();
     ctx.user_turn_id = ctx.active_turn_id;
 
     const job: worker_runtime.QueuedPrompt = .{
         .turn_id = ctx.active_turn_id,
+        // The user gave `fx ask` this prompt. A report's turn after it takes
+        // the report's author.
+        .author = .user,
         .prompt = owned_prompt,
         .images = current_images,
         .authorized_image_catalog = authorized_image_catalog,
@@ -2285,7 +2282,6 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .permission_mode = ctx.permission_mode,
         .history = context_history,
         .unversioned_history_count = ctx.session.unversionedHistoryEnd(),
-        .root_user_intent_context = root_user_intent_context,
         .grants = &.{},
         // process_queued_prompt is synchronous here; AskContext keeps the
         // immutable snapshot allocations alive for the whole call.
@@ -2696,7 +2692,6 @@ fn agentRuntimeDeps(ctx: *AskContext) agent_runtime.AgentRuntimeDeps {
         .release_agent_terminal_lease = releaseAgentTerminalLease,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
         .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
@@ -2937,12 +2932,6 @@ fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
     return tool_runtime.resolveUnselectedMcpTool(ctx.toolContext(), arena, name);
-}
-
-fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-    const texts = try validateToolCallTexts(raw_ctx, arena, call);
-    if (texts.display_output) |d| arena.free(d);
-    return texts.result;
 }
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -6286,12 +6275,14 @@ test "fx ask deps validate malformed registered calls" {
     const deps = agentRuntimeDeps(&ctx);
     try deps.finalize_turn(deps.ctx, 8, .completed, null);
     try std.testing.expectEqual(@as(usize, 0), ctx.worker.worker_events.items.len);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, alloc, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const texts = try validate(deps.ctx, alloc, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
     });
+    defer if (texts.display_output) |display| alloc.free(display);
+    const result = texts.result;
     defer alloc.free(result.failure);
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
 }
@@ -6353,12 +6344,12 @@ test "CLI prompt projection configures web search then blocks native execution" 
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
 
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const validation = try validate(deps.ctx, arena, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const validation = (try validate(deps.ctx, arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     {
         var live = try ctx.web_search_runtime.inputsSnapshot(alloc);
@@ -6580,12 +6571,14 @@ test "fx ask deps reject malformed native web_search calls" {
     defer ctx.deinit();
 
     const deps = agentRuntimeDeps(&ctx);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, alloc, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const texts = try validate(deps.ctx, alloc, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
     });
+    defer if (texts.display_output) |display| alloc.free(display);
+    const result = texts.result;
     defer alloc.free(result.failure);
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", result.failure);
 }
@@ -7504,6 +7497,7 @@ test "fx ask captures stop for the run's cancel, not for a subagent report that 
     // worker frees what it queues with `std.heap.c_allocator`.
     const queue_alloc = std.heap.c_allocator;
     try ctx.worker.admitInteractivePrompt(queue_alloc, .{
+        .author = .child,
         .prompt = try queue_alloc.dupe(u8, "report"),
         .images = &.{},
         .model = try queue_alloc.dupe(u8, "model"),
@@ -11135,11 +11129,11 @@ test "fx ask persists recovery checkpoints via save_recovery_record and append_t
         try deps.append_turn_piece.?(deps.ctx, .{
             .user = .{ .text = @constCast("resume me") },
             .execution = .{},
-            .recovery_record = .{ .save = rec1 },
+            .recovery_record = .{ .save = .{ .record = rec1 } },
         });
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
         try std.testing.expect(try save_rec(deps.ctx, .clear));
-        try std.testing.expect(try save_rec(deps.ctx, .{ .save = rec2 }));
+        try std.testing.expect(try save_rec(deps.ctx, .{ .save = .{ .record = rec2 } }));
     }
 
     var reopened_store = try session_adapter.Store.open(alloc, home);

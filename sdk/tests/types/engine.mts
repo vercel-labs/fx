@@ -297,7 +297,7 @@ export async function codexEngine(): Promise<FxEngine> {
   await createFxEngine({ apiKey, model, refreshLock: async (_info, refresh) => refresh() });
   // @ts-expect-error a Gateway engine needs apiKey
   await createFxEngine({ provider: "gateway", model });
-  // @ts-expect-error a provider named by string is Gateway, Codex or Grok
+  // @ts-expect-error a provider named by string is Gateway, Google, Codex or Grok
   await createFxEngine({ provider: "custom", apiKey, model });
   return engine;
 }

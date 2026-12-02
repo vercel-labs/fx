@@ -157,7 +157,7 @@
 //!   Then a `network_call` per retained call, oldest first: `at`, `model`,
 //!   `kind` (`gateway` for every model call, whatever its provider, or
 //!   `web_search` or `web_fetch_target`), `provider` (model calls only: the
-//!   provider the call went to, `gateway`, `codex`, `grok`, `google`, or a
+//!   provider the call went to, `gateway`, `google`, `codex`, `grok`, or a
 //!   custom connection's id), `source`, `error`, `status`, `duration_ms`,
 //!   `response_bytes`, `input_tokens`, `output_tokens`, `web_search_requests`
 //!   (web search calls
@@ -5980,6 +5980,10 @@ test "trace subagent records stay valid JSON lines and never show part of a plan
     });
 }
 
+test "every saved input of the subagent_task_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_task_line);
+}
+
 test "trace tool calls name why an MCP server refused the parameters" {
     diagnostics.resetForTest();
     defer diagnostics.resetForTest();
@@ -7912,6 +7916,10 @@ test "trace review and setup records stay valid JSON lines for fuzzed text" {
     });
 }
 
+test "every saved input of the trace_review_records fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_review_records);
+}
+
 test "trace log tail leaves out a line its read starts inside" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -8092,6 +8100,10 @@ test "trace records stay one valid JSON line for fuzzed text" {
             "AI_GATEWAY_API_KEY=abcdefghijklmnop exa_search \u{2028}",
         }) ++ @import("fuzz_corpus").trace_record_text.*),
     });
+}
+
+test "every saved input of the trace_record_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").trace_record_text);
 }
 
 test "trace stays well formed with every ring full and a long transcript" {

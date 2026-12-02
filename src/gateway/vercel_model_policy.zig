@@ -374,6 +374,10 @@ test "a model id binds its reasoning the same way in every form on fuzzed bytes"
     });
 }
 
+test "every saved input of the model_reasoning_binding fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").model_reasoning_binding);
+}
+
 /// Whether `model` takes OpenAI's `promptCacheOptions`: GPT-5.6 and later.
 pub fn takesPromptCacheOptions(model: []const u8) bool {
     const prefix = "openai/gpt-";

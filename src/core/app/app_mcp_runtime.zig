@@ -3,7 +3,6 @@ const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -24,6 +23,7 @@ const mod_registry = @import("../mods/registry.zig");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const tool_runtime = @import("../tooling/tool_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -844,6 +844,12 @@ pub const State = struct {
         return self.host_menu.active;
     }
 
+    /// Whether the open menu shows its server list, where Esc closes it,
+    /// and not a server's screen, where Esc goes back to the list.
+    pub fn hostMenuOnList(self: *const State) bool {
+        return self.host_menu.screen == .list;
+    }
+
     pub fn openHostMenu(self: *State) void {
         self.closeHostMenu();
         mcp_menu.open(&self.host_menu);
@@ -1410,16 +1416,17 @@ fn swapServerPid(f: *const fake_server.Fixture) ?std.posix.pid_t {
     return onePid(text);
 }
 
-/// The process id in `text` when it names one process. 0 names the test's own process group and -1 every process of
-/// the user, so a damaged pid file gives null and nothing is signalled.
+/// The process id in `text` when it names one process (`testing_pid.check`). 0 names the test's own process group,
+/// -1 every process of the user, and 1 the system's first process, so a damaged pid file gives null and nothing is
+/// signalled.
 fn onePid(text: []const u8) ?std.posix.pid_t {
     const pid = std.fmt.parseInt(std.posix.pid_t, text, 10) catch return null;
-    return if (pid > 0) pid else null;
+    return testing_pid.check(pid) catch null;
 }
 
 test "a swap test signals only a pid file that names one process" {
     try std.testing.expectEqual(@as(?std.posix.pid_t, 4242), onePid("4242"));
-    for ([_][]const u8{ "0", "-1", "-4242", "", "pid", "4242\n" }) |text| {
+    for ([_][]const u8{ "1", "0", "-1", "-4242", "", "pid", "4242\n" }) |text| {
         try std.testing.expectEqual(@as(?std.posix.pid_t, null), onePid(text));
     }
 }

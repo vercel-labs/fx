@@ -2705,18 +2705,20 @@ describe("effect-aware command permissions", () => {
       const stderrPath = join(root.root, "stderr.log");
       writeFileSync(stderrPath, "");
       installClipboardFixture(root, "#!/bin/sh\nexit 1\n");
-      // The command prints a token wider than the screen, then waits for the
-      // gate file this test creates after /trace, so /trace runs while its
-      // output is still live however slow the runner is.
+      // The command prints a token wider than the screen, says so with a
+      // file, then waits for the gate file this test creates after /trace,
+      // so /trace runs while its output is still live however slow the
+      // runner is.
       const tail = "A".repeat(80);
       const token = "ghp_" + tail;
+      const printed = join(root.workspace, "token-printed");
       const gate = join(root.workspace, "trace-go");
       const rootPrompt = "Run the long secret command.";
       const gateway = startDynamicFakeGateway(async (body) => {
         if (!body.includes(rootPrompt)) return finalText("unexpected request");
         if (!body.includes('"toolCallId":"trace_running_echo"')) {
           return toolCall(
-            `echo '${token}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
+            `echo '${token}'; touch '${printed}'; while [ ! -e '${gate}' ]; do sleep 0.1; done`,
             {},
             "trace_running_echo",
           );
@@ -2742,7 +2744,9 @@ describe("effect-aware command permissions", () => {
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText(rootPrompt);
       // The command is held open by the gate file, so the turn cannot end here.
-      await activeSession.waitForText("AAAAAA", 120_000);
+      // Its row names its programs, not the token in its text.
+      await waitForPath(printed);
+      await activeSession.waitForText("● Running echo", 120_000);
 
       await activeSession.sendText("/trace");
       await activeSession.waitForText(
@@ -2768,12 +2772,14 @@ describe("effect-aware command permissions", () => {
       expect(
         records.filter((record) => record.type === "tool_call" && record.call_id === "trace_running_echo"),
       ).toEqual([]);
-      // The live output was on screen, and its rows are written as [redacted].
+      // The screen held the running row, which names the command's programs
+      // and no part of the token. The tests above check that a secret the
+      // screen shows is written as [redacted].
       const renderer = records.find((record) => record.type === "renderer_state") as
         | { shadow_grid?: { visible_rows?: Array<{ row: number; text: string }> } }
         | undefined;
       const rows = renderer?.shadow_grid?.visible_rows ?? [];
-      expect(rows.some((row) => row.text.includes("[redacted]"))).toBe(true);
+      expect(rows.some((row) => row.text.includes("Running echo"))).toBe(true);
 
       // The checks above ran while the command waited, so let it finish now.
       writeFileSync(gate, "");

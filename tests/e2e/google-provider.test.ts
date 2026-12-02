@@ -599,7 +599,8 @@ describe("Google provider (Gemini API key)", () => {
     let proxy: Awaited<ReturnType<typeof startRefusingConnectProxy>> | undefined;
 
     // The real Gemini host name, answered by a local TLS server the proxy
-    // tunnels to: fx never resolves the name, so only the proxy can reach it.
+    // tunnels to: only this run's proxy reaches it, because it answers for the
+    // name, and nothing here touches the internet.
     const gemini = Bun.serve({
       hostname: "127.0.0.1",
       port: 0,

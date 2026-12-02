@@ -11,6 +11,7 @@ const json_decode = @import("../shared/json_decode.zig");
 const permissions = @import("permissions.zig");
 const review_record = @import("review_record.zig");
 const review_retry = @import("review_retry.zig");
+const stream_provider = @import("../agent/stream_provider.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -324,6 +325,8 @@ pub const PermissionRequestVerdict = union(enum) {
     /// A hook that changed since it was trusted did not run, so it did not deny the request: fx stops the
     /// request. The reason fx gives the model.
     stopped: []const u8,
+    /// The turn was cancelled while the hooks ran, so the request ends as a person's cancelled prompt does.
+    cancelled,
 };
 
 /// Asks the user's hooks about one permission prompt before a person sees it.
@@ -508,7 +511,26 @@ pub const TransportOutcome = union(enum) {
     /// (`review_retry.Retry`).
     failed: TransportFailure,
     cancelled,
+
+    /// How a send that ended on `err` ends, for every reviewer transport.
+    /// fx's own paths spell a cancel `Cancelled` and the proxy tunnel spells
+    /// it `Canceled`; either, or a cancel flag set by then, is a cancel and
+    /// never a failure that the person is asked about
+    /// (`tests/tla/auto_classifier/ReviewWait.tla` Esc). `network` is
+    /// `gateway_client.networkFailureCause(err)`.
+    pub fn ofSendError(err: anyerror, cancelled: bool, network: ?stream_provider.NetworkFailureCause) TransportOutcome {
+        if (cancelled or err == error.Cancelled or err == error.Canceled) return .cancelled;
+        return .{ .failed = TransportFailure.ofError(err, network) };
+    }
 };
+
+test "a send that ends on either spelling of cancel, or after Esc, is a cancel" {
+    try std.testing.expect(TransportOutcome.ofSendError(error.Cancelled, false, null) == .cancelled);
+    try std.testing.expect(TransportOutcome.ofSendError(error.Canceled, false, null) == .cancelled);
+    try std.testing.expect(TransportOutcome.ofSendError(error.ProxyAuthenticationRequired, true, null) == .cancelled);
+    try std.testing.expectEqual(TransportFailure.Kind.rejected, TransportOutcome.ofSendError(error.ProxyAuthenticationRequired, false, null).failed.kind);
+    try std.testing.expectEqual(TransportFailure.Kind.offline, TransportOutcome.ofSendError(error.ConnectionSetupTimedOut, false, .connectivity_lost).failed.kind);
+}
 
 /// The attempt log's result for a failed send.
 fn failedResult(failure: TransportFailure) AttemptLog.Result {
@@ -4740,6 +4762,10 @@ test "stored answer reads stay inside their limits and their text on fuzzed revi
     });
 }
 
+test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stored_answer_reads);
+}
+
 const fuzz_answers_json = "[{\"question\":\"Which branch?\",\"answer\":\"main\"},{\"question\":\"Delete fixtures?\",\"answer\":\"No, keep them\"}]";
 const fuzz_foreign_handle = "answers-2";
 const fuzz_max_text_bytes: usize = 70 * 1024;
@@ -5075,9 +5101,9 @@ fn checkProofForAllocationTest(alloc: std.mem.Allocator, arguments_json: []const
 }
 
 test "automatic review root context preserves secret-like user text" {
-    const context = try auto_classifier_context.buildCanonicalRootUserContext(
+    const context = try auto_classifier_context.forTurn(
         std.testing.allocator,
-        "Run the requested fixture with TOOL_DATA_TOKEN=literal-fixture-value.",
+        .{ .author = .user, .text = "Run the requested fixture with TOOL_DATA_TOKEN=literal-fixture-value." },
         &.{},
     );
     defer std.testing.allocator.free(context);
@@ -6406,6 +6432,10 @@ fn fuzzCommandEnvironmentEvidence(_: void, smith: *std.testing.Smith) anyerror!v
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const environment = fuzzedCommandEnvironment(input_buffer[0..input_len]);
     try expectCommandEnvironmentEvidence(std.testing.allocator, environment);
+}
+
+test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
 }
 
 test "command environment evidence keeps its lines on fuzzed shells" {

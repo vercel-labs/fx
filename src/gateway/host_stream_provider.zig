@@ -6,7 +6,6 @@ const vercel_protocol = @import("vercel_protocol.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
-const credential_authority = @import("../core/auth/credential_authority.zig");
 
 const Allocator = std.mem.Allocator;
 const max_error_body_bytes = 1024 * 1024;

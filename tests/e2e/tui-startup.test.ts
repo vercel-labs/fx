@@ -1133,6 +1133,8 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       );
       expect(picker).not.toContain("Connections");
       expect(picker).not.toContain("Credential source");
+      const providerRows = [...picker.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
+      expect(providerRows).toEqual(["vercel", "google", "codex", "grok"]);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => pane.includes("oauth") && pane.includes("api-key"),
@@ -1172,6 +1174,19 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       expect(initial).toContain("Sign in with Vercel");
       expect(initial).toContain("Add an API key");
       expect(initial).toContain("esc to set up later");
+      const choiceRows = initial
+        .split("\n")
+        .map((line) => line.replace(/^\s*›?\s*/, "").trimEnd())
+        .filter((line) => /^(Sign in with|Gemini API key|Add an API key)/.test(line))
+        .map((line) => line.replace(/\s{2,}.*$/, ""));
+      expect(choiceRows).toEqual([
+        "Sign in with Vercel",
+        "Sign in with Google (AI Ultra)",
+        "Gemini API key",
+        "Sign in with Codex",
+        "Sign in with Grok",
+        "Add an API key",
+      ]);
       expect(initial).not.toContain("Change team");
       expect(initial).not.toContain("Switch credential");
       expect(initial).not.toContain("Skip for now");

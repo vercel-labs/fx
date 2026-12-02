@@ -4643,8 +4643,6 @@ fn tmpDirOutsideRepositoryOrSkip(alloc: Allocator) !std.testing.TmpDir {
     return .{ .dir = dir, .parent_dir = parent_dir, .sub_path = sub_path };
 }
 
-extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
-
 fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []const u8) !void {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) {
         return error.SkipZigTest;
@@ -4658,7 +4656,7 @@ fn createTempFifoOrSkip(alloc: Allocator, tmp: *std.testing.TmpDir, sub_path: []
     defer alloc.free(path);
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path_z = try std.mem.printSentinel(&path_buf, "{s}", .{path}, 0);
-    if (mkfifo(path_z, 0o600) != 0) return error.SkipZigTest;
+    testing_fifo.makeFifo(path_z) catch return error.SkipZigTest;
 }
 
 fn openFileDescriptorCount() !usize {

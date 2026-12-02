@@ -13,6 +13,7 @@ const credentials = @import("credentials.zig");
 const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
+const testing_fifo = @import("../../shared/testing_fifo.zig");
 const stream = @import("stream.zig");
 const sync = @import("sync.zig");
 const transport = @import("transport.zig");
@@ -548,10 +549,18 @@ test "the bring-back archive decodes and writes only files whose names pass the 
     });
 }
 
+test "every saved input of the vercel_back_archive fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_archive);
+}
+
 test "a stderr note and a deferred path parse or are ignored, a deferred path survives its escaping, and an accepted name is clean, on fuzzed bytes" {
     try testing.fuzz({}, fuzzBackText, .{
         .corpus = &@import("fuzz_corpus").vercel_back_text.*,
     });
+}
+
+test "every saved input of the vercel_back_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_back_text);
 }
 
 test "a deferred path unescapes exactly, and a bad escape is refused (V9)" {
@@ -1211,7 +1220,11 @@ const Apply = struct {
         };
         if (!try hasExactName(parent, base)) return .case;
         if (mac.kind != .file) return .kept;
-        const mac_sha = try hashNamed(parent, base);
+        // A link or FIFO that appears after the kind check is kept too, as the check keeps one.
+        const mac_sha = hashNamed(parent, base) catch |err| switch (err) {
+            error.DurablePathUnsafe => return .kept,
+            else => return err,
+        };
         if (std.mem.eql(u8, &mac_sha, new_sha)) return .same;
         if (tracked) |found| {
             if (!std.mem.eql(u8, &mac_sha, found.sha256)) return .kept;
@@ -1309,7 +1322,8 @@ fn hasExactName(dir: std.Io.Dir, name: []const u8) !bool {
 /// The SHA-256 of a file's content, as lowercase hex, read in steps.
 fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
     const io = io_mod.getIo();
-    var file = try parent.openFile(io, name, .{});
+    // No link is followed, so a hash never reads a file outside the root, and a FIFO is refused without a wait.
+    var file = try io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow);
     defer file.close(io);
     var buffer: [io_buffer_bytes]u8 = undefined;
     var reader = file.reader(io, &buffer);
@@ -1326,6 +1340,34 @@ fn hashNamed(parent: std.Io.Dir, name: []const u8) ![64]u8 {
 }
 
 const testing = std.testing;
+
+test "FXC-2736: hashNamed hashes a regular file through the regular-file helper" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "plain", .data = "abc" });
+    const got = try hashNamed(tmp.dir, "plain");
+    const expected = shaHex("abc");
+    try testing.expectEqualStrings(&expected, &got);
+}
+
+test "FXC-2736: hashNamed refuses a FIFO at once, and its open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fifo = try arena.dupeSentinel(u8, try std.Io.Dir.path.join(arena, &.{ root, "fifo" }), 0);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+    const hashed = hashNamed(tmp.dir, "fifo");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try testing.expectError(error.DurablePathUnsafe, hashed);
+}
 
 test "FXC-2597: hashNamed hashes a file at each read chunk edge" {
     var tmp = testing.tmpDir(.{});

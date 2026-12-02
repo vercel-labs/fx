@@ -1,5 +1,4 @@
 const std = @import("std");
-const io_mod = @import("../shared/io.zig");
 const display_width = @import("../shared/display_width.zig");
 const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const list_window = @import("../shared/list_window.zig");

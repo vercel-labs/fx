@@ -15,6 +15,7 @@
 //! https://codeberg.org/ziglang/zig/issues/35294.
 
 const std = @import("std");
+const url_authority = @import("url_authority.zig");
 const builtin = @import("builtin");
 const io_mod = @import("io.zig");
 const signal_storm = @import("testing_signal_storm.zig");
@@ -87,8 +88,12 @@ fn parseInto(route: *Route, value: []const u8) Parsed {
         value
     else
         std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
+    // A bracketed host and an explicit port follow one rule, shared with the
+    // rest of fx: a port is digits, and `userinfo@` is not a port.
+    if (url_authority.bracketedAuthorityIsBad(url)) return .invalid;
     const uri = std.Uri.parse(url) catch return .invalid;
     const protocol = Protocol.fromUri(uri) orelse return .{ .unsupported_scheme = uri.scheme };
+    if (url_authority.authorityPortIsBad(url)) return .invalid;
     // TLS to the proxy itself would need TLS inside TLS for an HTTPS request,
     // which std cannot do.
     if (protocol == .tls) return .{ .unsupported_scheme = uri.scheme };
@@ -236,12 +241,21 @@ pub fn proxies() Proxies {
     return .{ .http = if (s.http.set) &s.http.proxy else null };
 }
 
+/// Whether `text` is one or more ASCII digits: what `std.fmt.parseInt` takes
+/// beyond the number itself, such as a sign or a separator, is not.
+pub fn allDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
 fn ipv4Loopback(host: []const u8) bool {
     var parts = std.mem.splitScalar(u8, host, '.');
     const first = parts.next() orelse return false;
     if (!std.mem.eql(u8, first, "127")) return false;
     var count: usize = 1;
     while (parts.next()) |part| : (count += 1) {
+        if (!allDigits(part)) return false;
         _ = std.fmt.parseInt(u8, part, 10) catch return false;
     }
     return count == 4;
@@ -550,10 +564,14 @@ fn readReplyHead(r: *std.Io.Reader, buf: []u8, wait: ?ByteWait) ReadHeadError![]
 fn replyStatus(head: []const u8) ?u16 {
     const line_end = std.mem.find(u8, head, "\r\n") orelse return null;
     const line = head[0..line_end];
-    if (!std.mem.startsWith(u8, line, "HTTP/1.")) return null;
-    var parts = std.mem.tokenizeScalar(u8, line, ' ');
-    _ = parts.next();
-    const code = parts.next() orelse return null;
+    // `HTTP/1.x` then one space then the code, as RFC 9112 writes a status
+    // line: `HTTP/1.junk` and a doubled space are not one.
+    if (line.len < 12) return null;
+    if (!std.mem.eql(u8, line[0..7], "HTTP/1.")) return null;
+    if (!std.ascii.isDigit(line[7])) return null;
+    if (line[8] != ' ') return null;
+    if (line.len > 12 and line[12] != ' ') return null;
+    const code = line[9..12];
     // Three digits make a status, and a status starts at 100: `099`, `+20`,
     // and `2_0` are three bytes that are not one.
     if (code.len != 3) return null;
@@ -618,6 +636,23 @@ test "proxy URL: a proxy with no scheme is an http proxy on its port" {
     try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
     try std.testing.expectEqual(@as(u16, 3128), route.proxy.port);
     try std.testing.expect(route.proxy.authorization == null);
+}
+
+test "proxy URL: credentials with no port are a proxy on its default port" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+    try std.testing.expectEqual(@as(u16, 80), route.proxy.port);
+    var bare: Route = .{};
+    try std.testing.expect(parseInto(&bare, "user:secret@proxy.corp") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", bare.proxy.host.bytes);
+}
+
+test "proxy URL: a bad port is refused wherever the rest of the URL puts a bracket" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://proxy.corp:+80/?q=://[") == .invalid);
+    try std.testing.expect(parseInto(&route, "http://proxy.corp:8_0/://[") == .invalid);
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp:8_0/") == .invalid);
 }
 
 test "proxy URL: credentials become the Basic authorization and stay out of the host" {
@@ -779,6 +814,10 @@ test "a proxy URL parses into a route or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the proxy_url fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_url);
+}
+
 fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
     var list_buffer: [max_no_proxy_bytes + 64]u8 = undefined;
     const list_len: usize = @intCast(smith.slice(&list_buffer));
@@ -833,6 +872,10 @@ test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed by
     });
 }
 
+test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_no_proxy);
+}
+
 fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
     var buffer: [max_reply_head_bytes + 64]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));
@@ -858,6 +901,10 @@ test "a CONNECT reply head is read to its blank line or refused on fuzzed bytes"
             "",
         }) ++ @import("fuzz_corpus").proxy_connect_reply.*),
     });
+}
+
+test "every saved input of the proxy_connect_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_connect_reply);
 }
 
 test "CONNECT head: the credentials go only in Proxy-Authorization, and none are sent without them" {
@@ -957,16 +1004,18 @@ test "a storm of signals does not hold the CONNECT wait past its deadline" {
     var ends: [2]std.posix.fd_t = undefined;
     if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ends)) != .SUCCESS) return error.TestUnexpectedResult;
     defer for (ends) |fd| std.Io.Threaded.closeFd(fd);
-    const timeout_ms: i64 = 400;
-    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = .now(io, .awake), .timeout = .fromMilliseconds(timeout_ms) };
-    var storm: signal_storm.Storm = .{};
+    // The storm signals this thread every 5 ms for 2 s, faster than the 20 ms
+    // slice the wait polls in and longer than its deadline: a wait that
+    // restarted its slice on each signal is held until the storm ends.
+    var storm: signal_storm.Storm = .{ .interval = 5, .signals = 400 };
     try storm.start();
     defer storm.stop();
+    const timeout_ms: i64 = 300;
+    // One timestamp for the wait and for the test, so neither can be ahead.
     const started = std.Io.Clock.Timestamp.now(io, .awake);
+    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = started, .timeout = .fromMilliseconds(timeout_ms) };
     try std.testing.expectError(error.ReplyTimedOut, wait.wait());
     const waited_ms = started.untilNow(io).raw.toMilliseconds();
-    // The storm signals this thread every 50 ms, so a wait that restarted its
-    // slice on each signal would outlast the deadline by that much per signal.
     try std.testing.expect(waited_ms >= timeout_ms);
     try std.testing.expect(waited_ms < timeout_ms + 500);
 }
@@ -1066,6 +1115,21 @@ test "CONNECT reply: the status code is read from the status line only" {
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 000 Continue\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 +20 OK\r\n\r\n"));
     try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2_0 OK\r\n\r\n"));
+    // A version that is not `HTTP/1.x`, and a doubled space, are not a status
+    // line either.
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.junk 200 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1   200 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, 200), replyStatus("HTTP/1.1 200\r\n\r\n"));
+}
+
+test "an octet is digits, so a loopback host with a sign or a separator is not one" {
+    try std.testing.expect(allDigits("127"));
+    try std.testing.expect(!allDigits("+27"));
+    try std.testing.expect(!allDigits("1_27"));
+    try std.testing.expect(!allDigits(""));
+    try std.testing.expect(isLoopback("127.0.0.1"));
+    try std.testing.expect(!isLoopback("127.+0.0.1"));
+    try std.testing.expect(!isLoopback("127.0.0_0.1"));
 }
 
 test "ignored proxy note: names the variable and scheme, never the URL or credentials" {

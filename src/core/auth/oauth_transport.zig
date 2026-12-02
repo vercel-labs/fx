@@ -65,7 +65,7 @@ pub const SendGate = struct {
     }
 
     /// True once the request started to send.
-    pub fn sent(self: *const SendGate) bool {
+    fn sent(self: *const SendGate) bool {
         return self.state.load(.seq_cst) == .sending;
     }
 };

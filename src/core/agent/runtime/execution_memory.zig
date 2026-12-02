@@ -328,6 +328,10 @@ test "rebuilt tool results keep the times their messages carry" {
     });
 }
 
+test "every saved input of the stable_tool_result_stamps fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stable_tool_result_stamps);
+}
+
 /// The fuzz input read as a plan, a byte at a time, and as zeros once it
 /// ends, so every seed of `fuzz_seed.slices` describes a whole turn.
 const FuzzPlan = struct {

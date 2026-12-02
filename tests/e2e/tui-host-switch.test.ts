@@ -22,7 +22,7 @@ import {
 } from "./tmux-helpers";
 import { readTapeFrames, stdoutFrames } from "./render-lab/tape";
 import { traceReportNames, waitForNewTraceReport } from "./trace-report";
-import { parseCompleteJsonlLines } from "./saved-sessions";
+import { parseCompleteJsonlLines, parseEndedJsonlLines } from "./saved-sessions";
 
 // Switching between main and its subagents through the agent list, in one fx
 // process: ↓ on an empty composer or Ctrl+X opens it, moving through it shows
@@ -409,7 +409,7 @@ function lastRecoveryRecords(home: string) {
   for (const id of readdirSync(sessions)) {
     const log = join(sessions, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    const lines = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    const lines = parseEndedJsonlLines<any>(readFileSync(log, "utf8"));
     const saved = lines.filter((line) => line.kind === "item" && line.type === "recovery" && line.data?.record).at(-1);
     const record = saved ? { phase: Number.parseInt(saved.data.record.slice(2, 4), 16), clean: (Number.parseInt(saved.data.record.slice(4, 6), 16) & 1) === 1 } : null;
     if (lines[0].role === "root") {
@@ -7200,6 +7200,59 @@ describe("a subagent's wait shows in the view the person is on", () => {
   );
 
   test(
+    "S2e (300-byte model): a 300-byte model picked while a subagent waits is the model its next request uses",
+    async () => {
+      const secondModel = `openai/${"m".repeat(293)}`;
+      expect(secondModel.length).toBe(300);
+      const childWaits = held();
+      let childCalls = 0;
+      await withFx(
+        async (body) => {
+          if (!isMainRequest(body)) {
+            childCalls += 1;
+            if (childCalls === 1) return childWaits.promise.then(outOfCredits);
+            return text("child_again", "WAIT_S2EL_CHILD_DONE");
+          }
+          if (!body.includes('"main_s2el"')) {
+            return toolCall("main_s2el", "subagent", { request: { action: "message", agent: "payer", message: "WAIT_S2EL_CHILD" } });
+          }
+          return text("main_s2el_done", "WAIT_S2EL_MAIN_DONE");
+        },
+        async (session, context) => {
+          await session.sendText("SWITCH_USER WAIT_S2EL_TASK");
+          await session.waitForText("WAIT_S2EL_MAIN_DONE", 30_000);
+          await session.sendLiteral("SWITCH_USER WAIT_S2EL_DRAFT");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2EL_DRAFT"), 10_000);
+          childWaits.release();
+          const picker = await session.waitForPane(
+            (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
+            30_000,
+          );
+          await session.sendKeys(cardDigit(picker, "Switch to another model"));
+          await session.waitForPane((pane) => pane.includes(secondModel.slice(0, 20)) && /^┃ \/model *$/m.test(pane), 15_000);
+          await session.sendKeys("Down");
+          await session.sendKeys("Enter");
+          await session.waitForPane((pane) => composerContains(pane, "WAIT_S2EL_DRAFT"), 15_000);
+          await until("the subagent's next request", () => childCalls >= 2, 30_000);
+          const childRequests = context.requests.filter((request) => !isMainRequest(request.body));
+          expect(childRequests[1]?.headers.get("ai-language-model-id")).toBe(secondModel);
+        },
+        undefined,
+        false,
+        {},
+        {
+          models: [
+            { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+            { id: secondModel, type: "language", tags: ["tool-use"] },
+          ],
+        },
+      );
+      expect(childCalls).toBe(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "S2f: the out-of-credits picker's Switch to another model closes the session picker open on main's screen, and Enter picks a model",
     async () => {
       const secondModel = "openai/gpt-5-mini";
@@ -8049,6 +8102,111 @@ describe("a subagent's wait shows in the view the person is on", () => {
     "wait card: stepping back from a subagent's speed stage shows the subagent's fast mode, not main's (main off, subagent on)",
     async () => {
       await stepBackFromSubagentSpeed(false, true);
+    },
+    TIMEOUT,
+  );
+
+  // Main and the subagent run different models. The subagent's refused request
+  // raises the wait card, and its "Change model" picker marks the subagent's
+  // model, not main's, so Enter at once retries the subagent on its own model.
+  async function changeModelAnchorsOnSubagent(
+    agent: string,
+    childModel: string,
+    models: Array<{ id: string; type: "language"; tags: string[] }>,
+    expectation: { mainRow: "listed" } | { mainRow: "absent"; rowAboveChild: string },
+  ) {
+    const marker = `WAIT_ANCHOR_${agent.toUpperCase()}`;
+    const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
+    let childCalls = 0;
+    await withFx(
+      async (body) => {
+        if (!isMainRequest(body)) {
+          childCalls += 1;
+          if (childCalls === 1) return refused();
+          return text(`child_anchor_${agent}`, `${marker}_DONE`);
+        }
+        if (!body.includes(`"main_${agent}"`)) {
+          return toolCall(`main_${agent}`, "subagent", { request: { action: "message", agent, model: childModel, message: marker } });
+        }
+        return text(`main_${agent}_done`, `${marker}_MAIN_DONE`);
+      },
+      async (session, context) => {
+        await session.sendText(`SWITCH_USER ${marker}_TASK`);
+        await session.waitForText(`${marker}_MAIN_DONE`, 30_000);
+        const card = await session.waitForPane(
+          (pane) => pane.includes(`${agent}: The provider rejected this request`) && pane.includes("Change model"),
+          30_000,
+        );
+        await session.sendKeys(cardDigit(card, "Change model"));
+        await session.waitForPane((pane) => composerContains(pane, "/model") && pane.includes(childModel), 15_000);
+        const picker = (await session.capturePaneEscapes()).split("\n");
+        const isModelRow = (line: string) => models.some((model) => plain(line).trim() === model.id);
+        const childIndex = picker.findIndex((line) => plain(line).trim() === childModel);
+        expect(childIndex).toBeGreaterThanOrEqual(0);
+        expect(picker[childIndex]?.includes("\x1b[1m")).toBe(true);
+        const mainIndex = picker.findIndex((line) => plain(line).trim() === FAKE_GATEWAY_MODEL);
+        if (expectation.mainRow === "listed") {
+          expect(mainIndex).toBeGreaterThanOrEqual(0);
+          expect(picker[mainIndex]?.includes("\x1b[1m")).toBe(false);
+        } else {
+          expect(mainIndex).toBe(-1);
+          expect(picker.filter(isModelRow).at(-1)).toBe(picker[childIndex]);
+          expect(plain(picker[childIndex - 1] ?? "").trim()).toBe(expectation.rowAboveChild);
+        }
+        await session.sendKeys("Enter");
+        const childRequests = () => context.requests.filter((request) => request.body.includes(marker) && !isMainRequest(request.body));
+        await until(`${agent}'s retry`, () => childRequests().length >= 2, 30_000);
+        expect(childRequests()[0]?.headers.get("ai-language-model-id")).toBe(childModel);
+        expect(childRequests()[1]?.headers.get("ai-language-model-id")).toBe(childModel);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(15_000)).toBe(true);
+        const status = session.paneStatus();
+        expect(status.dead).toBe(true);
+        expect(status.status).toBe(0);
+        expect(readFileSync(context.stderrPath!, "utf8")).toBe("");
+      },
+      undefined,
+      false,
+      {},
+      { models },
+      "",
+      true,
+    );
+  }
+
+  test(
+    "wait card: Change model opens on the subagent's model, and Enter at once retries the subagent on it",
+    async () => {
+      await changeModelAnchorsOnSubagent(
+        "lister",
+        "openai/gpt-5-mini",
+        [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-alt", type: "language", tags: ["tool-use"] },
+        ],
+        { mainRow: "listed" },
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "wait card: Change model opens on the subagent's model when it is past the first 32 models",
+    async () => {
+      await changeModelAnchorsOnSubagent(
+        "tailer",
+        "test/filler-33",
+        [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          ...Array.from({ length: 34 }, (_, index) => ({
+            id: `test/filler-${String(index).padStart(2, "0")}`,
+            type: "language" as const,
+            tags: ["tool-use"],
+          })),
+        ],
+        { mainRow: "absent", rowAboveChild: "test/filler-29" },
+      );
     },
     TIMEOUT,
   );

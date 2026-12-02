@@ -3,7 +3,6 @@ const builtin = @import("builtin");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
-const shell_snapshot = @import("../../terminal/shell_snapshot.zig");
 const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
@@ -1217,26 +1216,14 @@ pub fn registeredToolValidationFailure(hooks: *const AgentRuntimeDeps, arena: Al
     };
 }
 
-pub fn toolCallValidation(
-    hooks: *const AgentRuntimeDeps,
-    arena: Allocator,
-    call: ToolCall,
-) !runtime_tool_contracts.ToolCallValidationResult {
-    const texts = try toolCallValidationTexts(hooks, arena, call);
-    return texts.result;
-}
-
 pub fn toolCallValidationTexts(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
 ) !runtime_tool_contracts.ToolCallValidationTexts {
     if (call.provider_result != null) return .{ .result = .{ .valid = .{} } };
-    if (hooks.validate_tool_call_texts) |validate_texts| {
-        return validate_texts(hooks.ctx, arena, call);
-    }
-    const validate = hooks.validate_tool_call orelse return .{ .result = .{ .valid = .{} } };
-    return .{ .result = try validate(hooks.ctx, arena, call) };
+    const validate_texts = hooks.validate_tool_call_texts orelse return .{ .result = .{ .valid = .{} } };
+    return validate_texts(hooks.ctx, arena, call);
 }
 
 pub fn toolAvailabilityFailure(hooks: *const AgentRuntimeDeps, arena: Allocator, call: ToolCall) !?ToolExecutionResult {

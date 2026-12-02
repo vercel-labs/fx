@@ -1030,23 +1030,6 @@ pub fn Runtime(comptime App: type) type {
             );
         }
 
-        pub fn validateToolCall(
-            app: *App,
-            agent: *AppAgent,
-            arena: Allocator,
-            call: ToolCall,
-            ignored_list_entries: []const []const u8,
-            max_list_entries: usize,
-            max_read_file_bytes: usize,
-            max_read_file_lines: usize,
-            max_read_file_line_len: usize,
-            max_command_output_bytes: usize,
-            gateway_retry_count: usize,
-            gateway_chat_url: []const u8,
-        ) !agent_runtime.ToolCallValidationResult {
-            return tool_runtime.validateToolCall(toolContext(app, agent, ignored_list_entries, max_list_entries, max_read_file_bytes, max_read_file_lines, max_read_file_line_len, max_command_output_bytes, gateway_retry_count, gateway_chat_url), arena, call);
-        }
-
         pub fn validateToolCallTexts(
             app: *App,
             agent: *AppAgent,
@@ -1261,6 +1244,10 @@ pub fn Runtime(comptime App: type) type {
                 if (app_session_runtime.Runtime(App).ownSubagentHost(agent)) |team_host| try team_host.teamNote(arena, agent.worker.activeTurnId()) else null
             else
                 null;
+            // The turn's own provider, effort, and speed, copied from its queued
+            // prompt when the turn started, so the turn context names what its
+            // requests use. Null between turns.
+            const turn_selection = agent.worker.activeTurnSelection();
             try app.contextRegistry().appendDefaultTransient(.{
                 .workspace_root = workspace.root,
                 .host_workspace = if (host_workspace) |info| .{
@@ -1273,6 +1260,12 @@ pub fn Runtime(comptime App: type) type {
                 .permission_mode = permission_snapshot.mode,
                 .model = model,
                 .subagents = subagents,
+                .turn_selection = if (turn_selection) |*selection| .{
+                    .provider = selection.provider.label(),
+                    .effort = selection.effort.label(),
+                    .fast_mode = selection.fast_mode,
+                    .ultrafast_mode = selection.ultrafast_mode,
+                } else null,
             }, arena, messages);
         }
 
@@ -1374,6 +1367,8 @@ pub fn Runtime(comptime App: type) type {
             defer agent.worker.active_context_snapshot = null;
             agent.worker.setActiveAgentTurnSettings(job.agent_settings);
             defer agent.worker.clearActiveAgentTurnSettings();
+            agent.worker.setActiveTurnSelection(worker_runtime.ActiveTurnSelection.init(job.provider, job.agent_settings));
+            defer agent.worker.clearActiveTurnSelection();
             var preflight_context_notices: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
             defer preflight_context_notices.deinit();
             for (job.context_snapshot.notices) |notice| {
@@ -2572,8 +2567,8 @@ const FakeApp = struct {
         return Runtime(FakeApp).requestPreparedFileMutationPermissionSync(self, self.agent(), arena, call, prepared, review_turn, permission_mode, local_grants, live_authority, advertised_dynamic_tool_names, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
-    pub fn validateToolCall(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-        return Runtime(FakeApp).validateToolCall(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
+    pub fn validateToolCallTexts(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
+        return Runtime(FakeApp).validateToolCallTexts(self, self.agent(), arena, call, &test_ignored_list_entries, 100, 1024, 40, 120, 2048, 2, test_gateway_chat_url);
     }
 
     pub fn checkToolAvailability(self: *FakeApp, _: anytype, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -2851,9 +2846,9 @@ test "an approval in the instance's list never makes a tool that main's turn doe
 
     // What the turn offers decides, and the list of approvals does not enter
     // into it: a merged approval skips a prompt, and grants no tool.
-    try std.testing.expect((try app.validateToolCall({}, arena, call)) == .not_registered);
+    try std.testing.expect((try app.validateToolCallTexts({}, arena, call)).result == .not_registered);
     try app.permission_engine.allow(alloc, "mcp_unoffered", "anything", 0);
-    try std.testing.expect((try app.validateToolCall({}, arena, call)) == .not_registered);
+    try std.testing.expect((try app.validateToolCallTexts({}, arena, call)).result == .not_registered);
 }
 
 test "app agent runtime builds tool context from app state and MCP callbacks" {
@@ -3061,11 +3056,11 @@ test "app prompt projection configures web search then blocks native execution" 
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
 
-    const validation = try app.validateToolCall(app.agent(), arena, .{
+    const validation = (try app.validateToolCallTexts(app.agent(), arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     // The projection and the check configure nothing: the app's sign-in is not
     // borrowed, so the runtime keeps what it was last given
@@ -3710,8 +3705,10 @@ test "app agent runtime prefers active queued project context snapshot" {
     try std.testing.expectEqualStrings("test.default_context", tool_context.context_registry.defaultProvider().id);
 }
 
+/// A prompt the user typed.
 fn makeQueuedPrompt(alloc: Allocator) !worker_runtime.QueuedPrompt {
     return .{
+        .author = .user,
         .prompt = try alloc.dupe(u8, "draft an issue"),
         .images = &.{},
         .model = try alloc.dupe(u8, "test-model"),
@@ -4452,6 +4449,45 @@ test "app agent runtime queued prompt config uses captured job settings over sta
     try std.testing.expectEqualStrings("test model overlay", config.model_prompt_overlay.?);
     try std.testing.expect(!app.fast_mode);
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), app.agent().effort);
+}
+
+test "a subagent's turn its parent started trusts the run's root request, never its own message" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc);
+    defer app.deinit();
+    const admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .auto,
+        .rules = .{},
+    });
+    app.main_agent.child_run = .{
+        .child_id = try alloc.dupe(u8, "child"),
+        .admission = admission,
+        .authority_resolver = undefined,
+        .root_user_intent_context = try alloc.dupe(u8, "current_request: ROOT_REQUEST\n"),
+        .work_id = try alloc.dupe(u8, "work-1"),
+    };
+    defer {
+        app.main_agent.child_run.?.deinit(alloc);
+        app.main_agent.child_run = null;
+    }
+    var job = try makeQueuedPrompt(alloc);
+    defer worker_runtime.freeQueuedPrompt(alloc, job);
+    job.author = .parent;
+    var tool_projection = tool_projection_mod.EffectiveToolProjection{
+        .advertised_names = try alloc.alloc([]const u8, 0),
+        .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
+        .custom_guidance = try alloc.dupe(u8, ""),
+        .toolbox_builtins = try alloc.alloc([]const u8, 0),
+    };
+    defer tool_projection.deinit(alloc);
+    const config = Runtime(FakeApp).buildQueuedPromptConfig(&app, (&app).agent(), job, .{ .skills = &.{} }, &.{}, 1, test_gateway_chat_url, &tool_projection, null);
+
+    try std.testing.expect(config.origin == .subagent);
+    try std.testing.expectEqualStrings("current_request: ROOT_REQUEST\n", config.root_user_intent_context);
 }
 
 test "app agent runtime highlights shell command rows over the tool text base" {

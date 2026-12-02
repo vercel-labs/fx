@@ -24,6 +24,10 @@ test "a hook file parses into owned hooks and diagnostics for fuzzed bytes" {
     });
 }
 
+test "every saved input of the hook_file_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_file_parse);
+}
+
 fn fuzzParseHookFile(_: void, smith: *testing.Smith) !void {
     const alloc = testing.allocator;
     var buffer: [8192]u8 = undefined;
@@ -46,6 +50,10 @@ test "a hook matcher compiles or is refused, and a compiled matcher answers any 
     try testing.fuzz({}, fuzzCompile, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_matcher_compile.*),
     });
+}
+
+test "every saved input of the hook_matcher_compile fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_matcher_compile);
 }
 
 fn fuzzCompile(_: void, smith: *testing.Smith) !void {
@@ -82,6 +90,10 @@ test "a hook's stdout and exit code read as one answer or failure, borrowing fro
     try testing.fuzz({}, fuzzReadOutput, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_output_read.*),
     });
+}
+
+test "every saved input of the hook_output_read fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_output_read);
 }
 
 fn fuzzReadOutput(_: void, smith: *testing.Smith) !void {
@@ -134,6 +146,10 @@ test "a trust file loads into digests and disabled hooks, or is refused, for fuz
     try testing.fuzz({}, fuzzTrustLoad, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_trust_load.*),
     });
+}
+
+test "every saved input of the hook_trust_load fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_trust_load);
 }
 
 fn fuzzTrustLoad(_: void, smith: *testing.Smith) !void {
@@ -197,6 +213,10 @@ test "a run-log line is read as one run, or skipped, for fuzzed bytes" {
     try testing.fuzz({}, fuzzHookLogLine, .{
         .corpus = &(@import("fuzz_seed").slices(.{""}) ++ @import("fuzz_corpus").hook_log_line.*),
     });
+}
+
+test "every saved input of the hook_log_line fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").hook_log_line);
 }
 
 fn fuzzHookLogLine(_: void, smith: *testing.Smith) !void {

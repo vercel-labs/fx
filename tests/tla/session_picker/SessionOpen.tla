@@ -47,7 +47,8 @@ CONSTANTS
     BugFailOnSelection,     \* a failure marks whatever row is selected
     BugHoldUntilPolled,     \* an abandoned open holds the theme until a poll frees it
     BugSwitchKeepsPicker,   \* Ctrl+X shows another instance and leaves the picker's open running
-    BugCardKeepsPicker      \* a wait card's Open shows the subagent and leaves the picker's open running
+    BugCardKeepsPicker,     \* a wait card's Open shows the subagent and leaves the picker's open running
+    BugFooterKeepsOpen      \* a picker that takes the footer closes this one and leaves its open running
 
 None == "none"
 
@@ -425,7 +426,7 @@ ThemeChange ==
 
 (* The person shows another instance, and later this one again. Leaving  *)
 (* the screen closes the picker and drops its open first, as two Esc     *)
-(* presses do (`closeSessionMenu` in `AgentsRuntime.show`), unless `keeps` *)
+(* presses do (`closeQueryMenus` in `AgentsRuntime.show`), unless `keeps` *)
 (* plants the bug.                                                         *)
 LeaveScreen(keeps) ==
     /\ hidden' = TRUE
@@ -468,6 +469,21 @@ OpenFromCard ==
     /\ card' = FALSE
     /\ LeaveScreen(BugCardKeepsPicker)
 
+(* Another picker takes the footer while this instance shows: a sign-in  *)
+(* fx opens for a request, or a picker a background step opens, such as  *)
+(* onboarding or a provider switch's key field. Every auth picker opens   *)
+(* through `auth_runtime.Runtime.activatePicker`, which closes this one   *)
+(* and drops its open first (`closeQueryMenus`). No key does this, so it   *)
+(* can happen while a card is lent.                                       *)
+FooterTaken ==
+    /\ ui = "free" /\ ~exited /\ ~quitting /\ ~hidden
+    /\ pickerOpen
+    /\ pickerOpen' = FALSE
+    /\ IF phase # "idle" /\ ~BugFooterKeepsOpen
+         THEN DropOpen
+         ELSE UNCHANGED <<cancelled, phase, req, pending, task, owner, locks>>
+    /\ UNCHANGED <<ui, reqRow, nextReq, installed, oldOpen, quitting, exited, sel, failMark, workerRace, oldTold, shellFreed, hidden, card>>
+
 SwitchBack ==
     /\ ~exited
     /\ hidden
@@ -479,6 +495,7 @@ Next ==
     \/ Enter \/ Move
     \/ SwitchAway \/ SwitchBack
     \/ LendCard \/ AnswerCard \/ OpenFromCard
+    \/ FooterTaken
     \/ CurrentOpen \/ CurrentInstall
     \/ WorkerRead \/ WorkerNotice \/ WorkerReplay \/ WorkerFinalize
     \/ PollTask \/ ReplaySlice
@@ -540,6 +557,10 @@ OldKeptUntilInstall == (installed = 0) = oldOpen /\ ~oldTold
 (* Teardown frees the screen only once the worker cannot touch it.       *)
 ShellOutlivesWorker == shellFreed => (task.stage = "none" \/ task.done)
 
+(* An open runs only while its picker shows: whatever closes the picker  *)
+(* drops the open too, so it never installs over what took the footer.   *)
+OpenNeedsPicker == phase # "idle" => pickerOpen
+
 (* A failure marks the row whose open failed, never another one (R2.3). *)
 FailureOnItsRow == failMark[1] = failMark[2]
 
@@ -557,6 +578,7 @@ Rules ==
     /\ ExitClean
     /\ ShellOutlivesWorker
     /\ FailureOnItsRow
+    /\ OpenNeedsPicker
 (* An open nobody cancels ends: installed, or failed with its reason   *)
 (* shown. And a cancelled one gives its lock back.                      *)
 OpensSettle ==

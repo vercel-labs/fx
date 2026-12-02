@@ -228,6 +228,9 @@ function expectFilledAfterRail(row: string, width: number): void {
   expect(filled[0]).toBe(false);
   expect(filled.slice(1, width - 1).every(Boolean)).toBe(true);
   expect(filled[width - 1]).toBe(false);
+  // The fill and the text end at the same column: no character sits in the
+  // column the fill leaves clear.
+  expect([...stripAnsi(row).trimEnd()].length).toBeLessThan(width);
 }
 
 test("selected slash row ignores the welcome header help hint", () => {
@@ -1995,7 +1998,43 @@ tmuxTest(
       expect(composer).toBeDefined();
       expect(rowHasBackgroundSgr(composer!)).toBe(false);
     }
+
+    // A resumed session draws the saved prompt the same way.
+    const env = {
+      HOME: testHome!,
+      AI_GATEWAY_API_KEY: "fake-message-background-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+    };
     await active.sendText("/quit");
+    session = null;
+    const resumed = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} -c`,
+      env,
+      width: 80,
+      height: 24,
+    });
+    session = resumed;
+    await resumed.waitForText("FILLED_PROMPT", 20_000);
+    const resumedRows = (await resumed.capturePaneEscapes()).split("\n");
+    const resumedStart = resumedRows.findIndex((row) =>
+      stripAnsi(row).startsWith("┃ FILLED_PROMPT"),
+    );
+    expect(resumedStart).toBeGreaterThanOrEqual(0);
+    let resumedCount = 0;
+    for (
+      let index = resumedStart;
+      index < resumedRows.length && stripAnsi(resumedRows[index]!).startsWith("┃ ");
+      index += 1
+    ) {
+      expectFilledAfterRail(resumedRows[index]!, 80);
+      resumedCount += 1;
+    }
+    expect(resumedCount).toBeGreaterThan(1);
+    await resumed.sendText("/quit");
   },
   60_000,
 );
@@ -2022,6 +2061,84 @@ tmuxTest(
   },
   60_000,
 );
+
+// The visible text of a sent prompt's rows, trailing spaces cut, from the row
+// that starts with `marker` to the row before the blank one after it.
+function wrappedPromptText(escapes: string, marker: string): string[] {
+  const rows = escapes.split("\n").map((row) => stripAnsi(row).trimEnd());
+  const start = rows.findIndex((row) => row.startsWith(`┃ ${marker}`));
+  expect(start).toBeGreaterThanOrEqual(0);
+  const prompt: string[] = [];
+  for (let index = start; index < rows.length && rows[index]!.startsWith("┃ "); index += 1) {
+    prompt.push(rows[index]!);
+  }
+  return prompt;
+}
+
+for (const messageBackground of [false, true]) {
+  tmuxTest(
+    `a space at a sent prompt's wrap point never makes a row of its own, live, after a resize, and on resume (message_background ${messageBackground ? "on" : "off"})`,
+    async () => {
+      const active = await startRailSession(
+        `wrap-space-${messageBackground ? "on" : "off"}`,
+        ["WRAP_SPACE_REPLY_OK"],
+        { message_background: messageBackground },
+      );
+      const c = (count: number) => "c".repeat(count);
+      const b = (count: number) => "b".repeat(count);
+      // The text has the screen less the rail and its space, and with the
+      // fill one more column less, which the fill leaves clear at the right.
+      const text80 = messageBackground ? 77 : 78;
+      const text60 = messageBackground ? 57 : 58;
+      const w = "W".repeat(text60);
+      // At 80 columns the first two lines each have a word that ends in the
+      // text's last column, then a space. At 60 columns the third line's word
+      // does.
+      const lines = [`${c(text80)} end`, `EXACT ${b(text80 - 6)} tail`, `${w} next words here`];
+      for (const [index, line] of lines.entries()) {
+        if (index > 0) await active.sendKeys("M-Enter");
+        await typeLiteral(active, line);
+      }
+      await active.sendKeys("Enter");
+      await active.waitForReplyAndTurnEnd("WRAP_SPACE_REPLY_OK", 20_000);
+
+      const at80 = [`┃ ${c(text80)}`, "┃ end", `┃ EXACT ${b(text80 - 6)}`, "┃ tail", `┃ ${w} next words here`];
+      expect(wrappedPromptText(await active.capturePaneEscapes(), c(20))).toEqual(at80);
+
+      // At 60 columns the third line's word ends in the text's last column.
+      // The rows above it can scroll above the screen, so the check starts
+      // there.
+      await active.resizeWindow(60, 24);
+      await active.waitForPane(
+        (pane) => pane.includes("WRAP_SPACE_REPLY_OK") && pane.split("\n").some((row) => row.trimEnd() === `┃ ${w}`),
+        READY_TIMEOUT,
+      );
+      expect(wrappedPromptText(await active.capturePaneEscapes(), "WWWW")).toEqual([`┃ ${w}`, "┃ next words here"]);
+
+      await active.sendText("/quit");
+      session = null;
+      const resumed = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} -c`,
+        env: {
+          HOME: testHome!,
+          AI_GATEWAY_API_KEY: "fake-wrap-space-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 80,
+        height: 24,
+      });
+      session = resumed;
+      await resumed.waitForText("WRAP_SPACE_REPLY_OK", 20_000);
+      expect(wrappedPromptText(await resumed.capturePaneEscapes(), c(20))).toEqual(at80);
+      await resumed.sendText("/quit");
+    },
+    60_000,
+  );
+}
 
 tmuxTest(
   "with NO_COLOR the sent prompt has no fill even with message_background on",

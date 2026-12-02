@@ -1,5 +1,4 @@
 const std = @import("std");
-const command_specs = @import("../slash_commands/command_specs.zig");
 const agents = @import("../agents/agents.zig");
 const build_options = @import("build_options");
 const app_permission_runtime = @import("../app/app_permission_runtime.zig");
@@ -20,7 +19,6 @@ const model_cache_runtime = @import("../app/model_cache_runtime.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
-const token_pass = @import("../gateway/token_pass.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const permissions = @import("../permissions/permissions.zig");
@@ -181,6 +179,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .mod_provider_problem,
             .unsupported_proxy,
+            .refused_gateway_base_url,
             => {},
         }
     }
@@ -1241,12 +1240,24 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectModelFromPickerFrom(app, agent, model, model_capabilities.resolveForApp(App, app, model), effort, fast_mode, ultrafast_mode);
+        }
+
+        /// `selectModelFromPicker` for a model whose capabilities `picked` the caller already read.
+        pub fn selectModelFromPickerFrom(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const picked = model_capabilities.resolveForApp(App, app, model);
             const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);
@@ -1276,10 +1287,8 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
-        /// `picked` is the picked model's capabilities when the caller read them for this pick. Null reads them here, as a
-        /// held change does when it finishes later.
-        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !bool {
-            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+        /// `capabilities` is the picked model's, read once by `continuePickedModel`.
+        fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
             const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
             var setting = setting_change.onOffSettingChange(change.setting, change.enabled);
             setting.effort = effort;
@@ -1290,8 +1299,9 @@ pub fn Commands(comptime App: type) type {
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
         /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
         pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
-            if (try holdPickedSpeed(app, agent, pick, effort, picked)) return;
-            try startPickedModel(app, agent, pick, effort, picked);
+            const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
+            if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
+            try startPickedModel(app, agent, pick, effort, capabilities);
         }
 
         /// Changes the model to a picker pick's model, with the pick's effort and speed. Runs once every check that asks
@@ -1309,7 +1319,7 @@ pub fn Commands(comptime App: type) type {
         /// opened the picker for a subagent (`openModelPickerForAgent`).
         fn restoreCardModelPickerDraft(app: *App) void {
             if (comptime !@hasField(App, "input_runtime")) return;
-            _ = app.input_runtime.restoreModelPickerDraft(app.alloc);
+            _ = app.input_runtime.giveBackModelPickerDraftOf(app.alloc, .agent_choice);
         }
 
         /// The agent the picker changes: the one a view opened it for, while
@@ -3705,6 +3715,19 @@ test "session_commands selectModelFromPicker with a speed reads the picked model
     app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
 
     try Commands(FakeApp).selectModelFromPicker(&app, (&app).agent(), "anthropic/claude-opus-4.6", .auto, true, false);
+
+    try std.testing.expect(app.fast_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
+}
+
+test "session_commands continuePickedModel reads the picked model's capabilities once when no hook asks" {
+    const alloc = std.testing.allocator;
+    var app = try FakeApp.init(alloc, "/tmp/workspace", "openai/gpt-4o");
+    defer app.deinit();
+    app.setGatewayControls("anthropic/claude-opus-4.6", &.{}, true);
+
+    const pick: setting_change.PickedModel = .{ .model = "anthropic/claude-opus-4.6", .fast_mode = true, .ultrafast_mode = false };
+    try Commands(FakeApp).continuePickedModel(&app, (&app).agent(), pick, .auto, null);
 
     try std.testing.expect(app.fast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);

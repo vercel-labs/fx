@@ -447,7 +447,7 @@ pub const Auth = struct {
             // Not the redirect the flow asked for: it fails every check.
             else => oauth.Response{},
         };
-        a.response_error = r.err_description orelse r.err;
+        a.response_error = if (r.err_description) |d| oauth.descriptionText(d) orelse r.err else r.err;
         a.pending_code = r.code;
         try a.stepFlow(.{ .responded = oauth.checkResponse(r, &a.state, issuer, a.meta.?.iss_supported) });
     }

@@ -1,5 +1,6 @@
 const std = @import("std");
 const types = @import("../../shared/types.zig");
+const durable_model = @import("../../shared/durable_model.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const session_codec = @import("../../session/session_codec.zig");
 
@@ -53,7 +54,7 @@ pub const Meta = struct {
     pub fn fits(self: Meta) bool {
         return self.libfx_version.len <= max_meta_field_bytes and
             self.tool_schema_hash.len <= max_meta_field_bytes and
-            self.model.len <= max_meta_field_bytes;
+            self.model.len <= durable_model.max_bytes;
     }
 
     /// A copy owned by `alloc`, for `free`.
@@ -83,7 +84,8 @@ pub const Meta = struct {
         try writer.writeByte('}');
     }
 };
-/// As long as the longest model id a host may give.
+/// The longest libfx version or tool schema hash a host may give. A model id
+/// is bounded by `durable_model.max_bytes` instead.
 pub const max_meta_field_bytes: usize = 1024;
 
 pub const Decoded = struct {
@@ -374,12 +376,24 @@ test "kernel checkpoint carries the saving agent's libfx, tools and model" {
     try std.testing.expect(plain.meta.isEmpty());
 }
 
+test "checkpoint keeps a model id of 300 and 1024 bytes and refuses 1025" {
+    const alloc = std.testing.allocator;
+    inline for (.{ 300, 1024 }) |len| {
+        const json = "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", len) ++ "\"}}";
+        var decoded = try decodeJson(alloc, json, .{});
+        defer decoded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, len), decoded.meta.model.len);
+    }
+    const too_long = "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", 1025) ++ "\"}}";
+    try std.testing.expectError(error.InvalidCheckpoint, decodeJson(alloc, too_long, .{}));
+}
+
 test "kernel checkpoint refuses meta that is not short text" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{
         "{\"history\":[],\"usage\":{},\"meta\":7}",
         "{\"history\":[],\"usage\":{},\"meta\":{\"model\":7}}",
-        "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", max_meta_field_bytes + 1) ++ "\"}}",
+        "{\"history\":[],\"usage\":{},\"meta\":{\"model\":\"" ++ text_utils.repeat("m", durable_model.max_bytes + 1) ++ "\"}}",
     };
     for (cases) |json| try std.testing.expectError(error.InvalidCheckpoint, decodeJson(alloc, json, .{}));
     // Fields it does not know are left alone.

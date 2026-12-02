@@ -1,5 +1,6 @@
 const std = @import("std");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
+const builtin_commands = @import("../../builtins/commands.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const profile_shortcuts = @import("../config/profile_shortcuts.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -35,7 +36,10 @@ pub fn formatInvalidNotice(writer: *std.Io.Writer, invalid: profile_shortcuts.In
     if (invalid.chord().len == 0) {
         return writer.print("profile shortcuts could not be read; {s}", .{outcome});
     }
-    try writer.print("profile shortcut \"{s}\" is invalid; {s}", .{ invalid.chord(), outcome });
+    if (invalid.reason().len == 0) {
+        return writer.print("profile shortcut \"{s}\" is invalid; {s}", .{ invalid.chord(), outcome });
+    }
+    try writer.print("profile shortcut \"{s}\" is invalid; {s}; {s}", .{ invalid.chord(), invalid.reason(), outcome });
 }
 
 test "invalid profile notice names the chord and keeps the previous shortcuts" {
@@ -78,10 +82,21 @@ test "invalid profile notice never claims previous shortcuts when none are activ
     );
 }
 
+test "the profile notice names a refused command and says what stays active" {
+    var buffer: [256]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    const invalid = profile_shortcuts.invalidFor(.{ .chord = "ctrl+u", .command = "/permissions ask" });
+    try formatInvalidNotice(&writer, invalid, 1);
+    try std.testing.expectEqualStrings(
+        "profile shortcut \"ctrl+u\" is invalid; /permissions ask is not available from shortcuts; your previous shortcuts stay active",
+        writer.buffered(),
+    );
+}
+
 test "reconcile clears only on a real absence and keeps the last good map" {
     var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"alt+m\":\"/model\"}", .{});
     defer parsed.deinit();
-    const map = try shortcut_rules.parseJsonObject(parsed.value);
+    const map = try shortcut_rules.parseJsonObject(parsed.value, builtin_commands.shortcutMayBind);
 
     var first = std.mem.zeroes(profile_shortcuts.Stamp);
     first.size = 1;
@@ -125,7 +140,7 @@ pub fn Runtime(comptime App: type) type {
                 try writeRefusal(app, refusal, model);
                 return;
             }
-            try Commands.selectModelFromPicker(app, agent, model, preset.effort, preset.fast_mode, false);
+            try Commands.selectModelFromPickerFrom(app, agent, model, capabilities, preset.effort, preset.fast_mode, false);
             app.shell.render_requests.request(.footer);
         }
 
