@@ -373,6 +373,19 @@ LeaveAffectsOnlyOwnInput ==
           ( ((s.turn = "running" /\ s.turnSender # c) => (s'.turn = "running" /\ s'.turnSender = s.turnSender))
             /\ (\A d \in Clients : (d # c /\ Queued(s, d) /\ ~Queued(s', d)) => s'.turnSender = d) ) ]_s
 
+\* The last member's leave stops the running turn, whoever started it, on a close, and on an
+\* input end unless the leaver or the turn's sender kept ("Leaving a session" and "Keeping turns
+\* after a disconnect" in src/protocol/spec/sh-fx.md; handleCloseSession and closeSession, and
+\* runServer's end loop with runningTurnKeeps and releaseMembershipAt, in src/acp/server.zig).
+\* A close keeps the leaver's connection and an input end drops it. The same turn goes on only
+\* when its sender has no queued prompt that could start in the step.
+LastLeaveStopsUnkeptTurn ==
+  [][ \A c \in Clients :
+        (s.members = <<c>> /\ s'.members = <<>> /\ s'.procAlive
+         /\ s.turn = "running" /\ ~Queued(s, s.turnSender)
+         /\ s'.turn = "running" /\ s'.turnSender = s.turnSender)
+          => (s.conn[c] /\ ~s'.conn[c] /\ (s.keep[c] \/ s.keep[s.turnSender])) ]_s
+
 \* The last member's leave: its own running turn stays running after its input ends only when
 \* the member kept it ("Keeping turns after a disconnect"). The queue must not move in that
 \* step, so a queued prompt that starts in the step is not counted. The rule is an action
