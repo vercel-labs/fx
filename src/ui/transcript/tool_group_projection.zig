@@ -9100,7 +9100,9 @@ const ShortTextScan = struct {
             if (position > 0 and self.index < command.len) self.index += 1;
             while (self.index < command.len) {
                 const line_end = std.mem.findScalarPos(u8, command, self.index, '\n') orelse command.len;
-                var line = std.mem.trimEnd(u8, command[self.index..line_end], "\r");
+                // A `\r` stays in the line, as in the delimiter: only a line
+                // that is the delimiter, `\r` and all, closes the document.
+                var line = command[self.index..line_end];
                 if (here_doc.strip_tabs) line = std.mem.trimStart(u8, line, "\t");
                 self.index = line_end;
                 if (std.mem.eql(u8, line, here_doc.delimiter)) break;
@@ -16543,6 +16545,19 @@ test "a command with a here-document shows its steps, whatever the document says
     // A `\r` is part of the delimiter word, so a line that reads `EOF` does
     // not close the document, and `ls` is in its body.
     try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<EOF\rX\nEOF\nls -la")).?);
+}
+
+test "a here-document closes only on a line that is its delimiter, carriage return and all" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    // In a script with CRLF line ends, the delimiter is `EOF\r`, and the
+    // line `EOF\r` closes the document, so `ls` runs after it.
+    try std.testing.expectEqualStrings("cat, ls", (try shortCommand(a, "cat <<EOF\r\nhello\r\nEOF\r\nls -la")).?);
+    try std.testing.expectEqualStrings("cat, ls", (try shortCommand(a, "cat <<-EOF\r\n\thello\r\n\tEOF\r\nls -la")).?);
+    try std.testing.expectEqualStrings("cat, ls", (try shortCommand(a, "cat <<'EOF\r'\nhello\nEOF\r\nls -la")).?);
+    // The line `EOF\r` does not close `<<EOF`, so `ls` is in the body.
+    try std.testing.expectEqualStrings("cat", (try shortCommand(a, "cat <<EOF\nhello\nEOF\r\nls -la")).?);
 }
 
 test "a carriage return stays inside the shell word a short command reads" {
