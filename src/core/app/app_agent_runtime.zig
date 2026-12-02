@@ -1609,6 +1609,7 @@ pub fn Runtime(comptime App: type) type {
                     .cancel_flag = &agent.worker.worker_cancel_requested,
                     .trace_ctx = .{ .turn_id = job.turn_id },
                     .toolbox_menu = try agent.session.agent.compactionToolboxMenu(app.alloc, arena, job.history),
+                    .toolbox_name = toolbox.call_name,
                     .fold_every_turn = refold != null,
                 },
             }) catch |err| {

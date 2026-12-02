@@ -133,4 +133,72 @@ assert.match(ends[1].content, /edited it/);
 assert.match(ends[2].content, /ran the host's toolbox/);
 
 await agent.close();
+
+// A compaction reads a host tool named toolbox as that tool too: its calls
+// open no skill and run no MCP tool of fx's, so the summary lists none used.
+{
+  const smallCatalog = {
+    object: "list",
+    data: [{ id: "sdk/small-model", type: "language", tags: ["tool-use"], context_window: 8192 }],
+  };
+  const padding = "x".repeat(12_000);
+  const bodies = [];
+  let step = 0;
+  const compacting = await createFxEngine({
+    backend,
+    apiKey: "sdk-reserved-names-compaction-key",
+    model: "sdk/small-model",
+    fetch: async (url, init = {}) => {
+      if (String(init.method ?? "GET").toUpperCase() === "GET") return Response.json(smallCatalog);
+      const text = new TextDecoder().decode(init.body);
+      bodies.push(text);
+      if (text.includes("You write compaction notes")) {
+        return sse(
+          { type: "text-delta", delta: "Turn 1 (T1-T2)\nIn between: used the host's toolbox.\n" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        );
+      }
+      step += 1;
+      if (step === 1) {
+        return sse(
+          { type: "tool-call", toolCallId: "call-open", toolName: "toolbox", input: { open: "my-host-item" } },
+          { type: "tool-call", toolCallId: "call-run", toolName: "toolbox", input: { run: "mcp_host_echo", arguments: {} } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        );
+      }
+      if (step === 2) {
+        // A reply that fills most of the context, so the next turn compacts.
+        return sse(
+          { type: "text-delta", delta: `first turn done ${padding}` },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 7500 }, outputTokens: { total: 500 } } },
+        );
+      }
+      return sse({ type: "text-delta", delta: "second turn done" }, { type: "finish", finishReason: { unified: "stop", raw: "stop" } });
+    },
+    tools: [
+      {
+        name: "toolbox",
+        description: "Open or run one of the host's items",
+        inputSchema: { type: "object" },
+        execute() { return { type: "libfx.tool-result", text: "the host's item", images: [] }; },
+      },
+    ],
+    onPermission: () => "allow-once",
+    ...(backend === "native"
+      ? { nativeAddon: resolve(scriptDir, "../../zig-out/lib/libfx.node") }
+      : { wasm: await readFile(resolve(scriptDir, "../../zig-out/bin/fx-core.wasm")) }),
+  });
+  for (const text of ["use the host's toolbox", `go on ${padding}`]) {
+    const turn = compacting.prompt(text);
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "end_turn");
+  }
+  await compacting.close();
+  const compacted = bodies.filter((text) => text.includes("<compacted_conversation>"));
+  assert.ok(compacted.length > 0, `a request follows the compaction: ${bodies.length} requests`);
+  for (const text of compacted) {
+    assert.ok(!text.includes("Skills and MCP tools used"), "the summary names no skill or MCP tool for the host's toolbox calls");
+  }
+}
+
 console.log(`${backend} agent reserved-name host tools passed`);

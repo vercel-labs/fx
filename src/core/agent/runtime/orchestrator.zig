@@ -3481,7 +3481,7 @@ fn toolboxRunSubject(
     advertised_names: *[][]const u8,
 ) !?ToolCall {
     const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return null;
-    if (std.mem.eql(u8, run.name, toolbox.tool_name)) return null;
+    if (toolbox.isCall(run.name)) return null;
     if (run.arguments_from_text) debug_trace.logf("toolbox", "run arguments read from JSON text call={s} tool={s}", .{ call.id, run.name });
     var subject = call;
     subject.name = run.name;
@@ -9568,6 +9568,7 @@ test "compaction activity transaction settles only after publication and preserv
             .compactor = .{
                 .history = &turns,
                 .append_messages = session_runtime.appendHistoryChatMessages,
+                .toolbox_name = toolbox.call_name,
                 .size = .{ .compact_at_tokens = 5_000, .usable_tokens = 10_000 },
                 .caller = summary_model.caller(),
                 .records = result_store.compactorStore(&capability),
@@ -10935,6 +10936,7 @@ fn processQueuedPromptLoop(
                             else
                                 &.{},
                             .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
+                            .toolbox_name = toolbox.call_name,
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
