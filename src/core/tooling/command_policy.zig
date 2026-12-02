@@ -848,6 +848,28 @@ test "command notes skip a command after a syntax error next to a redirection" {
     try std.testing.expect(semantic_exit_annotation("CI=a>) grep foo", 1, "") == null);
 }
 
+test "command notes skip a command after a two-byte redirection with no target" {
+    // sh, dash, bash, and zsh run no command for any of these.
+    for ([_][]const u8{
+        "CI=a>&; rm -rf /tmp/x",
+        "CI=a<&; rm -rf /tmp/x",
+        "CI=a>|; rm -rf /tmp/x",
+        "CI=a>&& rm -rf /tmp/x",
+        "CI=a>&&>out rm -rf /tmp/x",
+        "env CI=a>&; rm -rf /tmp/x",
+        "nice -5>&; rm -rf /tmp/x",
+        "stdbuf -oL>&; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+    }
+    for ([_][]const u8{ "CI=a>&; grep foo", "CI=a<&; grep foo", "CI=a>|; grep foo", "CI=a>; grep foo", "CI=a>&&>out diff a b" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    // With its target, the redirection leaves the next command its note.
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>&2; rm -rf /tmp/x").?);
+}
+
 test "command risk note sees a removal after a skipped word with a substitution" {
     for ([_][]const u8{
         "CI=$(echo a); rm -rf /tmp/x",
