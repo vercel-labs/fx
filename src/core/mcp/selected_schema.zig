@@ -112,7 +112,10 @@ fn buildToolSchemaJsonWithLimitMarker(
     instruction_observed_bytes: usize,
     limit: context_limits.Resolved,
 ) ![]u8 {
-    const encoded_description = try encodeScalarAlloc(alloc, tool.description);
+    // The instructions follow the description after a blank line, so the
+    // description's own trailing whitespace would show as more blank lines.
+    const description = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
+    const encoded_description = try encodeScalarAlloc(alloc, description);
     defer alloc.free(encoded_description);
     const encoded_instructions = if (instructions) |text| try encodeScalarAlloc(alloc, text) else null;
     defer if (encoded_instructions) |text| alloc.free(text);
@@ -176,6 +179,21 @@ fn loadFour(alloc: Allocator) !void {
     var tools = try loaded.finish(alloc);
     defer tools.deinit(alloc);
     try testing.expectEqual(@as(usize, 4), tools.tools.len);
+}
+
+test "a description's trailing whitespace stays out of its join with the server's instructions" {
+    const alloc = testing.allocator;
+    var name = "srv_read".*;
+    var schema = "{\"type\":\"object\"}".*;
+    for ([_][]const u8{ "Reads a file.\n\x0b", "Reads a file.\r\n\x0c", "Reads a file. \t" }) |text| {
+        const description = try alloc.dupe(u8, text);
+        defer alloc.free(description);
+        const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = &name, .description = description, .input_schema_json = &schema, .tags = &.{} };
+        var result = try project(alloc, tool, "be kind", .{});
+        defer result.deinit(alloc);
+        try testing.expect(result == .selected);
+        try testing.expect(std.mem.find(u8, result.selected.model_output, "Reads a file.\\n\\nServer instructions: be kind") != null);
+    }
 }
 
 test "always-loaded tools are freed whole when memory runs out partway" {

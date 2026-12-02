@@ -8217,6 +8217,84 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // Each tool's title, as the server lists it: a title wrapped in VT and FF is trimmed; one with VT or FF inside, or only
+  // those, falls back to the tool's name; a tool with no usable title shows its annotation title.
+  test(
+    "ACP titles MCP tool calls with the trimmed title, the annotation title, or the tool name, live and on session/load",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-mcp-titles-");
+      const tools = [
+        { name: "wrapped_vt_ff", title: "\u000bRead file\u000c", description: "Reads a file.", inputSchema: { type: "object" } },
+        { name: "wrapped_mixed", title: " \u000c Read file\u000b\n", description: "Reads a file.", inputSchema: { type: "object" } },
+        { name: "interior_vt", title: "Read\u000bfile", description: "Reads a file.", inputSchema: { type: "object" } },
+        { name: "only_vt_ff", title: "\u000c\u000b", description: "Reads a file.", inputSchema: { type: "object" } },
+        {
+          name: "annot_fallback",
+          title: "\u000b\u000c",
+          annotations: { title: "\u000bFrom annot\u000c" },
+          description: "Reads a file.",
+          inputSchema: { type: "object" },
+        },
+      ];
+      const gateway = startFakeGateway([
+        ...tools.map((tool, index) => fakeGatewayToolCall(`title_${index}`, `mcp_fixture_${tool.name}`, {})),
+        finalText("TITLES_DONE"),
+      ]);
+      const listReply = `"result":${JSON.stringify({ resultType: "complete", ttlMs: 60_000, tools })}`;
+      const mcpServers = [
+        acpStdioServer("unused", join(root.root, "titles.pid"), "normal", { FX_MCP_LIST_REPLY: listReply }),
+      ];
+      const titlesByName = (updates: any[]) =>
+        Object.fromEntries(
+          updates
+            .filter((update) => update?.sessionUpdate === "tool_call" && String(update.name).startsWith("mcp_fixture_"))
+            .map((update) => [update.name, update.title]),
+        );
+      const expected = {
+        mcp_fixture_wrapped_vt_ff: "Read file",
+        mcp_fixture_wrapped_mixed: "Read file",
+        mcp_fixture_interior_vt: "interior_vt",
+        mcp_fixture_only_vt_ff: "only_vt_ff",
+        mcp_fixture_annot_fallback: "From annot",
+      };
+      let client: AcpClient | undefined;
+      try {
+        const env = fakeGatewayEnv(root, gateway);
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        const created = await client.request("session/new", { cwd: root.workspace, mcpServers }, 2) as any;
+        expect(created.error).toBeUndefined();
+        const sessionId = created.result.sessionId;
+        client.setPermissionOption("allow_once");
+
+        const prompt = await runPrompt(client, "Call each MCP tool once.", TIMEOUT);
+        expect(prompt.promptResult.result.stopReason).toBe("end_turn");
+        expect(titlesByName(prompt.messages.map((message) => message.params?.update))).toEqual(expected);
+        await client.close();
+
+        client = await AcpClient.create({ cwd: root.workspace, env });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        client.send({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "session/load",
+          params: { sessionId, cwd: root.workspace, mcpServers: [] },
+        });
+        const loaded = await readUntilResponses(client, [2]);
+        expect(loaded.responses.get(2)!.error).toBeUndefined();
+        const replayed = loaded.messages
+          .filter((message) => message.method === "session/update")
+          .map((message) => message.params.update);
+        expect(titlesByName(replayed)).toEqual(expected);
+      } finally {
+        await client?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    60_000,
+  );
+
   test(
     "an ACP steer sent during a held MCP call is reported after fx is killed and the session is loaded",
     async () => {
