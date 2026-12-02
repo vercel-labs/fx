@@ -1938,12 +1938,17 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (app.input_runtime.picker.rawCopyPickerQuery(&app.input_runtime.edit_state)) |query| {
                         const picker = &app.input_runtime.picker;
-                        if ((query.query.len > 0 or picker.copy_completion_moved) and try completion_rt.copyPickerStale(app, agent)) {
+                        const picker_open = completion_rt.hasCopyQuery(app);
+                        // A typed name, or a row moved to in the open picker, names a target of
+                        // the picker's replies. A bare /copy after a dismissed picker names none.
+                        const names_target = query.query.len > 0 or (picker_open and picker.copy_completion_moved);
+                        if (names_target and completion_rt.copyPickerStale(app, agent)) {
+                            debug_trace.logf("input", "copy submit refused reason=replies_changed", .{});
                             picker.revealStaleCopyPicker();
                             app.shell.render_requests.request(.footer);
                             return;
                         }
-                        if (completion_rt.hasCopyQuery(app) and (query.query.len > 0 or picker.copy_completion_moved)) {
+                        if (picker_open and names_target) {
                             _ = try completion_rt.autocompleteCopyPickerSelection(app, agent);
                         }
                     }

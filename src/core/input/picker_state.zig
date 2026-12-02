@@ -149,8 +149,8 @@ pub const State = struct {
     copy_completion_all_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_labels: std.ArrayList([]const u8) = .empty,
     copy_completion_cached: bool = false,
-    copy_snapshot_storage: std.ArrayList(u8) = .empty,
     copy_snapshot_lengths: [3]usize = @splat(0),
+    copy_snapshot_hashes: [3]u64 = @splat(0),
     copy_snapshot_count: ?usize = null,
     copy_snapshot_agent: usize = 0,
     copy_snapshot_stale: bool = false,
@@ -195,7 +195,6 @@ pub const State = struct {
         self.copy_completion_storage.deinit(alloc);
         self.copy_completion_all_labels.deinit(alloc);
         self.copy_completion_labels.deinit(alloc);
-        self.copy_snapshot_storage.deinit(alloc);
         self.model_picker_pending_model.deinit(alloc);
         self.provider_picker_pending_provider.deinit(alloc);
         self.provider_picker_pending_method.deinit(alloc);
@@ -285,23 +284,24 @@ pub const State = struct {
         const items = editor.input.items;
         const start = leadingWhitespaceLen(items);
         const trimmed = items[start..];
-        if (trimmed.len < 5 or !std.ascii.eqlIgnoreCase(trimmed[0..5], "/copy")) return null;
+        // The router runs only the lowercase command, so only it opens the picker.
+        if (!std.mem.startsWith(u8, trimmed, "/copy")) return null;
         if (trimmed.len > 5 and trimmed[5] != ' ') return null;
         const token_start = start + @min(trimmed.len, 6);
         return .{ .stage = .model, .query = items[token_start..], .token_start = token_start };
     }
 
-    /// Bind the picker to exact replies until the composer is edited or cleared.
-    pub fn reconcileCopySnapshot(self: *State, alloc: Allocator, agent: usize, replies: []const []const u8) !bool {
+    /// Bind the picker to its replies until the composer is edited or cleared.
+    /// It keeps each reply's length and hash, not its bytes, so its memory does
+    /// not grow with the replies (RULES.md R3.7). The hash only tells a changed
+    /// reply apart and guards no secret: a collision copies another target of
+    /// the same replies.
+    pub fn reconcileCopySnapshot(self: *State, agent: usize, replies: []const []const u8) bool {
         std.debug.assert(replies.len <= self.copy_snapshot_lengths.len);
         if (self.copy_snapshot_count == null) {
-            var bytes: usize = 0;
-            for (replies) |reply| bytes += reply.len;
-            self.copy_snapshot_storage.clearRetainingCapacity();
-            try self.copy_snapshot_storage.ensureTotalCapacity(alloc, bytes);
             for (replies, 0..) |reply, i| {
                 self.copy_snapshot_lengths[i] = reply.len;
-                self.copy_snapshot_storage.appendSliceAssumeCapacity(reply);
+                self.copy_snapshot_hashes[i] = std.hash.Wyhash.hash(0, reply);
             }
             self.copy_snapshot_count = replies.len;
             self.copy_snapshot_agent = agent;
@@ -309,20 +309,11 @@ pub const State = struct {
             return true;
         }
         if (self.copy_snapshot_stale) return false;
-        if (self.copy_snapshot_agent != agent or self.copy_snapshot_count.? != replies.len) {
-            self.copy_snapshot_stale = true;
-            return false;
-        }
-        var start: usize = 0;
-        for (replies, 0..) |reply, i| {
-            const end = start + self.copy_snapshot_lengths[i];
-            if (!std.mem.eql(u8, reply, self.copy_snapshot_storage.items[start..end])) {
-                self.copy_snapshot_stale = true;
-                return false;
-            }
-            start = end;
-        }
-        return true;
+        const same = self.copy_snapshot_agent == agent and self.copy_snapshot_count.? == replies.len and for (replies, 0..) |reply, i| {
+            if (reply.len != self.copy_snapshot_lengths[i] or std.hash.Wyhash.hash(0, reply) != self.copy_snapshot_hashes[i]) break false;
+        } else true;
+        if (!same) self.copy_snapshot_stale = true;
+        return same;
     }
 
     pub fn revealStaleCopyPicker(self: *State) void {
@@ -857,6 +848,21 @@ test "skill query binds the nearest dollar anywhere at the cursor" {
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
     _ = editor.setCursor("price$10".len);
     try std.testing.expect(state.activeInlineSkillQuery(&editor) == null);
+}
+
+test "copy picker opens only for the lowercase command that runs" {
+    const alloc = std.testing.allocator;
+    var editor: editor_state.State = .{};
+    defer editor.deinit(alloc);
+    var state: State = .{};
+    defer state.deinit(alloc);
+    for ([_][]const u8{ "/COPY", "/COPY ", "/Copy all", "/cOpY code" }) |text| {
+        try editor.setText(alloc, text);
+        try std.testing.expect(state.rawCopyPickerQuery(&editor) == null);
+        try std.testing.expect(state.activeCopyPickerQuery(&editor) == null);
+    }
+    try editor.setText(alloc, "/copy all");
+    try std.testing.expectEqualStrings("all", state.activeCopyPickerQuery(&editor).?.query);
 }
 
 test "copy history recall suppresses its picker until edit" {
