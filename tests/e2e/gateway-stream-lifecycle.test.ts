@@ -35,7 +35,7 @@ import {
 } from "./conditional-guidance-oracle";
 import { expectPermissionModeContext } from "./permission-mode-context";
 import { completion as configuredCompletion, createConfiguredProviderFixture } from "./fixtures/chat-completions";
-import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
+import { childLines, childWork, compactionRecordPath, copyV1Fixture, holdChildAnswer, logLines, onlySessionId, parseCompleteJsonlLines, parseEndedJsonlLines, rootSessionIds, savedSession, savedSessionIds, savedToolCallIds, savedText, savedToolResults, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { stdoutFrames } from "./render-lab/tape";
 import {
   fakeGatewayFinalText,
@@ -4958,11 +4958,14 @@ describe("gateway stream lifecycle", () => {
       expect(gateway.requests[2].body).toContain("REPLAY_TOOL_RESULT");
       expect(resumedJson.tool_calls).toEqual([]);
 
-      // The resume appends its turn and rewrites nothing before it.
+      // The resume appends its turn and rewrites nothing before it. fx exited
+      // on its own, so a torn last line is a bug, and so is a blank line: the
+      // raw lines are the records and one empty text after the last newline.
       const logAfterResume = readFileSync(logPath);
       expect(logAfterResume.subarray(0, logBeforeResume.length)).toEqual(logBeforeResume);
-      const appendedKinds = logAfterResume.subarray(logBeforeResume.length).toString("utf8")
-        .trim().split("\n").map((line) => JSON.parse(line).kind);
+      const appended = logAfterResume.subarray(logBeforeResume.length).toString("utf8");
+      const appendedKinds = parseEndedJsonlLines<{ kind: string }>(appended).map((line) => line.kind);
+      expect(appended.split("\n")).toHaveLength(appendedKinds.length + 1);
       expect(appendedKinds).toContain("turn_committed");
     } finally {
       gateway.stop();
