@@ -121,7 +121,8 @@ const ExplicitModelSelectionParse = union(enum) {
 
 fn parseExplicitModelSelection(input: []const u8) ExplicitModelSelectionParse {
     const trimmed = std.mem.trim(u8, input, " \t\r\n");
-    if (!std.ascii.startsWithIgnoreCase(trimmed, "/model")) return .none;
+    // The router runs only the lowercase command, so only it switches here.
+    if (!std.mem.startsWith(u8, trimmed, "/model")) return .none;
     if (trimmed.len == "/model".len) return .none;
     if (trimmed["/model".len] != ' ' and trimmed["/model".len] != '\t') return .none;
 
@@ -7541,6 +7542,14 @@ test "explicit model selection parser accepts complete picker syntax" {
     try std.testing.expect(!selection.fast_mode);
     try std.testing.expect(!selection.ultrafast_mode);
     try std.testing.expect(selection.has_fast_mode_token);
+}
+
+test "explicit model selection parser reads only the lowercase command the router runs" {
+    const Tag = std.meta.Tag(ExplicitModelSelectionParse);
+    for ([_][]const u8{ "/MODEL acme/thinker high", "/Model acme/thinker high fast", "  /mODEL acme/thinker auto normal" }) |input| {
+        try std.testing.expectEqual(Tag.none, std.meta.activeTag(parseExplicitModelSelection(input)));
+    }
+    try std.testing.expectEqual(Tag.selection, std.meta.activeTag(parseExplicitModelSelection("/model acme/thinker high")));
 }
 
 test "explicit model selection semantic validation uses resolved capabilities" {
