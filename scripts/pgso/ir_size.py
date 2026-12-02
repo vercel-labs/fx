@@ -290,6 +290,10 @@ class Llvm:
         self.IsALandingPad = f("LLVMIsALandingPadInst", P, P)
         self.IsAInvoke = f("LLVMIsAInvokeInst", P, P)
         self.IsACallBr = f("LLVMIsACallBrInst", P, P)
+        self.IsACatchSwitchInst = f("LLVMIsACatchSwitchInst", P, P)
+        self.IsACatchPadInst = f("LLVMIsACatchPadInst", P, P)
+        self.IsACleanupPadInst = f("LLVMIsACleanupPadInst", P, P)
+        self.IsALandingPadInst = f("LLVMIsALandingPadInst", P, P)
         self.IsAIntrinsic = f("LLVMIsAIntrinsicInst", P, P)
         self.GEPSourceType = f("LLVMGetGEPSourceElementType", P, P)
         self.GEPNoWrapFlags = f("LLVMGEPGetNoWrapFlags", C.c_uint, P)
@@ -1253,6 +1257,67 @@ def _const_gep_entry_offset(llvm: Llvm, td, ce, table, count: int) -> tuple[int,
     return entry_index, rem
 
 
+def _is_eh_pad(llvm: Llvm, inst) -> bool:
+    """Whether `inst` is an exception-handling pad that must remain the first
+    non-PHI instruction in its basic block (so nothing may be inserted before it)."""
+    return bool(
+        llvm.IsACatchSwitchInst(inst)
+        or llvm.IsACatchPadInst(inst)
+        or llvm.IsACleanupPadInst(inst)
+        or llvm.IsALandingPadInst(inst)
+    )
+
+
+def _max_load_align(llvm: Llvm, pointer, *, allow_calls: bool = False) -> int:
+    best = 0
+    for user in _users(llvm, pointer):
+        if llvm.IsALoadInst(user):
+            best = max(best, llvm.GetAlignment(user))
+        elif llvm.IsAGEPInst(user):
+            for load in _users(llvm, user):
+                if llvm.IsALoadInst(load):
+                    best = max(best, llvm.GetAlignment(load))
+                elif allow_calls and llvm.IsACallInst(load):
+                    callee = llvm.CalledValue(load)
+                    if callee and llvm.IsAFunction(callee) and not llvm.IsDeclaration(callee):
+                        for k in range(llvm.NumOperands(load) - 1):
+                            if llvm.GetOperand(load, k) == user:
+                                best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+        elif allow_calls and llvm.IsACallInst(user):
+            callee = llvm.CalledValue(user)
+            if callee and llvm.IsAFunction(callee) and not llvm.IsDeclaration(callee):
+                for k in range(llvm.NumOperands(user) - 1):
+                    if llvm.GetOperand(user, k) == pointer:
+                        best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+    return best
+
+
+def _slot_alignment(llvm: Llvm, table, gep, reads) -> int:
+    """Alignment for a spilled `{ ptr, i64 }` stack slot: at least 16, the
+    table's alignment, and the largest alignment of any load redirected to it."""
+    best = max(16, llvm.GetAlignment(table))
+    _, _, _, gep_phis, gep_calls, entry_selects, length_selects, gep_length_phis, gep_length_calls = reads
+    for sel in entry_selects:
+        best = max(best, _max_load_align(llvm, sel))
+    for sel, _ in length_selects:
+        best = max(best, _max_load_align(llvm, sel))
+    for phi in gep_phis:
+        best = max(best, _max_load_align(llvm, phi, allow_calls=True))
+    for lphi, _ in gep_length_phis:
+        best = max(best, _max_load_align(llvm, lphi))
+    for call in gep_calls:
+        callee = llvm.CalledValue(call)
+        for k in range(llvm.NumOperands(call) - 1):
+            if llvm.GetOperand(call, k) == gep:
+                best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+    for call, lf in gep_length_calls:
+        callee = llvm.CalledValue(call)
+        for k in range(llvm.NumOperands(call) - 1):
+            if llvm.GetOperand(call, k) == lf:
+                best = max(best, _max_load_align(llvm, llvm.GetParam(callee, k)))
+    return best
+
+
 def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> None:
     """Rewrites valid instruction-only ConstantExpr GEPs into `table` (such as
     constant error indices folded by `ipsccp`) into real GEP instructions so
@@ -1296,16 +1361,20 @@ def _materialize_table_const_geps(llvm: Llvm, ctx, td, table, count: int) -> Non
         ce_users = _users(llvm, user)
         if not ce_users or not all(llvm.IsAInstruction(u) for u in ce_users):
             continue
-        # Ensure every PHI incoming predecessor has a valid non-catchswitch terminator.
+        # Ensure every insertion point (PHI predecessor terminator or direct
+        # user) accepts an instruction before it (never an EH pad such as catchswitch).
         valid = True
         for u in ce_users:
             if llvm.IsAPHINode(u):
                 for k in range(llvm.CountIncoming(u)):
                     if llvm.IncomingValue(u, k) == user:
                         pred = llvm.IncomingBlock(u, k)
-                        if not pred or not llvm.BlockTerminator(pred):
+                        term = llvm.BlockTerminator(pred) if pred else None
+                        if not term or _is_eh_pad(llvm, term):
                             valid = False
                             break
+            elif _is_eh_pad(llvm, u):
+                valid = False
             if not valid:
                 break
         if not valid:
@@ -1457,22 +1526,20 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
     i8, i64 = llvm.Int8Ty(ctx), llvm.Int64Ty(ctx)
     pair = llvm.StructType(ctx, (P * 2)(llvm.PointerType(ctx, 0), i64), 2, 0)
 
-    def new_slot(inst):
+    def new_slot(inst, align: int):
         entry_block = llvm.EntryBlock(llvm.BlockParent(llvm.InstParent(inst)))
         llvm.PositionBefore(builder, llvm.FirstInstruction(entry_block))
         slot = llvm.BuildAlloca(builder, pair, b"")
-        llvm.SetAlignment(slot, 8)
+        llvm.SetAlignment(slot, align)
         return slot
 
-    def store_pair(slot, name, length):
-        llvm.SetAlignment(llvm.BuildStore(builder, name, slot), 8)
+    def store_pair(slot, name, length, align: int):
+        llvm.SetAlignment(llvm.BuildStore(builder, name, slot), align)
         length_at = llvm.BuildGEP2(builder, i8, slot, (P * 1)(llvm.ConstInt(i64, 8, 0)), 1, b"")
         llvm.SetAlignment(llvm.BuildStore(builder, length, length_at), 8)
         return length_at
 
-    for (
-        gep,
-        index,
+    for gep, index, reads, sel_plan in plans:
         (
             name_loads,
             length_loads,
@@ -1483,12 +1550,11 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             length_selects,
             gep_length_phis,
             gep_length_calls,
-        ),
-        sel_plan,
-    ) in plans:
+        ) = reads
         if sel_plan is not None:
             first_sel, cond, picks_true = sel_plan
-            slot = new_slot(first_sel)
+            slot_align = _slot_alignment(llvm, table, gep, reads)
+            slot = new_slot(first_sel, slot_align)
             llvm.PositionBefore(builder, first_sel)
             zero = llvm.ConstInt(i64, 0, 0)
             # When the select takes the other pointer, `index` may not be read
@@ -1501,7 +1567,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(safe_index), 1, b"")
             name = llvm.BuildExtractValue(builder, call, 0, b"")
             length = llvm.BuildExtractValue(builder, call, 1, b"")
-            length_at = store_pair(slot, name, length)
+            length_at = store_pair(slot, name, length, slot_align)
             arm = 1 if picks_true else 2
             for sel in entry_selects:
                 llvm.SetOperand(sel, arm, slot)
@@ -1513,7 +1579,8 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             llvm.Erase(gep)
             continue
         needs_slot = bool(gep_phis or gep_calls or gep_length_phis or gep_length_calls)
-        spill_slot = new_slot(gep) if needs_slot else None
+        slot_align = _slot_alignment(llvm, table, gep, reads) if needs_slot else 0
+        spill_slot = new_slot(gep, slot_align) if needs_slot else None
         llvm.PositionBefore(builder, gep)
         call = llvm.BuildCall2(builder, fn_type, fn, (P * 1)(index), 1, b"")
         name = llvm.BuildExtractValue(builder, call, 0, b"")
@@ -1525,7 +1592,7 @@ def compact_error_names(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) 
             llvm.ReplaceAllUses(load, length)
             llvm.Erase(load)
         if spill_slot is not None:
-            length_at = store_pair(spill_slot, name, length)
+            length_at = store_pair(spill_slot, name, length, slot_align)
             for phi in gep_phis:
                 for k in range(llvm.CountIncoming(phi)):
                     if llvm.IncomingValue(phi, k) == gep:

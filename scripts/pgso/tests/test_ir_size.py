@@ -1621,6 +1621,128 @@ class CompactErrorNameTests(LlvmCase):
                 self.assertIn("@__zig_error_name_table = internal", ir)
                 self.assertNotIn("pgso.error_name", ir)
 
+    def test_spilled_slot_preserves_align_16_for_x86_64_select_and_phi(self) -> None:
+        source_ll = (
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            '@n1 = private unnamed_addr constant [4 x i8] c"Foo\\00", align 1\n'
+            '@n2 = private unnamed_addr constant [7 x i8] c"BarBaz\\00", align 1\n'
+            '@__zig_error_name_table = internal constant [3 x { ptr, i64 }] [\n'
+            '  { ptr, i64 } undef,\n'
+            '  { ptr, i64 } { ptr @n1, i64 3 },\n'
+            '  { ptr, i64 } { ptr @n2, i64 6 }\n'
+            '], align 16\n'
+            '@alt_text = private unnamed_addr constant [5 x i8] c"Alt!\\00", align 1\n'
+            '@alt_pair = internal constant { ptr, i64 } { ptr @alt_text, i64 4 }, align 16\n'
+            'define void @use_buf(ptr %p) noinline {\n'
+            '  store volatile i64 1, ptr %p, align 8\n'
+            '  ret void\n'
+            '}\n'
+            'define void @choose_select(i1 %c, i64 %e, ptr align 16 %out) noinline {\n'
+            '  %pad = alloca i64, align 8\n'
+            '  call void @use_buf(ptr %pad)\n'
+            '  %ent = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n'
+            '  %sel = select i1 %c, ptr @alt_pair, ptr %ent\n'
+            '  %p = load ptr, ptr %sel, align 16\n'
+            '  %la = getelementptr inbounds nuw i8, ptr %sel, i64 8\n'
+            '  %l = load i64, ptr %la, align 8\n'
+            '  store ptr %p, ptr %out, align 16\n'
+            '  %out8 = getelementptr inbounds nuw i8, ptr %out, i64 8\n'
+            '  store i64 %l, ptr %out8, align 8\n'
+            '  ret void\n'
+            '}\n'
+            'define void @choose_phi(i1 %c, i64 %e, ptr align 16 %out) noinline {\n'
+            'entry:\n'
+            '  %pad = alloca i64, align 8\n'
+            '  call void @use_buf(ptr %pad)\n'
+            '  br i1 %c, label %t, label %f\n'
+            't:\n'
+            '  br label %join\n'
+            'f:\n'
+            '  %ent = getelementptr inbounds nuw [16 x i8], ptr @__zig_error_name_table, i64 %e\n'
+            '  br label %join\n'
+            'join:\n'
+            '  %sel = phi ptr [ @alt_pair, %t ], [ %ent, %f ]\n'
+            '  %p = load ptr, ptr %sel, align 16\n'
+            '  %la = getelementptr inbounds nuw i8, ptr %sel, i64 8\n'
+            '  %l = load i64, ptr %la, align 8\n'
+            '  store ptr %p, ptr %out, align 16\n'
+            '  %out8 = getelementptr inbounds nuw i8, ptr %out, i64 8\n'
+            '  store i64 %l, ptr %out8, align 8\n'
+            '  ret void\n'
+            '}\n'
+            'define i32 @main() {\n'
+            '  %out1 = alloca { ptr, i64 }, align 16\n'
+            '  %out2 = alloca { ptr, i64 }, align 16\n'
+            '  call void @choose_select(i1 false, i64 1, ptr align 16 %out1)\n'
+            '  call void @choose_phi(i1 false, i64 2, ptr align 16 %out2)\n'
+            '  %l1p = getelementptr inbounds nuw i8, ptr %out1, i64 8\n'
+            '  %l2p = getelementptr inbounds nuw i8, ptr %out2, i64 8\n'
+            '  %l1 = load i64, ptr %l1p, align 8\n'
+            '  %l2 = load i64, ptr %l2p, align 8\n'
+            '  %sum = add i64 %l1, %l2\n'
+            '  %ok = icmp eq i64 %sum, 9\n'
+            '  %rc = select i1 %ok, i32 0, i32 1\n'
+            '  ret i32 %rc\n'
+            '}\n'
+        )
+        ll_path = self.root / "align16_x64.ll"
+        bc_path = self.root / "align16_x64.bc"
+        ll_path.write_text(source_ll, encoding="utf-8")
+        subprocess.run([str(LLVM_BIN / "llvm-as"), str(ll_path), "-o", str(bc_path)], check=True)
+        result, output = self.run_pass("compact-error-names", bc_path)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(2, summary["spilled_reads"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@__zig_error_name_table", ir)
+        self.assertEqual(4, ir.count("alloca { ptr, i64 }, align 16"), ir)
+        self.assertNotIn("alloca { ptr, i64 }, align 8", ir)
+        self.assertEqual(0, self.exit_code(bc_path))
+        self.assertEqual(0, self.exit_code(output))
+        asm_path = self.root / "align16_x64.s"
+        subprocess.run(
+            [str(LLVM_BIN / "llc"), "-O=2", "-filetype=asm", str(output), "-o", str(asm_path)],
+            check=True,
+        )
+        asm = asm_path.read_text(encoding="utf-8")
+        # Both spill slots must be 16-byte aligned in x86_64 codegen, never placed at 8(%rsp).
+        self.assertNotIn("leaq\t8(%rsp),", asm)
+
+    def test_catchswitch_phi_predecessor_skips_safely_and_verifies(self) -> None:
+        source = self.assemble(
+            "catchswitch_phi",
+            ERROR_NAMES
+            + """
+            declare void @may_throw()
+            declare i32 @__CxxFrameHandler3(...)
+            define ptr @f() personality ptr @__CxxFrameHandler3 {
+            entry:
+              invoke void @may_throw() to label %ok unwind label %cs
+            ok:
+              ret ptr null
+            cs:
+              %switch = catchswitch within none [label %handler] unwind to caller
+            handler:
+              %p = phi ptr [ getelementptr inbounds (i8, ptr @__zig_error_name_table, i64 16), %cs ]
+              %cp = catchpad within %switch [ptr null, i32 0, ptr null]
+              %name = load ptr, ptr %p, align 8
+              catchret from %cp to label %done
+            done:
+              ret ptr %name
+            }
+            """,
+        )
+        result, output = self.run_pass("compact-error-names", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual("error name table used other than by indexing it", summary.get("skipped"))
+        self.assertEqual("f", summary.get("function"))
+        self.assertEqual("constant_expr(gep)", summary.get("user_kind"))
+        cleaned = self.cleaned_ir(output)
+        self.assertIn("@__zig_error_name_table = internal", cleaned)
+        self.assertNotIn("pgso.error_name", cleaned)
+
     def test_a_module_without_an_error_table_is_unchanged(self) -> None:
         result, output = self.run_pass("compact-error-names", self.assemble("plain", "define i32 @main() {\n  ret i32 0\n}\n"))
         self.assertEqual(0, result.returncode, result.stderr)
