@@ -24,7 +24,7 @@ if [[ -n "$reaching_in" ]]; then
   exit 1
 fi
 
-allowed='^\.\./(shared/(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)|config/(model_capabilities|model_provider))\.zig$'
+allowed='^\.\./\.\./core/(shared/(types|debug_trace|token_estimate|text_utils|io|history_range|testing_allocator|json_decode|sort_utils)|config/(model_capabilities|model_provider))\.zig$'
 reaching_out=""
 inside_imports="$(zig_imports -- "$folder")"
 while IFS= read -r line; do
