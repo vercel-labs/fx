@@ -6,7 +6,7 @@
 (*                                                                         *)
 (* An asked worker takes no new work: its agent sends every delivery back  *)
 (* to the queue. Its running turn stops at the next save before a model    *)
-(* request after the turn's first one (src/core/quiesce/quiesce.zig): the  *)
+(* request after the turn's first one (src/libfx/quiesce/quiesce.zig): the *)
 (* step it finished is recorded, it writes turn_yield, it releases the     *)
 (* session without naming a cut-off, and the same message comes back for   *)
 (* another worker, which continues the turn from that record. In this      *)

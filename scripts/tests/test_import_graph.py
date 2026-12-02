@@ -22,10 +22,10 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 FRONT_DOORS = {
     "src/core/agents": "agents.zig",
     "src/core/compactor": "compactor.zig",
-    "src/core/continuation": "continuation.zig",
+    "src/libfx/continuation": "continuation.zig",
     "src/core/indexer": "indexer.zig",
-    "src/core/quiesce": "quiesce.zig",
-    "src/core/recovery": "recovery.zig",
+    "src/libfx/quiesce": "quiesce.zig",
+    "src/libfx/recovery": "recovery.zig",
     "src/core/session_manager": "api.zig",
     "src/libfx": "lib.zig",
 }
@@ -199,8 +199,8 @@ class ImportGraphTests(unittest.TestCase):
             },
             doors["src/core/agents"],
         )
-        self.assertEqual([], doors["src/core/recovery"]["violations"])
-        self.assertEqual([], doors["src/core/recovery"]["files"])
+        self.assertEqual([], doors["src/libfx/recovery"]["violations"])
+        self.assertEqual([], doors["src/libfx/recovery"]["files"])
 
     def test_every_module_is_reached_only_through_its_door(self) -> None:
         outside = "src/core/app/app.zig"

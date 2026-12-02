@@ -14352,7 +14352,7 @@ test.skipIf(!tmuxAvailable())("resumed command rows reclip to live width after t
 // goes out again on the next `-c`, as `tests/tla/recovery/Resume.tla`
 // models it.
 
-// The text a resumed request carries for the model (`src/core/continuation/continuation.zig` `resume_notice`).
+// The text a resumed request carries for the model (`src/libfx/continuation/continuation.zig` `resume_notice`).
 const RESUME_NOTE = "Resuming from unexpected session interruption.";
 
 function resumeFixture(prefix: string) {
@@ -15485,7 +15485,7 @@ function retryAfterUnavailable(seconds: number): Response {
 type SavedRecord = { phase: number; clean: boolean; attempt: number; deaths: number };
 
 /// The records session `id` saved, oldest first, read from the layout
-/// `src/core/recovery/recovery.zig` documents: byte 1 the phase (1 sending,
+/// `src/libfx/recovery/recovery.zig` documents: byte 1 the phase (1 sending,
 /// 2 waiting), byte 2 bit 0 a clean exit, bytes 4 and 5 the attempt, byte 7
 /// the abrupt deaths. A cleared record reads as null.
 function savedRecords(home: string, id: string): (SavedRecord | null)[] {

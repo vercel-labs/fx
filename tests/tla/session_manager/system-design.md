@@ -2451,7 +2451,7 @@ not drop the cached prompt):
   - **Refused updates:** when the model's own provider fails, the AI
     Gateway's fallback can refuse a request with update messages (HTTP 400
     `AI_UnsupportedFunctionalityError`). An agent request goes once more
-    without them, naming the step's own effort (`src/core/recovery/`
+    without them, naming the step's own effort (`src/libfx/recovery/`
     `tests/tla/recovery/Recovery.tla` DropsUpdatesOnce); a provider
     compaction request goes once more without them and with the same
     `reasoning`, so its block still saves the effort its request named

@@ -26,7 +26,7 @@
 (* - Kill: SIGKILL or a crash, at any moment.                              *)
 (* - Relaunch: Ctrl+G installs an upgrade and restarts fx (Upgrade). A     *)
 (*   running turn stops at its next save before a model request once the   *)
-(*   turn is in the log (src/core/quiesce/): fx saves the record marked    *)
+(*   turn is in the log (src/libfx/quiesce/): fx saves the record marked   *)
 (*   clean, marks the turn as yielded, and holds it there (Hold). fx       *)
 (*   re-execs once it holds (Relaunch), and the next launch continues that *)
 (*   turn with no note to the model. Until then a second Ctrl+G cancels    *)
