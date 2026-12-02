@@ -11,6 +11,7 @@ test {
     _ = @import("builtins/context.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
+    _ = @import("core/agent/execution_memory.zig");
     _ = @import("core/agent/presentation/inline_render.zig");
     _ = @import("core/auth/credentials.zig");
     _ = @import("core/auth/google_oauth.zig");

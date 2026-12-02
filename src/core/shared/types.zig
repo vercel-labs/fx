@@ -324,7 +324,16 @@ pub const ToolLifecycleEvent = union(enum) {
         reconciles_provisional_call_id: ?[]const u8,
         tool_name: []const u8,
         activity_kind: ToolActivityKind,
+        /// The call's arguments with secrets masked
+        /// (`execution_memory.redactToolArgumentsJson`): what a host sends
+        /// or shows.
         arguments_json: ?[]const u8 = null,
+        /// The call's own arguments when the masked copy differs from them,
+        /// else null. Only the terminal's transcript reads it, and keeps it
+        /// as the call's arguments, as its provisional row and a resumed
+        /// session do, so its rows name the command core's status line
+        /// names. Hosts never send it out of fx.
+        own_arguments_json: ?[]const u8 = null,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that
         /// title a call when it starts. Borrowed for this push only; copies
