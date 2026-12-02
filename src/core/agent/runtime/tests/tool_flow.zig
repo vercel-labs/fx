@@ -1071,9 +1071,11 @@ test "a steer that joins a held turn saves the send's record with the rebuilt ch
 
 // A restart asked while a request is on the wire holds the retry that follows
 // its failure. A steer that cancels that hold must not carry the retry's state
-// into the steered request: the steered request opens a first attempt of a new
-// step, so its checkpoint counts no provider attempt before it.
-test "a steer that cancels a held retry starts a new step with a first attempt" {
+// into the steered request: the steered request opens a first attempt, so its
+// checkpoint counts no provider attempt before it. The model had not replied,
+// so the steer joins the step and does not spend it: the turn's second and
+// last step still sends the steered request.
+test "a steer that cancels a held retry joins its step with a first attempt" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_search", "web_search", "{\"query\":\"current news\"}")};
     var yield_flag = std.atomic.Value(bool).init(false);
@@ -1095,6 +1097,7 @@ test "a steer that cancels a held retry starts a new step with a first attempt" 
     hooks.immediate_steering_cancel_flag = &fixture.cancel_flag;
     var config = fixture.config();
     config.yield_flag = &yield_flag;
+    config.agent_step_limit = 2;
     hooks.restart_hold_end = .cancelled;
     hooks.restart_yield_flag = &yield_flag;
 
