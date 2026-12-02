@@ -246,6 +246,17 @@ fn controlCancelled(control: TransferControl) bool {
     return cancelRequested(control.cancel);
 }
 
+/// How a body read that a shutdown may have woken ends: the user's cancel
+/// first, because a shutdown is a cancel too and a byte already in hand is
+/// no answer, and the idle watch's mark second.
+const Stop = enum { none, cancelled, stalled };
+
+fn stopReason(control: TransferControl, idle_fired: bool) Stop {
+    if (controlCancelled(control)) return .cancelled;
+    if (idle_fired) return .stalled;
+    return .none;
+}
+
 /// Registers the request socket with the interrupt slot; the matching clear
 /// runs before the request (and its connection) can be torn down.
 fn publishConnection(
@@ -445,8 +456,11 @@ fn fetchTextWithin(
         // The cancel is read first here too: a shutdown that woke this read
         // may have been the user's, and a byte already in hand does not make
         // the stall the answer.
-        if (controlCancelled(active)) return error.Cancelled;
-        if (watch.fired.load(.acquire)) return error.FetchFailed;
+        switch (stopReason(active, watch.fired.load(.acquire))) {
+            .none => {},
+            .cancelled => return error.Cancelled,
+            .stalled => return error.FetchFailed,
+        }
         if (n == 0) continue;
         watch.touch();
         if (n > max_bytes -| out.writer.buffered().len) return error.FetchFailed;
@@ -454,8 +468,11 @@ fn fetchTextWithin(
     }
     // A cancel shuts the socket down too, and its read ends the same way, so
     // it is a cancel before the mark is read as a stall.
-    if (controlCancelled(active)) return error.Cancelled;
-    if (watch.fired.load(.acquire)) return error.FetchFailed;
+    switch (stopReason(active, watch.fired.load(.acquire))) {
+        .none => {},
+        .cancelled => return error.Cancelled,
+        .stalled => return error.FetchFailed,
+    }
     const chunked = response.head.transfer_encoding != .none;
     if (bodyCutShort(response.head.content_length, chunked, out.writer.buffered().len)) return error.FetchFailed;
     return out.toOwnedSlice() catch return error.OutOfMemory;
@@ -531,7 +548,12 @@ fn getFollowingRedirects(
             error.SslCertFileUnusable => error.SslCertFileUnusable,
             else => error.Failed,
         };
-        req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| return openFailure(err);
+        req.* = net_proxy.open(client, .GET, uri, upgrade_request_options) catch |err| {
+            // A cancel shuts the connecting socket down, and the open fails
+            // for it: that is the user's cancel, not a failed fetch.
+            if (controlCancelled(control)) return error.Cancelled;
+            return openFailure(err);
+        };
         req.accept_encoding = any_encoding;
         // Before the publish: a slow connect is not a stall, and a socket the
         // watch could kill the moment it appears is no progress at all.
@@ -644,8 +666,11 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
         // The cancel is read first here too: a shutdown that woke this read
         // may have been the user's, and a byte already in hand does not make
         // the stall the answer.
-        if (controlCancelled(active)) return error.Cancelled;
-        if (watch.fired.load(.acquire)) return error.DownloadFailed;
+        switch (stopReason(active, watch.fired.load(.acquire))) {
+            .none => {},
+            .cancelled => return error.Cancelled,
+            .stalled => return error.DownloadFailed,
+        }
         if (n == 0) continue;
         watch.touch();
         file_writer.interface.writeAll(copy_buf[0..n]) catch return error.DownloadFailed;
@@ -655,8 +680,11 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
 
     // A cancel shuts the socket down too, and its read ends the same way, so
     // it is a cancel before the mark is read as a stall.
-    if (controlCancelled(active)) return error.Cancelled;
-    if (watch.fired.load(.acquire)) return error.DownloadFailed;
+    switch (stopReason(active, watch.fired.load(.acquire))) {
+        .none => {},
+        .cancelled => return error.Cancelled,
+        .stalled => return error.DownloadFailed,
+    }
     if (bodyCutShort(total, chunked, downloaded)) return error.DownloadFailed;
     file_writer.interface.flush() catch return error.DownloadFailed;
 }
@@ -1497,23 +1525,30 @@ test "a download canceled while it reads answers as a cancel, too" {
     var stopping: std.atomic.Value(bool) = .init(false);
     var slot: TransferInterrupt = .{};
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
-    const args: DownloadCancelCall = .{ .client = &client, .url = stalled.url, .dest = dest, .control = control };
-    var task = try io_mod.getIo().concurrent(downloadCancelable, .{args});
+    var task = try io_mod.getIo().concurrent(downloadCancelable, .{ &client, stalled.url, dest, control });
+    // A test that fails before the answer leaves nothing running on its stack.
+    errdefer _ = task.cancel(io_mod.getIo()) catch {};
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     stopping.store(true, .release);
     _ = slot.interrupt();
     try std.testing.expectError(error.Cancelled, task.await(io_mod.getIo()));
 }
 
-const DownloadCancelCall = struct {
-    client: *std.http.Client,
-    url: []const u8,
-    dest: []const u8,
-    control: TransferControl,
-};
+fn downloadCancelable(client: *std.http.Client, url: []const u8, dest: []const u8, control: TransferControl) anyerror!void {
+    return downloadFileWithin(client, url, dest, null, control, 30_000);
+}
 
-fn downloadCancelable(args: DownloadCancelCall) anyerror!void {
-    return downloadFileWithin(args.client, args.url, args.dest, null, args.control, 30_000);
+test "a cancel outranks the idle mark, whatever a read saw" {
+    var stopping: std.atomic.Value(bool) = .init(false);
+    const control: TransferControl = .{ .cancel = &stopping };
+    try std.testing.expectEqual(Stop.none, stopReason(control, false));
+    try std.testing.expectEqual(Stop.stalled, stopReason(control, true));
+    stopping.store(true, .release);
+    try std.testing.expectEqual(Stop.cancelled, stopReason(control, false));
+    // Both at once: the shutdown was the user's, so the answer is a cancel.
+    try std.testing.expectEqual(Stop.cancelled, stopReason(control, true));
+    // No cancel at all is no stop.
+    try std.testing.expectEqual(Stop.none, stopReason(.{}, false));
 }
 
 test "a transfer canceled while it reads answers as a cancel, not as a short answer" {
@@ -1530,6 +1565,8 @@ test "a transfer canceled while it reads answers as a cancel, not as a short ans
     var slot: TransferInterrupt = .{};
     const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
     var task = try io_mod.getIo().concurrent(fetchTextCancelable, .{ &client, alloc, stalled.url, control });
+    // A test that fails before the answer leaves nothing running on its stack.
+    errdefer _ = task.cancel(io_mod.getIo()) catch {};
     try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
     stopping.store(true, .release);
     _ = slot.interrupt();
