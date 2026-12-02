@@ -9,18 +9,15 @@
 // shrinks (BaselineShrinks), and no edge into a module from outside that ends
 // past its front door (FrontDoorOnly).
 //
-// The repository has no baseline file yet, so the base's baseline is its own
-// crossings, and the head's is the base's lines whose crossings the head
-// still has: a pull request may cut a crossing and drop its line, but no
-// pull request adds a line.
+// The baseline is empty at every commit: scripts/check-libfx-boundary.sh, the
+// CI guard, allows no crossing, and every crossing is cut. So any crossing at
+// the base or the head breaks NoNewCrossing.
 //
 // --self-check plants changes in copies of the working tree's src/ and
 // requires each verdict: a new crossing is REJECTED by NoNewCrossing, an
-// import past each module's front door is REJECTED by FrontDoorOnly, a
-// crossing swapped for a new one, which keeps the count, is REJECTED by
-// NoNewCrossing, and a removed crossing import and an unchanged tree are
-// ACCEPTED. A rejection must be in the head. A trace cut in half must give
-// no verdict, as a TLC failure must never pass.
+// import past each module's front door is REJECTED by FrontDoorOnly, and an
+// unchanged tree is ACCEPTED. A rejection must be in the head. A trace cut in
+// half must give no verdict, as a TLC failure must never pass.
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/import_rules/driver.ts                   # base: the merge base of HEAD and origin/main
@@ -30,7 +27,7 @@
 //
 // Exit codes: 0 ACCEPTED, or every self-check verdict as required; 1 REJECTED,
 // or a self-check verdict missed; 2 a usage or tool failure.
-import { appendFileSync, cpSync, lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { REPO_ROOT, TLA_ROOT, outDir, runTlc, writeJson } from "../lib/tlc";
 
@@ -92,11 +89,6 @@ const key = (edge: Edge) => `${edge[0]} -> ${edge[1]}`;
 function minus(edges: Edge[], other: Edge[]): Edge[] {
   const gone = new Set(other.map(key));
   return edges.filter((edge) => !gone.has(key(edge)));
-}
-
-function intersect(edges: Edge[], other: Edge[]): Edge[] {
-  const kept = new Set(other.map(key));
-  return edges.filter((edge) => kept.has(key(edge)));
 }
 
 // ------------------------------------------------------------ the trace --
@@ -253,11 +245,12 @@ function report(result: Result) {
   for (const edge of result.edges) console.log(`  ${key(edge)}`);
 }
 
-/// The base keeps its own crossings as its baseline; the head keeps the
-/// base's lines whose crossings it still has.
+/// The crossings the guard allows: none.
+const BASELINE: Edge[] = [];
+
 function sides(baseLabel: string, baseGraph: Graph, headLabel: string, headGraph: Graph): [Side, Side] {
-  const base = { label: baseLabel, graph: baseGraph, baseline: baseGraph.crossings };
-  const head = { label: headLabel, graph: headGraph, baseline: intersect(baseGraph.crossings, headGraph.crossings) };
+  const base = { label: baseLabel, graph: baseGraph, baseline: BASELINE };
+  const head = { label: headLabel, graph: headGraph, baseline: BASELINE };
   return [base, head];
 }
 
@@ -296,8 +289,6 @@ type Plant = {
   verdict: Verdict | "NO VERDICT";
   property?: string;
   edge?: Edge;
-  /// How the head's crossing count must compare with the base's.
-  count?: "fewer" | "same";
   /// The change to a copy of the tree. Without one, the head is the base.
   plant?: (tree: string) => void;
   damage?: (trace: string) => string;
@@ -309,19 +300,6 @@ function firstZigFile(tree: string, folder: string): string {
   const name = readdirSync(join(tree, folder)).filter((entry) => entry.endsWith(".zig")).sort()[0];
   if (!name) throw new ToolError(`no .zig file in ${folder}`);
   return `${folder}/${name}`;
-}
-
-/// Deletes the lines of `edge[0]` whose import resolves to `edge[1]`.
-function removeImport(tree: string, edge: Edge) {
-  const [from, to] = edge;
-  const path = join(tree, from);
-  const lines = readFileSync(path, "utf8").split("\n");
-  const kept = lines.filter((line) => {
-    const targets = [...line.matchAll(/@import\("([^"]+\.zig)"\)/g)].map((match) => match[1]!);
-    return !targets.some((target) => posix.normalize(posix.join(posix.dirname(from), target)) === to);
-  });
-  if (kept.length === lines.length) throw new ToolError(`no line of ${from} imports ${to}`);
-  writeFileSync(path, kept.join("\n"));
 }
 
 const NEW_CROSSING: Edge = ["src/core/agent/worker_runtime.zig", "src/ui/render.zig"];
@@ -355,23 +333,6 @@ function plants(tree: string, graph: Graph): Plant[] {
         appendFileSync(join(copy, appFile), PLANT_LINE(posix.relative(posix.dirname(appFile), inner)));
       },
     });
-  }
-  const cut = graph.crossings[0];
-  if (cut) {
-    list.push({ name: `a removed crossing import (${key(cut)})`, verdict: "ACCEPTED", count: "fewer", plant: (copy) => removeImport(copy, cut) });
-    list.push({
-      name: `a crossing swapped for a new one (${key(cut)} for ${key(NEW_CROSSING)})`,
-      verdict: "REJECTED",
-      property: "NoNewCrossing",
-      edge: NEW_CROSSING,
-      count: "same",
-      plant: (copy) => {
-        removeImport(copy, cut);
-        addNewCrossing(copy);
-      },
-    });
-  } else {
-    console.log("self-check: the tree has no crossing left to remove or swap");
   }
   return list;
 }
@@ -409,11 +370,8 @@ async function selfCheck(dir: string): Promise<boolean> {
       continue;
     }
     const named = !plant.edge || result.edges.some((edge) => key(edge) === key(plant.edge!));
-    const counted =
-      plant.count === undefined ||
-      (plant.count === "fewer" ? result.headCrossings < result.baseCrossings : result.headCrossings === result.baseCrossings);
     const inHead = result.state === (plant.verdict === "REJECTED" ? "head" : null);
-    const passed = result.verdict === plant.verdict && result.property === (plant.property ?? null) && inHead && named && counted;
+    const passed = result.verdict === plant.verdict && result.property === (plant.property ?? null) && inHead && named;
     const verdict = result.verdict === "ACCEPTED" ? "ACCEPTED" : `REJECTED by ${result.property} in the ${result.state}`;
     console.log(`self-check: ${plant.name}: ${verdict} (${result.baseCrossings} -> ${result.headCrossings} crossings, TLC ${result.tlcMs} ms) ${passed ? "as required" : "NOT as required"}`);
     if (result.verdict === "REJECTED") for (const edge of result.edges) console.log(`  ${key(edge)}`);
