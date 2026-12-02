@@ -1,7 +1,6 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const app_agents_runtime = @import("app_agents_runtime.zig");
-const app_commands = @import("app_commands.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const agent_runtime = @import("../agent/agent_runtime.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");

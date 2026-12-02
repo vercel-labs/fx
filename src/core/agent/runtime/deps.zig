@@ -1,7 +1,6 @@
 const std = @import("std");
 const observation = @import("observation.zig");
 const cache_warmer = @import("cache_warmer.zig");
-const skill_contract = @import("../../skills/skill_contract.zig");
 const agent_stream_provider = @import("../stream_provider.zig");
 const auth_runtime = @import("../../auth/auth_runtime.zig");
 const session_codec = @import("../../session/session_codec.zig");
