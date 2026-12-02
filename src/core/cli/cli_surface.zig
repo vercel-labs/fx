@@ -1620,7 +1620,7 @@ fn activateProviderSelectionFallible(
             switch (target) {
                 .codex => "Codex credential is unavailable",
                 .grok => "Grok credential is unavailable",
-                .google => "configure a Google credential first: run fx login google --api-key, or set GEMINI_API_KEY",
+                .google => "configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY",
                 .gateway => "configure a Gateway credential first",
                 .configured => "configure the connection's auth in ~/.fx/settings.json first",
             },
@@ -7909,7 +7909,7 @@ test "logout google deletes the saved Gemini key and reports when none is left" 
     try std.testing.expectEqualStrings("No Google API key found.\n", capture.stdout.written());
 }
 
-test "provider google without a key names fx login google --api-key and fails" {
+test "provider google without a credential names the plan sign-in first, then the API key, and fails" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -7926,7 +7926,7 @@ test "provider google without a key names fx login google --api-key and fails" {
 
     try std.testing.expectEqual(RunResult.handled_failure, result);
     try std.testing.expectEqualStrings(
-        "fx provider: configure a Google credential first: run fx login google --api-key, or set GEMINI_API_KEY\n",
+        "fx provider: configure a Google credential first: run fx login google to use your Google AI Ultra plan, or, for a Gemini API key, run fx login google --api-key or set GEMINI_API_KEY\n",
         capture.stderr.written(),
     );
     try std.testing.expectEqualStrings("", capture.stdout.written());
