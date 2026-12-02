@@ -6128,15 +6128,15 @@ test "renderTableForTranscript keeps the five-column table a boxed grid when its
 const short_columns_table_source =
     "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" ++
     "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" ++
-    "| opus-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" ++
-    "| haiku-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
+    "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" ++
+    "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
 
 test "renderTableForTranscript drops the frame when only the frame keeps many short columns from fitting" {
     try expectPlainTable(short_columns_table_source, 70,
         \\Model     In     Out   p50   p95   Err   Cost   Cache  Tools
         \\────────  ─────  ────  ────  ────  ────  ─────  ─────  ───────
-        \\opus-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes
-        \\haiku-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial
+        \\deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes
+        \\quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial
         \\
     );
 }

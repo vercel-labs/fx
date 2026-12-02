@@ -72,8 +72,8 @@ const RISK_TABLE =
 const SHORT_COLUMNS_TABLE =
   "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" +
   "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" +
-  "| opus-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" +
-  "| haiku-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
+  "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" +
+  "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
 
 const roots: string[] = [];
 const gateways: Array<{ stop(): void }> = [];
@@ -1249,8 +1249,8 @@ describe("fx ask presentation", () => {
       const lines = scrollback.split("\n").map((line) => line.trim());
       expect(scrollback).not.toMatch(/[┌┬│┼└]/);
       expect(lines).toContain("Model     In     Out   p50   p95   Err   Cost   Cache  Tools");
-      expect(lines).toContain("opus-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes");
-      expect(lines).toContain("haiku-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial");
+      expect(lines).toContain("deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes");
+      expect(lines).toContain("quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
