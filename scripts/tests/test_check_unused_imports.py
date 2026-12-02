@@ -228,6 +228,12 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const ab = @import("x.zig");\nconst t = @"a\\x62".f;\n'), [])
         self.assertEqual(unused('const @"a\\u{62}" = @import("x.zig");\nconst t = ab.f;\n'), [])
         self.assertEqual(unused('const @"a\\x20b" = @import("x.zig");\n'), ["a b"])
+        # Simple escapes decode as Zig reads them.
+        self.assertEqual(unused('const @"a\\"b" = @import("x.zig");\nconst t = @"a\\x22b".f;\n'), [])
+        self.assertEqual(unused('const @"a\\\\b" = @import("x.zig");\nconst t = @"a\\x5cb".f;\n'), [])
+        self.assertEqual(unused('const @"a\\nb" = @import("x.zig");\nconst t = @"a\\x0ab".f;\n'), [])
+        self.assertEqual(unused('const @"a\\tb" = @import("x.zig");\nconst t = @"a\\x09b".f;\n'), [])
+        self.assertEqual(unused('const @"a\\\'b" = @import("x.zig");\nconst t = @"a\\x27b".f;\n'), [])
 
     def test_a_quoted_name_spelled_like_the_import_builtin_is_not_an_import(self) -> None:
         # Only the builtin @import starts an import; a function named @"@import" does not.
@@ -297,6 +303,34 @@ class MainTests(unittest.TestCase):
         code, err = self.run_main({"src/a.zig": b'const io = @import("io.zig");\n'})
         self.assertEqual(code, 1)
         self.assertIn("src/a.zig:1: io", err)
+
+    def test_printed_names_and_paths_cannot_drive_the_terminal(self) -> None:
+        # A quoted name is printed decoded, so its control bytes and the bytes
+        # that are not UTF-8 are written as \xNN, as are those in a path.
+        source = (
+            b'const @"\\x1b[31mhi\\x1b[0m" = @import("std");\n'
+            b'const @"\\x1b]52;c;aGk=\\x07" = @import("std");\n'
+            b'const @"\\u{9b}2J" = @import("std");\n'
+            b'const @"\\xff" = @import("std");\n'
+        )
+        code, err = self.run_main({"src/a.zig": source, "src/b\x1b[2J.zig": b'const io = @import("io.zig");\n'})
+        self.assertEqual(code, 1)
+        for raw in ("\x1b", "\x07", "\x9b", "\udcff"):
+            self.assertNotIn(raw, err)
+        for shown in (
+            "src/a.zig:1: \\x1b[31mhi\\x1b[0m",
+            "src/a.zig:2: \\x1b]52;c;aGk=\\x07",
+            "src/a.zig:3: \\x9b2J",
+            "src/a.zig:4: \\xff",
+            "src/b\\x1b[2J.zig:1: io",
+        ):
+            self.assertIn(shown, err)
+
+    def test_an_unreadable_path_is_printed_safely(self) -> None:
+        code, err = self.run_main({"src/a\x07.zig": b"\xff\n"})
+        self.assertEqual(code, 1)
+        self.assertNotIn("\x07", err)
+        self.assertIn("src/a\\x07.zig: not UTF-8", err)
 
     def test_a_file_that_cannot_be_read_fails_with_its_path_and_reason(self) -> None:
         code, err = self.run_main({"src/bad.zig": b"\xff\xfe", "src/gone.zig": b"const x = 1;\n"}, delete=("src/gone.zig",))
