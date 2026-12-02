@@ -67,10 +67,10 @@ class CheckPublicSurfaceTests(unittest.TestCase):
                 tar.addfile(info, io.BytesIO(content))
         self.write(CAPTURE, buffer.getvalue())
 
-    def check(self, **env: str) -> tuple[int, str]:
+    def check(self, shell: str = "bash", **env: str) -> tuple[int, str]:
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
         result = subprocess.run(
-            ["bash", str(SCRIPT_PATH)],
+            [shell, str(SCRIPT_PATH)],
             cwd=self.root,
             env={**self.env, **env},
             capture_output=True,
@@ -144,6 +144,39 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         code, output = self.check()
         self.assertEqual(1, code, output)
         self.assertIn("\nfx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH, output)
+
+    def test_an_extract_folder_with_a_space_and_glob_characters_is_cut_as_text(self) -> None:
+        # macOS `mktemp -d` ignores TMPDIR, so a stand-in on PATH names the folder on every system.
+        odd = self.root / "tmp x [a]* y"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "mktemp"
+        stand_in.write_text(f"#!/bin/sh\nmkdir -p '{odd}' && printf '%s\\n' '{odd}'\n")
+        stand_in.chmod(0o755)
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
+        for shell in ("bash", "/bin/bash"):
+            code, output = self.check(shell, PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+            self.assertEqual(1, code, output)
+            self.assertEqual(
+                ["fx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH],
+                output.splitlines()[1:],
+                f"{shell}: {output}",
+            )
+
+    def test_archive_paths_are_the_same_with_the_system_bash(self) -> None:
+        # macOS ships Bash 3.2 as /bin/bash, and a developer may run the audit with it.
+        self.archive({
+            "final-grid.txt": b"sanitized-v1\n",
+            "a/one.txt": ("a " + PERSONAL_PATH + "\n").encode(),
+            "b/c/two.txt": ("b " + PERSONAL_PATH + "\n").encode(),
+        })
+        code, output = self.check("/bin/bash")
+        self.assertEqual(1, code, output)
+        lines = output.splitlines()[1:]
+        self.assertEqual(sorted(lines), [
+            "fx-render-bug-20260510-075848/a/one.txt:1:" + PERSONAL_PATH,
+            "fx-render-bug-20260510-075848/b/c/two.txt:1:" + PERSONAL_PATH,
+        ], output)
 
 
 if __name__ == "__main__":

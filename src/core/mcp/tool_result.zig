@@ -2065,6 +2065,10 @@ test "an invalid-params cause keeps its laws on fuzzed messages" {
     });
 }
 
+test "every saved input of the mcp_invalid_params_cause fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_invalid_params_cause);
+}
+
 /// The fuzz target's smallest cap: room for the envelope and marker of a cut result.
 const fuzz_min_cap_bytes = 1024;
 /// A cap no fuzzed response reaches, for the whole envelope of a result.
@@ -2174,6 +2178,10 @@ test "the model's view of a tool result stays within its cap and drops only text
             text_utils.repeat("{\"a\":", 126) ++ "{}" ++ text_utils.repeat("}", 126),
         }) ++ @import("fuzz_corpus").mcp_model_view.*),
     });
+}
+
+test "every saved input of the mcp_model_view fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_model_view);
 }
 
 /// The first slice is a text. The second picks the cap, from its first two
@@ -2295,4 +2303,8 @@ test "a command's data is the data of the envelope that holds every content item
             text_utils.repeat("q", 2000),
         }) ++ @import("fuzz_corpus").mcp_command_data.*),
     });
+}
+
+test "every saved input of the mcp_command_data fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_command_data);
 }

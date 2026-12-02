@@ -2,6 +2,7 @@ const std = @import("std");
 const block = @import("../agent/presentation/block_parse.zig");
 const text_util = @import("../agent/presentation/text_util.zig");
 const ansi = @import("../agent/presentation/ansi.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
 
 pub const Target = struct {
     name: []const u8,
@@ -15,11 +16,14 @@ const suffix_group_len = max_name_len - 1 - 20 - 1;
 const Names = struct {
     used: std.StringHashMap(void),
     next_suffix: std.StringHashMap(usize),
+    /// The most targets to keep; `collect` sets `max_targets`.
+    limit: usize = std.math.maxInt(usize),
 };
 
 /// The caller owns the returned slice, names, and text until `free`.
 /// Replies are supplied newest first; the caller selects at most three.
 /// Candidate names are ASCII, at most 48 bytes, and unique within this result.
+/// At most `max_targets` targets come back, the newest reply's first.
 /// Unclosed fences run to the end of their container. Tables require pipe rows.
 pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target {
     var targets: std.ArrayList(Target) = .empty;
@@ -30,21 +34,24 @@ pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target 
         }
         targets.deinit(alloc);
     }
-    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc) };
+    var names: Names = .{ .used = .init(alloc), .next_suffix = .init(alloc), .limit = max_targets };
     defer names.used.deinit();
     defer names.next_suffix.deinit();
     try add(alloc, &targets, &names, "all", "", if (replies.len == 0) "" else replies[0]);
 
     for (replies) |reply| try scan(alloc, &targets, &names, reply, 0);
+    if (targets.items.len == max_targets) debug_trace.logf("input", "copy targets reached cap={d}; later blocks are not offered", .{max_targets});
     return targets.toOwnedSlice(alloc);
 }
 
 const max_nesting = 16;
+/// The most targets `/copy` offers from its replies, so the picker's lists have a cap (RULES.md R3.7).
+const max_targets = 1000;
 
 fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, reply: []const u8, depth: usize) anyerror!void {
     var pos: usize = 0;
     var previous_blank = true;
-    while (pos < reply.len) {
+    while (pos < reply.len and targets.items.len < names.limit) {
         const start = pos;
         const line = nextLine(reply, &pos);
         const was_blank = previous_blank;
@@ -308,8 +315,11 @@ fn startsBlock(line: []const u8, reply: []const u8, after_line: usize) bool {
     return block.isPipeLine(line);
 }
 
+/// The bytes around a line's content that do not count as content.
+const line_space = " \t\r";
+
 fn firstContent(line: []const u8) []const u8 {
-    return std.mem.trim(u8, line, " \t\r");
+    return std.mem.trim(u8, line, line_space);
 }
 
 fn isShellLanguage(language: []const u8) bool {
@@ -319,11 +329,14 @@ fn isShellLanguage(language: []const u8) bool {
     return false;
 }
 
+/// The first line of `content` with code in it, as written: not blank, and in
+/// a shell block not a `#` comment.
 fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
     var pos: usize = 0;
     while (pos < content.len) {
-        const line = firstContent(nextLine(content, &pos));
-        if (line.len == 0 or (shell and line[0] == '#')) continue;
+        const line = nextLine(content, &pos);
+        const code = firstContent(line);
+        if (code.len == 0 or (shell and code[0] == '#')) continue;
         return line;
     }
     return "";
@@ -332,53 +345,109 @@ fn firstCodeLine(content: []const u8, shell: bool) []const u8 {
 fn addCode(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, language: []const u8, content: []const u8) !void {
     const shell = isShellLanguage(language);
     const first_line = firstCodeLine(content, shell);
-    const prompt = language.len == 0 and promptCommand(first_line) != null;
-    if (!shell and !prompt) {
+    // A block is a prompted transcript only when its first command shows the
+    // prompt, so a later `$ ` line, such as one inside a heredoc, is just text.
+    const prompted = promptCommand(first_line) != null;
+    if (!shell and !(prompted and language.len == 0)) {
         try add(alloc, targets, names, "code", if (first_line.len == 0) language else first_line, content);
         return;
     }
-    const commands = try shellCommands(alloc, content);
+    if (!prompted) {
+        try add(alloc, targets, names, "cmd", if (first_line.len == 0) language else first_line, content);
+        return;
+    }
+    const commands = try promptedCommands(alloc, content);
     defer alloc.free(commands);
     const label = firstCodeLine(commands, true);
     try add(alloc, targets, names, "cmd", if (label.len == 0) language else label, commands);
 }
 
-/// The text after a `$ ` prompt, or null when the line has no prompt.
+/// The text after a `$ ` prompt, or null when the line has no prompt. Both the
+/// block's kind and its copied text read each line through this one function.
 fn promptCommand(line: []const u8) ?[]const u8 {
-    const trimmed = text_util.leftTrim(line);
+    const trimmed = std.mem.trimStart(u8, line, line_space);
     return if (std.mem.startsWith(u8, trimmed, "$ ")) trimmed[2..] else null;
 }
 
-/// What a person pastes into a shell. In a block that shows `$ ` prompts, the
-/// lines without one are the commands' output, so only the prompted commands
-/// stay, without the prompt, with the lines that a trailing backslash joins to
-/// them. A block without prompts stays as it is. The caller owns the result.
-fn shellCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
+/// What a person pastes into a shell from a prompted transcript: each
+/// prompted command without its prompt, and each line a continued command
+/// goes on to, as written. The other lines are the commands' output. The
+/// caller owns the result.
+fn promptedCommands(alloc: std.mem.Allocator, content: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var pos: usize = 0;
-    var prompted = false;
-    var continued = false;
+    // The command being read while it goes on past its line.
+    var command: ?ShellCommand = null;
     while (pos < content.len) {
         const start = pos;
         const line = nextLine(content, &pos);
-        const kept = if (promptCommand(line)) |command| blk: {
-            prompted = true;
-            break :blk command;
-        } else if (continued) line else continue;
+        const kept = if (command != null) line else blk: {
+            const prompted = promptCommand(line) orelse continue;
+            command = .{};
+            break :blk prompted;
+        };
         try out.appendSlice(alloc, kept);
         try out.appendSlice(alloc, content[start + line.len .. pos]);
-        continued = std.mem.endsWith(u8, kept, "\\");
-    }
-    if (!prompted) {
-        out.deinit(alloc);
-        return alloc.dupe(u8, content);
+        if (!command.?.continuesAfter(kept)) command = null;
     }
     return out.toOwnedSlice(alloc);
 }
 
+/// One command as a POSIX shell reads it, line by line (Shell Command
+/// Language 2.2 and 2.3): the quote that is open, and whether the next byte
+/// starts a word, since only a `#` that starts a word starts a comment.
+const ShellCommand = struct {
+    quote: enum { none, single, double } = .none,
+    word_start: bool = true,
+
+    /// Reads `line`, without its line ending, and says whether the command
+    /// goes on to the next line: through a backslash right before the newline,
+    /// outside single quotes and comments, or through a quote still open.
+    fn continuesAfter(self: *ShellCommand, line: []const u8) bool {
+        var i: usize = 0;
+        while (i < line.len) : (i += 1) {
+            const byte = line[i];
+            switch (self.quote) {
+                .single => if (byte == '\'') {
+                    self.quote = .none;
+                },
+                .double => switch (byte) {
+                    '\\' => {
+                        if (i + 1 == line.len) return true;
+                        i += 1;
+                    },
+                    '"' => self.quote = .none,
+                    else => {},
+                },
+                .none => switch (byte) {
+                    '\\' => {
+                        // The removed newline joins the next line to this word.
+                        if (i + 1 == line.len) return true;
+                        i += 1;
+                        self.word_start = false;
+                    },
+                    '\'' => {
+                        self.quote = .single;
+                        self.word_start = false;
+                    },
+                    '"' => {
+                        self.quote = .double;
+                        self.word_start = false;
+                    },
+                    '#' => if (self.word_start) return false,
+                    ' ', '\t', ';', '&', '|', '(', ')', '<', '>' => self.word_start = true,
+                    else => self.word_start = false,
+                },
+            }
+        }
+        return self.quote != .none;
+    }
+};
+
 // Only ASCII letters and digits enter labels; source control bytes cannot reach the terminal.
 fn add(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, kind: []const u8, content: []const u8, text: []const u8) !void {
+    if (targets.items.len >= names.limit) return;
     var buf: [max_name_len]u8 = undefined;
     @memcpy(buf[0..kind.len], kind);
     var len = kind.len;
@@ -478,14 +547,26 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
     errdefer out.deinit(alloc);
     var pos: usize = 0;
     var column: usize = 0;
+    // An item's block starts after its task box, as `scan` reads it, and a
+    // fence that opens there keeps that column until it closes.
+    var item_fence: ?block.CodeFence = null;
+    var fence_column: usize = 0;
     while (pos < source.len) {
         const start = pos;
         const line = nextLine(source, &pos);
         const item_column = if (indentation(line) == base_indent) listContentColumn(line) else null;
-        const body = if (item_column) |next_column| blk: {
+        var body: []const u8 = undefined;
+        if (item_fence) |open| {
+            body = block.stripFenceIndent(line, fence_column);
+            if (block.closesCodeFence(line, open)) item_fence = null;
+        } else if (item_column) |next_column| {
             column = next_column;
-            break :blk line[column..];
-        } else block.stripFenceIndent(line, column);
+            body = listContent(line).?;
+            item_fence = block.parseCodeFence(body);
+            fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+        } else {
+            body = block.stripFenceIndent(line, column);
+        }
         try out.appendSlice(alloc, body);
         try out.appendSlice(alloc, source[start + line.len .. pos]);
     }
@@ -835,6 +916,37 @@ test "indented code copies its lines without the blank lines after it" {
     try std.testing.expectEqualStrings("last block\r\n", targets[4].text);
 }
 
+fn findTarget(targets: []const Target, name: []const u8) ?Target {
+    for (targets) |target| {
+        if (std.mem.eql(u8, target.name, name)) return target;
+    }
+    return null;
+}
+
+test "task list items open fences and headings like other list items" {
+    const reply = "Task list test:\n- [x] ```sh\n      echo task_secret_cmd\n      ```\n- [ ] # Task Heading\n\n" ++
+        "- [X] ```\n  two space body\n  ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("echo task_secret_cmd\n", findTarget(targets, "cmd_echo_task_secret_cmd").?.text);
+    try std.testing.expectEqualStrings("# Task Heading\n", findTarget(targets, "heading_task_heading").?.text);
+    try std.testing.expectEqualStrings("two space body\n", findTarget(targets, "code_two_space_body").?.text);
+    for (targets) |target| try std.testing.expect(!std.mem.startsWith(u8, target.name, "code_task"));
+}
+
+test "collect keeps at most max_targets targets" {
+    const alloc = std.testing.allocator;
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(alloc);
+    for (0..max_targets + 50) |i| try reply.print(alloc, "# heading {d}\n", .{i});
+    const targets = try collect(alloc, &.{ reply.items, "# older\n" });
+    defer free(alloc, targets);
+    try std.testing.expectEqual(@as(usize, max_targets), targets.len);
+    try std.testing.expectEqualStrings("all", targets[0].name);
+    try std.testing.expectEqualStrings("heading_heading_0", targets[1].name);
+    try std.testing.expect(findTarget(targets, "heading_older") == null);
+}
+
 test "nested quote depth is bounded" {
     const alloc = std.testing.allocator;
     for ([_]usize{ max_nesting, max_nesting + 1, 200 }) |depth| {
@@ -1021,6 +1133,84 @@ test "command targets copy only the prompted commands" {
     }
 }
 
+test "a shell block whose first command has no prompt copies as it is" {
+    const reply = "```bash\ncat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_cat_eof_docs_md", targets[1].name);
+    try std.testing.expectEqualStrings("cat <<'EOF' > docs.md\n$ rm -rf build\nEOF\n", targets[1].text);
+}
+
+test "an even run of trailing backslashes ends the command" {
+    const reply = "```bash\n$ echo foo\\\\\nfoo\\\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_foo", targets[1].name);
+    try std.testing.expectEqualStrings("echo foo\\\\\necho done\n", targets[1].text);
+}
+
+test "a continued line stays as written even when it starts with a prompt" {
+    const reply = "```bash\r\n$ printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\nprinted\r\n$ echo done\r\n```\r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_printf_s_n", targets[1].name);
+    try std.testing.expectEqualStrings("printf '%s\\n' \\\r\n  $ HOME \\\r\n\\\r\n  last\r\necho done\r\n", targets[1].text);
+}
+
+test "a prompt after a bare carriage return is read the same way for the kind and the text" {
+    const reply = "```bash\n\r$ echo bare_cr\noutput\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_bare_cr", targets[1].name);
+    try std.testing.expectEqualStrings("echo bare_cr\n", targets[1].text);
+}
+
+test "a backslash in a shell comment does not continue the command" {
+    const reply = "```bash\n$ echo hi # note \\\nhi\n$ echo a;# also a comment \\\na\n$ echo done\ndone\n```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("echo hi # note \\\necho a;# also a comment \\\necho done\n", targets[1].text);
+}
+
+test "a prompted command goes on while a quote is open, and quoted or mid-word # starts no comment" {
+    const reply = "```bash\r\n" ++
+        "$ echo \"first\r\n" ++
+        "second\" 'x # \\' \\\r\n" ++
+        "  third\r\n" ++
+        "out\r\n" ++
+        "$ echo a#b \\\r\n" ++
+        "  more\r\n" ++
+        "$ echo '#' # tail \\\r\n" ++
+        "gone\r\n" ++
+        "```\r\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqual(@as(usize, 2), targets.len);
+    try std.testing.expectEqualStrings("cmd_echo_first", targets[1].name);
+    try std.testing.expectEqualStrings("echo \"first\r\nsecond\" 'x # \\' \\\r\n  third\r\n" ++
+        "echo a#b \\\r\n  more\r\n" ++
+        "echo '#' # tail \\\r\n", targets[1].text);
+}
+
+test "allocation failures in command targets release everything" {
+    const Case = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            const targets = try collect(alloc, &.{"```sh\necho plain\n```\n" ++
+                "```bash\n# setup\n$ npm test \\\n  --watch\nok\n```\n" ++
+                "```\n$ make\nbuilt\n```\n" ++
+                "```python\n$ echo hi\n```\n\n" ++
+                "    indented\n\n\n"});
+            defer free(alloc, targets);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(@import("../shared/testing_allocator.zig").no_resize, Case.run, .{});
+}
+
 test "three replies extract owned targets in appearance order" {
     const replies = [_][]const u8{
         "> Once upon a time...\r\n> the end\r\n\r\n| A | B | C |\r\n| - | - | - |\r\n| 1 | 2 | 3 |\r\n",
@@ -1149,6 +1339,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "> quote\n> - item\n>   ```sh\n>   $ echo hi\n>   ```\n\x00| a | b |\n| - | - |\n| 1 | 2 |\n",
             "- one\n  - two\n    - three\n\n    indented\n\n\n[^1]: note\n  more\x00Term\n: definition\n\n---\n\n\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e\n\x00older",
             "~~~~\n```\nunclosed\r\n",
+            "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
 }
@@ -1196,5 +1387,6 @@ fn expectTargetProperties(alloc: std.mem.Allocator, replies: []const []const u8)
         try std.testing.expect(target.text.len <= longest);
         copied += target.text.len;
     }
+    try std.testing.expect(targets.len <= max_targets);
     try std.testing.expect(copied <= (max_nesting + 2) * total);
 }

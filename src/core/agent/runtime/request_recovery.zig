@@ -418,6 +418,26 @@ pub const RequestRecovery = struct {
         debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled", .{});
     }
 
+    /// A steer joined the cancelled restart's held request, so the step
+    /// rebuilds the request instead of sending it as it was. The request goes
+    /// back to how it was before `closeForYield`, with its send's record not
+    /// yet written: the rebuilt request's checkpoint saves that record with
+    /// the checkpoint (`sendRecord`), so no send's record lands before the
+    /// request it belongs to (`tests/tla/recovery/Resume.tla` CancelRestart).
+    /// Writes nothing. Called on the request's own thread.
+    pub fn reopenForRebuild(self: *RequestRecovery) ReopenError!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const before = self.before_yield orelse return error.NotYielded;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.record_written = false;
+        self.closed = false;
+        debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled_rebuild", .{});
+    }
+
     /// The restart this request's turn stopped for was cancelled, and the
     /// turn ends with it: the request opens again as it was before
     /// `closeForYield`, without saving its send's record again, so `cancel`

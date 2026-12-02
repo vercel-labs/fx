@@ -3693,6 +3693,10 @@ test "conversation frame decoder stays bounded under fuzzed bytes" {
     });
 }
 
+test "every saved input of the session_conversation_frame fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").session_conversation_frame);
+}
+
 fn fuzzConversationFrame(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));

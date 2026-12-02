@@ -42,7 +42,8 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
+// The on/off helpers the settings menu, the statusline, and the typed commands share
+// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
@@ -1470,11 +1471,11 @@ pub fn Handlers(comptime App: type) type {
         }
 
         /// Gives back the draft that a Ctrl+P model picker flow set aside,
-        /// because another surface takes the composer. What the composer
-        /// still holds is the flow's query, or its effort or fast stage once
-        /// the catalog closed, so it is dropped, with a trace when there is
-        /// any. False when no Ctrl+P flow holds a draft.
-        pub fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
+        /// because the flow closes (`closeQueryMenus`). What the composer
+        /// still holds is the flow's effort or fast stage once the catalog
+        /// closed, so it is dropped, with a trace when there is any. False
+        /// when no Ctrl+P flow holds a draft.
+        fn giveBackShortcutModelPickerDraft(app: *App, reason: []const u8) bool {
             if (comptime !@hasField(App, "input_runtime") or
                 !@hasField(@TypeOf(app.input_runtime), "model_picker_draft")) return false;
             if (app.input_runtime.model_picker_draft == null) return false;
@@ -1495,7 +1496,9 @@ pub fn Handlers(comptime App: type) type {
         /// `/model` and the Ctrl+P catalog, `/mcp`, a typed `/skills`, and
         /// `agent`'s session picker, whose row's open is dropped too
         /// (`tests/tla/session_picker/SessionOpen.tla` SwitchAway). A `$`
-        /// skill list is not one: its query is part of the draft. Every path
+        /// skill list is not one: its query is part of the draft. A Ctrl+P
+        /// flow, in its catalog or its inline stages, gives back the draft it
+        /// set aside, so no menu closed here leaves state behind. Every path
         /// that replaces such a menu closes it here. True when one closed.
         /// `agent` is the agent whose session picker counts, of any runtime's
         /// agent type; an app without session pickers passes `{}`.
@@ -1541,21 +1544,28 @@ pub fn Handlers(comptime App: type) type {
                     closed_count += 1;
                 }
             }
-            if (closed_count == 0) return false;
-            // Sized for all five names and their commas, so it always fits.
-            var names: [query_menu_names_max_len]u8 = undefined;
-            var len: usize = 0;
-            for (closed[0..closed_count], 0..) |menu, index| {
-                const name = @tagName(menu);
-                if (index > 0) {
-                    names[len] = ',';
-                    len += 1;
+            if (closed_count > 0) {
+                // Sized for all five names and their commas, so it always fits.
+                var names: [query_menu_names_max_len]u8 = undefined;
+                var len: usize = 0;
+                for (closed[0..closed_count], 0..) |menu, index| {
+                    const name = @tagName(menu);
+                    if (index > 0) {
+                        names[len] = ',';
+                        len += 1;
+                    }
+                    @memcpy(names[len..][0..name.len], name);
+                    len += name.len;
                 }
-                @memcpy(names[len..][0..name.len], name);
-                len += name.len;
+                clearClosedMenuQuery(app, reason, names[0..len]);
             }
-            clearClosedMenuQuery(app, reason, names[0..len]);
-            return true;
+            // A Ctrl+P flow lent the composer to the catalog or its inline
+            // effort and fast stages, so its draft comes back here, as Esc
+            // gives it back. Left set aside, the next key or paste would be
+            // dropped to restore it (`settleModelPickerDraft`), and Ctrl+C
+            // would back out of a flow that is no longer open.
+            const gave_back = giveBackShortcutModelPickerDraft(app, reason);
+            return closed_count > 0 or gave_back;
         }
 
         const query_menu_names_max_len = blk: {

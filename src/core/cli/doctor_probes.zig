@@ -1524,6 +1524,12 @@ fn killStarted(pids: []const std.posix.pid_t) void {
     }
 }
 
+/// Ends a check's process and its group unless its waiter has reaped it (`done`): after the reap, its pid may name
+/// another process.
+fn killUnreaped(pid: std.posix.pid_t, done: *const std.atomic.Value(bool)) void {
+    if (!done.load(.acquire)) killStarted(&.{pid});
+}
+
 test "an ending signal during the fan-out stops what started, starts nothing more, and is returned" {
     if (builtin.target.os.tag == .windows) return error.SkipZigTest;
     const alloc = std.heap.c_allocator;
@@ -1538,7 +1544,7 @@ test "an ending signal during the fan-out stops what started, starts nothing mor
         _ = wait(io_mod.milliTimestamp(), null, processes.items, &waiters, null);
     };
     // A test that fails before `wait` ends it leaves no `sleep` behind.
-    defer if (!first.done.load(.acquire)) killStarted(&.{first.pid});
+    defer killUnreaped(first.pid, &first.done);
     try processes.append(alloc, first);
     // The handler's whole work, as if the signal reached it now.
     recordStopSignal(.TERM);
@@ -1814,7 +1820,7 @@ const forker_reap_ms: i64 = 1_000;
 fn killForkerLeftovers(dir: std.Io.Dir, forkers: []const ?*ProcessProbe) void {
     for (forkers) |forker| {
         const probe = forker orelse continue;
-        if (!probe.done.load(.acquire)) killStarted(&.{probe.pid});
+        killUnreaped(probe.pid, &probe.done);
     }
     var it = dir.iterate();
     while (it.next(io_mod.getIo()) catch null) |entry| {
@@ -1954,7 +1960,7 @@ test "stopping a check that keeps starting processes in groups of their own leav
         // A test that fails before the stop must not return while a waiter still reads this stack. `wait` is not
         // used here: its stop path reaches `killTree`, whose `test_after_listing` hook holds this test's stop.
         errdefer if (!waited) {
-            killStarted(&.{probe.pid});
+            killUnreaped(probe.pid, &probe.done);
             waiters.cancel(io_mod.getIo());
         };
         // Once it has started one, so the stop meets it while it starts more.
@@ -2005,6 +2011,23 @@ test "stopping a check that keeps starting processes in groups of their own leav
     if (!gone) std.debug.print("{d} of the {d} processes the forkers started were still alive {d} ms after the stops\n", .{ alive, started, forker_reap_ms });
     try std.testing.expect(gone);
     try std.testing.expect(started > 0);
+}
+
+test "a check whose waiter has reaped it is not signalled again, and one it has not is ended" {
+    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
+    const io = io_mod.getIo();
+    // This test's own `sleep`, which it reaps itself, stands in for the check: its pid stays its own until then.
+    for ([_]bool{ true, false }) |reaped| {
+        var child = try std.process.spawn(io, .{ .argv = &.{ "/bin/sleep", "30" }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore, .pgid = 0 });
+        const pid = child.id.?;
+        var done: std.atomic.Value(bool) = .init(reaped);
+        killUnreaped(pid, &done);
+        // SIGTERM goes after any signal `killUnreaped` sent, so the signal the child ended by says which came first.
+        std.posix.kill(pid, .TERM) catch {};
+        const term = try child.wait(io);
+        try std.testing.expect(term == .signal);
+        try std.testing.expectEqual(if (reaped) std.posix.SIG.TERM else std.posix.SIG.KILL, term.signal);
+    }
 }
 
 test "a check that has already exited does not hold up the stop of the others" {

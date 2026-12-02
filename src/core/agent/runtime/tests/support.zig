@@ -825,6 +825,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
     recovery_record_writes_at_hold: usize = 0,
+    /// Each record save in order: `S` for one the module made, `P` for one a
+    /// turn piece carried (`appendSessionLogPiece`). `record_saves_at_hold`
+    /// and `checkpoints_at_hold` count them when the turn held.
+    record_saves: [64]u8 = @splat(0),
+    record_save_count: usize = 0,
+    record_saves_at_hold: usize = 0,
+    checkpoints_at_hold: usize = 0,
     /// Returned by every session writer check; null confirms the writer.
     session_writer_error: ?anyerror = null,
     session_writer_checks: usize = 0,
@@ -1220,11 +1227,20 @@ pub const FakeAgentRuntimeDeps = struct {
     fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.session_log_pieces += 1;
-        if (progress.recovery_record == .save) self.session_log_record_saves += 1;
+        if (progress.recovery_record == .save) {
+            self.session_log_record_saves += 1;
+            self.noteRecordSave('P');
+        }
         switch (progress.recovery_record) {
             .save => |saved| if (saved.own_resend_try) |try_number| try self.record("turn_piece:own_resend_try={d}", .{try_number}),
             .keep, .clear => {},
         }
+    }
+
+    fn noteRecordSave(self: *FakeAgentRuntimeDeps, kind: u8) void {
+        if (self.record_save_count == self.record_saves.len) return;
+        self.record_saves[self.record_save_count] = kind;
+        self.record_save_count += 1;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -1246,6 +1262,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 self.recovery_record = saved.record;
                 self.recovery_own_resend_try = saved.own_resend_try;
                 self.recovery_record_writes += 1;
+                self.noteRecordSave('S');
             },
             .clear => {
                 self.recovery_record = null;
@@ -1270,6 +1287,8 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.restart_holds += 1;
         self.recovery_record_writes_at_hold = self.recovery_record_writes;
+        self.record_saves_at_hold = self.record_save_count;
+        self.checkpoints_at_hold = self.recovery_checkpoints.items.len;
         const end = self.restart_hold_end.?;
         if (end != .stop) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;

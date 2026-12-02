@@ -66,7 +66,10 @@ tar -xzf "$capture" -C "$extract_dir"
 archive_matches="$({
   grep -R -a -n -o -E '/?Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
 } | grep -a -Ev ':(/Users/(guest|example|tester|private|me)/|team_0{24})$' || true)"
-archive_matches="${archive_matches//"$extract_dir/"/}"
+# The prefix has its own variable: Bash 3.2, which macOS ships as /bin/bash,
+# ends the pattern at a "/" even inside quotes in ${var//"$dir/"/}.
+extract_prefix="$extract_dir/"
+archive_matches="${archive_matches//"$extract_prefix"/}"
 if [[ -n "$archive_matches" ]]; then
   printf 'Render fixture contains personal or internal data:\n%s\n' "$archive_matches" >&2
   exit 1

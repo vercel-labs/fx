@@ -203,6 +203,10 @@ test "an unsupported tool's name stays one run of visible text whatever bytes th
     });
 }
 
+test "every saved input of the unsupported_tool_name fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").unsupported_tool_name);
+}
+
 /// Whatever the bytes, the name in the result holds no ASCII control and no
 /// delimiter, decodes back to the name, and reads as it was when it needs no
 /// encoding.

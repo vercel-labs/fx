@@ -2286,6 +2286,10 @@ test "Responses text finalization fuzzes chunking and capture boundaries" {
     try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "a", "two chunks", "capture limit is not receipt progress" }) ++ @import("fuzz_corpus").responses_text.*) });
 }
 
+test "every saved input of the responses_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").responses_text);
+}
+
 test "Responses captures assistant commentary phase" {
     var stream = ToolRecordTest.init(std.testing.allocator);
     defer stream.deinit();

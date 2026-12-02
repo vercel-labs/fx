@@ -1226,6 +1226,10 @@ test "image placeholders in a message to a subagent keep their laws on fuzzed te
     });
 }
 
+test "every saved input of the subagent_image_names fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_image_names);
+}
+
 test "image placeholders keep their laws on seeded random text" {
     var prng: std.Random.DefaultPrng = .init(20261201);
     const random = prng.random();

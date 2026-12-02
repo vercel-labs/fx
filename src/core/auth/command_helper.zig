@@ -590,6 +590,10 @@ test "command helper output decodes or is refused on fuzzed bytes" {
     });
 }
 
+test "every saved input of the command_auth_output fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_auth_output);
+}
+
 fn fuzzDecode(_: void, smith: *std.testing.Smith) anyerror!void {
     const alloc = std.testing.allocator;
     var buffer: [4096]u8 = undefined;

@@ -329,7 +329,16 @@ pub const ToolLifecycleEvent = union(enum) {
         reconciles_provisional_call_id: ?[]const u8,
         tool_name: []const u8,
         activity_kind: ToolActivityKind,
+        /// The call's arguments with secrets masked
+        /// (`execution_memory.redactToolArgumentsJson`): what a host sends
+        /// or shows.
         arguments_json: ?[]const u8 = null,
+        /// The call's own arguments when the masked copy differs from them,
+        /// else null. Only the terminal's transcript reads it, and keeps it
+        /// as the call's arguments, as its provisional row and a resumed
+        /// session do, so its rows name the command core's status line
+        /// names. Hosts never send it out of fx.
+        own_arguments_json: ?[]const u8 = null,
         place_after_current_transcript: bool = false,
         /// The call's `ToolCall.resolved_display_target`, for hosts that
         /// title a call when it starts. Borrowed for this push only; copies
@@ -2688,6 +2697,10 @@ test "fuzz provider finish raw" {
     });
 }
 
+test "every saved input of the provider_finish_raw fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_finish_raw);
+}
+
 pub const ProviderFailureCause = enum {
     gateway_stream_timeout,
     non_retryable,
@@ -2831,6 +2844,10 @@ test "fuzzed team slugs and ids show only a valid team name" {
             "\xe2\x80\xaeslug",
         }) ++ @import("fuzz_corpus").gateway_team_display.*),
     });
+}
+
+test "every saved input of the gateway_team_display fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").gateway_team_display);
 }
 
 pub fn validCredentialAccountId(account_id: []const u8) bool {
@@ -4669,6 +4686,10 @@ test "fuzz tool argument diagnostic" {
             "\xff\x00{",
         }) ++ @import("fuzz_corpus").tool_argument_diagnostic.*),
     });
+}
+
+test "every saved input of the tool_argument_diagnostic fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_argument_diagnostic);
 }
 
 pub fn freeUserTurn(alloc: std.mem.Allocator, user: UserTurn) void {

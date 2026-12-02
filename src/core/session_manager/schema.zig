@@ -8,6 +8,7 @@
 
 const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 /// The format version this manager writes and fully understands. A line
 /// with a newer `v` makes the session read-only.
@@ -984,6 +985,10 @@ test "a fresh id never starts with a dash" {
 
 test "header parsing never panics on arbitrary bytes" {
     try testing.fuzz({}, fuzzHeader, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_session_schema_header.*) });
+}
+
+test "every saved input of the session_schema_header fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_session_schema_header);
 }
 
 fn fuzzHeader(_: void, smith: *testing.Smith) anyerror!void {

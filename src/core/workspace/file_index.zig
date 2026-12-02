@@ -4254,6 +4254,10 @@ test "file index raw-list and Unicode query bytes remain bounded" {
     });
 }
 
+test "every saved input of the file_index fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").file_index);
+}
+
 fn fuzzRawListAndQuery(_: void, smith: *std.testing.Smith) !void {
     var bytes: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&bytes));

@@ -2797,6 +2797,10 @@ test "request wrappers sent as JSON text unwrap as tool_args reads them" {
     });
 }
 
+test "every saved input of the request_wrapper_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").request_wrapper_text);
+}
+
 test "terminal request normalization reads a wrapper written as JSON text" {
     const alloc = std.testing.allocator;
     const run = (try normalized_terminal_request_arguments(
@@ -4649,6 +4653,22 @@ fn response_language_context_conflicts(
         if (actual != expected_script) return true;
     }
     return false;
+}
+
+/// Whether the reply waits for its completion in the response language: some
+/// context the request carries conflicts with the expected script. A request
+/// rebuilt after a steer joins it recomputes this, since the steer is new context.
+fn responseLanguageHoldUntilCompletion(
+    expected: ?response_language.Script,
+    stable_prefix: []const ChatMessage,
+    overlay: []const ChatMessage,
+    history: []const ChatMessage,
+    suffix: []const ChatMessage,
+) bool {
+    return response_language_context_conflicts(expected, stable_prefix) or
+        response_language_context_conflicts(expected, overlay) or
+        response_language_context_conflicts(expected, history) or
+        response_language_context_conflicts(expected, suffix);
 }
 
 fn recoveryToolEvidence(
@@ -9912,11 +9932,13 @@ fn processQueuedPromptLoop(
         last_gateway_message_count = gateway_instructions.items.len + gateway_messages.items.len +
             @intFromBool(initial_decision_pending);
         var current_user_message_index = provider_prompt.current_user_index;
-        const response_language_hold_until_completion =
-            response_language_context_conflicts(response_language_expectation, stable_prefix) or
-            response_language_context_conflicts(response_language_expectation, ephemeral_overlay.items) or
-            response_language_context_conflicts(response_language_expectation, history_messages.items) or
-            response_language_context_conflicts(response_language_expectation, within_turn_suffix.items);
+        const response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
+            response_language_expectation,
+            stable_prefix,
+            ephemeral_overlay.items,
+            history_messages.items,
+            within_turn_suffix.items,
+        );
 
         debug_trace.logf("agent", "step start step={d} limit={d} messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
         debug_trace.eventf("agent", "step_begin", step_ctx, "step_index={d} step_limit={d} gateway_messages={d}", .{ current_step_index, config.agent_step_limit, gateway_instructions.items.len + gateway_messages.items.len });
@@ -10811,10 +10833,41 @@ fn processQueuedPromptLoop(
                         _ = summary_accumulator.finishTokenRequestWithoutUsage(false);
                         // Steering that waits joins this step's request in place
                         // of the one that never went out, so the step is not
-                        // spent. The request reopens as `.go_on` does, so its
-                        // send's record is saved before the rebuilt send.
+                        // spent. Only the step's first attempt can take it: an
+                        // earlier attempt, a retry, an overflow compaction, or
+                        // feedback left state that the rebuilt request would
+                        // keep, such as stream text, tool starts, and spent
+                        // retry caps. Any other step ends as a cancel inside a
+                        // request does, and the steering starts the next step.
+                        const first_attempt = request_recovery.attempt() <= 1 and
+                            stream_ctx.interruption_source_or("").len == 0 and
+                            !recovery_has_unexecuted_tool_start and
+                            context_overflow_recovery == .ready and
+                            malformed_tool_call_feedbacks == 0 and
+                            request_size_retries == 0 and
+                            !auth_retry_used and
+                            !assistant_prefill_recovery_used;
+                        if (!first_attempt) {
+                            // As below: the close for the restart was not fx's
+                            // exit, so the cancel ends the request as it ends any other.
+                            request_recovery.reopenToCancel();
+                            switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+                                .steered => continue :agent_steps_loop,
+                                .interrupted => return,
+                            }
+                        }
                         if (try step_cancel.steerInStep(&stream_ctx)) {
-                            try request_recovery.reopenAfterYield();
+                            // The steering is new context for the response language.
+                            stream_ctx.response_language_hold_until_completion = responseLanguageHoldUntilCompletion(
+                                response_language_expectation,
+                                stable_prefix,
+                                ephemeral_overlay.items,
+                                history_messages.items,
+                                within_turn_suffix.items,
+                            );
+                            // The rebuilt request's checkpoint saves the
+                            // send's record (`reopenForRebuild`).
+                            try request_recovery.reopenForRebuild();
                             continue;
                         }
                         // The close for the restart was not fx's exit, so

@@ -1029,9 +1029,16 @@ test("a listing with a held index lock answers within one wait (D107, R2.3)", as
     const elapsed = Date.now() - started;
     expect(listed.code).toBe(0);
     expect(listed.stderr).toBe("");
-    // One refusal for the damaged line and both gone folders, not three.
+    // The session whose folder is there, and neither of the two whose folders
+    // are gone: a listing that answered with a gone one, or with the wrong
+    // one, would pass a count alone.
+    const parsed = JSON.parse(listed.stdout);
+    expect(parsed.count).toBe(1);
+    expect(parsed.sessions[0]?.id).toBe(ids[2]);
+    // One refusal for the damaged line and both gone folders, not three. And
+    // it did contend for the lock, so a listing that never waited cannot pass.
+    expect(elapsed).toBeGreaterThanOrEqual(1000);
     expect(elapsed).toBeLessThan(3000);
-    expect(JSON.parse(listed.stdout).count).toBe(1);
   } finally {
     holder?.kill("SIGKILL");
     gateway.stop();

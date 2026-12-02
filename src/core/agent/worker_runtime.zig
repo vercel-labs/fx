@@ -5947,6 +5947,11 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const own_arguments_json = if (started.own_arguments_json) |value|
+                try alloc.dupe(u8, value)
+            else
+                null;
+            errdefer if (own_arguments_json) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5954,6 +5959,7 @@ pub fn dupeToolLifecycleEvent(
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
+                .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
@@ -6024,6 +6030,7 @@ pub fn freeToolLifecycleEvent(
             if (started.arguments_json) |arguments_json| {
                 alloc.free(@constCast(arguments_json));
             }
+            if (started.own_arguments_json) |own| alloc.free(@constCast(own));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .progress => |progress| {
