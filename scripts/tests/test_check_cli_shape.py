@@ -4,6 +4,7 @@ import io
 import json
 import pathlib
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -177,6 +178,24 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual(1, len(problems), [problem.render() for problem in problems])
         self.assertEqual(check, problems[0].check)
         self.assertIn(fragment, problems[0].message)
+
+    def test_code_only_is_linear_on_unclosed_quotes(self) -> None:
+        # One line of 20,000 unclosed quote pairs. A closed-only pattern
+        # retries from every quote, which is quadratic: seconds here.
+        for label, line in {"double": '"\\' * 20_000, "single then double": "'\"\\" * 20_000}.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                check_cli_shape.code_only(line)
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
+
+    def test_code_only_drops_strings_chars_and_comments_and_keeps_code(self) -> None:
+        self.assertEqual('f("", \' \') {', check_cli_shape.code_only('f("{", \'}\') {'))
+        self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "a\\\\"; {'))
+        self.assertEqual("x = 1; ", check_cli_shape.code_only('x = 1; // "{'))
+        self.assertEqual('x = ""', check_cli_shape.code_only('x = "a { b'))
+        self.assertEqual("if (c == ' ') {", check_cli_shape.code_only("if (c == '\"') {"))
+        self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "\'"; {'))
 
     def test_clean_tree_passes_and_test_blocks_are_ignored(self) -> None:
         self.assertEqual([], self.run_check())

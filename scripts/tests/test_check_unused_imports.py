@@ -7,6 +7,7 @@ import os
 import pathlib
 import subprocess
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr
 
@@ -172,6 +173,24 @@ class CheckUnusedImportsTests(unittest.TestCase):
     def test_a_tag_that_shares_the_name_counts_as_a_use(self) -> None:
         # Never a false positive: a tag of the same name hides an unused import.
         self.assertEqual(unused('const limits = @import("limits.zig");\nconst E = enum { limits, other };\n'), [])
+
+    def test_reading_is_linear_on_unclosed_quotes(self) -> None:
+        # One line of 20,000 unclosed quote pairs. A closed-only string or char
+        # pattern retries from every quote, which is quadratic: seconds here.
+        cases = {"double": '"\\' * 20_000, "single then double": "'\"\\" * 20_000, "quoted names": '@"\\' * 20_000}
+        for label, line in cases.items():
+            with self.subTest(label):
+                start = time.perf_counter()
+                check_unused_imports.tokens(line + "\n")
+                elapsed = time.perf_counter() - start
+                self.assertLess(elapsed, 1.0, f"{label} took {elapsed:.2f} s")
+
+    def test_an_unclosed_string_ends_at_its_line(self) -> None:
+        source = 'const a = @import("a.zig");\nconst s = "x\\\nconst b = a.f;\n'
+        self.assertEqual(unused(source), [])
+        self.assertEqual(unused('const a = @import("a.zig");\nconst s = "a.f\nconst t = 1;\n'), ["a"])
+        # An unclosed quoted name names nothing, so it hides no unused import.
+        self.assertEqual(unused('const ab = @import("x.zig");\nconst s = @"abc\n'), ["ab"])
 
     def test_an_empty_file_has_no_imports(self) -> None:
         self.assertEqual(unused(""), [])
