@@ -7,6 +7,7 @@ const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const testing_listener = @import("../core/shared/testing_listener.zig");
 const types = @import("../core/shared/types.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 const gateway_client = @import("client.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
 const responses_protocol = @import("responses_protocol.zig");
@@ -53,10 +54,17 @@ test "Grok replies bind no reasoning, but the kept replies of Claude 4.6 and GPT
 
 /// Rejects a model id that could not travel in a request header.
 pub fn validateModel(model: []const u8) !void {
-    if (model.len == 0 or model.len > 256) return error.InvalidXaiGrokModel;
+    if (model.len == 0 or model.len > durable_model.max_bytes) return error.InvalidXaiGrokModel;
     for (model) |byte| {
         if (byte <= 0x20 or byte == 0x7f) return error.InvalidXaiGrokModel;
     }
+}
+
+test "validateModel accepts a model id up to the durable model bound and refuses a longer one" {
+    const accepted: [1024]u8 = @splat('m');
+    try validateModel(&accepted);
+    const refused: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidXaiGrokModel, validateModel(&refused));
 }
 
 pub fn buildRequest(
