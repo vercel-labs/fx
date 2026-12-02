@@ -656,7 +656,14 @@ fn unwrapList(alloc: std.mem.Allocator, source: []const u8, base_indent: usize) 
             body = listContent(line).?;
             item_fence = block.parseCodeFence(body);
             if (item_fence) |open| {
-                const fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                var fence_column = @intFromPtr(body.ptr) - @intFromPtr(line.ptr);
+                // After a task box, the spaces before the fence count in its
+                // column and leave its line, so the inner scan does not strip
+                // them from the body a second time.
+                if (fence_column > column) {
+                    fence_column += open.indent;
+                    body = body[open.indent..];
+                }
                 fence_body_column = fenceBodyColumn(source[pos..], open, column, fence_column);
             }
         } else {
@@ -1052,6 +1059,19 @@ test "a task list fence keeps the indentation inside its body" {
     try std.testing.expectEqualStrings("def f():\n\n    return 1\n", findTarget(targets, "code_def_f").?.text);
     try std.testing.expectEqualStrings("four\n  six\n", findTarget(targets, "code_four").?.text);
     try std.testing.expectEqualStrings("flush\n  nested\n", findTarget(targets, "code_flush").?.text);
+}
+
+test "spaces between a task box and its fence are stripped once" {
+    const reply = "- [X]   ```python\n  def extra_sp():\n      return 2\n  ```\n" ++
+        "- [ ]     ```\n          deep\n            nested\n          ```\n" ++
+        "-   ```\n  def g():\n      return 3\n  ```\n";
+    const targets = try collect(std.testing.allocator, &.{reply});
+    defer free(std.testing.allocator, targets);
+    try std.testing.expectEqualStrings("def extra_sp():\n    return 2\n", findTarget(targets, "code_def_extra_sp").?.text);
+    try std.testing.expectEqualStrings("deep\n  nested\n", findTarget(targets, "code_deep").?.text);
+    // Without a task box the fence strips its own indent from the item's
+    // content, as CommonMark reads it.
+    try std.testing.expectEqualStrings("def g():\n  return 3\n", findTarget(targets, "code_def_g").?.text);
 }
 
 test "collect keeps at most max_targets targets" {
@@ -1568,6 +1588,7 @@ test "copy targets keep safe unique names and bounded text for fuzzed replies" {
             "~~~~\n```\nunclosed\r\n",
             "```bash\n\r$ echo \"a # b\n c\" # d \\\nout\n$ x '\\\n' \\\\\n```\n",
             "```sh\n$ echo \"$(printf \"%s\" \"${x:-'y'}\" `a # b` $'c\\'d') # e\" \\\n$((1#2)) (f)\nout\n$ x=$(y # )\nz)\n```\n",
+            "- [X]   ```python\n  def f():\n      return 1\n  ```\n- [ ]     ~~~\n          x\n  ~~~\n-   ```\n  y\n",
         }) ++ @import("fuzz_corpus").copy_targets.*),
     });
 }
