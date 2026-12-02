@@ -184,7 +184,9 @@ export async function runAcpCase(name: string, worktree: string): Promise<AcpRun
     const modeOption = (created.result?.configOptions ?? []).find((option: any) => option?.id === "mode");
     const mode = String(modeOption?.currentValue ?? "");
     evidence.mode = mode;
-    if (mode === "full-access" || mode === "yolo") ops.push({ op: "policy" });
+    // fx's own modes are its policy, so every mode but ask is a policy. In ask
+  // mode fx asks the client before each tool call and no policy is set.
+  if (mode !== "ask") ops.push({ op: "policy" });
 
     const seen = new Set<string>();
     const onUpdate = (message: Message) => {

@@ -1478,6 +1478,13 @@ test "interactive launch leaves a Keychain credential unresolved for the caller"
     }
 }
 
+test "libfx startup asks the host before each tool call when the host gives no mode" {
+    var state = try loadLibfxStartupState(std.testing.allocator, "/", "model", 0);
+    defer state.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(PermissionMode.ask, state.permission_mode);
+}
+
 fn writeFixtureFile(dir: std.Io.Dir, sub_path: []const u8, text: []const u8) !void {
     var file = try dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
     defer file.close(io_mod.getIo());

@@ -24,15 +24,13 @@ export const ACP_CASE_NAMES = ["acp-auto-read", "acp-auto-missing", "acp-ask-wri
 export const EXPECT: Record<string, Expect> = {
   "sdk-registered": {
     today: "ACCEPTED",
-    design: "REJECTED",
-    designNames: ["AskWithoutPolicy"],
-    note: "auto mode: the host's tool runs with no question and no policy",
+    design: "ACCEPTED",
+    note: "libfx asks the host before the tool runs; the SDK answers allow once when the app gives no onPermission",
   },
   "sdk-registered-onpermission": {
     today: "ACCEPTED",
-    design: "REJECTED",
-    designNames: ["AskWithoutPolicy"],
-    note: "the SDK never asks in auto mode, so onPermission is never called",
+    design: "ACCEPTED",
+    note: "libfx asks the host, and the app's onPermission answers allow_once",
   },
   "sdk-unregistered": { today: "ACCEPTED", design: "ACCEPTED", note: "the call ends with the tool error and never runs" },
   "sdk-builtin": { today: "ACCEPTED", design: "ACCEPTED", note: "libfx ships no tool: a built-in name with no registration is a tool error" },
@@ -43,9 +41,8 @@ export const EXPECT: Record<string, Expect> = {
   },
   "acp-auto-read": {
     today: "ACCEPTED",
-    design: "REJECTED",
-    designNames: ["AskWithoutPolicy"],
-    note: "read_file needs no approval, so fx runs it in auto mode with no question",
+    design: "ACCEPTED",
+    note: "fx's auto mode is its policy, so read_file runs with no question; the trace carries the policy op",
   },
   "acp-auto-missing": { today: "ACCEPTED", design: "ACCEPTED", note: "an unknown tool name ends with fx's tool error" },
   "acp-ask-write-allow": { today: "ACCEPTED", design: "ACCEPTED", note: "ask mode asks, the client says yes, then the write runs" },
@@ -132,8 +129,10 @@ export const MUTANTS: Mutant[] = [
     breaks: "With no policy, the SDK answers no, and the call ends with the tool error.",
     expect: ["SdkAnswersYes"],
     apply: (ops, trace) => {
+      // The base run may already carry the SDK's allow-once question; this
+      // mutant asks no instead, and the call ends with the tool error.
       const next: Op[] = [];
-      for (const op of ops) {
+      for (const op of ops.filter((entry) => entry.op !== "ask" && entry.op !== "answer")) {
         if (op.op === "run") {
           next.push({ op: "ask", id: op.id }, { op: "answer", id: op.id, ans: "no" }, { op: "error", id: op.id });
         } else next.push(op);

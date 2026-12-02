@@ -596,6 +596,7 @@ jobs:
       - name: Test libfx Wasm integrations
         run: |
           node --experimental-wasm-jspi sdk/tests/test-host-tools.mjs wasm
+          node --experimental-wasm-jspi sdk/tests/test-host-tool-permission.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-hooks.mjs wasm
           env LIBFX_TEST_HOOKS=1 node --experimental-wasm-jspi sdk/tests/test-agent-steering.mjs wasm
           node --experimental-wasm-jspi sdk/tests/test-host-tool-cancel.mjs wasm
@@ -645,6 +646,7 @@ jobs:
         run: |
           node sdk/tests/test-minimal-api.mjs
           node sdk/tests/test-host-tools.mjs native
+          node sdk/tests/test-host-tool-permission.mjs native
           node sdk/tests/test-hooks.mjs native
           env LIBFX_TEST_HOOKS=1 node sdk/tests/test-agent-steering.mjs native
           node sdk/tests/test-host-tool-cancel.mjs native
@@ -751,6 +753,8 @@ jobs:
           bun sdk/tests/test-tool-contract.mjs wasm
           bun sdk/tests/test-host-tools.mjs native
           bun sdk/tests/test-host-tools.mjs wasm
+          bun sdk/tests/test-host-tool-permission.mjs native
+          bun sdk/tests/test-host-tool-permission.mjs wasm
           bun sdk/tests/test-host-tool-cancel.mjs native
           bun sdk/tests/test-host-tool-cancel.mjs wasm
           bun sdk/tests/test-mcp-adapter.mjs stdio native
@@ -767,6 +771,7 @@ jobs:
             public.ecr.aws/lambda/nodejs@sha256:2472f0273d8848d8b2aa6528f5526b8a514b70703596199efe5a4b84d3d59b0b -euc '
               node sdk/tests/test-native-core-ready.mjs
               node sdk/tests/test-host-tools.mjs native
+              node sdk/tests/test-host-tool-permission.mjs native
               node sdk/tests/test-host-tool-cancel.mjs native
             '
 
