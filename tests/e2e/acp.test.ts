@@ -10319,15 +10319,20 @@ describe("acp: model-independent", () => {
   // An editor's answer in a `format: "uri"` field is held to the rule for an MCP server's URL: `std.Uri` alone took a
   // bracketed host that is no IPv6 literal, and fx sent it to the server as the answer.
   for (const row of [
-    { name: "takes", input: "http://[::1]:8080/x", refused: false },
-    { name: "refuses", input: "https://[]/x", refused: true },
-    { name: "refuses", input: "http://[::1]evil.test:8080/x", refused: true },
+    { format: "uri", input: "http://[::1]:8080/x", refused: false },
+    { format: "uri", input: "https://[]/x", refused: true },
+    { format: "uri", input: "http://[::1]evil.test:8080/x", refused: true },
     // `std.Uri` also keeps a space or a control character.
-    { name: "refuses", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
-    { name: "refuses", input: "https://example.test/my path", refused: true },
+    { format: "uri", input: "https://example.test/x\r\nX-Injected: 1", refused: true },
+    { format: "uri", input: "https://example.test/my path", refused: true },
+    // A `format: "email"` answer refuses a space and every control byte, as a uri answer does.
+    { format: "email", input: "user@example.test", refused: false },
+    { format: "email", input: "us er@example.test", refused: true },
+    { format: "email", input: "user@example.test\r\nX-Injected: 1", refused: true },
+    { format: "email", input: "user@exa\x7fmple.test", refused: true },
   ]) {
     test(
-      `an editor's answer ${JSON.stringify(row.input)} in a uri field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,
+      `an editor's answer ${JSON.stringify(row.input).replaceAll("\x7f", "\\u007f")} in ${row.format === "email" ? "an" : "a"} ${row.format} field is ${row.refused ? "refused, and the user is told" : "sent to the server"}`,
       async () => {
         const root = createIsolatedRoot("fx-acp-mcp-uri-field-");
         const pidPath = join(root.root, "mcp-uri-field.pid");
@@ -10348,7 +10353,7 @@ describe("acp: model-independent", () => {
               mcpServers: [acpStdioServer("unused", pidPath, "mrtr_input_required", {
                 FX_MCP_WIRE_LOG: wirePath,
                 FX_MCP_EXPECT_ELICITATION: "form",
-                FX_MCP_COMPACT_FIELD: JSON.stringify({ type: "string", format: "uri" }),
+                FX_MCP_COMPACT_FIELD: JSON.stringify({ type: "string", format: row.format }),
               })],
             },
             2,

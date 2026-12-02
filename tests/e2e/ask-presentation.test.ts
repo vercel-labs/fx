@@ -334,6 +334,37 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  // std.http writes a base URL's path into the request line as it is, so a CR LF there would start a header of the
+  // value's own. fx refuses such a value even on a loopback host, and its warning keeps the bytes escaped on one line.
+  for (const [name, path] of [
+    ["a CR LF", "/v1\r\nX-Injected: 1"],
+    ["a space", "/v1 x"],
+  ] as const) {
+    test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
+      const root = createRoot();
+      const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+      gateways.push(gateway);
+
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+        {
+          cwd: root.workspace,
+          env: envWithBaseUrl(root.home, gateway, `${gateway.baseUrl}${path}`),
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code).toBe(0);
+      const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0]).toStartWith(`fx ask: warning: FX_GATEWAY_BASE_URL=${gateway.baseUrl}/v1`);
+      expect(warnings[0]).toContain(" is ignored: it is not a valid URL. fx uses the default gateway;");
+      expect(result.stderr).not.toContain("\r");
+      expect(result.stderr.split("\n").some((line) => line.startsWith("X-Injected"))).toBe(false);
+      expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+    }, TIMEOUT);
+  }
+
   async function askWithBaseUrl(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Quiet.\n")]);
