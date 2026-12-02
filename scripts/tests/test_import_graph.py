@@ -8,7 +8,8 @@ import sys
 import tempfile
 import unittest
 
-from scripts.import_graph import graph, import_targets, is_cli, module_of
+from scripts.check_libfx_boundary import BANNED, ROOTS
+from scripts.import_graph import CLI_DIRECTORIES, LIBFX_ROOTS, graph, import_targets, is_cli, module_of
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -22,7 +23,6 @@ FRONT_DOORS = {
     "src/core/indexer": "indexer.zig",
     "src/core/recovery": "recovery.zig",
     "src/core/session_manager": "api.zig",
-    "src/core/workspace_trust": "workspace_trust.zig",
 }
 
 
@@ -76,17 +76,19 @@ class ImportGraphTests(unittest.TestCase):
         )
         self.assertEqual(["a.zig", "g.zig"], list(import_targets(text)))
 
+    def test_cli_side_and_roots_are_the_boundary_guards(self) -> None:
+        # scripts/check-libfx-boundary.sh fails on what this reader calls a crossing.
+        self.assertEqual(BANNED, CLI_DIRECTORIES)
+        self.assertEqual(sorted(ROOTS), list(LIBFX_ROOTS))
+
     def test_cli_side_and_modules(self) -> None:
         for path in (
-            "src/main.zig",
-            "src/wasm_term_main.zig",
             "src/ui/render.zig",
             "src/core/app/app_lifecycle.zig",
             "src/core/cli/cli_ask.zig",
-            "src/cli/lifecycle.zig",
         ):
             self.assertTrue(is_cli(path), path)
-        for path in ("src/napi_core_main.zig", "src/acp/server.zig", "src/core/application.zig", "src/uikit.zig"):
+        for path in ("src/napi_core_main.zig", "src/acp/server.zig", "src/core/application.zig", "src/uikit.zig", "src/core/client.zig"):
             self.assertFalse(is_cli(path), path)
         self.assertEqual("src/core/agents", module_of("src/core/agents/agent.zig"))
         self.assertEqual("src/core/session_manager", module_of("src/core/session_manager/log/reader.zig"))
@@ -125,6 +127,20 @@ class ImportGraphTests(unittest.TestCase):
             ["src/core/app/app_lifecycle.zig", "src/core/cli/cli_ask.zig", "src/ui/render_request.zig"],
             data["cli_side"],
         )
+
+    def test_the_unit_test_list_is_not_read(self) -> None:
+        write_tree(
+            self.root,
+            {
+                "src/main.zig": imports("unit_test_files.zig"),
+                "src/unit_test_files.zig": imports("core/agents/agent.zig"),
+                "src/core/agents/agents.zig": imports("agent.zig"),
+                "src/core/agents/agent.zig": "",
+            },
+        )
+        data = graph(self.root)
+        self.assertNotIn("src/unit_test_files.zig", data["files"])
+        self.assertEqual([], data["doors"]["src/core/agents"]["violations"])
 
     def test_door_violations_are_listed(self) -> None:
         write_tree(
@@ -182,7 +198,7 @@ class ImportGraphTests(unittest.TestCase):
         self.assertEqual({"files", "edges", "roots", "cli_side", "doors", "crossings"}, set(data))
         self.assertEqual(["src/napi_core_main.zig", "src/ui/x.zig"], data["files"])
         self.assertEqual([["src/napi_core_main.zig", "src/ui/x.zig"]], data["crossings"])
-        self.assertEqual(6, len(data["doors"]))
+        self.assertEqual(len(FRONT_DOORS), len(data["doors"]))
 
 
 if __name__ == "__main__":

@@ -21,6 +21,10 @@ two commits' graphs against it.
 
 Usage:
   python3 scripts/import_graph.py [<repo-root>]
+
+scripts/check-libfx-boundary.sh is the CI guard for the same rule: it fails
+on any crossing. This script takes the libfx roots and the CLI side from that
+guard, so both read one definition.
 """
 
 from __future__ import annotations
@@ -33,9 +37,19 @@ import re
 import sys
 from collections.abc import Iterable, Iterator, Sequence
 
-LIBFX_ROOTS = ("src/napi_core_main.zig", "src/wasm_core_main.zig")
-CLI_DIRECTORIES = ("src/cli/", "src/core/app/", "src/core/cli/", "src/ui/")
-CLI_FILES = ("src/main.zig", "src/wasm_term_main.zig")
+# Run as a script, this file still imports its neighbours as scripts.*.
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+from scripts.check_libfx_boundary import BANNED, ROOTS  # noqa: E402
+from scripts.unit_test_shards import IMPORTS_FILE  # noqa: E402
+
+LIBFX_ROOTS = tuple(sorted(ROOTS))
+# The folders libfx may never reach: the terminal app and the command line.
+CLI_DIRECTORIES = BANNED
+# src/unit_test_files.zig imports every file with tests for the unit test
+# shards. It is a generated, test-only list that only src/main.zig imports, so
+# it is no dependency, and the boundary scripts skip it too.
+NOT_READ = (f"src/{IMPORTS_FILE}",)
 # Each module folder and its front door: outside code imports only the door.
 DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",
@@ -43,7 +57,6 @@ DOORS = {
     "src/core/indexer": "src/core/indexer/indexer.zig",
     "src/core/recovery": "src/core/recovery/recovery.zig",
     "src/core/session_manager": "src/core/session_manager/api.zig",
-    "src/core/workspace_trust": "src/core/workspace_trust/workspace_trust.zig",
 }
 IMPORT_PATTERN = re.compile(r'@import\("([^"]+\.zig)"\)')
 
@@ -51,7 +64,7 @@ Edge = tuple[str, str]
 
 
 def is_cli(path: str) -> bool:
-    return path in CLI_FILES or path.startswith(CLI_DIRECTORIES)
+    return path.startswith(CLI_DIRECTORIES)
 
 
 def module_of(path: str) -> str | None:
@@ -95,7 +108,7 @@ def zig_files(repo_root: pathlib.Path) -> list[str]:
     for folder, _, names in os.walk(repo_root / "src"):
         relative = pathlib.Path(folder).relative_to(repo_root).as_posix()
         found.extend(f"{relative}/{name}" for name in names if name.endswith(".zig"))
-    return sorted(found)
+    return sorted(path for path in found if path not in NOT_READ)
 
 
 def import_edges(repo_root: pathlib.Path, files: Sequence[str]) -> list[Edge]:
