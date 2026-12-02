@@ -810,6 +810,43 @@ def overlay_constants(llvm: Llvm, source: pathlib.Path, output: pathlib.Path) ->
     return summary
 
 
+def _append_coalesced_bytes(
+    llvm: Llvm,
+    ctx,
+    byteorder: str,
+    raw: bytes,
+    base: int,
+    out: list,
+    max_leaves: int,
+    max_bytes: int,
+) -> None:
+    """Splits contiguous nonzero runs in `raw` into unaligned 8-, 4-, 2-, and
+    1-byte integer stores in `byteorder`."""
+    widths = (
+        (8, llvm.Int64Ty(ctx)),
+        (4, llvm.Int32Ty(ctx)),
+        (2, llvm.Int16Ty(ctx)),
+        (1, llvm.Int8Ty(ctx)),
+    )
+    n = len(raw)
+    i = 0
+    while i < n:
+        if raw[i] == 0:
+            i += 1
+            continue
+        end = i + 1
+        while end < n and raw[end] != 0:
+            end += 1
+        while i < end:
+            rem = end - i
+            w, width_ty = next((size, ty) for size, ty in widths if rem >= size)
+            word = int.from_bytes(raw[i:i + w], byteorder)
+            out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
+            if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
+                raise _Skip("too many nonzero bytes")
+            i += w
+
+
 def _nonzero_leaves(
     llvm: Llvm,
     td,
@@ -830,17 +867,9 @@ def _nonzero_leaves(
     kind = llvm.TypeKind(ty)
     if kind == STRUCT:
         for i in range(llvm.CountStructElems(ty)):
-            _nonzero_leaves(
-                llvm,
-                td,
-                llvm.AggElem(value, i),
-                base + llvm.OffsetOfElement(td, ty, i),
-                out,
-                max_leaves,
-                max_bytes,
-                ctx=ctx,
-                byteorder=byteorder,
-            )
+            elem = llvm.AggElem(value, i)
+            off = base + llvm.OffsetOfElement(td, ty, i)
+            _nonzero_leaves(llvm, td, elem, off, out, max_leaves, max_bytes, ctx=ctx, byteorder=byteorder)
         return
     if kind == ARRAY:
         element = llvm.ElementType(ty)
@@ -853,48 +882,14 @@ def _nonzero_leaves(
         ):
             length = C.c_size_t()
             raw = C.string_at(llvm.GetAsString(value, C.byref(length)), length.value)
-            n = len(raw)
-            i = 0
-            while i < n:
-                while i < n and raw[i] == 0:
-                    i += 1
-                if i >= n:
-                    break
-                end = i + 1
-                while end < n and raw[end] != 0:
-                    end += 1
-                while i < end:
-                    rem = end - i
-                    if rem >= 8:
-                        w, width_ty = 8, llvm.Int64Ty(ctx)
-                    elif rem >= 4:
-                        w, width_ty = 4, llvm.Int32Ty(ctx)
-                    elif rem >= 2:
-                        w, width_ty = 2, llvm.Int16Ty(ctx)
-                    else:
-                        w, width_ty = 1, llvm.Int8Ty(ctx)
-                    word = int.from_bytes(raw[i:i + w], byteorder)
-                    out.append((base + i, llvm.ConstInt(width_ty, word, 0), w, 1))
-                    if len(out) > max_leaves or sum(leaf[2] for leaf in out) > max_bytes:
-                        raise _Skip("too many nonzero bytes")
-                    i += w
+            _append_coalesced_bytes(llvm, ctx, byteorder, raw, base, out, max_leaves, max_bytes)
             return
         stride = llvm.ABISize(td, element)
         for i in range(llvm.ArrayLen(ty)):
             item = llvm.AggElem(value, i)
             if not item:
                 raise _Skip("unreadable array element")
-            _nonzero_leaves(
-                llvm,
-                td,
-                item,
-                base + i * stride,
-                out,
-                max_leaves,
-                max_bytes,
-                ctx=ctx,
-                byteorder=byteorder,
-            )
+            _nonzero_leaves(llvm, td, item, base + i * stride, out, max_leaves, max_bytes, ctx=ctx, byteorder=byteorder)
         return
     scalar = (
         (kind == INTEGER and llvm.IsAConstantInt(value))

@@ -186,7 +186,11 @@ bytes become "destination unchanged", a refinement of copying undefined
 bytes; explicit values, including zeros, are still stored. A constant with too
 many defined bytes for that, such as the default value of a large struct
 whose fields are almost all zero, is copied instead as a zero fill of the
-copied bytes followed by stores of its nonzero leaves, up to 64 of them.
+copied bytes followed by stores of its nonzero leaves, up to 128 of them
+(and 512 nonzero bytes). Contiguous nonzero runs inside `[N x i8]` byte
+arrays are coalesced into unaligned 8-, 4-, 2-, and 1-byte integer stores
+in the module's byte order so embedded default strings stay within the leaf
+limit.
 Most of them hold a few pointers, which would otherwise keep their mostly
 zero bytes in relocated data. The constants it cannot rewrite, because a load, a PHI, or a call still
 reads them, go to
