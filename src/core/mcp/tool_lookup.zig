@@ -302,7 +302,7 @@ fn writeSafe(arena: Allocator, out: *Writer, text: []const u8, max_bytes: usize)
 /// most `max_help_description_bytes` in all.
 fn writeDescription(arena: Allocator, out: *Writer, text: []const u8) WriteError!void {
     var budget: usize = max_help_description_bytes;
-    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, " \t\r\n"), '\n');
+    var lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, text, &std.ascii.whitespace), '\n');
     while (lines.next()) |line| {
         const safe = try text_utils.encodeTerminalSafeInline(arena, line, budget);
         try out.writeAll(safe.bytes);
@@ -515,4 +515,19 @@ test "help decodes the description and server instructions, not the arguments" {
         \\  query: string  Use 'Next.js' &amp; not "nextjs"
         \\
     , out.written());
+}
+
+test "help's description drops a vertical tab or form feed at its end, with no blank line after it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const schemas = [_][]const u8{
+        "{\"name\":\"read\",\"description\":\"Reads a file.\\n\\u000b\",\"inputSchema\":{\"type\":\"object\"}}",
+        "{\"name\":\"read\",\"description\":\"Reads a file.\\r\\n\\u000c\",\"inputSchema\":{\"type\":\"object\"}}",
+    };
+    for (schemas) |schema| {
+        var out: Writer.Allocating = .init(arena);
+        try writeHelp(arena, &out.writer, schema);
+        try testing.expectEqualStrings("read\nReads a file.\n\nArguments: none; pass {} or nothing.\n", out.written());
+    }
 }
