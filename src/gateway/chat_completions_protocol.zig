@@ -864,11 +864,25 @@ pub const Reducer = struct {
 
     fn accept_usage(self: *Reducer, value: std.json.Value, final: bool) Error!void {
         const fields = try object(value);
-        const incoming = types.Usage{
+        var incoming = types.Usage{
             .input_tokens = try token_count(fields, "prompt_tokens"),
             .output_tokens = try token_count(fields, "completion_tokens"),
         };
         const incoming_total = try token_count(fields, "total_tokens");
+        // A model that thinks before it answers, such as Gemini on Google's and
+        // Vertex's OpenAI-compatible endpoints, counts its thinking in
+        // total_tokens but not in completion_tokens. Those tokens are output
+        // the server left out, so a chunk whose total is more than its prompt
+        // and completion makes the rest output, and reasoning unless it counts
+        // reasoning itself. A total below them is still refused below.
+        var uncounted_reasoning: ?u64 = null;
+        if (incoming.input_tokens) |input| if (incoming.output_tokens) |output| if (incoming_total) |tokens| {
+            const counted = std.math.add(u64, input, output) catch return error.InvalidChunk;
+            if (tokens > counted) {
+                incoming.output_tokens = tokens - input;
+                uncounted_reasoning = tokens - counted;
+            }
+        };
         var usage = types.Usage{
             .input_tokens = incoming.input_tokens orelse self.usage.input_tokens,
             .output_tokens = incoming.output_tokens orelse self.usage.output_tokens,
@@ -877,7 +891,7 @@ pub const Reducer = struct {
         // more tokens, so one that is malformed or larger than its count is
         // left out and the reply stands.
         usage.cache_read_tokens = detail_count(fields, "prompt_tokens_details", "cached_tokens", usage.input_tokens) orelse self.usage.cache_read_tokens;
-        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse self.usage.reasoning_tokens;
+        usage.reasoning_tokens = detail_count(fields, "completion_tokens_details", "reasoning_tokens", usage.output_tokens) orelse uncounted_reasoning orelse self.usage.reasoning_tokens;
         const total = incoming_total orelse self.usage_total;
         var final_fields = self.usage_final_fields;
         if (final) {
@@ -1759,12 +1773,65 @@ test "chat completions progress totals constrain current assertions rather than 
     try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
 }
 
+// A model that thinks before it answers, such as Gemini on Google's and
+// Vertex's OpenAI-compatible endpoints, counts its thinking in total_tokens
+// but not in completion_tokens.
+test "chat completions usage counts the total's tokens beyond prompt and completion as output and reasoning" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { usage: []const u8, output: u64, reasoning: ?u64 }{
+        // Google's form: one thought token is only in the total.
+        .{ .usage = "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}", .output = 2, .reasoning = 1 },
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .output = 4, .reasoning = 1 },
+        // A chunk that counts its reasoning keeps that count.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":5},\"total_tokens\":20}", .output = 10, .reasoning = 5 },
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":0},\"total_tokens\":20}", .output = 10, .reasoning = 0 },
+        // A reasoning count above the new output is left out, so the rest counts.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":11},\"total_tokens\":20}", .output = 10, .reasoning = 7 },
+        // A reply that is all thinking.
+        .{ .usage = "{\"prompt_tokens\":0,\"completion_tokens\":0,\"total_tokens\":5}", .output = 5, .reasoning = 5 },
+        // A total that matches its parts is unchanged.
+        .{ .usage = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .output = 3, .reasoning = null },
+    };
+    for (cases) |case| {
+        var reducer = try Reducer.init(alloc, test_request(), .{});
+        defer reducer.deinit();
+        try test_accept(&reducer, test_text);
+        const terminal = try alloc.print("{{\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{s}}}", .{case.usage});
+        defer alloc.free(terminal);
+        var result = try test_finish(&reducer, terminal);
+        defer result.deinit(alloc);
+        const usage = result.completed.completion.usage;
+        try std.testing.expectEqualStrings("hello", result.completed.completion.content.?);
+        try std.testing.expect(usage.input_tokens != null);
+        try std.testing.expectEqual(@as(?u64, case.output), usage.output_tokens);
+        try std.testing.expectEqual(case.reasoning, usage.reasoning_tokens);
+    }
+
+    // The same usage again in a trailer agrees with itself.
+    var repeated = try Reducer.init(alloc, test_request(), .{});
+    defer repeated.deinit();
+    try test_accept(&repeated, test_text);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, test_stop);
+    try test_usage_snapshot(&repeated, "{\"prompt_tokens\":3,\"completion_tokens\":1,\"total_tokens\":5}");
+    try test_accept(&repeated, "[DONE]");
+    var result = try repeated.finish(false);
+    defer result.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 2), result.completed.completion.usage.output_tokens);
+    try std.testing.expectEqual(@as(?u64, 1), result.completed.completion.usage.reasoning_tokens);
+
+    // A total below its prompt and completion is still refused.
+    var below = try Reducer.init(alloc, test_request(), .{});
+    defer below.deinit();
+    try test_accept(&below, test_text);
+    try std.testing.expectError(error.InvalidChunk, test_usage_snapshot(&below, "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":12}"));
+}
+
 test "chat completions partial usage rejects conflicts against merged observations" {
     const alloc = std.testing.allocator;
     for ([_]struct { first: []const u8, next: []const u8, final: bool = false, failure: Error }{
         .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":12}", .failure = error.InvalidChunk },
         .{ .first = "{\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":2}", .failure = error.InvalidChunk },
-        .{ .first = "{\"prompt_tokens\":10}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":14}", .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10}", .next = "{\"completion_tokens\":3,\"total_tokens\":14}", .final = true, .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10,\"total_tokens\":13}", .next = "{\"completion_tokens\":2}", .final = true, .failure = error.InvalidChunk },
         .{ .first = "{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}", .next = "{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14}", .final = true, .failure = error.ConflictingIdentity },
@@ -2316,7 +2383,8 @@ test "chat completions repeated terminal choices reject invalid or conflicting u
     const cases = [_]struct { usage: []const u8, seed_usage: bool = false, expected: Error = error.InvalidChunk }{
         .{ .usage = "{\"prompt_tokens\":-1}" },
         .{ .usage = "{\"prompt_tokens\":1.5}" },
-        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":3}" },
+        // A total below its prompt and completion.
+        .{ .usage = "{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":1}" },
         .{ .usage = "{\"prompt_tokens\":2,\"completion_tokens\":1,\"total_tokens\":3}", .seed_usage = true, .expected = error.ConflictingIdentity },
     };
     for (cases) |case| {
@@ -2499,7 +2567,7 @@ test "chat completions usage trailers preserve observations" {
     for ([_][]const u8{
         "{\"choices\":[],\"usage\":{\"prompt_tokens\":-1}}",
         "{\"choices\":[],\"usage\":{\"completion_tokens\":1.5}}",
-        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":8}}",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":3,\"total_tokens\":4}}",
     }) |invalid| {
         var bad = try Reducer.init(alloc, test_request(), .{});
         defer bad.deinit();
@@ -2597,6 +2665,14 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const empty_model = smith.boolWeighted(1, 1);
     const with_placeholder = smith.boolWeighted(1, 1);
     const trailer = smith.valueRangeAtMost(u8, 0, 2);
+    // The trailer's usage: a total that may count thinking the completion
+    // leaves out, and a reasoning count that may be listed, and may be larger
+    // than the output.
+    const prompt_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const completion_tokens = smith.valueRangeAtMost(u16, 0, 1000);
+    const with_total = smith.boolWeighted(1, 1);
+    const uncounted: u16 = if (with_total) smith.valueRangeAtMost(u16, 0, 1000) else 0;
+    const listed_reasoning: ?u16 = if (smith.boolWeighted(1, 1)) smith.valueRangeAtMost(u16, 0, 2000) else null;
     const without_done = smith.boolWeighted(1, 1);
 
     var wire_buffer: std.Io.Writer.Allocating = .init(arena);
@@ -2627,10 +2703,12 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     const reason = if (with_tool) "tool_calls" else "stop";
     const placeholder = if (with_placeholder) "\"function_call\":{\"name\":\"\",\"arguments\":\"\"}" else "";
     try wire.print("data: {{\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{{s}}},\"finish_reason\":\"{s}\"}}]}}\n\n", .{ if (empty_model) "" else "resolved-model", placeholder, reason });
-    switch (trailer) {
-        0 => {},
-        1 => try wire.writeAll("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n"),
-        else => try wire.writeAll("data: {\"choices\":[{\"index\":0,\"delta\":{}}],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":2}}\n\n"),
+    if (trailer != 0) {
+        const choices = if (trailer == 1) "[]" else "[{\"index\":0,\"delta\":{}}]";
+        try wire.print("data: {{\"choices\":{s},\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d}", .{ choices, prompt_tokens, completion_tokens });
+        if (with_total) try wire.print(",\"total_tokens\":{d}", .{@as(u32, prompt_tokens) + completion_tokens + uncounted});
+        if (listed_reasoning) |count| try wire.print(",\"completion_tokens_details\":{{\"reasoning_tokens\":{d}}}", .{count});
+        try wire.writeAll("}}\n\n");
     }
     if (!without_done) try wire.writeAll("data: [DONE]\n\n");
 
@@ -2647,7 +2725,21 @@ fn fuzzChunkedStream(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(content.text.items, completion.content orelse "");
     try deltas.expectEqual(content.text.items, reasoning.text.items);
     try stream_fuzz.expectToolCall(completion.tool_calls, with_tool, "call-1", arguments.text.items);
-    try std.testing.expectEqual(@as(?u64, if (trailer == 0) null else 7), completion.usage.input_tokens);
+    const usage = completion.usage;
+    if (trailer == 0) {
+        try std.testing.expectEqual(@as(?u64, null), usage.input_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.output_tokens);
+        try std.testing.expectEqual(@as(?u64, null), usage.reasoning_tokens);
+        return;
+    }
+    // Tokens only the total counts are output, and reasoning unless the
+    // trailer lists a reasoning count that fits in the output.
+    const output: u64 = @as(u64, completion_tokens) + uncounted;
+    const kept_listed: ?u64 = if (listed_reasoning) |count| (if (count <= output) count else null) else null;
+    const reasoning_tokens: ?u64 = kept_listed orelse (if (uncounted > 0) @as(u64, uncounted) else null);
+    try std.testing.expectEqual(@as(?u64, prompt_tokens), usage.input_tokens);
+    try std.testing.expectEqual(@as(?u64, output), usage.output_tokens);
+    try std.testing.expectEqual(reasoning_tokens, usage.reasoning_tokens);
 }
 
 test "chat completions streams give the same result however they are cut into events and reads" {

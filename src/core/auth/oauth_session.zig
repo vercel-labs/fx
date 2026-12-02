@@ -705,7 +705,7 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
-    if (url_authority.bracketedAuthorityIsBad(url)) return false;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -1162,6 +1162,10 @@ test "a kept team file reads as valid team names or is refused on fuzzed bytes" 
             "{\"team_id\":\"\xe2\x80\xaeteam\"}",
         }) ++ @import("fuzz_corpus").kept_team_file.*),
     });
+}
+
+test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_team_file);
 }
 
 pub fn stringify(alloc: Allocator, session: Session) ![]u8 {

@@ -31,6 +31,7 @@ pub const Tool = enum {
     web_fetch,
     web_search,
     shell,
+    monitor,
     install_skill,
     subagent,
     ask_user_question,
@@ -287,4 +288,8 @@ test "tool placement parsing reads a placement or an error from any text" {
             "\xff{\"shell\":\"toolbox\",\"shell\":\"direct\"}",
         }) ++ @import("fuzz_corpus").tool_placement_parse.*),
     });
+}
+
+test "every saved input of the tool_placement_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_placement_parse);
 }

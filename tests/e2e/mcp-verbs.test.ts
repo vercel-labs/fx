@@ -1242,7 +1242,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("a prompt sent while a turn runs keeps the current servers, and the next prompt after the turn loads the change", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.tmp && mv slow.pid.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.$$.tmp && mv slow.pid.$$.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     const held = heldFakeGatewayFinalText();
     gateway = startFakeGateway([held.response, fakeGatewayFinalText("second done"), fakeGatewayFinalText("third done")], {
@@ -1348,7 +1348,7 @@ describe("/mcp in the shell", () => {
   test.skipIf(!tmuxAvailable())("quitting waits for no server: each gets SIGTERM", async () => {
     // Only SIGTERM ends it: it never reads stdin, and never answers.
     const root = createRoot({
-      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.tmp && mv slow.pid.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
+      mcpServers: { slow: { command: "/bin/sh", args: ["-c", "echo $$ > slow.pid.$$.tmp && mv slow.pid.$$.tmp slow.pid; trap 'exit 0' TERM; while :; do sleep 0.05; done"] } },
     });
     gateway = startFakeGateway([], { models: [{ id: "openai/gpt-5", type: "language", tags: ["tool-use"] }] });
     tui = await TmuxSession.create({

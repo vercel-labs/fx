@@ -142,8 +142,10 @@ async function loadGraph(out: string): Promise<Graph> {
 // that host keeps no record.
 function opsFor(label: string, s: Model): Op[] {
   switch (label) {
-    case "Responding": return [{ op: "event", name: "responding" }];
-    case "HandOff": return [{ op: "handoff" }];
+    // A minute of silence on the wire first, as on a slow link: a resend's
+    // retry status must still show when the first byte comes
+    // (RetryStaysUntilAnswer).
+    case "Responding": return [{ op: "silent" }, { op: "event", name: "responding" }];
     case "Respond":
       if (s.net === "down") return [{ op: "failed", kind: "offline" }];
       if (s.needUser) return [{ op: "failed", kind: "sign_in" }];
@@ -300,6 +302,12 @@ function check(walks: Walk[], graph: Graph, results: Result[], tamper: boolean):
       const send = own.find((result) => result.plan?.send)?.plan?.send;
       if (send) expect("send without effort updates", t.dropped, send.no_effort_updates);
 
+      // A minute of silence before the first byte never clears a resend's
+      // retry status (RetryStaysUntilAnswer).
+      if (step.label === "Responding" && s.status === "retrying") {
+        expect("status while the resend is silent", "retrying", own[0]!.plan?.status?.kind ?? "retrying");
+      }
+
       // The status line, which a new process starts without.
       if (step.label === "Init" || step.label === "Relaunch" || step.label === "Continue") shown = "clear";
       for (const result of own) if (result.plan?.status) shown = result.plan.status.kind;
@@ -397,9 +405,9 @@ if (options.selfCheck) {
       planted: "        .send = .{ .no_fast = state.flags.no_fast, .no_effort_updates = state.no_effort_updates },\n        .status = show(state, retryingStatus(state)),",
     },
     {
-      name: "never hands a resend's status back to the thinking row",
-      target: "else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms)",
-      planted: "else if (state.shown != 0 and !state.flowing and now_ms -| state.sent_ms >= handoff_ms and false)",
+      name: "hands a silent resend's status back to the thinking row, as fx did",
+      target: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else\n            .{},",
+      planted: "        .sending => if (state.polling)\n            refresh(state, signInStatus(state, now_ms))\n        else if (state.shown != 0 and !state.flowing)\n            .{ .status = show(state, .{ .kind = .clear }) }\n        else\n            .{},",
     },
     {
       name: "resends every blocked reply",

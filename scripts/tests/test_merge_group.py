@@ -48,6 +48,110 @@ def job_condition(workflow: str, check: str) -> str:
     raise AssertionError(f"no job reports {check}")
 
 
+def cancels_in_progress(workflow: str, event: str, dev_gate: bool = False) -> bool:
+    """Evaluates the workflow's top-level `cancel-in-progress` for one event.
+    GitHub reads only `true`, `false`, or one `${{ }}` expression there. This
+    reads expressions over `github.event_name` and `inputs.dev_gate` built
+    from `!`, `&&`, `||`, `==`, `!=`, brackets, `true`, `false`, and quoted
+    strings, and compares strings without regard to case, as GitHub does.
+    It never coerces a type: `!`, `&&`, and `||` take booleans, `==` and
+    `!=` take two values of the same type and do not chain, and the result
+    must be a boolean. It raises AssertionError on anything else."""
+    block = re.search(r"^concurrency:\n((?:[ \t].*\n|\n)*)", workflow, re.MULTILINE)
+    if block is None:
+        raise AssertionError("the workflow has no top-level concurrency")
+    value = re.search(r"^  cancel-in-progress: (.+)$", block.group(1), re.MULTILINE)
+    if value is None:
+        raise AssertionError("the workflow's concurrency has no cancel-in-progress")
+    text = value.group(1).strip()
+    if text in ("true", "false"):
+        return text == "true"
+    expression = re.fullmatch(r"\$\{\{(.*)\}\}", text)
+    if expression is None:
+        raise AssertionError(f"cancel-in-progress is neither true, false, nor one ${{{{ }}}} expression: {text}")
+    names = {"github.event_name": event.lower(), "inputs.dev_gate": dev_gate}
+    tokens = re.findall(r"'[^']*'|[A-Za-z_][A-Za-z0-9_.]*|&&|\|\||==|!=|!|\(|\)|\S", expression.group(1))
+    position = 0
+
+    def refuse(why: str) -> AssertionError:
+        return AssertionError(f"cancel-in-progress {why}, which this test does not read: {text}")
+
+    def peek() -> str | None:
+        return tokens[position] if position < len(tokens) else None
+
+    def take() -> str:
+        nonlocal position
+        if position >= len(tokens):
+            raise refuse("ends early")
+        position += 1
+        return tokens[position - 1]
+
+    def boolean(value: bool | str, operator: str) -> bool:
+        if not isinstance(value, bool):
+            raise refuse(f"gives {operator} a string")
+        return value
+
+    def either() -> bool | str:
+        left = both()
+        while peek() == "||":
+            take()
+            # Both sides are read, so a wrong type is refused even where
+            # GitHub would never look at it.
+            right = both()
+            left = boolean(left, "||") | boolean(right, "||")
+        return left
+
+    # GitHub's order, loosest first: ||, &&, == and !=, then !, which binds
+    # tighter than ==.
+    def both() -> bool | str:
+        left = comparison()
+        while peek() == "&&":
+            take()
+            right = comparison()
+            left = boolean(left, "&&") & boolean(right, "&&")
+        return left
+
+    def comparison() -> bool | str:
+        left = negation()
+        if peek() not in ("==", "!="):
+            return left
+        operator = take()
+        right = negation()
+        if type(left) is not type(right):
+            raise refuse("compares a boolean with a string")
+        if peek() in ("==", "!="):
+            raise refuse("chains comparisons")
+        return (left == right) == (operator == "==")
+
+    def negation() -> bool | str:
+        if peek() == "!":
+            take()
+            return not boolean(negation(), "!")
+        return operand()
+
+    def operand() -> bool | str:
+        token = take()
+        if token == "(":
+            inside = either()
+            if take() != ")":
+                raise refuse("leaves a bracket open")
+            return inside
+        if token in ("true", "false"):
+            return token == "true"
+        if token in names:
+            return names[token]
+        if len(token) >= 2 and token.startswith("'") and token.endswith("'"):
+            return token[1:-1].lower()
+        raise refuse(f"has {token!r} where a value belongs")
+
+    result = either()
+    if position != len(tokens):
+        raise refuse(f"has {tokens[position]!r} after a complete expression")
+    if not isinstance(result, bool):
+        raise refuse("does not give a boolean")
+    return result
+
+
 class MergeGroupTests(unittest.TestCase):
     def test_every_required_check_runs_on_merge_group(self) -> None:
         for check, file in REQUIRED_CHECKS.items():
@@ -72,6 +176,68 @@ class MergeGroupTests(unittest.TestCase):
     def test_the_trigger_reader_sees_a_missing_merge_group(self) -> None:
         self.assertEqual({"pull_request", "push"}, triggers("on:\n  pull_request:\n  push:\n    branches: [main]\njobs:\n"))
 
+
+    def test_a_queue_run_cancels_an_older_run_on_its_ref(self) -> None:
+        # The queue builds an entry again on the same base after an entry
+        # ahead of it leaves, and the new run gets the same ref. Without a
+        # cancel, it waits in the concurrency group until the old run for the
+        # abandoned commit ends.
+        for file in sorted(set(REQUIRED_CHECKS.values())):
+            with self.subTest(file):
+                workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
+                self.assertTrue(cancels_in_progress(workflow, "merge_group"))
+
+    def test_a_push_to_main_still_waits_for_the_running_ci(self) -> None:
+        workflow = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertFalse(cancels_in_progress(workflow, "push"))
+        self.assertTrue(cancels_in_progress(workflow, "pull_request"))
+        self.assertFalse(cancels_in_progress(workflow, "merge_group", dev_gate=True))
+
+    def test_the_cancel_reader_evaluates_each_form(self) -> None:
+        def workflow(value: str) -> str:
+            return f"concurrency:\n  group: g\n  cancel-in-progress: {value}\n\njobs:\n"
+        self.assertTrue(cancels_in_progress(workflow("true"), "push"))
+        self.assertFalse(cancels_in_progress(workflow("false"), "merge_group"))
+        only_pr = workflow("${{ !inputs.dev_gate && github.event_name == 'pull_request' }}")
+        self.assertFalse(cancels_in_progress(only_pr, "merge_group"))
+        self.assertTrue(cancels_in_progress(only_pr, "pull_request"))
+        self.assertFalse(cancels_in_progress(only_pr, "pull_request", dev_gate=True))
+        with self.assertRaises(AssertionError):
+            cancels_in_progress(workflow("${{ github.ref == 'x' }}"), "push")
+        # GitHub compares strings without regard to case.
+        self.assertTrue(cancels_in_progress(workflow("${{ github.event_name == 'MERGE_GROUP' }}"), "merge_group"))
+        for unread in ("${{ () }}", "${{ github.event_name == 'it''s' }}", "${{ ! == 'x' }}", "${{ 'merge_group' }}", "${{ github.event_name == }}"):
+            with self.subTest(unread):
+                with self.assertRaises(AssertionError):
+                    cancels_in_progress(workflow(unread), "merge_group")
+
+    def test_the_cancel_reader_refuses_what_github_would_read_otherwise(self) -> None:
+        def workflow(value: str) -> str:
+            return f"concurrency:\n  group: g\n  cancel-in-progress: {value}\n\njobs:\n"
+        refused = {
+            # GitHub reads only true, false, or one ${{ }} expression here.
+            "bare expression": "github.event_name == 'merge_group'",
+            "bare compound": "!inputs.dev_gate && (github.event_name == 'pull_request' || github.event_name == 'merge_group')",
+            "unterminated quote, !=": "${{ github.event_name != ' }}",
+            "unterminated quote, ==": "${{ github.event_name == ' }}",
+            # It would coerce these types, so this reader does not guess.
+            "! on a string": "${{ !github.event_name }}",
+            "&& on a string": "${{ github.event_name && true }}",
+            "a string hidden by a short circuit": "${{ false && 'not_a_bool' }}",
+            "a boolean compared with a string": "${{ inputs.dev_gate == 'false' }}",
+            "a chained comparison": "${{ 'a' == 'b' == false }}",
+            "adjacent strings": "${{ 'a' 'b' == 'ab' }}",
+            # ! binds tighter than ==, so this is (!'push') == 'pull_request'.
+            "! before a comparison of strings": "${{ !github.event_name == 'pull_request' }}",
+        }
+        for name, value in refused.items():
+            with self.subTest(name):
+                with self.assertRaises(AssertionError):
+                    cancels_in_progress(workflow(value), "merge_group")
+        # The forms ci.yml uses still read the same.
+        self.assertTrue(cancels_in_progress(workflow("${{ !(inputs.dev_gate) && !(github.event_name != 'merge_group') }}"), "merge_group"))
+        self.assertTrue(cancels_in_progress(workflow("${{ inputs.dev_gate == false }}"), "merge_group"))
+        self.assertTrue(cancels_in_progress(workflow("${{ (github.event_name == 'push') == false }}"), "merge_group"))
 
 if __name__ == "__main__":
     unittest.main()

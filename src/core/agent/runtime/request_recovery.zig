@@ -8,9 +8,9 @@
 //! jittered wait ends within a tick of its time, and polls the cancel flag
 //! every 25 ms; in single-threaded builds each poll also gives the host its
 //! cooperative pulse, which is where the host's Esc arrives. While a send is
-//! on the wire, a ticker keeps the
-//! retrying status counting: a thread in threaded builds, or the transport's
-//! cooperative pulse in single-threaded ones.
+//! on the wire, a ticker keeps a sign-in wait's status counting: a thread in
+//! threaded builds, or the transport's cooperative pulse in single-threaded
+//! ones. A resend's retry status stays until its first byte.
 //!
 //! The module's state is not thread-safe, so every `step` call holds `mutex`.
 //! Statuses are pushed under the same lock, so the host sees them in the order
@@ -97,6 +97,14 @@ const SignInRenewed = struct {
     check: *const fn (ctx: *anyopaque) bool,
 };
 
+/// Told after each failure whether fx sends the request again on its own:
+/// when it does not, the turn loop shows the failed call's Ctrl+O line as a
+/// final error at once.
+pub const FailureNoted = struct {
+    ctx: *anyopaque,
+    noted: *const fn (ctx: *anyopaque, retries_on_its_own: bool) void,
+};
+
 pub const RequestRecovery = struct {
     deps: *const runtime_deps.AgentRuntimeDeps,
     cancel_flag: *std.atomic.Value(bool),
@@ -114,6 +122,7 @@ pub const RequestRecovery = struct {
     /// Set by fx while the request waits for a sign-in. Asked about once a
     /// second; a new login answers the wait as the user's continue does.
     sign_in_renewed: ?SignInRenewed = null,
+    failure_noted: ?FailureNoted = null,
     /// Off in tests unless a test exercises the thread itself.
     ticker_enabled: bool = !builtin.is_test,
     /// Replies this request could not read. Touched only by the request's
@@ -143,6 +152,13 @@ pub const RequestRecovery = struct {
     responded: bool = false,
     /// The host's status line holds a module status right now.
     host_showing: bool = false,
+    /// The try number of the module's latest send when it made that send on
+    /// its own after a failure: at the end of a wait, or at once for a
+    /// blocked or refused reply. Null for any other send, including a
+    /// sign-in wait's own resend, since the request still waits for the
+    /// user. The turn loop's next send takes it (`takeOwnResendTry`), so a
+    /// resend of fx's own inside it, such as after a compaction, is none.
+    own_resend_try: ?u16 = null,
     /// The kind of this request's last failed send (`failed`), reported with every status after it.
     last_failure: ?Failure.Kind = null,
     /// The kind and attempt of the last status saved in the session log.
@@ -269,9 +285,11 @@ pub const RequestRecovery = struct {
     /// (`tests/tla/recovery/Resume.tla` NoFalseCrash). Main, its
     /// subagents and other instances can each have a request in flight.
     /// Waits at most `io_mod.close_wait_ms` for each lock. Returns how many records
-    /// were written.
+    /// were written. From here on every agent's turn holds at its next
+    /// request, send, or tool start (`holdWhileClosing`).
     pub fn closeActive() usize {
         const io = io_mod.getIo();
+        process_closing.store(true, .seq_cst);
         if (!io_mod.lockWithin(&registry_mutex, io_mod.close_wait_ms)) {
             debug_trace.logf("recovery", "closing skipped every request reason=registry_busy", .{});
             return 0;
@@ -284,6 +302,30 @@ pub const RequestRecovery = struct {
             if (request.close()) written += 1;
         }
         return written;
+    }
+
+    /// Holds the calling turn once fx is closing. The closer ends the
+    /// process after its save, so outside tests the hold lasts until then,
+    /// and the records the close saved stay the last true state
+    /// (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+    pub fn holdWhileClosing() void {
+        if (!process_closing.load(.seq_cst)) return;
+        if (builtin.is_test) _ = held_turns_for_test.fetchAdd(1, .seq_cst);
+        while (process_closing.load(.seq_cst)) io_mod.sleep(close_hold_poll_ms * std.time.ns_per_ms);
+    }
+
+    /// Test-only: ends every hold and lets turns run again, after a test
+    /// that called `closeActive`.
+    pub fn resetClosingForTest() void {
+        if (comptime !builtin.is_test) @compileError("resetClosingForTest is test-only");
+        process_closing.store(false, .seq_cst);
+        held_turns_for_test.store(0, .seq_cst);
+    }
+
+    /// Test-only: how many turns began to hold since the last reset.
+    pub fn heldTurnsForTest() u32 {
+        if (comptime !builtin.is_test) @compileError("heldTurnsForTest is test-only");
+        return held_turns_for_test.load(.seq_cst);
     }
 
     /// Closes this request for `closeActive`. Returns whether its clean
@@ -355,6 +397,9 @@ pub const RequestRecovery = struct {
     /// record and this fails, so no send goes out without its record.
     /// Called on the request's own thread.
     pub fn reopenAfterYield(self: *RequestRecovery) ReopenError!void {
+        // A restart cancelled while fx closes reopens nothing: its send's
+        // record would replace the clean one the close saved.
+        holdWhileClosing();
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -373,6 +418,42 @@ pub const RequestRecovery = struct {
         debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled", .{});
     }
 
+    /// A steer joined the cancelled restart's held request, so the step
+    /// rebuilds the request instead of sending it as it was. The request goes
+    /// back to how it was before `closeForYield`, with its send's record not
+    /// yet written: the rebuilt request's checkpoint saves that record with
+    /// the checkpoint (`sendRecord`), so no send's record lands before the
+    /// request it belongs to (`tests/tla/recovery/Resume.tla` CancelRestart).
+    /// Writes nothing. Called on the request's own thread.
+    pub fn reopenForRebuild(self: *RequestRecovery) ReopenError!void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const before = self.before_yield orelse return error.NotYielded;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.record_written = false;
+        self.closed = false;
+        debug_trace.eventf("recovery", "reopened", self.trace_ctx, "reason=restart_cancelled_rebuild", .{});
+    }
+
+    /// The restart this request's turn stopped for was cancelled, and the
+    /// turn ends with it: the request opens again as it was before
+    /// `closeForYield`, without saving its send's record again, so `cancel`
+    /// then ends it as any other request and clears what it shows. Called on
+    /// the request's own thread.
+    pub fn reopenToCancel(self: *RequestRecovery) void {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const before = self.before_yield orelse return;
+        self.before_yield = null;
+        self.state = before.state;
+        self.record = before.record;
+        self.closed = false;
+    }
+
     /// Whether this request's record is in the session log, so a turn
     /// stopped before its send can be resumed from it after a restart.
     /// False on hosts that keep no record. Called on the request's own
@@ -382,6 +463,16 @@ pub const RequestRecovery = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         return !self.closed and self.record_live;
+    }
+
+    /// Whether fx closed this request for a closed window, leaving its turn
+    /// open with a clean record for the next launch to resume
+    /// (`tests/tla/recovery/Resume.tla` Close).
+    pub fn isClosed(self: *RequestRecovery) bool {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.closed;
     }
 
     /// Reports a failed send. Returns the send the module asks for at once,
@@ -401,7 +492,23 @@ pub const RequestRecovery = struct {
         if (self.sign_in_closed_flag) |flag| if (flag.swap(false, .seq_cst)) {
             debug_trace.eventf("recovery", "answer_dropped", self.trace_ctx, "event=sign_in_closed origin=failed_send reason=the_failed_send_tried_the_saved_login", .{});
         };
-        return self.event(.{ .failed = failure });
+        const send = try self.event(.{ .failed = failure });
+        // fx compacts a request before it reports it too long, so the turn
+        // loop reports a compacted send's failure again at once
+        // (`orchestrator.zig` waitForUser), and the hook hears that answer.
+        if (send) |planned| if (planned.compact_first) return send;
+        if (self.failure_noted) |hook| hook.noted(hook.ctx, self.nextAutomaticTry() != null);
+        return send;
+    }
+
+    /// The try the module makes on its own after the latest failure, or null
+    /// when it makes none, including when the retry budget ended the request.
+    fn nextAutomaticTry(self: *RequestRecovery) ?u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.budget_exhausted) return null;
+        return recovery.nextAutomaticTry(&self.state);
     }
 
     /// Whether the host can answer a request that needs the user. Hosts that
@@ -577,6 +684,39 @@ pub const RequestRecovery = struct {
         return self.unnamed_os_errors >= max_unnamed_os_errors;
     }
 
+    /// The try number of the module's latest send while no send of the
+    /// turn loop has taken it (`own_resend_try`).
+    pub fn ownResendTry(self: *RequestRecovery) ?u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.own_resend_try;
+    }
+
+    /// For a send the turn loop makes now: its try number when it is the
+    /// module's own resend after a failure, and null when it is the first
+    /// send, the user's answer, a resume, or a resend of fx's own inside the
+    /// module's send. A call's record keeps it, so a replay can tell a
+    /// failure fx retried from one it did not.
+    pub fn takeOwnResendTry(self: *RequestRecovery) ?u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const taken = self.own_resend_try;
+        self.own_resend_try = null;
+        return taken;
+    }
+
+    /// The try number of the request's latest send, counted across the fx
+    /// processes it ran in, as the status line names it
+    /// (`recovery.currentTry`). `attempt` counts this process's sends only.
+    pub fn tryNumber(self: *RequestRecovery) u16 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.currentTry(&self.state);
+    }
+
     pub fn attempt(self: *RequestRecovery) u16 {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
@@ -584,12 +724,12 @@ pub const RequestRecovery = struct {
         return self.attempts;
     }
 
-    /// Starts the ticker that keeps the retrying status counting while a
-    /// send is on the wire.
+    /// Starts the ticker that keeps a sign-in wait's status counting while
+    /// its resend is on the wire.
     ///
     /// Why calling the host from this second thread is safe. The ticker only
     /// steps `tick` under `mutex`, and while a send is out `tick` can only
-    /// refresh the `retrying` status the turn loop already published for it
+    /// refresh the sign-in status the turn loop already published for it
     /// (`recovery.zig` `onTick`, phase `sending`): no clear, no send. Until
     /// `endSend`, every other route status for the request also comes from
     /// this file under `mutex` (`responding`'s clear), and fx's terminal
@@ -615,6 +755,7 @@ pub const RequestRecovery = struct {
     /// Single-threaded builds, such as wasm, tick from the transport's
     /// cooperative pulse on the turn loop's own thread instead.
     pub fn beginSend(self: *RequestRecovery) void {
+        holdWhileClosing();
         if (comptime builtin.single_threaded) {
             self.next_beat_ms = self.nowMs() +| tick_ms;
             return;
@@ -719,6 +860,10 @@ pub const RequestRecovery = struct {
             self.attempts +|= 1;
             self.send = send;
             self.responded = false;
+            self.own_resend_try = switch (value) {
+                .tick, .failed => recovery.nextAutomaticTry(&self.state),
+                else => null,
+            };
         }
         if (plan.send != null or plan.status != null or plan.finish != null) {
             debug_trace.eventf("recovery", "step", self.trace_ctx, "event={s} now_ms={d} attempt={d} send={s} no_fast={} no_effort_updates={} status={s} finish={s}", .{
@@ -839,6 +984,13 @@ pub const RequestRecovery = struct {
     }
 };
 
+/// How often a held turn looks at the latch again; only a test lifts it.
+const close_hold_poll_ms: u64 = 50;
+/// Set by `closeActive` and never cleared outside tests: fx is closing, and
+/// its closer ends the process.
+var process_closing = std.atomic.Value(bool).init(false);
+var held_turns_for_test = std.atomic.Value(u32).init(0);
+
 /// The requests `closeActive` closes: every running request that keeps a
 /// record, in every agent of the process. Each links itself through its own
 /// `registry_node`, so registering never allocates.
@@ -847,11 +999,20 @@ var registry: std.DoublyLinkedList = .{};
 
 fn register(request: *RequestRecovery) void {
     const io = io_mod.getIo();
-    registry_mutex.lockUncancelable(io);
-    defer registry_mutex.unlock(io);
-    if (request.registered) return;
-    registry.append(&request.registry_node);
-    request.registered = true;
+    {
+        registry_mutex.lockUncancelable(io);
+        defer registry_mutex.unlock(io);
+        // `closeActive` sets the latch before it takes this lock, so a
+        // request either registers in time to be closed or sees the latch
+        // and holds before it writes a record or sends.
+        if (!process_closing.load(.seq_cst)) {
+            if (request.registered) return;
+            registry.append(&request.registry_node);
+            request.registered = true;
+            return;
+        }
+    }
+    RequestRecovery.holdWhileClosing();
 }
 
 /// Removes only `request`, so a request that ends never takes another
@@ -903,7 +1064,7 @@ test "a transient failure waits with the module's status, then resends" {
     try std.testing.expectEqual(@as(u16, 2), request.attempt());
     const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
     try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.retrying, retrying.kind);
-    try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Connection lost · retrying · attempt 2"));
+    try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Connection lost · retrying (try 2)"));
 }
 
 test "a custom connection's longest words for a first response that ran out fit the status line" {
@@ -1256,7 +1417,7 @@ test "three server errors in a row with Fast on resend without Fast" {
     try std.testing.expect(send.no_fast);
     try std.testing.expect(request.send.no_fast);
     const retrying = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
-    try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Gateway error · retrying without Fast · attempt 4"));
+    try std.testing.expect(std.mem.startsWith(u8, retrying.text.slice(), "Gateway error · retrying without Fast (try 4)"));
 
     // The rest of the request stays off Fast.
     _ = try request.failed(.{ .kind = .dropped });
@@ -1302,44 +1463,167 @@ test "the countdown refreshes once a second while waiting" {
     try std.testing.expectEqualStrings("Rate limited · next try in 3s · attempt 1", texts[0]);
     try std.testing.expectEqualStrings("Rate limited · next try in 2s · attempt 1", texts[1]);
     try std.testing.expectEqualStrings("Rate limited · next try in 1s · attempt 1", texts[2]);
-    try std.testing.expectEqualStrings("Rate limited · retrying · attempt 2", texts[3]);
+    try std.testing.expectEqualStrings("Rate limited · retrying (try 2)", texts[3]);
 }
 
-test "the in-flight ticker hands the line back to the thinking row" {
+test "a silent resend keeps its retry status on the host through a minute of ticks" {
     var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
     defer fake.deinit();
     const deps = fake.deps();
     var cancel_flag = std.atomic.Value(bool).init(false);
     var request = RequestRecovery.init(&deps, &cancel_flag, .{});
-    request.ticker_enabled = true;
     defer request.deinit();
 
     _ = try request.start(false, null);
     _ = try request.failed(.{ .kind = .dropped });
     _ = (try request.waitForSend()).?;
-    const io = io_mod.getIo();
-    request.mutex.lockUncancelable(io);
-    const statuses_before = fake.route_recovery_statuses.items.len;
     const clears_before = fake.route_recovery_clear_count;
-    request.mutex.unlock(io);
-
-    request.beginSend();
-    if (comptime builtin.single_threaded) return error.SkipZigTest;
-    // A model thinking in silence sends nothing, so only the ticker can end
-    // the retry status.
-    _ = request.virtual_now_ms.fetchAdd(2_000, .seq_cst);
-    var waited_ms: usize = 0;
-    while (waited_ms < 2_000) : (waited_ms += 5) {
-        request.mutex.lockUncancelable(io);
-        const clears = fake.route_recovery_clear_count;
-        request.mutex.unlock(io);
-        if (clears > clears_before) break;
-        io.sleep(.fromNanoseconds(5 * std.time.ns_per_ms), .awake) catch {};
+    // The ticker's own tick, once a second while the model is silent.
+    var second: usize = 0;
+    while (second < 60) : (second += 1) {
+        _ = request.virtual_now_ms.fetchAdd(1_000, .seq_cst);
+        try std.testing.expect(try request.event(.tick) == null);
     }
-    request.endSend();
 
-    try std.testing.expectEqual(clears_before + 1, fake.route_recovery_clear_count);
-    try std.testing.expectEqual(statuses_before, fake.route_recovery_statuses.items.len);
+    try std.testing.expectEqual(clears_before, fake.route_recovery_clear_count);
+    const shown = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqualStrings("Connection lost · retrying (try 2)", shown.text.slice());
+}
+
+test "a failure tells its hook whether fx sends the request again on its own" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    const Hook = struct {
+        answers: [4]bool = @splat(false),
+        count: usize = 0,
+        fn noted(raw: *anyopaque, retries_on_its_own: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.answers[self.count] = retries_on_its_own;
+            self.count += 1;
+        }
+    };
+    var hook: Hook = .{};
+    request.failure_noted = .{ .ctx = &hook, .noted = Hook.noted };
+
+    _ = try request.start(false, null);
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    _ = try request.failed(.{ .kind = .server });
+    _ = (try request.waitForSend()).?;
+    // Only the user can fix this one, so fx makes no try on its own.
+    _ = try request.failed(.{ .kind = .quota });
+
+    try std.testing.expectEqual(@as(usize, 3), hook.count);
+    try std.testing.expectEqualSlices(bool, &.{ true, true, false }, hook.answers[0..3]);
+}
+
+test "a too long request's hook hears only the answer after the repeated report" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    const Hook = struct {
+        count: usize = 0,
+        retries_on_its_own: bool = true,
+        fn noted(raw: *anyopaque, retries_on_its_own: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.count += 1;
+            self.retries_on_its_own = retries_on_its_own;
+        }
+    };
+    var hook: Hook = .{};
+    request.failure_noted = .{ .ctx = &hook, .noted = Hook.noted };
+
+    _ = try request.start(false, null);
+    try std.testing.expect((try request.failed(.{ .kind = .too_long })).?.compact_first);
+    try std.testing.expectEqual(@as(usize, 0), hook.count);
+    // The compacted request is still too long, so the user is asked.
+    try std.testing.expect(try request.failed(.{ .kind = .too_long }) == null);
+    try std.testing.expectEqual(@as(usize, 1), hook.count);
+    try std.testing.expect(!hook.retries_on_its_own);
+}
+
+test "only a send the module makes on its own after a failure counts as its own resend, once" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    _ = try request.start(false, null);
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    try std.testing.expectEqual(@as(?u16, 2), request.ownResendTry());
+    try std.testing.expectEqual(@as(?u16, 2), request.takeOwnResendTry());
+    // A send fx makes inside the module's send, such as after a compaction,
+    // finds it taken.
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    // A blocked reply goes again at once, on fx's own.
+    try std.testing.expect(try request.failed(.{ .kind = .content_filter }) != null);
+    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
+    // The user's answer sends it again, which is no resend of fx's own.
+    _ = try request.failed(.{ .kind = .rejected });
+    _ = (try request.userContinue()).?;
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    // Nor is the resend a wait for a sign-in makes on its own: the request
+    // still waits for the user, as its status line says.
+    _ = try request.failed(.{ .kind = .sign_in });
+    _ = request.virtual_now_ms.fetchAdd(181_000, .seq_cst);
+    try std.testing.expect(try request.event(.tick) != null);
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+}
+
+test "a resumed request names its tries from the try that was cut off" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var first: recovery.State = .{};
+    const on_the_wire = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+
+    // The resume is try 2 and no retry of fx's own; this process made one send.
+    try std.testing.expect(try request.start(false, .{ .record = on_the_wire }) != null);
+    try std.testing.expectEqual(@as(u16, 2), request.tryNumber());
+    try std.testing.expectEqual(@as(u16, 1), request.attempt());
+    try std.testing.expectEqual(@as(?u16, null), request.takeOwnResendTry());
+    _ = try request.failed(.{ .kind = .server });
+    _ = (try request.waitForSend()).?;
+    try std.testing.expectEqual(@as(u16, 3), request.tryNumber());
+    try std.testing.expectEqual(@as(?u16, 3), request.takeOwnResendTry());
+}
+
+test "a failure past the retry budget makes no try of its own" {
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    request.retry_budget_ms = recovery.min_test_retry_budget_ms;
+    defer request.deinit();
+    const Hook = struct {
+        retries_on_its_own: bool = true,
+        fn noted(raw: *anyopaque, retries_on_its_own: bool) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.retries_on_its_own = retries_on_its_own;
+        }
+    };
+    var hook: Hook = .{};
+    request.failure_noted = .{ .ctx = &hook, .noted = Hook.noted };
+
+    _ = try request.start(false, null);
+    _ = try request.failed(.{ .kind = .server, .retry_after_ms = 1_000 });
+    try std.testing.expect(request.budgetExhausted());
+    try std.testing.expect(!hook.retries_on_its_own);
 }
 
 test "start tells the host a new request begins" {
@@ -1457,6 +1741,7 @@ test "a success whose response write never ran clears through the host" {
 }
 
 test "closing saves a clean record that resumes without a death, and nothing replaces it" {
+    defer RequestRecovery.resetClosingForTest();
     var fake = recordingFake();
     defer fake.deinit();
     const deps = fake.deps();
@@ -1482,6 +1767,7 @@ test "closing saves a clean record that resumes without a death, and nothing rep
 }
 
 test "a yield saves a clean record that resumes without a death" {
+    defer RequestRecovery.resetClosingForTest();
     var fake = recordingFake();
     defer fake.deinit();
     const deps = fake.deps();
@@ -1618,6 +1904,7 @@ test "a request that never yielded cannot be reopened" {
 }
 
 test "closing saves a clean record for every request in flight" {
+    defer RequestRecovery.resetClosingForTest();
     var main_fake = recordingFake();
     defer main_fake.deinit();
     var subagent_fake = recordingFake();

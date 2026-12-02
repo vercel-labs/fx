@@ -39,7 +39,9 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFi
 import { basename, join } from "node:path";
 import { parseValue } from "../graph.mjs";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
-import { binary, targetHelpers } from "../lib/context";
+import { binary, targetHelpers, targetModule } from "../lib/context";
+
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 type Model = Record<string, any>;
 type Edge = { to: string; label: string };
@@ -367,7 +369,7 @@ class Run {
     const path = this.logPath();
     if (!path) return { turn: "none", crashes: 0, record: null };
     const text = readFileSync(path, "utf8");
-    const lines = text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+    const lines = parseCompleteJsonlLines(text);
     let start = -1;
     for (const [at, line] of lines.entries()) if (line.kind === "turn_started") start = at;
     if (start < 0) return { turn: "none", crashes: 0, record: null };

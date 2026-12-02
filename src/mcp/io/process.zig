@@ -831,6 +831,16 @@ pub const Process = struct {
 
 const testing = std.testing;
 
+/// The longest a test waits for the fake helper to say something.
+const test_wait_ms = 5_000;
+/// The longest a test waits where the helper has a deadline of its own.
+const long_wait_ms = 10_000;
+/// The wait a test uses where the helper must answer at once, so a failure
+/// shows up quickly.
+const short_wait_ms = 20;
+/// The wait that gives the helper time to reach its next state.
+const reached_wait_ms = 50;
+
 const test_config: core.Config = .{ .max_attempts = 2, .grace_ms = 100, .term_ms = 100, .backoff_ms = 20, .backoff_cap_ms = 40 };
 
 fn shell(script: []const u8) [3][]const u8 {
@@ -843,7 +853,7 @@ fn initTest(p: *Process, argv: []const []const u8) void {
 
 /// Waits until the connection reaches `state`, skipping other output.
 fn expectState(p: *Process, state: core.State) !void {
-    for (0..200) |_| switch (try p.next(5_000)) {
+    for (0..200) |_| switch (try p.next(test_wait_ms)) {
         .changed => |c| if (c.state == state) return,
         .timeout => return error.TestTimeout,
         else => {},
@@ -852,7 +862,7 @@ fn expectState(p: *Process, state: core.State) !void {
 }
 
 fn expectStderr(p: *Process, line: []const u8) !void {
-    for (0..200) |_| switch (try p.next(5_000)) {
+    for (0..200) |_| switch (try p.next(test_wait_ms)) {
         .stderr => |bytes| if (std.mem.eql(u8, bytes, line)) return,
         .timeout => return error.TestTimeout,
         else => {},
@@ -872,7 +882,7 @@ test "messages arrive, and a stop that closes stdin ends the server" {
     defer p.deinit();
     try p.start();
     try testing.expectEqual(core.State.running, p.conn.state);
-    const first = try p.next(5_000);
+    const first = try p.next(test_wait_ms);
     try testing.expectEqualStrings("notifications/message", first.message.message.notification.method);
     try p.send(.request, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
     try p.stop();
@@ -888,7 +898,7 @@ test "lines past the budget all arrive, each once the one before it is taken" {
     defer p.deinit();
     try p.start();
     var got: usize = 0;
-    while (got < 6) switch (try p.next(5_000)) {
+    while (got < 6) switch (try p.next(test_wait_ms)) {
         .message => got += 1,
         .timeout => return error.TestTimeout,
         else => {},
@@ -906,7 +916,7 @@ test "a server starts in the directory it's given" {
     defer p.deinit();
     p.options.cwd = "/";
     try p.start();
-    const first = try p.next(5_000);
+    const first = try p.next(test_wait_ms);
     try testing.expectEqualStrings("/", first.message.message.notification.method);
     try p.stop();
     try expectState(&p, .stopped);
@@ -1016,8 +1026,8 @@ test "lines that aren't MCP messages are dropped, and CRLF and empty lines are h
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    try testing.expectEqual(wire.DecodeError.InvalidJson, (try p.next(5_000)).dropped.err);
-    const message = (try p.next(5_000)).message;
+    try testing.expectEqual(wire.DecodeError.InvalidJson, (try p.next(test_wait_ms)).dropped.err);
+    const message = (try p.next(test_wait_ms)).message;
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"method\":\"m\"}", message.bytes);
 }
 
@@ -1065,7 +1075,7 @@ test "a server that closes its stdin is a broken connection once a write fails" 
     // Writes before the shell closes stdin still land in the pipe.
     for (0..250) |_| {
         try p.send(.notification, "{}");
-        switch (try p.next(20)) {
+        switch (try p.next(short_wait_ms)) {
             .changed => |c| if (c.state == .killing) return,
             else => {},
         }
@@ -1080,7 +1090,7 @@ test "a write failure from an earlier process is ignored" {
     defer p.deinit();
     try p.start();
     try p.post(.{ .write_failed = p.conn.generation -% 1 });
-    try testing.expect(try p.next(50) == .timeout);
+    try testing.expect(try p.next(reached_wait_ms) == .timeout);
     try testing.expectEqual(core.State.running, p.conn.state);
     try p.post(.{ .write_failed = p.conn.generation });
     try expectState(&p, .killing);
@@ -1103,7 +1113,7 @@ test "the loss from killing a server for an oversized line says so, and an ordin
     initTest(&p, &big);
     defer p.deinit();
     try p.start();
-    const lost = for (0..200) |_| switch (try p.next(5_000)) {
+    const lost = for (0..200) |_| switch (try p.next(test_wait_ms)) {
         .changed => |c| if (c.lost) break c,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1116,7 +1126,7 @@ test "the loss from killing a server for an oversized line says so, and an ordin
     initTest(&q, &quits);
     defer q.deinit();
     try q.start();
-    const gone = for (0..200) |_| switch (try q.next(5_000)) {
+    const gone = for (0..200) |_| switch (try q.next(test_wait_ms)) {
         .changed => |c| if (c.lost) break c,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1130,7 +1140,7 @@ test "stderr lines reach the host and never change the state" {
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    try testing.expectEqualStrings("warming up", (try p.next(5_000)).stderr);
+    try testing.expectEqualStrings("warming up", (try p.next(test_wait_ms)).stderr);
     try testing.expectEqual(core.State.running, p.conn.state);
 }
 
@@ -1183,7 +1193,8 @@ test "a child that keeps stderr open delays a server's exit by at most stderr_dr
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
+    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
+    if (child <= 0) return error.TestUnexpectedResult;
     defer std.posix.kill(child, .KILL) catch {};
     const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
     try expectState(&p, .backoff);
@@ -1198,14 +1209,19 @@ test "a stop signals the server's whole process group, so its children stop too"
     initTest(&p, &argv);
     defer p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
+    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
+    if (child <= 0) return error.TestUnexpectedResult;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     try p.stop();
     try expectState(&p, .stopped);
     try testing.expect(p.conn.term_sent);
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -1253,7 +1269,7 @@ test "once the program is gone, the helper kills a server that ignores SIGTERM a
     defer p.deinit();
     try p.start();
     // Once its trap is set.
-    try testing.expectEqualStrings("ready", (try p.next(5_000)).stderr);
+    try testing.expectEqualStrings("ready", (try p.next(test_wait_ms)).stderr);
     // What the system does as the program exits: the helper's stdin closes.
     helper.mutex.lockUncancelable(testing.io);
     const fd = helper.stdin;
@@ -1262,7 +1278,7 @@ test "once the program is gone, the helper kills a server that ignores SIGTERM a
     helper.mutex.unlock(testing.io);
     if (fd == null) return error.NoHelper;
     const closed = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-    while (true) switch (try p.next(10_000)) {
+    while (true) switch (try p.next(long_wait_ms)) {
         .changed => |c| if (c.state != .running) break,
         .timeout => return error.TestTimeout,
         else => {},
@@ -1275,13 +1291,22 @@ test "deinit kills the server's whole process group, so its children stop too" {
     const argv = shell("sleep 30 & echo $! >&2; wait");
     var p: Process = undefined;
     initTest(&p, &argv);
+    // A failure before the explicit `deinit` below still kills the server's group.
+    var deinited = false;
+    defer if (!deinited) p.deinit();
     try p.start();
-    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(5_000)).stderr, 10);
-    defer std.posix.kill(child, .KILL) catch {};
+    const child = try std.fmt.parseInt(std.posix.pid_t, (try p.next(test_wait_ms)).stderr, 10);
     p.deinit();
+    deinited = true;
+    if (child <= 0) return error.TestUnexpectedResult;
+    var child_alive = true;
+    defer if (child_alive) std.posix.kill(child, .KILL) catch {};
     for (0..100) |_| {
         std.posix.kill(child, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
-            error.ProcessNotFound => return,
+            error.ProcessNotFound => {
+                child_alive = false;
+                return;
+            },
             else => return err,
         };
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -1402,7 +1427,7 @@ test "what a process says wakes a timed wait at once" {
         defer p.deinit();
         try p.start();
         const started = std.Io.Clock.awake.now(testing.io).toMilliseconds();
-        const incoming = try p.next(10_000);
+        const incoming = try p.next(long_wait_ms);
         if (i == 0)
             try testing.expectEqualStrings("notifications/message", incoming.message.message.notification.method)
         else
@@ -1417,7 +1442,7 @@ test "a timed wait starts no task, so it works where none can run" {
     var p: Process = undefined;
     p.init(threaded.io(), testing.allocator, .{ .argv = &.{"/bin/true"}, .config = test_config });
     defer p.deinit();
-    try testing.expect((try p.next(20)) == .timeout);
+    try testing.expect((try p.next(short_wait_ms)) == .timeout);
 }
 
 test "a server wait that a signal interrupted asks again" {

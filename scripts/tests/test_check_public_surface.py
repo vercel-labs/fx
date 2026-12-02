@@ -1,0 +1,183 @@
+"""Tests for scripts/check-public-surface.sh on small git repositories."""
+
+from __future__ import annotations
+
+import io
+import os
+import pathlib
+import subprocess
+import tarfile
+import tempfile
+import unittest
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCRIPT_PATH = REPO_ROOT / "scripts" / "check-public-surface.sh"
+CAPTURE = "tests/e2e/fixtures/fx-render-bug-20260510-075848.tar.gz"
+
+# Built at run time, so this file holds no path or team id that the script itself would reject.
+PERSONAL_PATH = "/Users/" + "someone/"
+REAL_TEAM_ID = "team_" + "AbCdEfGhIjKlMnOpQrStUvWx"
+ZERO_TEAM_ID = "team_" + "0" * 24
+# Allowed only inside the render fixture archive, so it is built at run time too.
+ARCHIVE_GUEST_PATH = "/Users/" + "guest/"
+
+
+def utf8_locale() -> str:
+    """A UTF-8 locale this machine has: CI runs with C.UTF-8, and macOS has en_US.UTF-8."""
+    names = subprocess.run(["locale", "-a"], capture_output=True, text=True).stdout.split()
+    for name in ("C.UTF-8", "C.utf8", "en_US.UTF-8", "en_US.utf8"):
+        if name in names:
+            return name
+    raise unittest.SkipTest("no UTF-8 locale")
+
+
+class CheckPublicSurfaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = pathlib.Path(self.temp.name)
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": self.temp.name,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "LC_ALL": "C",
+        }
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=self.env, check=True)
+        self.write("README.md", b"fx\n")
+        self.archive({"final-grid.txt": b"sanitized-v1\n"})
+
+    def tearDown(self) -> None:
+        self.temp.cleanup()
+
+    def write(self, path: str, content: bytes) -> None:
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+
+    def archive(self, files: dict[str, bytes]) -> None:
+        """Writes the render fixture archive with root owners, as the real one has."""
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+            for name, content in files.items():
+                info = tarfile.TarInfo(f"fx-render-bug-20260510-075848/{name}")
+                info.size = len(content)
+                info.uid = info.gid = 0
+                info.uname = info.gname = "root"
+                tar.addfile(info, io.BytesIO(content))
+        self.write(CAPTURE, buffer.getvalue())
+
+    def check(self, shell: str = "bash", **env: str) -> tuple[int, str]:
+        subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)
+        result = subprocess.run(
+            [shell, str(SCRIPT_PATH)],
+            cwd=self.root,
+            env={**self.env, **env},
+            capture_output=True,
+        )
+        return result.returncode, (result.stdout + result.stderr).decode("utf-8", "replace")
+
+    def test_allowed_paths_and_the_zero_team_id_pass_in_text_binary_and_the_archive(self) -> None:
+        self.write("notes.md", f"/Users/example/ and /Users/<you>/ and {ZERO_TEAM_ID}\n".encode())
+        self.write("corpus/input", b"\x00\x01 /Users/tester/ \xff\n")
+        self.archive({"final-grid.txt": f"sanitized-v1 {ARCHIVE_GUEST_PATH}\n".encode(), "bug.fxtape": b"\x00/Users/me/\x00\n"})
+        code, output = self.check()
+        self.assertEqual(0, code, output)
+
+    def test_a_personal_path_on_the_same_line_as_an_allowed_one_fails(self) -> None:
+        self.write("notes.md", f"see /Users/example/ or {PERSONAL_PATH}\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"notes.md:1:{PERSONAL_PATH}", output)
+
+    def test_a_personal_path_in_a_binary_file_next_to_an_allowed_one_fails(self) -> None:
+        self.write("corpus/input", b"\x00\x01/Users/example/ " + PERSONAL_PATH.encode() + b"\xff\n")
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH, output)
+
+    def test_a_real_team_id_on_the_same_line_as_the_zero_one_fails(self) -> None:
+        self.write("config.json", f'{{"a": "{ZERO_TEAM_ID}", "b": "{REAL_TEAM_ID}"}}\n'.encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"config.json:1:{REAL_TEAM_ID}", output)
+
+    def test_a_personal_path_on_the_same_line_as_an_allowed_one_in_the_archive_fails(self) -> None:
+        self.archive({"final-grid.txt": f"sanitized-v1 {ARCHIVE_GUEST_PATH} {PERSONAL_PATH}\n".encode()})
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH, output)
+
+    def test_a_personal_path_in_a_binary_file_of_the_archive_fails(self) -> None:
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "bug.fxtape": b"\x00\x1b[2J" + PERSONAL_PATH.encode() + b"\x00\n"})
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH, output)
+
+
+    def test_a_personal_path_right_after_an_allowed_one_fails(self) -> None:
+        self.write("notes.md", ("see /Users/example" + PERSONAL_PATH + "\n").encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn("notes.md:1:" + PERSONAL_PATH[1:], output)
+
+    def test_a_personal_path_right_after_an_allowed_one_in_the_archive_fails(self) -> None:
+        self.archive({"final-grid.txt": ("sanitized-v1 " + ARCHIVE_GUEST_PATH[:-1] + PERSONAL_PATH + "\n").encode()})
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH[1:], output)
+
+    def test_a_personal_path_in_a_binary_file_fails_in_a_utf8_locale_too(self) -> None:
+        self.write("corpus/input", b"\x00\x01/Users/example/ " + PERSONAL_PATH.encode() + b" \xff\n")
+        code, output = self.check(LC_ALL=utf8_locale())
+        self.assertEqual(1, code, output)
+        self.assertIn(PERSONAL_PATH, output)
+
+    def test_a_user_name_with_a_byte_that_is_not_utf8_fails_in_a_utf8_locale_too(self) -> None:
+        self.write("corpus/input", b"\x00/Users/" + b"al\xffice/\n")
+        code, output = self.check(LC_ALL=utf8_locale())
+        self.assertEqual(1, code, output)
+        self.assertIn("corpus/input:1:/Users/al", output)
+
+    def test_a_match_in_the_archive_is_named_by_its_path_inside_the_archive(self) -> None:
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn("\nfx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH, output)
+
+    def test_an_extract_folder_with_a_space_and_glob_characters_is_cut_as_text(self) -> None:
+        # macOS `mktemp -d` ignores TMPDIR, so a stand-in on PATH names the folder on every system.
+        odd = self.root / "tmp x [a]* y"
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        stand_in = bin_dir / "mktemp"
+        stand_in.write_text(f"#!/bin/sh\nmkdir -p '{odd}' && printf '%s\\n' '{odd}'\n")
+        stand_in.chmod(0o755)
+        self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
+        for shell in ("bash", "/bin/bash"):
+            code, output = self.check(shell, PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
+            self.assertEqual(1, code, output)
+            self.assertEqual(
+                ["fx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH],
+                output.splitlines()[1:],
+                f"{shell}: {output}",
+            )
+
+    def test_archive_paths_are_the_same_with_the_system_bash(self) -> None:
+        # macOS ships Bash 3.2 as /bin/bash, and a developer may run the audit with it.
+        self.archive({
+            "final-grid.txt": b"sanitized-v1\n",
+            "a/one.txt": ("a " + PERSONAL_PATH + "\n").encode(),
+            "b/c/two.txt": ("b " + PERSONAL_PATH + "\n").encode(),
+        })
+        code, output = self.check("/bin/bash")
+        self.assertEqual(1, code, output)
+        lines = output.splitlines()[1:]
+        self.assertEqual(sorted(lines), [
+            "fx-render-bug-20260510-075848/a/one.txt:1:" + PERSONAL_PATH,
+            "fx-render-bug-20260510-075848/b/c/two.txt:1:" + PERSONAL_PATH,
+        ], output)
+
+
+if __name__ == "__main__":
+    unittest.main()

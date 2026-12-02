@@ -2,6 +2,8 @@ const std = @import("std");
 const mcp = @import("../../mcp/mcp.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const server_json_depth = @import("server_json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const json_number = @import("json_number.zig");
 const json_schema_pattern = @import("json_schema_pattern.zig");
 const url_authority = @import("../shared/url_authority.zig");
@@ -363,6 +365,7 @@ fn projectToAcpCreateParamsFallible(
     limits: Limits,
 ) (Error || std.Io.Writer.Error)![]u8 {
     if (request.wire != .modern_mcp and !request.wire.isLegacy()) return error.InvalidRequest;
+    if (json_depth.exceedsDepth(request.raw_params_json, server_json_depth.max_server_json_depth)) return error.InvalidRequest;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, request.raw_params_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -505,6 +508,10 @@ pub fn parseRequest(
     limits: Limits,
 ) Error!Request {
     if (params_json.len > limits.max_request_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(params_json, server_json_depth.max_server_json_depth)) {
+        server_json_depth.traceRefused(.form);
+        return error.LimitExceeded;
+    }
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, params_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -513,7 +520,6 @@ pub fn parseRequest(
     };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidRequest;
-    server_json_depth.require(parsed.value, .form) catch return error.LimitExceeded;
 
     const mode_value = parsed.value.object.get("mode");
     const mode = parseMode(wire, mode_value);
@@ -679,6 +685,7 @@ pub fn parseFormSchema(
     limits: Limits,
 ) Error!FormSchema {
     if (schema_json.len > limits.max_schema_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(schema_json, server_json_depth.max_server_json_depth)) return error.InvalidSchema;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, schema_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -1029,6 +1036,7 @@ pub fn validateResponse(
     limits: Limits,
 ) Error!Action {
     if (response_json.len > limits.max_response_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(response_json, server_json_depth.max_server_json_depth)) return error.InvalidResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -1066,6 +1074,7 @@ pub fn canonicalResponse(
     limits: Limits,
 ) Error![]u8 {
     const action = try validateResponse(alloc, request, response_json, limits);
+    if (json_depth.exceedsDepth(response_json, server_json_depth.max_server_json_depth)) return error.InvalidResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, response_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -1126,6 +1135,7 @@ pub fn validateFieldJson(
     limits: Limits,
 ) Error!void {
     if (value_json.len > limits.max_response_bytes) return error.LimitExceeded;
+    if (json_depth.exceedsDepth(value_json, server_json_depth.max_server_json_depth)) return error.InvalidResponse;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, value_json, .{
         .parse_numbers = false,
     }) catch |err| switch (err) {
@@ -1361,7 +1371,7 @@ fn validUri(value: []const u8) bool {
     _ = std.Uri.parse(value) catch return false;
     const colon = std.mem.findScalar(u8, value, ':') orelse return true;
     if (!std.mem.startsWith(u8, value[colon + 1 ..], "//")) return true;
-    return !url_authority.bracketedAuthorityIsBad(value);
+    return !url_authority.bracketedAuthorityIsBad(value) and !url_authority.authorityPortIsBad(value);
 }
 
 fn simpleEmail(value: []const u8) bool {
@@ -2088,6 +2098,10 @@ test "elicitation request and response parsers stay bounded under fuzzed bytes" 
     });
 }
 
+test "every saved input of the mcp_elicitation fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_elicitation);
+}
+
 // A server's JSON is written again by `std.json.Stringify`, which holds 256 levels in a safe build, so a
 // form nested past 128 levels is refused (`src/core/mcp/server_json_depth.zig`).
 
@@ -2190,4 +2204,66 @@ test "a form refused past the limit leaves one trace line with the code, the lim
     const trace = try capture.read();
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "Profile") == null);
+}
+
+const uri_params = "{\"message\":\"Where?\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"u\":{\"type\":\"string\",\"format\":\"uri\"}},\"required\":[\"u\"]}}";
+
+test "an elicitation text past the server depth limit is refused before it parses, and one at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.LimitExceeded, parseRequest(failing.allocator(), .modern_mcp, past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseRequest(reached.allocator(), .modern_mcp, at, .{}));
+}
+
+test "a form schema past the server depth limit is refused before it parses" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidSchema, parseFormSchema(failing.allocator(), .modern_mcp, past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseFormSchema(reached.allocator(), .modern_mcp, at, .{}));
+}
+
+test "a response past the server depth limit is refused before it parses" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var request = try parseRequest(std.testing.allocator, .modern_mcp, uri_params, .{});
+    defer request.deinit(std.testing.allocator);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidResponse, validateResponse(failing.allocator(), request, past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, validateResponse(reached.allocator(), request, at, .{}));
+}
+
+test "a field value past the server depth limit is refused before it parses" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    const at = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    var request = try parseRequest(std.testing.allocator, .modern_mcp, uri_params, .{});
+    defer request.deinit(std.testing.allocator);
+    var form = try parseFormSchema(std.testing.allocator, .modern_mcp, request.requested_schema_json.?, .{});
+    defer form.deinit(std.testing.allocator);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidResponse, validateFieldJson(failing.allocator(), form.fields[0], past, .{}));
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, validateFieldJson(reached.allocator(), form.fields[0], at, .{}));
+}
+
+test "an ACP projection's raw params past the server depth limit are refused before they parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit + 1) ++ text_utils.repeat("]", limit + 1);
+    var request = try parseRequest(std.testing.allocator, .modern_mcp, uri_params, .{});
+    defer request.deinit(std.testing.allocator);
+    const original = request.raw_params_json;
+    const deep = try std.testing.allocator.dupe(u8, past);
+    defer std.testing.allocator.free(deep);
+    request.raw_params_json = deep;
+    defer request.raw_params_json = original;
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.InvalidRequest, projectToAcpCreateParams(failing.allocator(), request, .{ .session = .{ .session_id = "s" } }, null, null, .{}));
 }

@@ -4,6 +4,9 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ObservedCall, ObservedTurn } from "./bridge";
+import { targetModule } from "../lib/context";
+
+const { parseCompleteJsonlLines } = await targetModule("saved-sessions.ts");
 
 export interface Emission { intent: string; shape: string }
 export interface TurnSpec { name: string; calls: Emission[] }
@@ -140,8 +143,7 @@ function sessionResults(home: string): Map<string, string> {
   for (const id of existsSync(root) ? readdirSync(root) : []) {
     const log = join(root, id, "log.jsonl");
     if (!existsSync(log)) continue;
-    for (const line of readFileSync(log, "utf8").split("\n").filter(Boolean)) {
-      const record = JSON.parse(line);
+    for (const record of parseCompleteJsonlLines(readFileSync(log, "utf8"))) {
       if (record.type !== "tool_result" || !record.data?.call_id) continue;
       // A v2 session keeps each tool output in blobs/<hash>, named by its
       // artifact_ref "result-<hash>.txt".

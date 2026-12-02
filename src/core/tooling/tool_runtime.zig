@@ -13,6 +13,7 @@ const host_mod = @import("../hosts/host.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
+const monitor = @import("../monitor/monitor.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const image_attachments = @import("../images/image_attachments.zig");
@@ -229,6 +230,7 @@ pub const Context = struct {
     ephemeral_command_replay: ?*command_replay_store.EphemeralStore = null,
     terminal_client: ?*terminal_client_runtime.Runtime = null,
     managed_executions: ?*managed_execution.Runtime = null,
+    monitors: ?*monitor.Registry = null,
     command_timeout_ms: ?usize = null,
     command_timeout_started_ms: ?i64 = null,
     command_replay_capture: ?*command_replay_store.Capture = null,
@@ -285,9 +287,9 @@ pub const Context = struct {
     /// False for a sub-agent's tool context, so its calls never start remote
     /// setup (spec U2). Main conversations keep the default.
     remote_setup_allowed: bool = true,
-    /// Lets a turn that is not interactive still ask the user questions: a
-    /// subagent's, whose questions show on its own screen and on main's.
-    ask_user_questions: bool = false,
+    /// A subagent's context: its questions go to its parent as its own
+    /// message, never to the user (`tests/tla/subagent/QuestionRoute.tla`).
+    questions_go_to_parent: bool = false,
     lifecycle_view: hooks.RuntimeView = hooks.RuntimeView.empty(),
     lifecycle_scope: hooks.Scope = .{
         .kind = .interactive,
@@ -404,12 +406,12 @@ fn providerDisablesTool(capabilities: provider_set.Bundle.Capabilities, name: []
         !capabilities.vision_fallback;
 }
 
-pub fn validateToolCall(ctx: Context, arena: Allocator, call: ToolCall) !tool_contracts.ToolCallValidationResult {
+pub fn validateToolCallTexts(ctx: Context, arena: Allocator, call: ToolCall) !tool_contracts.ToolCallValidationTexts {
     if (providerDisablesTool(ctx.provider_capabilities, call.name)) {
-        return .{ .failure = try arena.dupe(u8, "Unsupported tool: vision") };
+        return .{ .result = .{ .failure = try arena.dupe(u8, "Unsupported tool: vision") } };
     }
     const spec = registeredToolSpec(ctx, call.name) orelse {
-        return switch (try tool_mcp_runtime.validateAdvertisedDynamicTool(.{
+        return .{ .result = switch (try tool_mcp_runtime.validateAdvertisedDynamicTool(.{
             .is_registered_tool = false,
             .advertised_dynamic_tool_names = ctx.advertised_dynamic_tool_names,
             .runtime = mcpRuntimeCapabilities(ctx),
@@ -417,22 +419,24 @@ pub fn validateToolCall(ctx: Context, arena: Allocator, call: ToolCall) !tool_co
             .valid => |generation| .{ .valid = .{ .mcp_runtime_generation = generation } },
             .invalid => |reason| .{ .failure = reason },
             .not_available => .not_registered,
-        };
+        } };
     };
     switch (spec.executor_kind) {
         // An MCP tool's server checks its arguments when it runs.
-        .mcp_tool => return .{ .valid = .{} },
+        .mcp_tool => return .{ .result = .{ .valid = .{} } },
         // File mutation arguments are decoded once by shared permission preflight.
-        .write_file, .edit_file => return .{ .valid = .{} },
+        .write_file, .edit_file => return .{ .result = .{ .valid = .{} } },
         else => {},
     }
 
+    var display_output: ?[]u8 = null;
     var dispatch_ctx = typedDispatchContext(ctx, arena);
     dispatch_ctx.captured_command_host = spec.captured_command_host;
+    dispatch_ctx.display_output_sink = &display_output;
     return switch (try tool_dispatch.validateRegisteredToolCall(dispatch_ctx, ctx.tool_registry, call)) {
-        .not_registered => .not_registered,
-        .valid => .{ .valid = .{} },
-        .failure => |reason| .{ .failure = reason },
+        .not_registered => .{ .result = .not_registered },
+        .valid => .{ .result = .{ .valid = .{} } },
+        .failure => |reason| .{ .result = .{ .failure = reason }, .display_output = display_output },
     };
 }
 
@@ -821,13 +825,13 @@ fn executeWorkspaceToolCallInner(
         }
     }
     const spec = registeredToolSpec(ctx, call.name) orelse
-        return semanticFailure(try tool_dispatch.unsupportedToolOutput(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
     if (ctx.tool_registry.tools.len != 1 or
         !std.mem.eql(u8, spec.name, "shell") or
         spec.executor_kind != .run_command or
         spec.runtime_provider != .run_command)
     {
-        return semanticFailure(try tool_dispatch.unsupportedToolOutput(arena, ctx.tool_registry, call.name));
+        return semanticFailureTexts(try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name));
     }
 
     var command_backend = RunCommandBackendState{ .runtime = ctx };
@@ -852,6 +856,9 @@ fn executeWorkspaceToolCallInner(
     var execution = command_backend.completion orelse
         toolExecutionResultFromDispatch(dispatched, dispatch_metadata);
     execution.model_output = dispatched.body;
+    if (execution.display_output == null) {
+        execution.display_output = dispatched.display_output orelse dispatch_metadata.display_output;
+    }
     return execution;
 }
 
@@ -874,14 +881,14 @@ fn resolveToolDispatchPrelude(
         call.name,
     )) {
         .registered => |tool| .{ .registered_dynamic = tool },
-        .not_selected => .{ .completed = semanticFailure(
-            try tool_mcp_runtime.notSelectedOutput(arena, call.name),
+        .not_selected => .{ .completed = semanticFailureTexts(
+            try tool_mcp_runtime.notSelectedOutputTexts(arena, call.name),
         ) },
-        .unsupported => .{ .completed = semanticFailure(
+        .unsupported => .{ .completed = semanticFailureTexts(
             if (call.carried_by == null)
-                try tool_dispatch.unsupportedToolOutput(arena, ctx.tool_registry, call.name)
+                try tool_dispatch.unsupportedToolOutputTexts(arena, ctx.tool_registry, call.name)
             else
-                try tool_mcp_registry.unsupportedOutput(arena, call.name, call.carried_by),
+                try tool_mcp_registry.unsupportedOutputTexts(arena, call.name, call.carried_by),
         ) },
     };
 }
@@ -949,6 +956,7 @@ fn executeRegisteredTool(
         .runtime = ctx,
         .call = call,
         .completion_sink = &dispatch_metadata.subagent_completion,
+        .authorized_image_catalog = authorized_image_catalog,
     };
     var mcp_call_bridge = McpCallBridgeState{ .runtime = ctx };
     var toolbox_run = ToolboxRunState{ .runtime = ctx };
@@ -1024,6 +1032,9 @@ fn executeRegisteredTool(
     else
         toolExecutionResultFromDispatch(dispatched, dispatch_metadata);
     execution.model_output = dispatched.body;
+    if (execution.display_output == null) {
+        execution.display_output = dispatched.display_output orelse dispatch_metadata.display_output;
+    }
     execution.context_notices = context_notice_sink.notices.items;
     execution.result_commit = result_commit_token;
     if (dispatch_ctx.cancel_flag) |cancel_flag| {
@@ -1042,9 +1053,25 @@ const McpCallBridgeState = struct {
     runtime: Context,
 
     fn capability(self: *McpCallBridgeState) mcp_call_capability.Capability {
-        return .{ .context = @ptrCast(self), .authorize_fn = authorizeBridgeCall, .call_fn = runBridgeCall, .lookup_fn = lookupBridge };
+        return .{
+            .context = @ptrCast(self),
+            .agent = bridgeAgent(self.runtime.lifecycle_scope),
+            .authorize_fn = authorizeBridgeCall,
+            .call_fn = runBridgeCall,
+            .lookup_fn = lookupBridge,
+        };
     }
 };
+
+/// The agent a bridge capability names: empty for the main agent, else the
+/// subagent's child session id, which stays the same on each of its turns,
+/// while `subagent_id` is new each turn. A subagent's scope always names its
+/// child (`agent_adapter.zig`, `app_agent_runtime.zig` `lifecycleContext`);
+/// one that does not is still never the main agent.
+fn bridgeAgent(scope: hooks.Scope) []const u8 {
+    if (scope.kind != .subagent) return "";
+    return scope.session_id orelse "subagent";
+}
 
 /// Checks a bridge call as the agent's own call of an MCP tool it never
 /// selected: the tool must resolve for this agent, and the call then meets
@@ -1089,7 +1116,7 @@ fn resolveBridgeTool(ctx: Context, arena: Allocator, tool: []const u8) !BridgeTo
         .rejected => |why| .{ .refused = try arena.print("{f}", .{text_utils.terminalSafe(why)}) },
         // As `toolbox {open}` says it: a subagent whose view the servers changed under hears why, not that the tool is gone.
         .missing => .{ .refused = if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
-            try arena.print("{f}", .{text_utils.terminalSafe(try staleViewRefusal(arena, tool))})
+            try arena.print("{f}", .{text_utils.terminalSafe((try staleViewRefusalTexts(arena, tool)).model)})
         else
             try noMcpToolText(arena, tool) },
     };
@@ -1210,7 +1237,12 @@ const ToolboxRunState = struct {
     runtime: Context,
 
     fn capability(self: *ToolboxRunState) tool_dispatch.ToolboxRun {
-        return .{ .context = @ptrCast(self), .explain_fn = explainToolboxRun, .describe_fn = describeToolboxTool, .search_fn = searchToolboxBuiltins };
+        return .{
+            .context = @ptrCast(self),
+            .explain_texts_fn = explainToolboxRunTexts,
+            .describe_fn = describeToolboxTool,
+            .search_fn = searchToolboxBuiltins,
+        };
     }
 };
 
@@ -1222,13 +1254,16 @@ fn describeToolboxTool(raw: *anyopaque, arena: Allocator, tool: []const u8) anye
     if (std.mem.eql(u8, tool, toolbox.tool_name)) return null;
     const spec = state.runtime.tool_registry.lookup(tool) orelse return switch (try lookupToolboxMcpTool(state.runtime, arena, tool)) {
         .found => |found| .{ .definition = .{ .json = found.tool.schema_json, .notice = found.notice } },
-        .rejected => |why| .{ .unavailable = why },
-        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(state.runtime))
-            .{ .unavailable = try staleViewRefusal(arena, tool) }
-        else
-            null,
+        .rejected => |why| .{ .unavailable = .{ .model = why } },
+        .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(state.runtime)) stale: {
+            const texts = try staleViewRefusalTexts(arena, tool);
+            break :stale .{ .unavailable = .{ .model = texts.model, .display = texts.display } };
+        } else null,
     };
     if (!spec.model_visible) return null;
+    // Toolbox opens only the built-ins its menu lists: the ones this agent
+    // is offered behind toolbox.
+    if (!containsName(state.runtime.toolbox_behind, tool)) return null;
     return .{ .definition = .{ .json = try model_tool_schema.builtinFunctionSchemaJsonAlloc(arena, spec.model_schema) } };
 }
 
@@ -1263,31 +1298,31 @@ fn searchToolboxBuiltins(raw: *anyopaque, arena: Allocator, query: *const lexica
 /// Why `toolbox {run}` didn't run `tool`. The agent loop runs every tool a
 /// run can carry as its own direct call of it, so what reaches here is
 /// toolbox itself, a host's own tool, or one fx can't find or can't use now.
-fn explainToolboxRun(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror![]const u8 {
+fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
     const state: *ToolboxRunState = @ptrCast(@alignCast(raw));
     const ctx = state.runtime;
-    if (std.mem.eql(u8, tool, toolbox.tool_name)) return "toolbox can't run toolbox.";
+    if (std.mem.eql(u8, tool, toolbox.tool_name)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
     if (ctx.tool_registry.lookup(tool)) |spec| {
-        if (!toolbox.runs(spec.*)) return arena.print("{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
-        return arena.print("{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
+        if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
+        return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
     }
     if (!types.isMcpToolName(tool) and containsName(ctx.advertised_dynamic_tool_names, tool)) {
-        return arena.print("{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
+        return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
     }
     return switch (try lookupToolboxMcpTool(ctx, arena, tool)) {
-        .rejected => |why| why,
-        .found => arena.print("{f} is available now; run it again with toolbox.", .{model_context_encoding.scalar(tool)}),
+        .rejected => |why| .{ .model = try arena.dupe(u8, why) },
+        .found => model_context_encoding.formatModelAndDisplay(arena, "{f} is available now; run it again with toolbox.", .{model_context_encoding.scalar(tool)}),
         .missing => if (types.isMcpToolName(tool) and mcpAccessChanged(ctx))
-            staleViewRefusal(arena, tool)
+            staleViewRefusalTexts(arena, tool)
         else
-            arena.print("No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
+            model_context_encoding.formatModelAndDisplay(arena, "No tool named {f} is in the toolbox. Use toolbox search to find it.", .{model_context_encoding.scalar(tool)}),
     };
 }
 
 /// What a subagent hears for an MCP tool its view of the session's servers no
 /// longer holds: the cause, not that the tool is missing.
-fn staleViewRefusal(arena: Allocator, tool: []const u8) Allocator.Error![]const u8 {
-    return arena.print("{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
+fn staleViewRefusalTexts(arena: Allocator, tool: []const u8) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    return model_context_encoding.formatModelAndDisplay(arena, "{f} is not available to this work: {s}", .{ model_context_encoding.scalar(tool), tool_mcp_runtime.servers_changed_reason });
 }
 
 /// Whether this run's MCP view is one the session's servers have changed
@@ -1421,56 +1456,12 @@ fn callBridgeTool(
         if (err == error.OutOfMemory) return err;
         return .{ .status = .failed, .bytes = try arena.print("The MCP call to {f} failed: {s}", .{ text_utils.terminalSafe(tool), @errorName(err) }) };
     }) orelse return .{ .status = .failed, .bytes = try arena.print("No MCP tool named {f} is available.", .{text_utils.terminalSafe(tool)}) };
+    // The `as_sent` view's output is the command's data, not an envelope.
     return switch (result.status) {
-        .success => .{ .status = .ok, .bytes = try bridgeResultData(arena, result.model_output) },
-        .tool_failure => .{ .status = .tool_error, .bytes = try bridgeResultData(arena, result.model_output) },
+        .success => .{ .status = .ok, .bytes = result.model_output },
+        .tool_failure => .{ .status = .tool_error, .bytes = result.model_output },
         .protocol_failure => .{ .status = .failed, .bytes = result.model_output },
     };
-}
-
-/// Just the data of an MCP result envelope: its structured content as JSON
-/// when it has some, otherwise its text content. A result the envelope cut
-/// short, or any other text that is not an envelope, passes through as is.
-fn bridgeResultData(arena: Allocator, envelope: []const u8) ![]const u8 {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, envelope, .{}) catch return envelope;
-    if (parsed != .object) return envelope;
-    const result = parsed.object.get("result") orelse return envelope;
-    if (result != .object) return envelope;
-    var out: std.Io.Writer.Allocating = .init(arena);
-    if (result.object.get("structuredContent")) |structured| {
-        if (wrappedResultText(structured)) |text| {
-            try out.writer.writeAll(text);
-            if (!std.mem.endsWith(u8, text, "\n")) try out.writer.writeByte('\n');
-            return out.written();
-        }
-        if (structured != .null) {
-            try std.json.Stringify.value(structured, .{}, &out.writer);
-            try out.writer.writeByte('\n');
-            return out.written();
-        }
-    }
-    if (result.object.get("content")) |content| if (content == .array) {
-        for (content.array.items) |item| {
-            if (item != .object) continue;
-            const text = item.object.get("text") orelse continue;
-            if (text != .string) continue;
-            try out.writer.writeAll(text.string);
-            if (!std.mem.endsWith(u8, text.string, "\n")) try out.writer.writeByte('\n');
-        }
-        if (out.written().len > 0) return out.written();
-    };
-    try std.json.Stringify.value(result, .{}, &out.writer);
-    try out.writer.writeByte('\n');
-    return out.written();
-}
-
-/// The text of a structured result that holds nothing else,
-/// `{"result": "..."}`: how some servers, FastMCP's among them, wrap a tool
-/// that returns text. A command saving it wants the text, not the wrapper.
-fn wrappedResultText(structured: std.json.Value) ?[]const u8 {
-    if (structured != .object or structured.object.count() != 1) return null;
-    const value = structured.object.get("result") orelse return null;
-    return if (value == .string) value.string else null;
 }
 
 /// The most search pages one `list` reads: 2,000 tools.
@@ -1544,43 +1535,6 @@ fn lookupBridge(
     return .{ .status = .ok, .bytes = out.written() };
 }
 
-test "bridge result data is the structured content, else the text" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings("{\"issues\":[1,2]}\n", try bridgeResultData(arena,
-        \\{"server":"linear","tool":"list","result":{"content":[{"type":"text","text":"ignored"}],"structuredContent":{"issues":[1,2]},"isError":false}}
-    ));
-    try std.testing.expectEqualStrings("first\nsecond\n", try bridgeResultData(arena,
-        \\{"server":"linear","tool":"list","result":{"content":[{"type":"text","text":"first"},{"type":"image","data":"x"},{"type":"text","text":"second\n"}],"isError":false}}
-    ));
-    try std.testing.expectEqualStrings("{\"content\":[]}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[]}}
-    ));
-    const cut = "partial text\n... [mcp tool result truncated for s/t: original 9 bytes; cap is 4 bytes]\n";
-    try std.testing.expectEqualStrings(cut, try bridgeResultData(arena, cut));
-}
-
-test "bridge result data unwraps a structured result that is only one result string" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    // As DeepWiki answers: the text, and the same text wrapped as `result`.
-    try std.testing.expectEqualStrings("# Page: Overview\n\nDocs.\n", try bridgeResultData(arena,
-        \\{"server":"deepwiki","tool":"read","result":{"content":[{"type":"text","text":"# Page: Overview\n\nDocs."}],"structuredContent":{"result":"# Page: Overview\n\nDocs."},"isError":false}}
-    ));
-    // Anything more, or a result that is not text, stays JSON.
-    try std.testing.expectEqualStrings("{\"result\":5}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[{"type":"text","text":"5"}],"structuredContent":{"result":5}}}
-    ));
-    try std.testing.expectEqualStrings("{\"result\":\"a\",\"more\":1}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[],"structuredContent":{"result":"a","more":1}}}
-    ));
-    try std.testing.expectEqualStrings("{\"results\":\"a\"}\n", try bridgeResultData(arena,
-        \\{"server":"s","tool":"t","result":{"content":[],"structuredContent":{"results":"a"}}}
-    ));
-}
-
 test "a bridge call asks for the result as the server sent it, not the model's view" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1593,6 +1547,29 @@ test "a bridge call asks for the result as the server sent it, not the model's v
     const outcome = try callBridgeTool(runtime.context(), arena, "call-1", "mcp_fs_read", "{}", .{}, &cancel);
     try std.testing.expectEqual(mcp_call_capability.CallStatus.ok, outcome.status);
     try std.testing.expectEqual(@as(?tool_mcp_runtime.ResultView, .as_sent), seen);
+}
+
+test "a subagent's bridge capability names the same agent on each of its turns, and never its parent or another subagent" {
+    var runtime = TestRuntime{};
+    defer runtime.deinit(std.testing.allocator);
+    const workspace = runtime.workspace_root;
+    var first_turn = McpCallBridgeState{ .runtime = runtime.context() };
+    first_turn.runtime.lifecycle_scope = .{ .kind = .subagent, .workspace_root = workspace, .session_id = "child-a", .subagent_id = 1 };
+    var later_turn = first_turn;
+    later_turn.runtime.lifecycle_scope.subagent_id = 2;
+    var other = first_turn;
+    other.runtime.lifecycle_scope.session_id = "child-b";
+    var parent = McpCallBridgeState{ .runtime = runtime.context() };
+    parent.runtime.lifecycle_scope = .{ .kind = .ask, .workspace_root = workspace, .session_id = "parent" };
+
+    try std.testing.expectEqualStrings(first_turn.capability().agent, later_turn.capability().agent);
+    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, other.capability().agent));
+    try std.testing.expect(!std.mem.eql(u8, first_turn.capability().agent, parent.capability().agent));
+    try std.testing.expectEqualStrings("", parent.capability().agent);
+    // A subagent scope without its child id is still not the main agent.
+    var unnamed = first_turn;
+    unnamed.runtime.lifecycle_scope.session_id = null;
+    try std.testing.expect(!std.mem.eql(u8, unnamed.capability().agent, parent.capability().agent));
 }
 
 /// The bridge's messages carry the tool name a command typed. They go to the
@@ -1749,6 +1726,7 @@ const DispatchMetadata = struct {
     subagent_completion: ?types.SubagentStatus = null,
     tool_result_memory: ?types.ToolResultMemory = null,
     command_result_json: ?[]const u8 = null,
+    display_output: ?[]u8 = null,
 
     fn attach(self: *DispatchMetadata, ctx: *tool_dispatch.DispatchContext) void {
         ctx.model_content_kind_sink = &self.model_content_kind;
@@ -1757,6 +1735,7 @@ const DispatchMetadata = struct {
         ctx.web_fetch_completion_sink = &self.web_fetch_completion;
         ctx.tool_result_memory_sink = &self.tool_result_memory;
         ctx.command_result_json_sink = &self.command_result_json;
+        ctx.display_output_sink = &self.display_output;
     }
 };
 
@@ -1784,6 +1763,7 @@ fn toolExecutionResultFromDispatch(
         .failure => .{
             .status = .failure,
             .model_output = result.body,
+            .display_output = result.display_output orelse metadata.display_output,
             .inner_usage = metadata.inner_usage,
             .web_search_completion = metadata.web_search_completion,
             .web_fetch_completion = metadata.web_fetch_completion,
@@ -1878,10 +1858,12 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
     const name = call.name;
     const toolbox_run = call.carried_by != null;
     const shown = model_context_encoding.scalar(name);
-    var unavailable_output: []const u8 = if (toolbox_run)
-        try arena.print("{f}'s definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", .{shown})
+    const unavailable_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run)
+        try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, and it is no longer available. Use toolbox search to find current tools.", .{shown})
     else
-        "MCP tool definition changed before execution and is no longer available. Search for current tools.";
+        .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution and is no longer available. Search for current tools.") };
+    var unavailable_output: []const u8 = unavailable_texts.model;
+    var unavailable_display: ?[]const u8 = unavailable_texts.display;
     var notice: ?[]const u8 = null;
     if (ctx.mcp_ctx) |runtime_context| if (ctx.mcp_tool_schema) |schema_fn| {
         const current = schema_fn(runtime_context, arena, name, mcpRulesOf(ctx), ctx.context_limits, ctx.mcp_access, runtimeCancelFlag(ctx)) catch |err| switch (err) {
@@ -1892,12 +1874,14 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
             .selected => |payload| {
                 const selected = try arena.alloc(tool_mcp_runtime.SelectedTool, 1);
                 selected[0] = .{ .name = name, .schema_json = payload.model_output, .mcp_binding = payload.mcp_binding };
+                const changed_texts: model_context_encoding.ModelAndDisplay = if (toolbox_run)
+                    try model_context_encoding.formatModelAndDisplay(arena, "{f}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"{f}\" and those arguments.", .{ shown, shown })
+                else
+                    .{ .model = try arena.dupe(u8, "MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.") };
                 return .{
                     .status = .failure,
-                    .model_output = if (toolbox_run)
-                        try arena.print("{f}'s definition changed before it ran, so it didn't run. Open it with toolbox to see its current arguments, then call toolbox with run: \"{f}\" and those arguments.", .{ shown, shown })
-                    else
-                        "MCP tool definition changed before execution. Its current schema is loaded; review it before issuing a new call.",
+                    .model_output = changed_texts.model,
+                    .display_output = changed_texts.display,
                     .selected_dynamic_tools = selected,
                     .context_notices = if (payload.notice) |value| notices: {
                         const values = try arena.alloc([]const u8, 1);
@@ -1908,6 +1892,7 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
             },
             .rejected => |payload| {
                 unavailable_output = payload.model_output;
+                unavailable_display = null;
                 notice = payload.notice;
             },
         };
@@ -1917,6 +1902,7 @@ fn refreshChangedMcpTool(ctx: Context, arena: Allocator, call: ToolCall) !ToolEx
     return .{
         .status = .failure,
         .model_output = unavailable_output,
+        .display_output = unavailable_display,
         .retired_dynamic_tool_names = retired,
         .context_notices = if (notice) |value| notices: {
             const values = try arena.alloc([]const u8, 1);
@@ -2040,6 +2026,25 @@ test "a subagent whose MCP view the servers changed under hears why for toolbox 
     try expectContains(same.model_output, "No tool named mcp_fixture_echo is in the toolbox menu.");
 }
 
+test "FXC-2576: toolbox open of a tool on a changed MCP server gives people the plain name" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var host: u8 = 0;
+    var rt = TestRuntime{ .mcp_ctx = &host, .mcp_tool_schema = goneMcpSchema, .mcp_access_changed = accessAlwaysChanged };
+    defer rt.deinit(std.testing.allocator);
+
+    const opened = try executeToolCall(rt.context(), arena, .{ .id = "1", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture\\\"echo\",\"kind\":\"tool\"}" });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, opened.status);
+    // The model keeps the scalar-encoded name; people read it plain.
+    try std.testing.expectEqualStrings("mcp_fixture&quot;echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.model_output);
+    try std.testing.expectEqualStrings("mcp_fixture\"echo is not available to this work: " ++ tool_mcp_runtime.servers_changed_reason, opened.display_output.?);
+
+    // A name with nothing to encode has no second text.
+    const same = try executeToolCall(rt.context(), arena, .{ .id = "2", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_fixture_echo\",\"kind\":\"tool\"}" });
+    try std.testing.expectEqual(@as(?[]const u8, null), same.display_output);
+}
+
 test "a subagent whose MCP view the servers changed under names a missing non-MCP tool for toolbox run" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -2123,6 +2128,7 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .ephemeral_command_replay = ctx.ephemeral_command_replay,
         .terminal_client = ctx.terminal_client,
         .managed_executions = ctx.managed_executions,
+        .monitors = ctx.monitors,
         .command_artifact_dir = ctx.command_artifact_dir,
         .terminal_owner_session_id = ctx.lifecycle_scope.session_id,
         .terminal_transport_role = switch (ctx.lifecycle_scope.kind) {
@@ -2137,8 +2143,9 @@ fn typedDispatchContext(ctx: Context, arena: Allocator) tool_dispatch.DispatchCo
         .output_chunk_ctx = ctx.output_chunk_ctx,
         .on_output_chunk = ctx.on_output_chunk,
         .command_timeout_ms = ctx.command_timeout_ms,
-        .ask_question_ctx = if (builtin_tools_built and (ctx.interactive or ctx.ask_user_questions)) ctx.worker else null,
-        .ask_question_batch = if (builtin_tools_built and (ctx.interactive or ctx.ask_user_questions)) requestQuestionBatchWithWorker else null,
+        .ask_question_ctx = if (builtin_tools_built and ctx.interactive) ctx.worker else null,
+        .ask_question_batch = if (builtin_tools_built and ctx.interactive) requestQuestionBatchWithWorker else null,
+        .questions_go_to_parent = ctx.questions_go_to_parent,
         .web_fetch_runtime = ctx.web_fetch_runtime,
         .web_fetch_artifact_store = ctx.web_fetch_artifact_store,
         .web_fetch_artifact_error = ctx.web_fetch_artifact_error,
@@ -2437,6 +2444,10 @@ test "Vision path preparation reports semantic failure and preserves operational
 
 fn semanticFailure(output: []const u8) ToolExecutionResult {
     return .{ .status = .failure, .model_output = output };
+}
+
+fn semanticFailureTexts(texts: model_context_encoding.ModelAndDisplay) ToolExecutionResult {
+    return .{ .status = .failure, .model_output = texts.model, .display_output = texts.display };
 }
 
 fn mcpRuntimeCapabilities(ctx: Context) tool_mcp_runtime.RuntimeCapabilities {
@@ -3018,6 +3029,9 @@ const SubagentProviderState = struct {
     runtime: Context,
     call: ToolCall,
     completion_sink: *?types.SubagentStatus,
+    /// The images the caller's session holds, which its messages to its
+    /// subagents name by their saved files.
+    authorized_image_catalog: []const types.ImageAttachment = &.{},
 };
 
 fn requestDerivedSubagentSessionTitle(alloc: Allocator, call: ToolCall) Allocator.Error!?[]u8 {
@@ -3187,6 +3201,73 @@ pub fn checkSubagentApprovalCall(
     return SubagentApprovalCheck.check(&approval_check, arena, call);
 }
 
+/// A message to a subagent with each `[Image #N]` of the caller's images
+/// named by its saved file, since the subagent cannot see the caller's
+/// images. A message to "parent" goes up, where the images are already its
+/// parent's own, and one the names would make too long keeps its text. The
+/// copy borrows `request` and `arena`; the host keeps nothing of it.
+fn withSavedImagesNamed(
+    arena: Allocator,
+    request: subagent_model_contract.Request,
+    catalog: []const types.ImageAttachment,
+) Allocator.Error!subagent_model_contract.Request {
+    var routed = request;
+    switch (routed) {
+        .message => |*message| {
+            if (std.mem.eql(u8, message.agent, subagent_model_contract.parent_agent)) return routed;
+            const named = try image_attachments.nameSavedImages(arena, message.message, catalog);
+            if (named.ptr == message.message.ptr) return routed;
+            if (named.len > subagent_model_contract.max_message_bytes) {
+                debug_trace.logf("subagent", "image names left out agent={s} reason=too_long bytes={d}", .{ message.agent, named.len });
+                return routed;
+            }
+            message.message = @constCast(named);
+        },
+        else => {},
+    }
+    return routed;
+}
+
+test "a message the image names would make too long keeps its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
+    }};
+    // Within the limit as written, and past it once each placeholder grows
+    // into its note.
+    const placeholder = "[Image #1]";
+    const count = subagent_model_contract.max_message_bytes / placeholder.len;
+    const text = try arena.alloc(u8, count * placeholder.len);
+    for (0..count) |index| @memcpy(text[index * placeholder.len ..][0..placeholder.len], placeholder);
+    const routed = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("polish"), .message = text } }, &catalog);
+    try std.testing.expectEqual(text.ptr, routed.message.message.ptr);
+    try std.testing.expectEqual(text.len, routed.message.message.len);
+}
+
+test "a message to a subagent names the caller's saved images, and one to the parent keeps its text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b1"),
+    }};
+    const down = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("polish"), .message = @constCast("Fix [Image #1].") } }, &catalog);
+    try std.testing.expectEqualStrings("Fix [Image #1 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/b1\".].", down.message.message);
+    const up_text = "See [Image #1].";
+    const up = try withSavedImagesNamed(arena, .{ .message = .{ .agent = @constCast("parent"), .message = @constCast(up_text) } }, &catalog);
+    try std.testing.expectEqual(up_text.ptr, up.message.message.ptr);
+    const status = try withSavedImagesNamed(arena, .{ .status = .{} }, &catalog);
+    try std.testing.expect(status == .status);
+}
+
 fn executeSubagentProvider(
     raw_context: ?*anyopaque,
     arena: Allocator,
@@ -3210,7 +3291,8 @@ fn executeSubagentProvider(
             else => "",
         },
     };
-    const output = host.executeManaged(arena, request, .{
+    var routed = try withSavedImagesNamed(arena, request.*, state.authorized_image_catalog);
+    const output = host.executeManaged(arena, &routed, .{
         .observer = ctx.observer,
         .caller_id = caller_id,
         .invocation_id = invocation_id,
@@ -4124,7 +4206,7 @@ test "tool runtime validates and executes only tools from supplied registry" {
     };
     try std.testing.expectEqual(
         tool_contracts.ToolCallValidationResult.not_registered,
-        try validateToolCall(empty_rt.context(), arena, call),
+        (try validateToolCallTexts(empty_rt.context(), arena, call)).result,
     );
 
     const missing = try executeToolCall(empty_rt.context(), arena, call);
@@ -4134,7 +4216,7 @@ test "tool runtime validates and executes only tools from supplied registry" {
     const read_only_registry = tool_dispatch.Registry{ .tools = &.{test_builtin_tools.read_file} };
     var read_rt = TestRuntime{ .tool_registry = read_only_registry };
     defer read_rt.deinit(alloc);
-    try std.testing.expect((try validateToolCall(read_rt.context(), arena, call)) == .valid);
+    try std.testing.expect(((try validateToolCallTexts(read_rt.context(), arena, call)).result) == .valid);
 }
 
 test "removed tool names are not callable" {
@@ -4712,7 +4794,7 @@ test "stateful install_skill execution uses its supplied registry entry" {
     }
 }
 
-test "validateToolCall rejects malformed registered input without claiming unknown calls" {
+test "validateToolCallTexts rejects malformed registered input without claiming unknown calls" {
     const alloc = std.testing.allocator;
     var rt = TestRuntime{};
     defer rt.deinit(alloc);
@@ -4720,34 +4802,34 @@ test "validateToolCall rejects malformed registered input without claiming unkno
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const invalid = try validateToolCall(rt.context(), arena, .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", invalid.failure);
 
-    try std.testing.expectEqual(tool_contracts.ToolCallValidationResult.not_registered, try validateToolCall(rt.context(), arena, .{
+    try std.testing.expectEqual(tool_contracts.ToolCallValidationResult.not_registered, (try validateToolCallTexts(rt.context(), arena, .{
         .id = "dynamic",
         .name = "dynamic_tool",
         .arguments_json = "{}",
-    }));
+    })).result);
 }
 
-test "validateToolCall preserves the registered captured command host" {
+test "validateToolCallTexts preserves the registered captured command host" {
     var rt = TestRuntime{ .tool_registry = test_browser_workspace_tools.registry };
     defer rt.deinit(std.testing.allocator);
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
 
-    try std.testing.expect((try validateToolCall(rt.context(), arena_state.allocator(), .{
+    try std.testing.expect(((try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "workspace-terminal",
         .name = "shell",
         .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\"}",
-    })) == .valid);
+    })).result) == .valid);
 }
 
-test "validateToolCall rejects selected MCP arguments through runtime capability" {
+test "validateToolCallTexts rejects selected MCP arguments through runtime capability" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -4760,19 +4842,19 @@ test "validateToolCall rejects selected MCP arguments through runtime capability
     };
     defer rt.deinit(alloc);
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "mcp-invalid",
         .name = "mcp_fs_read",
         .arguments_json = "{\"path\":7}",
-    });
+    })).result;
     try std.testing.expect(invalid == .failure);
     try std.testing.expectEqualStrings("path must be a string", invalid.failure);
 
-    const valid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const valid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "mcp-valid",
         .name = "mcp_fs_read",
         .arguments_json = "{\"path\":\"README.md\"}",
-    });
+    })).result;
     switch (valid) {
         .valid => |witness| try std.testing.expectEqual(
             @as(?u64, 41),
@@ -4798,7 +4880,7 @@ test "checkToolAvailability rejects missing web_search runtime without catalog o
     try std.testing.expectEqualStrings(tool_dispatch.web_search_unavailable_message, reason);
 }
 
-test "validateToolCall rejects invalid private web_search before backend invocation" {
+test "validateToolCallTexts rejects invalid private web_search before backend invocation" {
     const alloc = std.testing.allocator;
     var backend = WebSearchBackendFixture{};
     var rt = TestRuntime{
@@ -4809,11 +4891,11 @@ test "validateToolCall rejects invalid private web_search before backend invocat
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
 
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", invalid.failure);
     try std.testing.expectEqual(@as(usize, 0), backend.calls);
@@ -4880,11 +4962,11 @@ test "invalid web_search emits no searching status" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
 
-    const invalid = try validateToolCall(rt.context(), arena_state.allocator(), .{
+    const invalid = (try validateToolCallTexts(rt.context(), arena_state.allocator(), .{
         .id = "call_search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
 
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", invalid.failure);
     try std.testing.expectEqual(@as(usize, 0), progress.searching_count);

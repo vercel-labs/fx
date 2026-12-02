@@ -261,6 +261,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_MCP_IDLE_MS": {
       "job": "test",
       "stability": "internal"
@@ -289,6 +293,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_REVIEW_RETRY_BUDGET_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SESSION_FINALIZE_HELD": {
       "job": "test",
       "stability": "internal"
@@ -314,6 +322,10 @@
       "stability": "internal"
     },
     "FX_TEST_SHELL_PARITY_ALL_SHELLS": {
+      "job": "test",
+      "stability": "internal"
+    },
+    "FX_TEST_MONITOR_GAP_MS": {
       "job": "test",
       "stability": "internal"
     },

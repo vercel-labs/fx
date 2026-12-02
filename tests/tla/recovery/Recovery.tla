@@ -72,7 +72,7 @@ Bugs == {"none", "stall_stop", "no_wake", "stale_socket", "frozen_status",
          "asking_host_resends", "filter_answer_keeps_count",
          "budget_on_unbudgeted", "budget_never_ends", "updates_return",
          \* Planted in RecoveryTimed.tla.
-         "unbounded_wait", "frozen_countdown", "no_handoff", "poll_hot",
+         "unbounded_wait", "frozen_countdown", "handoff", "poll_hot",
          "never_poll"}
 
 ASSUME /\ MaxFaults \in Nat /\ Ladder \in 1..4 /\ Bug \in Bugs
@@ -299,11 +299,12 @@ Responding ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
 
-\* `tick` after a resend has shown its retry status for the hand-off time
-\* (recovery.zig handoff_ms): fx's thinking row takes the status line back
-\* while the model works, since a model can think for a minute before its
-\* first byte. RecoveryTimed.tla says when.
+\* Planted defect handoff, the way fx was: `tick` after a resend has shown
+\* its retry status for two seconds gives the line back to fx's thinking
+\* row, so a retry on a slow link reads as "Thinking" while the model is
+\* silent. RecoveryTimed.tla says when; RetryStaysUntilAnswer catches it.
 HandOff ==
+    /\ Bug = "handoff"
     /\ alive /\ phase = "working" /\ inflight /\ ~flowing /\ status = "retrying"
     /\ status' = "clear"
     /\ UNCHANGED <<phase, inflight, flowing, attempt, sameFail, lastSendWaited,
@@ -835,8 +836,8 @@ DropsUpdatesOnce == drops <= 1
 NoFalseAlarm == (status \in Alarms) => faults > 0
 
 \* The status says what is really happening. A retry status clears once
-\* the answer flows, or earlier, when fx's thinking row takes the line back
-\* from a resend that has not failed (HandOff).
+\* the answer flows. A resend with no retry status is the send a restart
+\* stopped, which a continued turn makes as planned (Continue).
 StatusHonest ==
     alive =>
         /\ (phase = "waiting" => status = "waiting")
@@ -846,6 +847,14 @@ StatusHonest ==
                            ELSE IF attempt > 1 THEN {"retrying", "clear"}
                            ELSE {"clear"})
         /\ (phase = "working" /\ flowing => status = "clear")
+
+\* A resend's retry status stays on the line until its answer starts to
+\* flow or the send ends, however long the model is silent first, so a
+\* retry never reads as plain thinking (recovery.zig onTick).
+RetryStaysUntilAnswer ==
+    [][(/\ alive /\ phase = "working" /\ inflight /\ ~flowing /\ status = "retrying"
+        /\ alive' /\ phase' = "working" /\ inflight' /\ ~flowing')
+       => status' = "retrying"]_vars
 
 \* After SIGHUP or SIGTERM, the request resumes without stopping or asking.
 ResumesAfterClose ==

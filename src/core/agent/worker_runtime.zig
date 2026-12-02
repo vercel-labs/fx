@@ -23,11 +23,32 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const model_provider = @import("../config/model_provider.zig");
+const model_capabilities = @import("../config/model_capabilities.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
 const host_target = @import("../hosts/target.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const text_utils = @import("../shared/text_utils.zig");
+
+/// The provider, effort, and speed a turn's requests use, copied from its
+/// queued prompt when the turn starts. The model is not copied: the turn context
+/// names it from the same prompt. It owns no memory, so a copy holds no reference
+/// into the worker.
+pub const ActiveTurnSelection = struct {
+    provider: model_provider.ProviderId,
+    effort: types.ReasoningEffort,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+
+    pub fn init(provider: model_provider.ProviderId, settings: AgentTurnSettings) ActiveTurnSelection {
+        return .{
+            .provider = provider,
+            .effort = settings.effort,
+            .fast_mode = model_capabilities.requestsFastMode(settings.fast_mode, settings.ultrafast_mode),
+            .ultrafast_mode = settings.ultrafast_mode,
+        };
+    }
+};
 
 pub const AgentTurnSettings = struct {
     max_tool_result_bytes: usize = tool_result_limits.default_max_tool_result_bytes,
@@ -809,6 +830,7 @@ pub const WorkerRuntime = struct {
     pending_question_response: QuestionResponse = .pending,
     agent_turn_settings: AgentTurnSettings = .{},
     active_agent_turn_settings: ?AgentTurnSettings = null,
+    active_turn_selection: ?ActiveTurnSelection = null,
     active_context_snapshot: ?*const context_contract.GatheredContextSnapshot = null,
     active_prompt_snapshot_ownership: ?*ActivePromptSnapshotOwnership = null,
     preserve_prompt_snapshot_turn_id: ?u64 = null,
@@ -1423,6 +1445,14 @@ pub const WorkerRuntime = struct {
     fn joinsActiveTurnLocked(self: *const WorkerRuntime, prompt: QueuedPrompt) bool {
         if (!self.worker_processing or self.active_turn_id == 0) return false;
         return prompt.delivery.activeTurnId() == self.active_turn_id;
+    }
+
+    /// How many messages from other agents wait in this queue, places held
+    /// for them included.
+    pub fn agentMessageCount(self: *WorkerRuntime) usize {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.agentMessageCountLocked();
     }
 
     /// Holds a place in this queue for another agent's message that is on
@@ -3471,6 +3501,26 @@ pub const WorkerRuntime = struct {
         self.active_agent_turn_settings = null;
     }
 
+    pub fn setActiveTurnSelection(self: *WorkerRuntime, selection: ActiveTurnSelection) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.active_turn_selection = selection;
+    }
+
+    pub fn clearActiveTurnSelection(self: *WorkerRuntime) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        self.active_turn_selection = null;
+    }
+
+    /// A copy of the active turn's selection, or null between turns. The copy
+    /// owns no memory, so it stays valid after the turn ends.
+    pub fn activeTurnSelection(self: *WorkerRuntime) ?ActiveTurnSelection {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.active_turn_selection;
+    }
+
     pub fn effectiveAgentTurnSettings(self: *WorkerRuntime) AgentTurnSettings {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
@@ -3516,8 +3566,12 @@ pub const WorkerRuntime = struct {
         });
     }
 
+    /// Waits while the main thread saves a finished compaction. A cancel
+    /// does not end the wait: the save is quick and the main thread, which
+    /// took the cancel, goes on serving it. A stop does, since the main
+    /// thread then waits for this one to end.
     fn awaitHistoryPublicationLocked(self: *WorkerRuntime, alloc: std.mem.Allocator, event: WorkerEvent) !void {
-        if (self.worker_stop_requested or self.isCancelRequested()) return error.Aborted;
+        if (self.worker_stop_requested) return error.Aborted;
         std.debug.assert(self.history_publication_response == .idle);
         const owned_event = try dupeWorkerEvent(alloc, event);
         var owns_event = true;
@@ -3529,9 +3583,7 @@ pub const WorkerRuntime = struct {
         owns_event = false;
         self.worker_cond.broadcast(io_mod.getIo());
 
-        while (self.history_publication_response == .waiting and
-            !self.worker_stop_requested and !self.isCancelRequested())
-        {
+        while (self.history_publication_response == .waiting and !self.worker_stop_requested) {
             try self.worker_cond.wait(io_mod.getIo(), &self.worker_mutex);
         }
         switch (self.history_publication_response) {
@@ -3565,7 +3617,7 @@ pub const WorkerRuntime = struct {
             return;
         }
         defer self.worker_cond.broadcast(io_mod.getIo());
-        if (self.worker_stop_requested or self.isCancelRequested()) {
+        if (self.worker_stop_requested) {
             self.history_publication_response = .{ .failed = error.Aborted };
             return;
         }
@@ -4590,6 +4642,51 @@ test "session transfer preserves active and finished prompt snapshots" {
     }
 }
 
+test "the active turn selection is a copy that ends with its turn, so the next turn reads its own" {
+    var runtime: WorkerRuntime = .{};
+    defer runtime.deinit(std.testing.allocator);
+
+    const turn_a = ActiveTurnSelection.init(.gateway, .{
+        .effort = types.ReasoningEffort.literal("high"),
+        .fast_mode = true,
+    });
+    runtime.setActiveTurnSelection(turn_a);
+    const copy_a = runtime.activeTurnSelection().?;
+    try std.testing.expectEqualStrings("high", copy_a.effort.label());
+    try std.testing.expect(copy_a.fast_mode);
+    try std.testing.expect(!copy_a.ultrafast_mode);
+
+    runtime.clearActiveTurnSelection();
+    try std.testing.expect(runtime.activeTurnSelection() == null);
+    try std.testing.expectEqualStrings("high", copy_a.effort.label());
+
+    const turn_b = ActiveTurnSelection.init(.codex, .{
+        .effort = types.ReasoningEffort.literal("low"),
+        .ultrafast_mode = true,
+    });
+    runtime.setActiveTurnSelection(turn_b);
+    const next = runtime.activeTurnSelection().?;
+    try std.testing.expectEqualStrings("low", next.effort.label());
+    try std.testing.expect(next.ultrafast_mode);
+    try std.testing.expect(next.provider == .codex);
+    runtime.clearActiveTurnSelection();
+}
+
+test "a turn that keeps Fast on under Ultrafast names Fast off, as its requests send it" {
+    // A fast session resumed with --ultrafast keeps fast_mode set, so Fast comes back when Ultrafast turns off.
+    const resumed_with_ultrafast = ActiveTurnSelection.init(.gateway, .{
+        .effort = types.ReasoningEffort.literal("high"),
+        .fast_mode = true,
+        .ultrafast_mode = true,
+    });
+    try std.testing.expect(!resumed_with_ultrafast.fast_mode);
+    try std.testing.expect(resumed_with_ultrafast.ultrafast_mode);
+
+    const fast_only = ActiveTurnSelection.init(.gateway, .{ .fast_mode = true });
+    try std.testing.expect(fast_only.fast_mode);
+    try std.testing.expect(!fast_only.ultrafast_mode);
+}
+
 test "wait card: the continue selection is taken once, then gone" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
@@ -5341,7 +5438,7 @@ test "context compaction acknowledgment commits or fails before worker continuat
     }
 }
 
-test "context compaction waiter exits on cancellation and rejects stale delivery" {
+test "context compaction waiter exits on shutdown and rejects stale delivery, and a cancel still saves" {
     const Probe = struct {
         returned: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         failure: ?anyerror = null,
@@ -5385,7 +5482,17 @@ test "context compaction waiter exits on cancellation and rejects stale delivery
         var events = runtime.takeEvents();
         defer events.deinit(alloc);
         defer for (events.items) |event| freeWorkerEvent(alloc, event);
-        if (shutdown) runtime.requestShutdown() else runtime.requestInteractiveCancel();
+        if (!shutdown) {
+            // A cancel leaves the finished summary to be saved.
+            runtime.requestInteractiveCancel();
+            runtime.resolveContextCompaction(alloc, events.items[0].context_compaction, &probe, Probe.commit);
+            thread.join();
+            joined = true;
+            try std.testing.expect(probe.failure == null);
+            try std.testing.expectEqual(@as(usize, 1), probe.commits);
+            continue;
+        }
+        runtime.requestShutdown();
         while (!probe.returned.load(.acquire)) {
             if (io_mod.milliTimestamp() >= deadline) return error.TestExpectedCompactionCancellation;
             io_mod.sleep(std.time.ns_per_ms);
@@ -5840,6 +5947,11 @@ pub fn dupeToolLifecycleEvent(
             else
                 null;
             errdefer if (arguments_json) |value| alloc.free(value);
+            const own_arguments_json = if (started.own_arguments_json) |value|
+                try alloc.dupe(u8, value)
+            else
+                null;
+            errdefer if (own_arguments_json) |value| alloc.free(value);
             break :blk .{ .authoritative_started = .{
                 .id = .{ .turn_id = started.id.turn_id, .call_id = call_id },
                 .presentation_group_id = started.presentation_group_id,
@@ -5847,6 +5959,7 @@ pub fn dupeToolLifecycleEvent(
                 .tool_name = tool_name,
                 .activity_kind = started.activity_kind,
                 .arguments_json = arguments_json,
+                .own_arguments_json = own_arguments_json,
                 .place_after_current_transcript = started.place_after_current_transcript,
                 .mcp_tool = try dupeMcpToolName(alloc, started.mcp_tool),
                 .command_placement = started.command_placement,
@@ -5917,6 +6030,7 @@ pub fn freeToolLifecycleEvent(
             if (started.arguments_json) |arguments_json| {
                 alloc.free(@constCast(arguments_json));
             }
+            if (started.own_arguments_json) |own| alloc.free(@constCast(own));
             freeMcpToolName(alloc, started.mcp_tool);
         },
         .progress => |progress| {
@@ -6036,6 +6150,9 @@ fn dupeToolResultMemory(
         null;
     errdefer if (quiet_crossing) |crossing| alloc.free(crossing.command);
     const opened_record = try types.dupeOpenedRecord(alloc, memory.opened_record);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory.display_output) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (display_output) |value| alloc.free(value);
     return .{
         .output_handle = output_handle,
         .preview = preview,
@@ -6051,6 +6168,7 @@ fn dupeToolResultMemory(
         .subagent_started = memory.subagent_started,
         .opened_record = opened_record,
         .command_placement = memory.command_placement,
+        .display_output = display_output,
     };
 }
 
@@ -6067,6 +6185,7 @@ fn freeToolResultMemory(
     }
     if (value.quiet_crossing) |crossing| alloc.free(@constCast(crossing.command));
     types.freeOpenedRecord(alloc, value.opened_record);
+    if (value.display_output) |display| alloc.free(@constCast(display));
 }
 
 fn makePrompt(alloc: std.mem.Allocator, text: []const u8, model: []const u8) !QueuedPrompt {

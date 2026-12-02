@@ -9,6 +9,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const hook_verbs = @import("../cli/hook_verbs.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const testing_listener = @import("../shared/testing_listener.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
@@ -95,7 +96,10 @@ const Job = struct {
 fn copyWords(a: std.mem.Allocator, words: []const [:0]const u8) ![]const [:0]const u8 {
     const copy = try a.alloc([:0]const u8, words.len);
     var made: usize = 0;
-    errdefer freeWords(a, copy[0..made]);
+    errdefer {
+        for (copy[0..made]) |word| a.free(word);
+        a.free(copy);
+    }
     for (words, copy) |word, *slot| {
         const text = try a.allocSentinel(u8, word.len, 0);
         @memcpy(text, word);
@@ -108,6 +112,20 @@ fn copyWords(a: std.mem.Allocator, words: []const [:0]const u8) ![]const [:0]con
 fn freeWords(a: std.mem.Allocator, words: []const [:0]const u8) void {
     for (words) |word| a.free(word);
     a.free(words);
+}
+
+test "copyWords frees what it copied when an allocation fails" {
+    const words: []const [:0]const u8 = &.{ "one", "two", "three" };
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        copyWordsThenFree,
+        .{words},
+    );
+}
+
+fn copyWordsThenFree(a: std.mem.Allocator, words: []const [:0]const u8) !void {
+    const copy = try copyWords(a, words);
+    freeWords(a, copy);
 }
 
 /// The verb the first word names, when `/hook` knows it. `list` when there are no words; "" for anything else.
@@ -271,6 +289,41 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     try testing.expect(state.cancel());
     const output = try waitFinished(&state);
     try testing.expect(output.cancelled);
+    state.finish();
+}
+
+test "a cancelled /hook test prints no result, even for a hook set to block on failure" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // The hook writes its pid and sleeps, so only the cancel can end it, and its stop would read as a
+    // block-on-failure deny. The cancel waits for that line, so the hook is running when it is stopped.
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, home, "hook.pid");
+    defer pid_signal.deinit(alloc);
+    const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
+    defer alloc.free(command);
+    const text = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"slow-block\",\"command\":\"",
+        command,
+        "\",\"on_failure\":\"block\"}]}]}}",
+    });
+    defer alloc.free(text);
+    try writeProfileHook(alloc, tmp.dir, home, text);
+
+    var state: State = .{};
+    defer state.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try state.start(home, home, false, &test_words);
+    var line: [64]u8 = undefined;
+    const started = pid_signal.waitLine(&line, 5000);
+    try testing.expect(state.cancel());
+    _ = try started;
+    const output = try waitFinished(&state);
+    try testing.expect(output.cancelled);
+    try testing.expectEqualStrings("", output.out);
+    try testing.expect(std.mem.find(u8, output.err, "set to block on failure") == null);
     state.finish();
 }
 

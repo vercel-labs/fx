@@ -1284,6 +1284,10 @@ test "inline open end matches committed text when no open-end rule applies" {
     });
 }
 
+test "every saved input of the inline_open_end fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").inline_open_end);
+}
+
 fn fuzzInlineOpenEnd(_: void, smith: *std.testing.Smith) !void {
     var input: [max_fuzz_bytes]u8 = undefined;
     const len = smith.slice(&input);

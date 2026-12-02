@@ -207,14 +207,11 @@ fn readFileFailure(alloc: Allocator, err: anyerror, path: []const u8) tool_dispa
     }) };
 }
 
+/// Fills `buffer` from `reader` and returns the byte count, which is less than
+/// `buffer.len` only when the stream ended. `readSliceShort` keeps reading
+/// until the buffer is full or the stream ends, so one call is enough.
 fn readIntoBuffer(reader: *std.Io.Reader, buffer: []u8) !usize {
-    var total: usize = 0;
-    while (total < buffer.len) {
-        const n = try reader.readSliceShort(buffer[total..]);
-        if (n == 0) break;
-        total += n;
-    }
-    return total;
+    return reader.readSliceShort(buffer);
 }
 
 /// Raw image bytes that fit the encoded tool-image attach limit.

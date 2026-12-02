@@ -1303,6 +1303,10 @@ test "parseSkillFile keeps fuzzed borrowed slices inside the input" {
     });
 }
 
+test "every saved input of the skill_file fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").skill_file);
+}
+
 fn fuzzParseSkillFile(_: void, smith: *std.testing.Smith) !void {
     var buffer: [4096]u8 = undefined;
     const len: usize = @intCast(smith.slice(&buffer));

@@ -12,7 +12,6 @@ const approval_prompt = @import("../permissions/approval_prompt.zig");
 const wait_card = @import("../agent/wait_card.zig");
 const composer_stash = @import("../input/composer_stash.zig");
 const image_attachments = @import("../images/image_attachments.zig");
-const input_action = @import("../input/input_action.zig");
 const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
@@ -1321,6 +1320,35 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        /// Draws each hidden agent's transcript again after a change to how
+        /// entries draw, so the agent shows the change when it comes on
+        /// screen. While a scrollback handoff is pending no transcript may be
+        /// swapped, so hidden agents keep their cached rows.
+        pub fn redrawHiddenTranscripts(app: *App) void {
+            if (app.shell.sessionScrollbackHandoffPending()) {
+                debug_trace.logf("theme", "hidden_redraw_skipped reason=scrollback_handoff_pending kept=cached_rows", .{});
+                return;
+            }
+            const Mark = struct {
+                fn mark(_: void, visited: *App, agent: *agents.Agent) anyerror!void {
+                    _ = agent;
+                    try visited.shell.redrawEntriesInActiveStyles(visited.alloc);
+                    visited.shell.markTranscriptContentDirty();
+                }
+            };
+            if (app.agent_on_screen != null and firstOpen(app)) {
+                visitScreen(app, &app.main_agent, &app.main_screen, {}, Mark.mark) catch |err| {
+                    debug_trace.logf("theme", "hidden_redraw_failed agent=main err={s} kept=cached_rows", .{@errorName(err)});
+                };
+            }
+            for (app.child_agents.items) |child| {
+                if (child == app.agent_on_screen) continue;
+                visit(app, child, {}, Mark.mark) catch |err| {
+                    debug_trace.logf("theme", "hidden_redraw_failed agent={s} err={s} kept=cached_rows", .{ child.id, @errorName(err) });
+                };
+            }
+        }
+
         /// Whether `agent`'s approval prompt no longer matches its worker: the
         /// worker waits on a decision the prompt doesn't show, or the prompt
         /// shows one the worker stopped waiting on. A waiting worker queues no
@@ -2201,15 +2229,17 @@ pub fn Runtime(comptime App: type) type {
         /// work an upgrade's restart would drop: main, another instance, or a
         /// subagent, each of which holds its queue while it yields
         /// (`requestYields`). A child also counts when a message from its
-        /// parent waits for it to start its next work. Null when none holds
-        /// any. Its name may use `buf`. Main loop only.
+        /// parent waits for it to start its next work, the child on screen
+        /// too: that message is in its host, which the upgrade's check of
+        /// the screen's own queue does not read. Null when none holds any.
+        /// Its name may use `buf`. Main loop only.
         pub fn queuedWorkElsewhere(app: *App, buf: []u8) ?[]const u8 {
             if (app.agent_on_screen != null and firstOpen(app) and app.main_agent.worker.queuedPromptCount() > 0) {
                 return noteName(app, null, buf);
             }
             for (app.child_agents.items) |child| {
-                if (child == app.agent_on_screen) continue;
-                if (child.agent.worker.queuedPromptCount() > 0 or childHasWaitingMessage(app, child)) return noteName(app, child, buf);
+                const queued = child != app.agent_on_screen and child.agent.worker.queuedPromptCount() > 0;
+                if (queued or childHasWaitingMessage(app, child)) return noteName(app, child, buf);
             }
             return null;
         }
@@ -2219,15 +2249,16 @@ pub fn Runtime(comptime App: type) type {
             return host.hasWaitingMessage(child.id);
         }
 
-        /// Whether the worker of child `child_id` is asked to stop for an
-        /// upgrade's restart. Read on the parent's thread under the authority
-        /// lock, which guards the list of children, as `reserveMessagePlace`
-        /// reads a receiver.
-        pub fn childRestarting(app: *App, child_id: []const u8) bool {
-            app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            defer app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            const child = findChild(app, child_id) orelse return false;
-            return child.agent.worker.stopsForRestart();
+        /// Whether fx waits for its turns to stop for an upgrade's restart.
+        /// Ctrl+G asks main and every open agent to stop, and a cancel
+        /// clears them all (`requestYields`, `cancelYields`), so main's
+        /// request is the restart's, for a subagent not opened yet too. A
+        /// restart that waits for idle asks no agent, so a subagent takes
+        /// messages then, and the idle exit waits for them
+        /// (`queuedWorkElsewhere`). An atomic read, safe on the parent's
+        /// thread.
+        pub fn restartWaits(app: *App) bool {
+            return app.main_agent.worker.stopsForRestart();
         }
 
         /// Asks the running turns of main, the other instances, and the
@@ -2276,6 +2307,23 @@ pub fn Runtime(comptime App: type) type {
         /// yields. An upgrade's restart waits until none runs.
         pub fn anyTurnRunning(app: *App) bool {
             return anyTurnBusy(app, false);
+        }
+
+        /// Whether any agent's worker runs a turn now: main's, another
+        /// instance's, or a subagent's. A closed window then ends fx by SIGHUP
+        /// with every running request saved clean, so the next launch resumes
+        /// main's and each instance's turn; a subagent's work ends interrupted,
+        /// and its report goes to main. Unlike `anyTurnRunning` it leaves out
+        /// events the main loop has not applied, since that exit skips the
+        /// shutdown that commits an ended turn
+        /// (`tests/tla/tui_close/HangupClose.tla` RunningResumes,
+        /// IdleCloseIsGraceful).
+        pub fn anyTurnProcessing(app: *App) bool {
+            if (app.main_agent.worker.isProcessing()) return true;
+            for (app.child_agents.items) |child| {
+                if (child.agent.worker.isProcessing()) return true;
+            }
+            return false;
         }
 
         /// As `anyTurnRunning`, with a turn held at its step boundary for the
@@ -3267,6 +3315,11 @@ pub fn Runtime(comptime App: type) type {
         pub fn show(app: *App, target: ?*ChildAgent) !void {
             const from = app.agent_on_screen;
             if (from == target) return;
+            // A hidden instance is never polled, so its picker closes and its
+            // open is dropped before it leaves the screen, or that open would
+            // hold theme updates for good (`tests/tla/session_picker/SessionOpen.tla`
+            // SwitchAway, OpenFromCard, ThemeNotWedged).
+            if (comptime @hasDecl(App, "closeQueryMenus")) app.closeQueryMenus(if (from) |child| &child.agent else &app.main_agent, "agent_switched");
             attach(app, target);
             if (target) |child| {
                 // Attach the child's own saved session before rebuilding its
@@ -4088,8 +4141,9 @@ pub fn Runtime(comptime App: type) type {
         /// first, or the next instance when `child` is the first row. The
         /// rest of the host keeps running.
         pub fn closeInstance(app: *App, child: *ChildAgent) !void {
-            dropResumeHandoffOnClose(&child.agent, child.id);
             try closeTree(app, &child.agent, child, nextInstanceAfter(app, child), child.id);
+            // Only once the close can no longer fail and leave it open.
+            dropResumeHandoffOnClose(&child.agent, child.id);
             dropHosted(app, child);
         }
 
@@ -4101,8 +4155,13 @@ pub fn Runtime(comptime App: type) type {
         pub fn closeFirstInstance(app: *App) !void {
             const next = instanceAfterFirst(app) orelse return error.LastInstance;
             const first = &app.main_agent;
-            dropResumeHandoffOnClose(first, "first");
             try closeTree(app, first, null, next, "first");
+            dropResumeHandoffOnClose(first, "first");
+            // A close the user chose leaves no monitors to restart, as a quit
+            // does; after it no session is left to name the record by. It
+            // clears the record only once the close can no longer fail and
+            // leave this instance open with its monitors running.
+            if (comptime @hasDecl(App, "clearMonitorRecord")) app.clearMonitorRecord();
             visitScreen(app, first, &app.main_screen, {}, shutdownInContext) catch |err| {
                 app_session_runtime.Runtime(App).recordShutdownFailure(&next.agent, err);
             };
@@ -4607,6 +4666,7 @@ pub fn Runtime(comptime App: type) type {
         /// thread holds its worker.
         fn freeInContext(_: void, app: *App, agent: *agents.Agent) anyerror!void {
             agent.managed_executions.deinit();
+            if (comptime agents.hasAgentField(App, "monitors")) agent.monitors.deinit();
             agent.worker.deinit(std.heap.c_allocator);
             // Only `agent`'s own images. The composer's image tokens are the
             // draft of the agent on screen, never this one's: a close shows

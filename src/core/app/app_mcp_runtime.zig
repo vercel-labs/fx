@@ -1,10 +1,8 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
-const host = @import("../hosts/host.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 const mcp_access = @import("../mcp/access_policy.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
@@ -843,6 +841,12 @@ pub const State = struct {
 
     pub fn hostMenuActive(self: *const State) bool {
         return self.host_menu.active;
+    }
+
+    /// Whether the open menu shows its server list, where Esc closes it,
+    /// and not a server's screen, where Esc goes back to the list.
+    pub fn hostMenuOnList(self: *const State) bool {
+        return self.host_menu.screen == .list;
     }
 
     pub fn openHostMenu(self: *State) void {

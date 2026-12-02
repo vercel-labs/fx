@@ -18,6 +18,7 @@ const io_mod = @import("../shared/io.zig");
 const pathing = @import("../workspace/pathing.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const mods_mod = if (build_options.libfx) struct {} else @import("../mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
@@ -498,11 +499,11 @@ fn loadFromModRoots(arena: Allocator, mod_roots: []const ModRoot, owned_name: []
 
 fn hasProfileSettings(arena: Allocator, dir_path: []const u8, name: []const u8) Allocator.Error!bool {
     const settings_path = try std.Io.Dir.path.join(arena, &.{ dir_path, name, settings_file_name });
-    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), settings_path, .{}) catch |err| switch (err) {
+    // A stat never opens the file, so a FIFO here cannot block fx.
+    _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), settings_path, .{}) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return false,
         else => return true,
     };
-    file.close(io_mod.getIo());
     return true;
 }
 
@@ -1289,6 +1290,10 @@ test "profile parsing stays bounded on fuzzed settings and prompts" {
     });
 }
 
+test "every saved input of the profile_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").profile_parse);
+}
+
 fn fuzzProfileParse(_: void, smith: *std.testing.Smith) anyerror!void {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -1623,6 +1628,28 @@ test "a profile's prompt adds to fx's prompt, or replaces it when the profile sa
     try testing.expectEqualStrings("Review only.", try systemPrompt(arena, &replace, "BASE"));
     const empty = try testParse(arena, .home, "{\"description\": \"x\", \"prompt\": \"replace\"}", "\n");
     try testing.expectEqualStrings("BASE", try systemPrompt(arena, &empty, "BASE"));
+}
+
+test "FXC-2612: a FIFO profile settings file counts as settings, without blocking" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/pipe");
+    const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
+    const settings = try std.Io.Dir.path.joinZ(arena, &.{ home, "pipe", settings_file_name });
+    try testing_fifo.makeFifo(settings.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(settings.ptr);
+    defer guard.finish();
+
+    const has_settings = try hasProfileSettings(arena, home, "pipe");
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try testing.expect(has_settings);
+    try testing.expect(!try hasProfileSettings(arena, home, "absent"));
 }
 
 fn writeTestProfile(dir: std.Io.Dir, sub_path: []const u8, json: []const u8) !void {

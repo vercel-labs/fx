@@ -304,6 +304,8 @@ fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8,
             '}', ']' => {
                 if (depth == 0) return null;
                 depth -= 1;
+                // A closer of the other kind leaves no known depth for what follows it.
+                if ((containers[depth] == '[') != (byte == ']')) return null;
                 if (parent != null and depth < 2) in_parent = false;
                 expect_key = false;
                 after_key = false;
@@ -502,6 +504,498 @@ test "a streaming subagent call names its action once the whole action arrives" 
             try std.testing.expect(got == null);
         }
     }
+}
+
+test "a streaming call names nothing after a closer of the wrong kind, and well-formed calls read as before" {
+    const alloc = std.testing.allocator;
+    const Reader = enum { agent, action, path, run_url, toolbox };
+    const cases = [_]struct { reader: Reader, json: []const u8, value: ?[]const u8 }{
+        .{ .reader = .agent, .json = "{\"a\":[1},\"agent\":\"scout\"}", .value = null },
+        .{ .reader = .agent, .json = "{\"request\":{\"a\":{\"b\":1]},\"agent\":\"scout\"", .value = null },
+        .{ .reader = .action, .json = "{\"a\":[1},\"action\":\"close\"", .value = null },
+        .{ .reader = .path, .json = "{\"a\":[1},\"path\":\"notes.txt\"", .value = null },
+        .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1},\"url\":\"http://a/x\"", .value = null },
+        .{ .reader = .toolbox, .json = "{\"a\":[1},\"run\":\"glob_files\"", .value = null },
+        .{ .reader = .agent, .json = "{\"a\":[1],\"agent\":\"scout\"", .value = "scout" },
+        .{ .reader = .agent, .json = "{\"request\":{\"a\":{\"b\":[1,{\"c\":2}]},\"agent\":\"scout\"", .value = "scout" },
+        .{ .reader = .action, .json = "{\"a\":[[],{}],\"action\":\"close\"", .value = "close" },
+        .{ .reader = .path, .json = "{\"a\":[1],\"path\":\"notes.txt\"", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":[1", .value = null },
+        .{ .reader = .run_url, .json = "{\"run\":\"web_fetch\",\"arguments\":{\"h\":[1],\"url\":\"http://a/x\"", .value = "http://a/x" },
+        .{ .reader = .toolbox, .json = "{\"a\":[1],\"run\":\"glob_files\"", .value = "{\"run\":\"glob_files\"}" },
+        .{ .reader = .path, .json = "}{\"path\":\"notes.txt\"}", .value = null },
+        .{ .reader = .path, .json = "]{\"path\":\"notes.txt\"}", .value = null },
+        .{ .reader = .path, .json = "{\"a\":[[[[[[[1]]]]]]],\"path\":\"notes.txt\"}", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":[[[[[[[[1]]]]]]]],\"path\":\"notes.txt\"}", .value = null },
+        .{ .reader = .path, .json = "{\"a\":\"[1}\",\"path\":\"notes.txt\"}", .value = "notes.txt" },
+        .{ .reader = .path, .json = "{\"a\":\"{]\",\"path\":\"notes.txt\"}", .value = "notes.txt" },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("json: {s}\n", .{case.json});
+        const owned = if (case.reader == .toolbox) try toolboxStreamedAction(alloc, case.json) else null;
+        defer if (owned) |bytes| alloc.free(bytes);
+        const got = switch (case.reader) {
+            .agent => subagentStreamedAgent(case.json),
+            .action => subagentStreamedAction(case.json),
+            .path => streamedLabelValue(.path, case.json),
+            .run_url => streamedRunLabelValue(.url, case.json),
+            .toolbox => owned,
+        };
+        if (case.value) |want| {
+            try std.testing.expectEqualStrings(want, got orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expect(got == null);
+        }
+    }
+}
+
+/// The choices a fuzzed call is built from: one byte per choice, and 0 once
+/// the fuzzer's input runs out.
+const StreamedTape = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn next(self: *StreamedTape) u8 {
+        if (self.at == self.bytes.len) return 0;
+        self.at += 1;
+        return self.bytes[self.at - 1];
+    }
+
+    /// A choice from `0..count`, which must be at least 1.
+    fn pick(self: *StreamedTape, count: usize) usize {
+        return @as(usize, self.next()) % count;
+    }
+};
+
+/// The other keys a fuzzed call mixes in. None is a key a streaming reader
+/// reads, so no nested object can carry one.
+const streamed_filler_keys = [_][]const u8{ "note", "mode", "limit", "flag", "items", "meta", "x", "y" };
+const streamed_filler_scalars = [_][]const u8{
+    "0",       "-12.5e3", "7",         "true",          "false",    "null",
+    "\"[1}\"", "\"{]\"",  "\"a,b:c\"", "\"\\\"q\\\"\"", "\"\\\\\"", "\"]\"",
+};
+const streamed_spacing = [_][]const u8{ "", "", " ", "\n\t" };
+/// The bytes a named value holds between its quotes. None is a quote or a backslash.
+const streamed_plain_chars = "xyz./-_ []{},:9";
+const streamed_escapes = [_][]const u8{ "\\n", "\\\"", "\\\\", "\\u0041", "\\/" };
+const streamed_insert_bytes = "{}[],:\"\\x";
+/// Filler stops once a call's text reaches this length, so every prefix stays quick to read.
+const streamed_filler_limit = 240;
+/// The deepest container a filler opens. A call's own object is level 1.
+const streamed_filler_depth = 10;
+const no_pairs = [_]StreamedPair{};
+
+const StreamedPair = struct { key: []const u8, json: []const u8 };
+
+fn writeStreamedArguments(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    switch (tape.pick(3)) {
+        0 => try writeStreamedBuiltinCall(alloc, out, tape),
+        1 => try writeStreamedSubagentCall(alloc, out, tape),
+        else => try writeStreamedToolboxCall(alloc, out, tape),
+    }
+}
+
+fn writeStreamedBuiltinCall(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const keys = [_][]const u8{ "path", "query", "url" };
+    const value = try streamedNamedValue(alloc, tape);
+    defer alloc.free(value);
+    const pairs = [_]StreamedPair{.{ .key = keys[tape.pick(keys.len)], .json = value }};
+    try writeStreamedObject(alloc, out, tape, 1, if (tape.pick(4) == 0) pairs[0..0] else pairs[0..]);
+}
+
+/// A subagent call with `agent` and `action` either at its top level or in its
+/// `request` object, as the subagent readers read them.
+fn writeStreamedSubagentCall(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const agent = try streamedNamedValue(alloc, tape);
+    defer alloc.free(agent);
+    const action = try streamedNamedValue(alloc, tape);
+    defer alloc.free(action);
+    var pairs_buf: [2]StreamedPair = undefined;
+    var count: usize = 0;
+    if (tape.pick(4) != 0) {
+        pairs_buf[count] = .{ .key = "agent", .json = agent };
+        count += 1;
+    }
+    if (tape.pick(4) != 0) {
+        pairs_buf[count] = .{ .key = "action", .json = action };
+        count += 1;
+    }
+    const pairs = pairs_buf[0..count];
+    if (tape.pick(2) == 0) return writeStreamedObject(alloc, out, tape, 1, pairs);
+    var request: std.ArrayList(u8) = .empty;
+    defer request.deinit(alloc);
+    try writeStreamedObject(alloc, &request, tape, 2, pairs);
+    const outer = [_]StreamedPair{.{ .key = "request", .json = request.items }};
+    try writeStreamedObject(alloc, out, tape, 1, &outer);
+}
+
+/// A toolbox call with one of `run`, `search`, or `open`, and sometimes an
+/// `arguments` object, or arguments written as JSON text.
+fn writeStreamedToolboxCall(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const keys = [_][]const u8{ "run", "search", "open" };
+    const value = try streamedNamedValue(alloc, tape);
+    defer alloc.free(value);
+    var pairs_buf: [2]StreamedPair = undefined;
+    pairs_buf[0] = .{ .key = keys[tape.pick(keys.len)], .json = value };
+    switch (tape.pick(4)) {
+        0 => try writeStreamedObject(alloc, out, tape, 1, pairs_buf[0..1]),
+        1 => {
+            pairs_buf[1] = .{ .key = "arguments", .json = "\"{\\\"url\\\":\\\"x\\\"}\"" };
+            try writeStreamedObject(alloc, out, tape, 1, &pairs_buf);
+        },
+        else => {
+            var arguments: std.ArrayList(u8) = .empty;
+            defer arguments.deinit(alloc);
+            try writeStreamedArgumentsObject(alloc, &arguments, tape);
+            pairs_buf[1] = .{ .key = "arguments", .json = arguments.items };
+            try writeStreamedObject(alloc, out, tape, 1, &pairs_buf);
+        },
+    }
+}
+
+fn writeStreamedArgumentsObject(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const url = try streamedNamedValue(alloc, tape);
+    defer alloc.free(url);
+    const path = try streamedNamedValue(alloc, tape);
+    defer alloc.free(path);
+    var pairs_buf: [2]StreamedPair = undefined;
+    var count: usize = 0;
+    if (tape.pick(3) != 0) {
+        pairs_buf[count] = .{ .key = "url", .json = url };
+        count += 1;
+    }
+    if (tape.pick(3) != 0) {
+        pairs_buf[count] = .{ .key = "path", .json = path };
+        count += 1;
+    }
+    try writeStreamedObject(alloc, out, tape, 2, pairs_buf[0..count]);
+}
+
+/// Writes one object at `level`: its named pairs at a random place among
+/// filler pairs, with spacing between tokens.
+fn writeStreamedObject(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize, pairs: []const StreamedPair) Allocator.Error!void {
+    try out.append(alloc, '{');
+    var first = true;
+    const named_at = tape.pick(streamed_filler_keys.len + 1);
+    for (streamed_filler_keys, 0..) |key, slot| {
+        if (slot == named_at) try writeStreamedPairs(alloc, out, tape, &first, pairs);
+        if (tape.pick(3) != 0 or out.items.len > streamed_filler_limit) continue;
+        try writeStreamedSeparator(alloc, out, tape, &first);
+        try out.append(alloc, '"');
+        try out.appendSlice(alloc, key);
+        try out.append(alloc, '"');
+        try writeStreamedColon(alloc, out, tape);
+        try writeStreamedFiller(alloc, out, tape, level + 1);
+    }
+    if (named_at == streamed_filler_keys.len) try writeStreamedPairs(alloc, out, tape, &first, pairs);
+    try out.append(alloc, '}');
+}
+
+fn writeStreamedPairs(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, first: *bool, pairs: []const StreamedPair) !void {
+    for (pairs) |pair| {
+        try writeStreamedSeparator(alloc, out, tape, first);
+        try out.append(alloc, '"');
+        try out.appendSlice(alloc, pair.key);
+        try out.append(alloc, '"');
+        try writeStreamedColon(alloc, out, tape);
+        try out.appendSlice(alloc, pair.json);
+    }
+}
+
+fn writeStreamedSeparator(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, first: *bool) !void {
+    if (!first.*) try out.append(alloc, ',');
+    first.* = false;
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+}
+
+/// The `:` after a key, with the spacing JSON allows on either side of it.
+fn writeStreamedColon(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+    try out.append(alloc, ':');
+    try out.appendSlice(alloc, streamed_spacing[tape.pick(streamed_spacing.len)]);
+}
+
+/// A filler value: a scalar, or a nested array or object while the depth allows.
+fn writeStreamedFiller(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize) Allocator.Error!void {
+    if (out.items.len > streamed_filler_limit) return out.appendSlice(alloc, "null");
+    const choice = tape.pick(8);
+    if (level <= streamed_filler_depth and choice == 0) return writeStreamedObject(alloc, out, tape, level, &no_pairs);
+    if (level <= streamed_filler_depth and choice == 1) return writeStreamedArray(alloc, out, tape, level);
+    try out.appendSlice(alloc, streamed_filler_scalars[tape.pick(streamed_filler_scalars.len)]);
+}
+
+fn writeStreamedArray(alloc: Allocator, out: *std.ArrayList(u8), tape: *StreamedTape, level: usize) Allocator.Error!void {
+    if (out.items.len > streamed_filler_limit) return out.appendSlice(alloc, "[]");
+    try out.append(alloc, '[');
+    const count = tape.pick(3);
+    for (0..count) |index| {
+        if (index > 0) try out.append(alloc, ',');
+        try writeStreamedFiller(alloc, out, tape, level + 1);
+    }
+    try out.append(alloc, ']');
+}
+
+/// A named argument's JSON string: empty, with an escape, or plain. The caller frees it.
+fn streamedNamedValue(alloc: Allocator, tape: *StreamedTape) ![]u8 {
+    var value: std.ArrayList(u8) = .empty;
+    errdefer value.deinit(alloc);
+    try value.append(alloc, '"');
+    const kind = tape.pick(8);
+    if (kind >= 2) {
+        try appendStreamedPlain(alloc, &value, tape);
+    } else if (kind == 1) {
+        try appendStreamedPlain(alloc, &value, tape);
+        try value.appendSlice(alloc, streamed_escapes[tape.pick(streamed_escapes.len)]);
+        try appendStreamedPlain(alloc, &value, tape);
+    }
+    try value.append(alloc, '"');
+    return value.toOwnedSlice(alloc);
+}
+
+fn appendStreamedPlain(alloc: Allocator, value: *std.ArrayList(u8), tape: *StreamedTape) !void {
+    const count = tape.pick(9);
+    for (0..count) |_| try value.append(alloc, streamed_plain_chars[tape.pick(streamed_plain_chars.len)]);
+}
+
+/// What each streaming reader returns for one text. `toolbox` is owned.
+const StreamedReadings = struct {
+    agent: ?[]const u8 = null,
+    action: ?[]const u8 = null,
+    path: ?[]const u8 = null,
+    query: ?[]const u8 = null,
+    url: ?[]const u8 = null,
+    run_path: ?[]const u8 = null,
+    run_url: ?[]const u8 = null,
+    toolbox: ?[]const u8 = null,
+
+    fn deinit(self: StreamedReadings, alloc: Allocator) void {
+        if (self.toolbox) |bytes| alloc.free(bytes);
+    }
+};
+
+fn readStreamedReadings(alloc: Allocator, json: []const u8) !StreamedReadings {
+    return .{
+        .agent = subagentStreamedAgent(json),
+        .action = subagentStreamedAction(json),
+        .path = streamedLabelValue(.path, json),
+        .query = streamedLabelValue(.query, json),
+        .url = streamedLabelValue(.url, json),
+        .run_path = streamedRunLabelValue(.path, json),
+        .run_url = streamedRunLabelValue(.url, json),
+        .toolbox = try toolboxStreamedAction(alloc, json),
+    };
+}
+
+/// The value each reader names in a complete call, read by std.json. A
+/// `subagent` call's `agent` and `action` come from its `request` object when
+/// it has one. A `toolbox` call's value is the `{"key":"value"}` text the
+/// reader returns. The caller frees `toolbox`.
+fn expectedStreamedReadings(alloc: Allocator, root: std.json.ObjectMap) !StreamedReadings {
+    const scope = objectField(root, "request") orelse root;
+    const arguments = objectField(root, "arguments");
+    return .{
+        .agent = tool_args.optionalStringArg(scope, "agent"),
+        .action = tool_args.optionalStringArg(scope, "action"),
+        .path = tool_args.optionalStringArg(root, "path"),
+        .query = tool_args.optionalStringArg(root, "query"),
+        .url = tool_args.optionalStringArg(root, "url"),
+        .run_path = if (arguments) |object| tool_args.optionalStringArg(object, "path") else null,
+        .run_url = if (arguments) |object| tool_args.optionalStringArg(object, "url") else null,
+        .toolbox = try expectedToolboxAction(alloc, root),
+    };
+}
+
+fn expectedToolboxAction(alloc: Allocator, root: std.json.ObjectMap) !?[]const u8 {
+    for ([_][]const u8{ "run", "search", "open" }) |key| {
+        const value = tool_args.optionalStringArg(root, key) orelse continue;
+        if (std.mem.eql(u8, key, "search") and std.mem.trim(u8, value, " \t\r\n").len == 0) continue;
+        return try std.mem.concat(alloc, u8, &.{ "{\"", key, "\":\"", value, "\"}" });
+    }
+    return null;
+}
+
+fn objectField(object: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const value = object.get(key) orelse return null;
+    return switch (value) {
+        .object => |nested| nested,
+        else => null,
+    };
+}
+
+/// A reader may return nothing, or the value the whole call has. A reader
+/// value with an escape differs from std.json's decoded text, so it fails here.
+fn expectStreamedReading(got: ?[]const u8, want: ?[]const u8) !void {
+    const value = got orelse return;
+    const expected = want orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(expected, value);
+}
+
+fn expectStreamedReadingsMatch(got: StreamedReadings, want: StreamedReadings) !void {
+    try expectStreamedReading(got.agent, want.agent);
+    try expectStreamedReading(got.action, want.action);
+    try expectStreamedReading(got.path, want.path);
+    try expectStreamedReading(got.query, want.query);
+    try expectStreamedReading(got.url, want.url);
+    try expectStreamedReading(got.run_path, want.run_path);
+    try expectStreamedReading(got.run_url, want.run_url);
+    try expectStreamedReading(got.toolbox, want.toolbox);
+}
+
+fn checkStreamedArguments(alloc: Allocator, json: []const u8) !void {
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    var want = try expectedStreamedReadings(alloc, parsed.value.object);
+    defer want.deinit(alloc);
+    for (0..json.len + 1) |end| {
+        errdefer std.debug.print("arguments: {s}\nprefix length: {d}\n", .{ json, end });
+        var got = try readStreamedReadings(alloc, json[0..end]);
+        defer got.deinit(alloc);
+        try expectStreamedReadingsMatch(got, want);
+    }
+}
+
+/// A damaged text may read as anything, but each value a reader returns must
+/// lie inside the text and hold no quote or backslash. When the damage is a
+/// structural closer flipped at `damage_at`, no value may end past it: a
+/// closer of the wrong kind leaves nothing after it readable.
+fn checkDamagedStreamedArguments(alloc: Allocator, json: []const u8, damage_at: ?usize) !void {
+    for (0..json.len + 1) |end| {
+        const prefix = json[0..end];
+        var got = try readStreamedReadings(alloc, prefix);
+        defer got.deinit(alloc);
+        for ([_]?[]const u8{ got.agent, got.action, got.path, got.query, got.url, got.run_path, got.run_url }) |value| {
+            try expectSafeStreamedValue(prefix, value);
+            if (damage_at) |at| try expectStreamedValueBefore(prefix, value, at);
+        }
+        try expectSafeToolboxValue(prefix, got.toolbox);
+        if (damage_at) |at| try expectToolboxValueBefore(alloc, prefix, got.toolbox, at);
+    }
+}
+
+fn expectStreamedValueBefore(json: []const u8, value: ?[]const u8, damage_at: usize) !void {
+    const slice = value orelse return;
+    const offset = @intFromPtr(slice.ptr) - @intFromPtr(json.ptr);
+    try std.testing.expect(offset + slice.len < damage_at);
+}
+
+/// The reader returns a value only once its closing quote has streamed in. So
+/// the value must be complete before the damage exactly when the reader, given
+/// the text cut at the damage, returns the same value. The copy is not in the
+/// text as written, because the text may space its colon.
+fn expectToolboxValueBefore(alloc: Allocator, json: []const u8, owned: ?[]const u8, damage_at: usize) !void {
+    const result = owned orelse return;
+    const before = try toolboxStreamedAction(alloc, json[0..@min(damage_at, json.len)]);
+    defer if (before) |bytes| alloc.free(bytes);
+    try std.testing.expectEqualStrings(result, before orelse return error.TestUnexpectedResult);
+}
+
+/// Whether `index` lies outside every string in `json`, so a closer there is structural.
+fn isStructuralStreamedByte(json: []const u8, index: usize) bool {
+    var in_string = false;
+    var escaped = false;
+    for (json[0..index]) |byte| {
+        if (escaped) {
+            escaped = false;
+        } else if (in_string and byte == '\\') {
+            escaped = true;
+        } else if (byte == '"') {
+            in_string = !in_string;
+        }
+    }
+    return !in_string;
+}
+
+fn expectSafeStreamedValue(json: []const u8, value: ?[]const u8) !void {
+    const slice = value orelse return;
+    const start = @intFromPtr(json.ptr);
+    const at = @intFromPtr(slice.ptr);
+    try std.testing.expect(at >= start and at + slice.len <= start + json.len);
+    try std.testing.expect(std.mem.findAny(u8, slice, "\"\\") == null);
+}
+
+/// The toolbox reader's copy is `{"key":"value"}`, so the value is what sits
+/// between `:"` and the closing `"}`.
+fn expectSafeToolboxValue(json: []const u8, owned: ?[]const u8) !void {
+    const result = owned orelse return;
+    const start = (std.mem.find(u8, result, ":\"") orelse return error.TestUnexpectedResult) + 2;
+    const value = result[start .. result.len - 2];
+    try std.testing.expect(std.mem.find(u8, json, value) != null);
+    try std.testing.expect(std.mem.findAny(u8, value, "\"\\") == null);
+}
+
+/// Damages `text` once: flips one closer to the other kind, deletes one byte,
+/// or inserts one byte. The result goes in `out`. Returns the index of a flipped
+/// closer that sits outside every string, or null.
+fn damageStreamedArguments(alloc: Allocator, tape: *StreamedTape, text: []const u8, out: *std.ArrayList(u8)) !?usize {
+    try out.appendSlice(alloc, text);
+    if (out.items.len == 0) return null;
+    switch (tape.pick(3)) {
+        0 => return flipStreamedCloser(out.items, tape),
+        1 => _ = out.orderedRemove(tape.pick(out.items.len)),
+        else => try out.insert(alloc, tape.pick(out.items.len + 1), streamed_insert_bytes[tape.pick(streamed_insert_bytes.len)]),
+    }
+    return null;
+}
+
+fn flipStreamedCloser(bytes: []u8, tape: *StreamedTape) ?usize {
+    var closers: usize = 0;
+    for (bytes) |byte| {
+        if (byte == '}' or byte == ']') closers += 1;
+    }
+    if (closers == 0) return null;
+    var pick = tape.pick(closers);
+    for (bytes, 0..) |*byte, index| {
+        if (byte.* != '}' and byte.* != ']') continue;
+        if (pick == 0) {
+            const structural = isStructuralStreamedByte(bytes, index);
+            byte.* = if (byte.* == '}') ']' else '}';
+            return if (structural) index else null;
+        }
+        pick -= 1;
+    }
+    return null;
+}
+
+/// The raw fuzz bytes are no call, so no value is expected. Each reader may
+/// return only a safe slice of them.
+fn checkRawStreamedArguments(alloc: Allocator, bytes: []const u8) !void {
+    var got = try readStreamedReadings(alloc, bytes);
+    defer got.deinit(alloc);
+    for ([_]?[]const u8{ got.agent, got.action, got.path, got.query, got.url, got.run_path, got.run_url }) |value| {
+        try expectSafeStreamedValue(bytes, value);
+    }
+    try expectSafeToolboxValue(bytes, got.toolbox);
+}
+
+fn fuzzStreamedArguments(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [1024]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var tape: StreamedTape = .{ .bytes = buffer[0..len] };
+    const alloc = std.testing.allocator;
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    try writeStreamedArguments(alloc, &text, &tape);
+    try checkStreamedArguments(alloc, text.items);
+    try checkRawStreamedArguments(alloc, buffer[0..len]);
+    if (tape.pick(4) != 0) return;
+    var damaged: std.ArrayList(u8) = .empty;
+    defer damaged.deinit(alloc);
+    const damage_at = try damageStreamedArguments(alloc, &tape, text.items, &damaged);
+    try checkDamagedStreamedArguments(alloc, damaged.items, damage_at);
+}
+
+test "a streaming call's row shows only a value the whole call will have, for fuzzed arguments" {
+    try std.testing.fuzz({}, fuzzStreamedArguments, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09",
+            "\x05\x02\x07\x01\x03\x00\x06\x01\x02\x09\x08\x04",
+        }) ++ @import("fuzz_corpus").tool_streamed_arguments.*),
+    });
+}
+
+test "every saved input of the tool_streamed_arguments fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").tool_streamed_arguments);
 }
 
 test "subagent rows name the subagents a call concerns when their host listed them" {
@@ -830,11 +1324,27 @@ pub const RunCommandActivity = struct {
     compatibility_tool: ?*const tool_dispatch.Tool,
 };
 
-/// fx's own web search, or a provider's that a row counts as one: OpenAI's
-/// `web_search_preview` and Google's `google_search`. A provider's search
-/// under its own name, such as `exa_search`, is `isProviderSearchAlias`.
+/// fx's own web search, or a provider's: OpenAI's `web_search_preview`,
+/// Google's `google_search`, and a search under the provider's own name,
+/// such as `exa_search` (`isProviderSearchAlias`).
 pub fn isWebSearchName(name: []const u8) bool {
-    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search");
+    return std.mem.eql(u8, name, "web_search") or std.mem.eql(u8, name, "web_search_preview") or std.mem.eql(u8, name, "google_search") or
+        isProviderSearchAlias(name);
+}
+
+/// The argument in which each web search names the sites it keeps to. fx
+/// does not know the words Perplexity and Parallel take sites in from a
+/// model, only the ones it sends them itself, so their searches name none.
+const web_search_site_arguments = [_]struct { tool: []const u8, argument: []const u8 }{
+    .{ .tool = "web_search", .argument = "allowed_domains" },
+    .{ .tool = "exa_search", .argument = "include_domains" },
+};
+
+/// The argument in which the web search `name` names the sites it keeps to,
+/// or null for a search whose sites fx cannot name.
+pub fn webSearchSiteArgument(name: []const u8) ?[]const u8 {
+    for (web_search_site_arguments) |entry| if (std.mem.eql(u8, entry.tool, name)) return entry.argument;
+    return null;
 }
 
 pub fn isProviderSearchAlias(name: []const u8) bool {
@@ -1446,15 +1956,22 @@ pub fn formatPermissionLabel(alloc: Allocator, registry: tool_dispatch.Registry,
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
-pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) ![]const u8 {
+/// A writer that cannot grow is out of memory, not a write failure.
+pub fn formatWebSearchActionDetail(alloc: Allocator, args: std.json.ObjectMap) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
+    writeWebSearchActionDetail(&out.writer, args) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return try out.toOwnedSlice();
+}
+
+fn writeWebSearchActionDetail(writer: *std.Io.Writer, args: std.json.ObjectMap) std.Io.Writer.Error!void {
     var label_buf: [160]u8 = undefined;
     const query = tool_args.optionalStringArg(args, "query") orelse "web";
-    try out.writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
-    try appendWebSearchDomains(&out.writer, "allowed", args.get("allowed_domains"));
-    try appendWebSearchDomains(&out.writer, "blocked", args.get("blocked_domains"));
-    return try out.toOwnedSlice();
+    try writer.writeAll(text_utils.clippedLabel(&label_buf, query, 120));
+    try appendWebSearchDomains(writer, "allowed", args.get("allowed_domains"));
+    try appendWebSearchDomains(writer, "blocked", args.get("blocked_domains"));
 }
 
 /// The caller owns the returned allocation and must free it with `alloc`.
@@ -2241,6 +2758,18 @@ test "tool presentation frees all formatted output with a normal allocator" {
     const detail = try formatWebSearchActionDetail(alloc, parsed.value.object);
     defer alloc.free(detail);
     try std.testing.expectEqualStrings("current Zig release | blocked: spam.example", detail);
+}
+
+fn formatWebSearchActionDetailForSweep(alloc: Allocator, args: std.json.ObjectMap) !void {
+    const detail = try formatWebSearchActionDetail(alloc, args);
+    alloc.free(detail);
+}
+
+test "FXC-2427: formatWebSearchActionDetail reports OutOfMemory when its writer cannot allocate" {
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, "{\"query\":\"current Zig release\",\"blocked_domains\":[\"spam.example\"]}", .{});
+    defer parsed.deinit();
+    // Every allocation fails in turn, and nothing leaks.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, formatWebSearchActionDetailForSweep, .{parsed.value.object});
 }
 
 fn expectContains(text: []const u8, needle: []const u8) !void {

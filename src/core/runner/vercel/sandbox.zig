@@ -2566,10 +2566,18 @@ test "a sandbox answer parses or is refused, and a parsed size and session id ar
     });
 }
 
+test "every saved input of the vercel_sandbox_answer fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_sandbox_answer);
+}
+
 test "sandbox.json, manifest.json, the journal and a pending record parse or are refused, and a parsed one writes back to the same records, on fuzzed bytes" {
     try std.testing.fuzz({}, fuzzStateFiles, .{
         .corpus = &@import("fuzz_corpus").vercel_state_files.*,
     });
+}
+
+test "every saved input of the vercel_state_files fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_state_files);
 }
 
 test "a journal of three records and a torn fourth folds into the manifest at the next start, then is removed (V9)" {

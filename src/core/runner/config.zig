@@ -1021,6 +1021,10 @@ test "a remote section parses or is refused on fuzzed bytes, and a parsed remote
     });
 }
 
+test "every saved input of the vercel_config_remote fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vercel_config_remote);
+}
+
 test "a full config uses every key" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();

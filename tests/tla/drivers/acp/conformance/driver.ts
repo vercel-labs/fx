@@ -24,7 +24,7 @@
 // No live model calls: every fx process gets an environment written out in
 // full, with a fake key and the fake Gateway's URLs, and each run checks the
 // fake Gateway saw its requests.
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -40,6 +40,8 @@ import {
   type OutputFrame,
   type StopObservation,
 } from "./trace";
+
+type ParseCompleteJsonlLines = (text: string) => any[];
 
 type Gateway = { baseUrl: string; chatUrl: string; requests: unknown[]; stop: () => void };
 type Helpers = {
@@ -125,6 +127,17 @@ async function startSession(acp: Acp, run: Run, mode: string): Promise<{ session
   return { sessionId, configOptions: created.result.configOptions };
 }
 
+/// The turn ends a native session's v2 log holds after the process exits:
+/// the interrupted turns' reasons, and how many turns it superseded.
+function savedTurnEnds(run: Run, sessionId: string, parseCompleteJsonlLines: ParseCompleteJsonlLines): { ends: string[]; superseded: number } {
+  const text = readFileSync(join(run.home, ".fx", "sessions", "v2", sessionId, "log.jsonl"), "utf8");
+  const lines = parseCompleteJsonlLines(text);
+  return {
+    ends: lines.filter((line) => line.kind === "turn_interrupted").map((line) => line.reason),
+    superseded: lines.filter((line) => line.type === "superseded").length,
+  };
+}
+
 function requireGatewayRequests(gateway: Gateway, minimum: number, what: string) {
   if (gateway.requests.length < minimum) {
     throw new Error(`${what}: the fake Gateway saw ${gateway.requests.length} requests, expected at least ${minimum}`);
@@ -143,7 +156,7 @@ function deferred() {
 const shellCall = (helpers: Helpers, id: string) =>
   helpers.fakeGatewayToolCall(id, "shell", { request: { action: "run", command: "echo one", yield_time_ms: 30_000 } });
 
-async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObservation[]> {
+async function stopReasons(fxBin: string, helpers: Helpers, parseCompleteJsonlLines: ParseCompleteJsonlLines): Promise<StopObservation[]> {
   const observations: StopObservation[] = [];
   const lengthReply = () => helpers.fakeGatewaySse([
     { type: "text-delta", id: "answer_1", delta: "Cut short" },
@@ -163,7 +176,7 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
     name: string,
     cause: string,
     replies: unknown[],
-    options: { steps?: number; mode?: string; probe?: boolean; keeps?: string[] } = {},
+    options: { steps?: number; mode?: string; probe?: boolean; keeps?: string[]; checkLog?: boolean } = {},
   ) => {
     const run = makeRun(`fx-acp-conf-${name}-`);
     const gateway = helpers.startFakeGateway(replies);
@@ -189,6 +202,14 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
         else throw new Error(`${name}: the next request holds only part of the turn: ${JSON.stringify(held)}`);
       }
       observations.push({ cause, response: "prompt", wire: String(answer.result.stopReason), history });
+      if (options.checkLog) {
+        // A clean exit writes the session's log, so the refused turn's end is read after it.
+        await acp.close();
+        const saved = savedTurnEnds(run, sessionId, parseCompleteJsonlLines);
+        if (JSON.stringify(saved.ends) !== JSON.stringify(["failed"]) || saved.superseded !== 1) {
+          throw new Error(`${name}: the session log ends the refused turn as ${JSON.stringify(saved.ends)} with ${saved.superseded} superseded; expected [\"failed\"] and 1`);
+        }
+      }
     } finally {
       await acp.close();
       gateway.stop();
@@ -200,6 +221,9 @@ async function stopReasons(fxBin: string, helpers: Helpers): Promise<StopObserva
   // cut reply in a row ends the turn length-limited (output_limit.zig decide).
   await single("length", "length_limit", [lengthReply(), lengthReply(), lengthReply()]);
   await single("auth", "dropped_failure", [unauthorized(), helpers.fakeGatewayFinalText("Next.")], { probe: true });
+  // No next prompt: a second prompt in the same process would supersede the
+  // refused turn itself. The turn must end in the session log at the clean exit.
+  await single("auth-log", "dropped_failure", [unauthorized()], { checkLog: true });
   // The step limit of two ends the turn after its second model request, and
   // the next prompt carries on from where it stopped.
   await single(
@@ -639,6 +663,7 @@ async function main() {
   writeJson(join(reportDir, "manifest.json"), manifest);
 
   const helpers = await import(join(worktree, "tests", "e2e", "tmux-helpers.ts")) as Helpers;
+  const { parseCompleteJsonlLines } = await import(join(worktree, "tests", "e2e", "saved-sessions.ts")) as { parseCompleteJsonlLines: ParseCompleteJsonlLines };
   const results: Array<{ name: string; verdict: string; length: number; error?: string }> = [];
   const check = async (name: string, model: "stop" | "options" | "output", observe: () => Promise<any>) => {
     let trace: any = null;
@@ -656,7 +681,7 @@ async function main() {
     return trace;
   };
 
-  const stop = await check("stop-reasons", "stop", () => stopReasons(fxBin, helpers));
+  const stop = await check("stop-reasons", "stop", () => stopReasons(fxBin, helpers, parseCompleteJsonlLines));
   const options = await check("config-options", "options", () => configOptions(fxBin, helpers));
   let firstOutput: any = null;
   for (const plan of [...DIRECTED_OUTPUT, ...randomOutputPlans(randomCount, seed)]) {
