@@ -282,6 +282,28 @@ pub fn stopsTurn(crashes: u8) bool {
     return crashes >= crash_loop_after;
 }
 
+/// How a turn's last run ended, as its host read it back.
+pub const Stop = enum {
+    /// fx died with the turn running: a crash or a kill.
+    crash,
+    /// fx closed the turn: SIGHUP, SIGTERM, a terminal hang-up, or a host
+    /// that cut the turn off at its own deadline.
+    close,
+    /// fx stopped the turn between steps for its host's restart.
+    yield,
+};
+
+/// The turn's abrupt deaths after `stop`, from the `before` it counted until
+/// then: a crash is one more, and a close or a yield is none. Every host
+/// counts with this, so the guard reads one count (`stopsTurn`,
+/// `tests/tla/recovery/Resume.tla` CrashLoopStops). Saturates at the byte.
+pub fn crashesAfter(before: u8, stop: Stop) u8 {
+    return switch (stop) {
+        .crash => before +| 1,
+        .close, .yield => before,
+    };
+}
+
 /// Resends of a blocked reply in a row before the request needs the user
 /// (`tests/tla/recovery/Recovery.tla` FilterBounded).
 const content_filter_resends: u8 = 3;
@@ -1680,6 +1702,15 @@ test "a request that continues a turn stopped for a restart shows nothing and ke
     try testing.expect(again.send != null);
     try testing.expect(again.status == null);
     try testing.expectEqual(attempt, state.attempt);
+}
+
+test "a crash counts one more death, a close or a yield none, and the count saturates" {
+    try std.testing.expectEqual(@as(u8, 1), crashesAfter(0, .crash));
+    try std.testing.expectEqual(@as(u8, 3), crashesAfter(2, .crash));
+    try std.testing.expect(stopsTurn(crashesAfter(2, .crash)));
+    try std.testing.expectEqual(@as(u8, 2), crashesAfter(2, .close));
+    try std.testing.expectEqual(@as(u8, 2), crashesAfter(2, .yield));
+    try std.testing.expectEqual(@as(u8, 255), crashesAfter(255, .crash));
 }
 
 test "three crashes end a request as a crash loop, with a record, without one, and when continued" {

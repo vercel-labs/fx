@@ -194,14 +194,6 @@ test "a libfx prompt holds at most its limit of images and image bytes" {
     try std.testing.expect(!fitsLibfxPrompt(&over));
 }
 
-/// The abrupt deaths a journal resume counts for its turn: the death it
-/// resumes from, unless the turn yielded or its host stopped it, saturating at
-/// the count's byte.
-fn journalResumeCrashes(pending_crashes: u8, yielded: bool, host_stopped: bool) u8 {
-    if (yielded or host_stopped) return pending_crashes;
-    return pending_crashes +| 1;
-}
-
 fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
     return switch (err) {
         error.ModelImageCapabilityUnavailable,
@@ -1935,8 +1927,9 @@ pub fn handlePromptWithInputId(
         recovery_checkpoint = try libfx_journal.resumeCheckpoint(alloc, pending, inputs, journal.pending_resume_yielded);
         const answered_step = journal.pending_resume_answered;
         const yielded_turn = journal.pending_resume_yielded;
-        // The host stopped the turn itself, as a close, so that stop is not a death.
-        const crashes = journalResumeCrashes(journal.pending_resume_crashes, yielded_turn, prompt_input.host_stopped);
+        // A host that stopped the turn itself closed it, so that stop is not a death.
+        const stop: recovery_rules.Stop = if (yielded_turn) .yield else if (prompt_input.host_stopped) .close else .crash;
+        const crashes = recovery_rules.crashesAfter(journal.pending_resume_crashes, stop);
         {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -5853,14 +5846,6 @@ test "mapToolKind maps common tools" {
     try std.testing.expectEqual(acp_types.ToolCallKind.search, mapToolKind("exa_search"));
     try std.testing.expectEqual(acp_types.ToolCallKind.execute, mapToolKind("run_command"));
     try std.testing.expectEqual(acp_types.ToolCallKind.other, mapToolKind("unknown_tool"));
-}
-
-test "a journal resume's crash count adds the death it resumes from unless the turn yielded or its host stopped it, and saturates" {
-    try std.testing.expectEqual(@as(u8, 1), journalResumeCrashes(0, false, false));
-    try std.testing.expectEqual(@as(u8, 3), journalResumeCrashes(2, false, false));
-    try std.testing.expectEqual(@as(u8, 2), journalResumeCrashes(2, true, false));
-    try std.testing.expectEqual(@as(u8, 2), journalResumeCrashes(2, false, true));
-    try std.testing.expectEqual(@as(u8, 255), journalResumeCrashes(255, false, false));
 }
 
 test "ACP ends a turn stopped at the crash-loop guard with the notice and its code" {

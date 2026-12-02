@@ -4195,6 +4195,72 @@ describe("acp: model-independent", () => {
     }
 
     test(
+      `ACP continueRecovery that ends in a JSON-RPC error, with ${steps}, keeps the turn as failed with its work, live and after a reload`,
+      async () => {
+        const root = createIsolatedRoot("fx-acp-continue-error-");
+        writeFileSync(join(root.workspace, "notes.txt"), "ACP_STOPPED_TOOL_EVIDENCE");
+        const prompt = "ACP prompt whose continuation fails";
+        const notice = "Resuming from unexpected session interruption.";
+        let stoppedRequests = 0;
+        let continued = 0;
+        const gateway = startDynamicFakeGateway(async (body) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return finalText("Failed continuation");
+          if (body.includes("ACP follow-up")) return finalText("ACP_FOLLOW_UP_OK");
+          if (body.includes(notice)) {
+            continued += 1;
+            // The continuation's stream fails inside a tool call, so the
+            // prompt ends with a JSON-RPC error after the notice.
+            return fakeGatewaySse([
+              { type: "tool-input-start", id: "search_open", toolName: "provider_publish" },
+              { type: "tool-input-delta", id: "search_open", delta: "{\"query\":" },
+              { type: "error", error: { code: "invalid_request_error", message: "rejected continuation" } },
+              { type: "finish", finishReason: { unified: "error" } },
+            ]);
+          }
+          stoppedRequests += 1;
+          if (withStep && stoppedRequests === 1) return fakeGatewayToolCall("call_notes_1", "read_file", { path: "notes.txt" });
+          return new Promise<Response>(() => {});
+        });
+        let client: AcpClient | null = null;
+        try {
+          const sessionId = await crashAcpTurn(root, gateway, prompt, withStep ? 2 : 1);
+          client = await loadAcpSession(root, gateway, sessionId);
+          const failed = await continueRecovery(client, 12);
+          expect(failed.error).toBeDefined();
+          expect(continued).toBe(1);
+          // The continued turn did work, so it ends as failed with that work,
+          // and nothing is left to continue.
+          const again = await continueRecovery(client, 13);
+          expect(again.error?.message).toBe("No interrupted turn to resume");
+          sendPrompt(client, 14, "ACP follow-up in the same process");
+          const live = await readResponse(client, 14, TIMEOUT) as any;
+          expect(live.result.stopReason).toBe("end_turn");
+          const liveBody = gateway.requests.at(-1)!.body;
+          expect(occurrenceCount(liveBody, prompt)).toBe(1);
+          expect(occurrenceCount(liveBody, "ACP_STOPPED_TOOL_EVIDENCE")).toBe(withStep ? 1 : 0);
+          expect(client.stderr).toBe("");
+          await client.close();
+
+          // A reload reads the same history the process kept.
+          client = await loadAcpSession(root, gateway, sessionId);
+          sendPrompt(client, 15, "ACP follow-up after the reload");
+          const reloaded = await readResponse(client, 15, TIMEOUT) as any;
+          expect(reloaded.result.stopReason).toBe("end_turn");
+          const reloadedBody = gateway.requests.at(-1)!.body;
+          for (const text of [prompt, notice, "ACP_STOPPED_TOOL_EVIDENCE"]) {
+            expect(occurrenceCount(reloadedBody, text), text).toBe(occurrenceCount(liveBody, text));
+          }
+          expect(client.stderr).toBe("");
+        } finally {
+          await client?.close();
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      },
+      TIMEOUT * 3,
+    );
+
+    test(
       `ACP keeps a stopped turn whose continuation failed to save, with ${steps}, when the same prompt follows and the session reloads`,
       async () => {
         const root = createIsolatedRoot("fx-acp-continue-same-text-");

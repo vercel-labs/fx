@@ -3831,10 +3831,12 @@ pub const Session = struct {
         }
         if (!has_prompt) return null;
         found.yielded = yield_scan.yielded();
-        // A crash ends the turn one death further on. A close or a yield does
-        // not: a close marks the turn, or saves its request clean.
+        // A close marks the turn, or saves its request clean; a closed
+        // window ends it as closed.
         const clean_close = if (found.record) |record| recovery_rules.closedCleanly(record) else false;
-        if (stopped.?.reason == .crash and !found.yielded and !marked_closed and !clean_close) found.crashes +|= 1;
+        const closed = stopped.?.reason == .closed or marked_closed or clean_close;
+        const stop: recovery_rules.Stop = if (found.yielded) .yield else if (closed) .close else .crash;
+        found.crashes = recovery_rules.crashesAfter(found.crashes, stop);
         return found;
     }
 
