@@ -170,10 +170,12 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     };
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
-        std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
-            std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
-            return failure;
-        };
+        // `expectEqualStrings` would print both texts raw, and some cases hold control bytes (R4.6).
+        if (!std.mem.eql(u8, case.shown, shown)) {
+            const preview = @import("fuzz_seed").preview;
+            std.debug.print("name: \"{f}\"\nexpected: \"{f}\"\nshown: \"{f}\"\n", .{ preview(case.name), preview(case.shown), preview(shown) });
+            return error.TestExpectedEqual;
+        }
         if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     }
 
@@ -183,7 +185,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     @memset(long, 'a');
     const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
-    try std.testing.expectEqualStrings(long, long_shown[prefix.len..]);
+    try std.testing.expect(std.mem.eql(u8, long, long_shown[prefix.len..]));
     @memset(long, 0x1b);
     const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
     try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
