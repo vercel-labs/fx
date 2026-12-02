@@ -271,6 +271,7 @@ fn traceRetainedTranscriptChanges(
     movement: *const terminal_diff.PreparedTerminalMovement,
     options: *const BuildFrameOptions,
 ) void {
+    if (options.trace_counters == null and !debug_trace.isScopeEnabled("frame_diff")) return;
     switch (options.transcript_body) {
         .paint => return,
         .retain => |retained| {
