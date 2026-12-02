@@ -715,6 +715,23 @@ class UnitTestShardTests(unittest.TestCase):
             reachable = shards._reachable_zig_files(src, "core/a.zig")
         self.assertEqual({"core/a.zig"}, reachable)
 
+    def test_an_escaped_import_path_is_followed_and_a_non_zig_one_is_not(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const b = @import("\\x62.zig");\nconst d = @embedFile("data.txt");\nconst e = @import("data.txt");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            write_zig(src, "core/data.txt", "data\n")
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
+    def test_an_import_path_that_names_no_file_is_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp) / "src"
+            write_zig(src, "core/a.zig", 'const n = @import("b\\x00.zig");\nconst s = @import("\\u{D800}.zig");\nconst b = @import("b.zig");\ntest "a" {}\n')
+            write_zig(src, "core/b.zig", 'test "b" {}\n')
+            reachable = shards._reachable_zig_files(src, "core/a.zig")
+        self.assertEqual({"core/a.zig", "core/b.zig"}, reachable)
+
     def test_a_double_slash_inside_a_string_does_not_hide_an_import(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             src = pathlib.Path(tmp) / "src"

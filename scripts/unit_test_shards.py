@@ -312,8 +312,14 @@ def _reachable_zig_files(src: pathlib.Path, root_rel: str) -> set[str]:
         for _, rel in import_paths(current.read_text(encoding="utf-8", errors="replace")):
             if not rel.endswith(".zig"):
                 continue
-            target = (current.parent / rel).resolve()
-            if target not in seen and target.is_file():
+            try:
+                target = (current.parent / rel).resolve()
+                found = target not in seen and target.is_file()
+            except (OSError, ValueError):
+                # A path with a NUL or a lone surrogate names no file; Zig
+                # rejects it too.
+                continue
+            if found:
                 queue.append(target)
     return reachable
 
