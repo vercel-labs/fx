@@ -831,6 +831,45 @@ describe("fx ask presentation", () => {
   );
 
   test.skipIf(!tmuxAvailable())(
+    "TTY stdout names a session's interact and stop by the program the session runs, not its secret",
+    async () => {
+      // A background command with a secret before it, longer than a row, then
+      // an interact and a stop on its session: their status lines name the
+      // session's launch command, and the rows name its program, as the TUI's
+      // do.
+      const secret = "FAKEVALUE" + "1234567890".repeat(5);
+      const root = createRoot();
+      const gateway = startFakeGateway([
+        fakeGatewayToolCall("start_sleep", "shell", { action: "run", command: `API_KEY=${secret} sleep 30`, yield_time_ms: 500 }),
+        fakeGatewayToolCall("check_sleep", "shell", { action: "interact", session_id: "shell-1", yield_time_ms: 200 }),
+        fakeGatewayToolCall("stop_sleep", "shell", { action: "stop", session_id: "shell-1" }),
+        fakeGatewayFinalText("The sleep is stopped."),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        isolated: true,
+        cmd: terminalCommand(["ask", "--yolo", "--no-save", "Start a sleep, then stop it."]),
+        cwd: root.workspace,
+        env: gatewayEnv(root.home, gateway),
+        width: 100,
+        height: 40,
+        remainOnExit: true,
+      });
+      sessions.push(session);
+      await session.waitForText("__FX_EXIT_0__", TIMEOUT);
+      const scrollback = await session.captureFullScrollback();
+      const rows = scrollback
+        .split("\n")
+        .map((line) => line.trimEnd())
+        .filter((line) => /^[●├└] /.test(line));
+      // The interact and the stop act on one session, so one row counts them.
+      expect(rows).toEqual(["● Ran a command ✓", "├ Still running: Running sleep", "└ Stopping sleep · 2 calls"]);
+      expect(scrollback).not.toContain("FAKEVALUE");
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
     "ask in a terminal stream error after a partial line keeps the committed text once",
     async () => {
       const root = createRoot();
