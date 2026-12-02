@@ -613,9 +613,10 @@ const ActivePrompt = struct {
     /// when the sender has left.
     usage_shown: bool = false,
     delivery_shown: bool = false,
-    /// Whether the sender listed `sh.fx/keepTurnOnDisconnect` when the turn
-    /// started. Such a turn finishes and is saved when the last client leaves,
-    /// even if that client did not list it.
+    /// Whether the sender of the turn that runs listed `sh.fx/keepTurnOnDisconnect`.
+    /// Such a turn finishes and is saved when the last client leaves, even if that
+    /// client did not list it. `startNextTurn` sets it again for each turn this
+    /// record runs, since each has its own sender.
     keep_turn: bool = false,
     alloc: Allocator,
     msg: jsonrpc.Message,
@@ -2683,7 +2684,7 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
     if (!lastHolderOfEmpty(membership.session)) return removeMembershipAt(state, index);
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
     if (leave == .left) {
-        const keeps = membership.member.extensions.contains(.keep_turn_on_disconnect) or runningTurnKeeps(membership.session);
+        const keeps = keepsTurns(membership.member) or runningTurnKeeps(membership.session);
         // Each call takes the line lock first, with no other lock of the session held.
         if (!keeps and sessionPromptRunning(membership.session)) handleCancel(membership.session, false);
         traceLastInputEnd(membership.session, keeps);
@@ -3302,7 +3303,7 @@ fn runServer(
     while (sessionAt(&state, 0)) |session| {
         const own_member = ownMember(&state, session);
         if (isOnlyMember(session, own_member.connection_id)) {
-            const keeps = own_member.extensions.contains(.keep_turn_on_disconnect) or runningTurnKeeps(session);
+            const keeps = keepsTurns(own_member) or runningTurnKeeps(session);
             if (!keeps) handleCancel(session, false);
             traceLastInputEnd(session, keeps);
             if (!keeps) {
@@ -3314,6 +3315,12 @@ fn runServer(
         if (leaveMember(&state, session, .left)) releaseMembershipForSession(&state, session, .left);
     }
     endClientInput(&state);
+}
+
+/// Whether `member`'s client listed `sh.fx/keepTurnOnDisconnect`. Its prompts and steers record
+/// this as they arrive, so a turn they start keeps by it after the client has left.
+fn keepsTurns(member: *const Member) bool {
+    return member.extensions.contains(.keep_turn_on_disconnect);
 }
 
 /// Traces what the last member's input end did with the session's running turn: `keep=true` lets it
@@ -4869,7 +4876,7 @@ fn claimTurnLocked(state: *ServerState, alloc: Allocator, msg: *const jsonrpc.Me
         .permission_mode = session.permission_mode,
         .usage_shown = own_member.extensions.contains(.usage),
         .delivery_shown = own_member.extensions.contains(.prompt_delivery),
-        .keep_turn = own_member.extensions.contains(.keep_turn_on_disconnect),
+        .keep_turn = keepsTurns(own_member),
     };
     errdefer jsonrpc.freeMessage(alloc, &active.msg);
     session.turn_cancel.store(false, .seq_cst);
@@ -4966,7 +4973,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const accepted_id = recordSteerAcceptedLocked(session, text);
-        session.steering.enqueueRequestWithV2Id(state.alloc, text, id, own_member.connection_id, accepted_id) catch |err| {
+        session.steering.enqueueRequestWithV2Id(state.alloc, text, id, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |err| {
             if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
             break :enqueued err;
         };
@@ -4989,7 +4996,7 @@ fn deliverSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?js
 fn deliverLateSteerLocked(state: *ServerState, session: *ActiveSessionState, id: ?jsonrpc.RequestId, text: []const u8) !DeliveryOutcome {
     const own_member = ownMember(state, session);
     const accepted_id = recordWaitingAcceptedLocked(session, "late_steer", text);
-    session.waiting_prompts.addLateLocked(state.alloc, text, id.?, own_member.connection_id, accepted_id) catch |late_err| {
+    session.waiting_prompts.addLateLocked(state.alloc, text, id.?, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |late_err| {
         if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
         switch (late_err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -5071,7 +5078,7 @@ fn deliverQueueLocked(state: *ServerState, session: *ActiveSessionState, queued:
     // AcpSessionReaders Deliver: the queued prompt touches the session, not a turn it holds.
     const own_member = ownMember(state, session);
     const accepted_id = recordWaitingAcceptedLocked(session, "queued_prompt", text);
-    session.waiting_prompts.addQueuedLocked(state.alloc, queued.*.?, own_member.connection_id, accepted_id) catch |err| {
+    session.waiting_prompts.addQueuedLocked(state.alloc, queued.*.?, own_member.connection_id, keepsTurns(own_member), accepted_id) catch |err| {
         if (accepted_id) |input_id| recordInputWithdrawnLocked(session, input_id);
         switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -6147,13 +6154,18 @@ fn traceNoReplacement(steer_count: usize, err: anyerror) ?u64 {
 
 /// Makes what waits the running prompt's next turn: a queued prompt as the
 /// client sent it, or the late steers as one prompt of their text blocks,
-/// answered by request id. On success `waiting` keeps only the steers, which
+/// answered by request id. The turn's sender is the prompt's client, or the
+/// first steer's, and the turn keeps by that sender's keep, recorded as its
+/// input arrived, not by the keep of the turn before it (`ActivePrompt.keep_turn`;
+/// `tests/tla/acp/AcpSessionStaysOpen.tla` LastLeaveStopsUnkeptTurn and
+/// LastInputEndKeepsKeptTurn). On success `waiting` keeps only the steers, which
 /// the caller shows as they start the turn.
 fn startNextTurn(active: *ActivePrompt, session: *ActiveSessionState, waiting: *prompt_line.Next) !void {
     switch (waiting.*) {
         .prompt => |queued| {
             active.msg = try cloneMessage(active.alloc, &queued.msg);
             active.from = queued.from;
+            active.keep_turn = queued.keep_turn;
             active.group_ids = &.{};
         },
         .steers => |steers| {
@@ -6185,6 +6197,7 @@ fn startNextTurn(active: *ActivePrompt, session: *ActiveSessionState, waiting: *
             msg.params_raw = try params.toOwnedSlice();
             active.msg = msg;
             active.from = steers.items[0].from;
+            active.keep_turn = steers.items[0].keep_turn;
             active.group_ids = senders;
         },
     }
@@ -13437,6 +13450,83 @@ test "a follower's prompt queued behind the owner's turn reaches the owner's cli
 
     giveBackClaim(pair.session, running);
     turn = null;
+}
+
+test "a queued prompt's turn keeps by its own sender's keep, not by the keep of the turn before it" {
+    const alloc = std.testing.allocator;
+    for ([_]bool{ true, false }) |owner_keeps| {
+        var pair: CancelPair = undefined;
+        try pair.open(alloc);
+        defer pair.close();
+        const keep_set: sh_fx.Set = .initMany(&.{.keep_turn_on_disconnect});
+        const no_keep: sh_fx.Set = .initMany(&.{});
+        ownMember(&pair.state, pair.session).extensions = if (owner_keeps) keep_set else no_keep;
+        ownMember(&pair.follower, pair.session).extensions = if (owner_keeps) no_keep else keep_set;
+
+        const owner_msg = sessionPromptTestMessage(1);
+        var turn: ?*ActivePrompt = null;
+        defer if (turn) |claimed| giveBackClaim(pair.session, claimed);
+        switch (try decideSessionPrompt(&pair.state, alloc, &owner_msg, pair.session)) {
+            .claimed => |claimed| turn = claimed,
+            else => return error.TestUnexpectedResult,
+        }
+        const running = turn orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(owner_keeps, running.keep_turn);
+
+        const follower_msg = jsonrpc.Message{ .id = .{ .integer = 4 }, .method = "session/prompt", .params_raw = queue_session_prompt_params };
+        switch (try decideSessionPrompt(&pair.follower, alloc, &follower_msg, pair.session)) {
+            .delivered => |outcome| switch (outcome) {
+                .queued => {},
+                else => return error.TestUnexpectedResult,
+            },
+            else => return error.TestUnexpectedResult,
+        }
+
+        // The owner's turn ends, and the follower's queued prompt is taken to run next, as the worker does.
+        var taken = blk: {
+            pair.session.waiting_prompts.lock();
+            defer pair.session.waiting_prompts.unlock();
+            break :blk pair.session.waiting_prompts.takeNextLocked() orelse return error.TestUnexpectedResult;
+        };
+        defer taken.deinit(alloc);
+        var ended = running.msg;
+        running.msg = .{};
+        defer jsonrpc.freeMessage(alloc, &ended);
+        try startNextTurn(running, pair.session, &taken);
+        try std.testing.expectEqual(pair.follower.connection_id, running.from);
+        try std.testing.expectEqual(!owner_keeps, running.keep_turn);
+
+        giveBackClaim(pair.session, running);
+        turn = null;
+    }
+}
+
+test "a turn that late steers start keeps by its first steer's sender" {
+    const alloc = std.testing.allocator;
+    var line: prompt_line.Line = .{};
+    defer line.deinit(alloc);
+    var session_id = "keep-steers".*;
+    var session: ActiveSessionState = undefined;
+    session.session_id = &session_id;
+    for ([_]bool{ true, false }) |first_keeps| {
+        line.lock();
+        try line.addLateLocked(alloc, "first steer", .{ .integer = 7 }, 2, first_keeps, null);
+        try line.addLateLocked(alloc, "second steer", .{ .integer = 8 }, 3, !first_keeps, null);
+        var taken = line.takeNextLocked() orelse {
+            line.unlock();
+            return error.TestUnexpectedResult;
+        };
+        line.unlock();
+        defer taken.deinit(alloc);
+        var active: ActivePrompt = .{ .host = undefined, .session = &session, .alloc = alloc, .msg = .{}, .mode = "", .permission_mode = .auto, .keep_turn = !first_keeps };
+        try startNextTurn(&active, &session, &taken);
+        defer {
+            jsonrpc.freeMessage(alloc, &active.msg);
+            freeSenderGroup(alloc, active.group_ids);
+        }
+        try std.testing.expectEqual(@as(ConnectionId, 2), active.from);
+        try std.testing.expectEqual(first_keeps, active.keep_turn);
+    }
 }
 
 test "an image in a prompt reaches the other client as a replay sends it" {
