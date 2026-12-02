@@ -28,10 +28,11 @@ const crc_field = ",\"crc\":\"";
 /// `,"crc":"` plus 8 hex digits plus `"}` plus the newline.
 const crc_suffix_len = crc_field.len + 8 + "\"}\n".len;
 
-/// CRC32C (Castagnoli, reflected, polynomial 0x82F63B78), the same values
-/// as `std.hash.crc.Crc32Iscsi`, computed eight bytes per step with eight
-/// tables instead of one byte per step ("slicing by 8"). Every line of a
-/// resume and every page read is checked, so this is on the hot path.
+/// CRC32C (Castagnoli, reflected, polynomial 0x82F63B78), matching
+/// `std.hash.crc.Crc32Iscsi`. Uses ARMv8 `crc32cx`/`crc32cb` instructions on
+/// aarch64 targets with the `crc` feature and an eight-table path ("slicing by
+/// 8") on other targets. Every line of a resume and every page read is
+/// checked, so this is on the hot path.
 pub fn crc32c(bytes: []const u8) u32 {
     if (comptime builtin.target.cpu.arch == .aarch64 and std.Target.aarch64.featureSetHas(builtin.target.cpu.features, .crc)) {
         var c: u32 = 0xFFFF_FFFF;

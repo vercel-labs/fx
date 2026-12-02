@@ -69,15 +69,20 @@ pub const Column = struct {
     }
 };
 
+/// Cells between two columns of a borderless grid. `/trace` finds the pieces of
+/// a secret that a column wraps by splitting a row at every gap of
+/// `text_utils.column_gap_spaces` or more spaces, so this gap is at least that.
+pub const borderless_gap_cells: usize = 2;
+
 /// Cells the boxed frame takes around `count` columns: `│ ` before each, and
 /// ` │` after the last, so three per column and one more.
-pub fn boxedFrameCells(count: usize) usize {
+fn boxedFrameCells(count: usize) usize {
     return count * 3 + 1;
 }
 
 /// Cells between `count` borderless columns.
-pub fn borderlessGapCells(count: usize) usize {
-    return 2 * (count -| 1);
+fn borderlessGapCells(count: usize) usize {
+    return borderless_gap_cells * (count -| 1);
 }
 
 /// The first layout that keeps every column at its need within `cols`. Fills
@@ -328,7 +333,7 @@ fn cellWords(text: []const u8) CellWords {
 }
 
 /// The widest run of `text` that may not break, in cells (`CellWords.longest_piece`).
-pub fn longestPiece(text: []const u8) usize {
+fn longestPiece(text: []const u8) usize {
     return cellWords(text).longest_piece;
 }
 
@@ -447,6 +452,10 @@ test "a column keeps at least three cells unless its text is narrower" {
     try std.testing.expectEqual(@as(usize, 2), testColumn(2, 2).need());
     try std.testing.expectEqual(@as(usize, 16), testColumn(40, 40).need());
     try std.testing.expect(min_column_cells >= @import("../../core/shared/text_utils.zig").min_secret_cell_piece_bytes);
+}
+
+test "a borderless gap is at least the gap that /trace splits a row's cells at" {
+    try std.testing.expect(borderless_gap_cells >= @import("../../core/shared/text_utils.zig").column_gap_spaces);
 }
 
 test "longestPiece splits at spaces and after path marks, and keeps closing marks with the word" {

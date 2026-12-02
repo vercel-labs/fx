@@ -113,7 +113,7 @@ pub const Agent = struct {
     /// same bytes until the conversation is cleared, compactions included,
     /// whatever the skills and MCP servers do meanwhile
     /// (`tests/tla/toolbox/Toolbox.tla` MenuFixed). Owned by the agent, freed
-    /// with its allocator in `clearHistory`, `replaceHistory`, and `deinit`,
+    /// with its allocator in `clearHistory`, `restoreHistory`, and `deinit`,
     /// and kept across `dropHistory`.
     toolbox_menu: ToolboxMenu = .{},
 

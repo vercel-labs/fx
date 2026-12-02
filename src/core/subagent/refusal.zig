@@ -202,7 +202,7 @@ const instructions_rule = std.fmt.comptimePrint(
     .{domain.max_instructions_bytes},
 );
 const model_rule = std.fmt.comptimePrint(
-    "model must be 1 to {d} bytes of valid text with no NUL character. Leave the field out to use the default.",
+    "model must be 1 to {d} bytes of valid text with no control character and no space at either end. Leave the field out to use the default.",
     .{domain.max_model_bytes},
 );
 const effort_rule = std.fmt.comptimePrint(

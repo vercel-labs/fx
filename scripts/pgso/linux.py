@@ -245,7 +245,8 @@ def _readelf(toolchain: Toolchain, binary: pathlib.Path, log_path: pathlib.Path,
 
 def parse_elf_layout(headers: str, notes: str, sections: str) -> dict[str, object]:
     def field(label: str) -> str | None:
-        match = re.search(rf"^\s*{label}:\s+(.+)$", headers, re.MULTILINE)
+        # A label and its value stay on one line, as readelf prints them.
+        match = re.search(rf"^[ \t]*{label}:[ \t]+(.+)$", headers, re.MULTILINE)
         return match.group(1).strip() if match else None
 
     segments = []
