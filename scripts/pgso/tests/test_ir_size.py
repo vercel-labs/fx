@@ -357,6 +357,80 @@ class ZeroFilledCopyTests(LlvmCase):
         self.assertNotIn("llvm.memset", ir)
         self.assertIn("store i64 0, ptr %out, align 8", ir)
 
+    def test_zero_filled_copy_coalesces_nonzero_byte_array_runs(self) -> None:
+        url = b"https://ai-gateway.vercel.sh/v4/ai/language-model"
+        assert len(url) == 49
+        padded = url + b"\x00" * (512 - len(url))
+        ir_bytes = "".join(f"\\{b:02X}" if b < 32 or b >= 127 or b in (34, 92) else chr(b) for b in padded)
+        source = self.assemble(
+            "url_default",
+            f'@default = internal unnamed_addr constant {{ [4096 x i8], i64, [512 x i8] }} '
+            f'{{ [4096 x i8] zeroinitializer, i64 49, [512 x i8] c"{ir_bytes}" }}, align 8\n'
+            + MEMCPY
+            + "define i32 @main() {\n"
+            "  %dst = alloca [4616 x i8], align 8\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 @default, i64 4616, i1 false)\n"
+            "  %len_p = getelementptr inbounds i8, ptr %dst, i64 4096\n"
+            "  %len = load i64, ptr %len_p, align 8\n"
+            "  %ok_len = icmp eq i64 %len, 49\n"
+            "  %first_p = getelementptr inbounds i8, ptr %dst, i64 4104\n"
+            "  %first = load i8, ptr %first_p, align 1\n"
+            "  %ok_first = icmp eq i8 %first, 104\n"
+            "  %last_p = getelementptr inbounds i8, ptr %dst, i64 4152\n"
+            "  %last = load i8, ptr %last_p, align 1\n"
+            "  %ok_last = icmp eq i8 %last, 108\n"
+            "  %zero_p = getelementptr inbounds i8, ptr %dst, i64 4153\n"
+            "  %zero = load i8, ptr %zero_p, align 1\n"
+            "  %ok_zero = icmp eq i8 %zero, 0\n"
+            "  %a = and i1 %ok_len, %ok_first\n"
+            "  %b = and i1 %ok_last, %ok_zero\n"
+            "  %all = and i1 %a, %b\n"
+            "  %rc = select i1 %all, i32 0, i32 1\n"
+            "  ret i32 %rc\n}\n",
+        )
+        self.assertEqual(0, self.exit_code(source))
+        result, output = self.run_pass("sparse-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, json.loads(result.stdout)["zero_filled_constants"])
+        ir = self.cleaned_ir(output)
+        self.assertNotIn("@default", ir)
+        body = ir.split("define i32 @main", 1)[1].split("\n}", 1)[0]
+        stores = [line.strip() for line in body.splitlines() if line.strip().startswith("store ")]
+        # 1 i64 for len + 6 i64 + 1 i8 for the 49-byte URL = 8 stores (not 50).
+        self.assertEqual(8, len(stores), stores)
+        self.assertEqual(0, self.exit_code(output))
+
+    def test_large_mostly_zero_struct_with_over_64_small_leaves_is_zero_filled(self) -> None:
+        # 70 nonzero i32 leaves = 280 bytes (<= 512) inside a 40 KiB constant.
+        values = ", ".join(f"i32 {n + 1}" for n in range(70))
+        source = self.assemble(
+            "many_leaves",
+            f"@large = internal unnamed_addr constant {{ [70 x i32], [40960 x i8] }} "
+            f"{{ [70 x i32] [{values}], [40960 x i8] zeroinitializer }}, align 8\n"
+            + MEMCPY
+            + "define i32 @main() {\n"
+            "  %dst = alloca [41240 x i8], align 8\n"
+            "  call void @llvm.memcpy.p0.p0.i64(ptr align 8 %dst, ptr align 8 @large, i64 41240, i1 false)\n"
+            "  %p0 = load i32, ptr %dst, align 4\n"
+            "  %p69_ptr = getelementptr inbounds i8, ptr %dst, i64 276\n"
+            "  %p69 = load i32, ptr %p69_ptr, align 4\n"
+            "  %tail_ptr = getelementptr inbounds i8, ptr %dst, i64 41239\n"
+            "  %tail = load i8, ptr %tail_ptr, align 1\n"
+            "  %ok0 = icmp eq i32 %p0, 1\n"
+            "  %ok69 = icmp eq i32 %p69, 70\n"
+            "  %okt = icmp eq i8 %tail, 0\n"
+            "  %all = and i1 %ok0, %ok69\n"
+            "  %all2 = and i1 %all, %okt\n"
+            "  %rc = select i1 %all2, i32 0, i32 1\n"
+            "  ret i32 %rc\n}\n",
+        )
+        self.assertEqual(0, self.exit_code(source))
+        result, output = self.run_pass("sparse-constants", source)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertEqual(1, json.loads(result.stdout)["zero_filled_constants"])
+        self.assertNotIn("@large", self.cleaned_ir(output))
+        self.assertEqual(0, self.exit_code(output))
+
 
 def _blob_layout(ir: str) -> tuple[bytes, dict[str, int]]:
     """The overlaid blob's bytes and each alias's offset into it."""
