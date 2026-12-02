@@ -7415,22 +7415,22 @@ pub const TranscriptRuntime = struct {
         return &self.notebook.tool_details.items[search.index];
     }
 
-    /// Names a started command call's row from the call's own arguments
-    /// (`tooling_presentation.startedCommandRow`), as the TUI and `fx ask`
-    /// both do. False when they hold no command, as for a terminal
-    /// session's interact, whose row the caller may name from the session.
+    /// Names a started command call's row from the call's own arguments,
+    /// or a call that acts on a terminal session from the command the
+    /// session runs (`tooling_presentation.startedCommandRow`), as the TUI
+    /// and `fx ask` both do.
     pub fn nameStartedCommand(
         self: *TranscriptRuntime,
         alloc: Allocator,
         registry: tool_dispatch.Registry,
         workspace_root: []const u8,
+        sessions: ?tooling_presentation.LiveSessions,
         started: @FieldType(types.ToolLifecycleEvent, "authoritative_started"),
-    ) bool {
-        const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return true;
+    ) void {
+        const arguments_json = started.own_arguments_json orelse started.arguments_json orelse return;
         const call: types.ToolCall = .{ .id = started.id.call_id, .name = started.tool_name, .arguments_json = arguments_json };
-        switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, started.id.turn_id, call)) {
-            .no_command => return false,
-            .unnamed => return true,
+        switch (tooling_presentation.startedCommandRow(alloc, registry, workspace_root, sessions, call)) {
+            .no_command, .unnamed => {},
             .named => |row| {
                 defer alloc.free(row.display);
                 self.setToolCommandMetadata(alloc, started.id, row.display, row.action_label) catch |err| debug_trace.logf(
@@ -7438,7 +7438,6 @@ pub const TranscriptRuntime = struct {
                     "command metadata unavailable turn_id={d} err={s}",
                     .{ started.id.turn_id, @errorName(err) },
                 );
-                return true;
             },
         }
     }
