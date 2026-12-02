@@ -1282,8 +1282,10 @@ fn hostToolArguments(
     if (jsonrpc.exceedsValueDepth(tool.input_schema)) return arguments_json;
     const schema_json = try std.json.Stringify.valueAlloc(arena, tool.input_schema, .{});
     const repaired = (try mcp_tools.repairArgumentTypes(arena, schema_json, arguments_json)) orelse return arguments_json;
-    for (repaired.fields) |field| {
-        debug_trace.logf("acp", "host tool argument sent as its schema's type tool={s} field={s} type={t}", .{ name, field.name, field.json_type });
+    if (debug_trace.isScopeEnabled("acp")) {
+        for (repaired.fields) |field| {
+            debug_trace.logf("acp", "host tool argument sent as its schema's type tool={s} field={s} type={t}", .{ name, field.name, field.json_type });
+        }
     }
     return repaired.arguments_json;
 }
@@ -5263,8 +5265,10 @@ pub fn sendSettingsHookNotices(
     if (comptime host_target.is_wasm) return;
     if (notices.len == 0) return;
     if (!state.client_notices) {
-        for (notices) |notice| {
-            debug_trace.logf("hooks", "kept hook notice off ACP: client has no notices: bytes={d}", .{notice.text.len});
+        if (debug_trace.isScopeEnabled("hooks")) {
+            for (notices) |notice| {
+                debug_trace.logf("hooks", "kept hook notice off ACP: client has no notices: bytes={d}", .{notice.text.len});
+            }
         }
         return;
     }

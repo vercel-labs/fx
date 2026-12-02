@@ -7550,6 +7550,7 @@ fn traceRouteFailure(
     stream_ctx: *const runtime_assistant_stream.StreamChunkContext,
     retry: bool,
 ) void {
+    if (!debug_trace.isScopeEnabled("agent")) return;
     const reason = if (completion.finish_reason) |value|
         value.label()
     else if (completion.provider_failure_cause == .gateway_stream_timeout)
