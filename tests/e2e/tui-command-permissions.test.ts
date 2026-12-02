@@ -3621,6 +3621,7 @@ describe("effect-aware command permissions", () => {
         type: "fatal_error",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
+        pc_offset: expect.stringMatching(/^0x[0-9a-f]+$/),
       });
 
       activeSession = await start();
@@ -3631,6 +3632,7 @@ describe("effect-aware command permissions", () => {
         status: "recorded",
         error: "signal",
         message: expect.stringMatching(/^Segmentation fault/),
+        pc_offset: lines[1].pc_offset,
       });
       await activeSession.sendText("/quit");
       expect(await activeSession.waitForSessionEnd()).toBe(true);

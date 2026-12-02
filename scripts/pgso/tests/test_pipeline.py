@@ -1831,6 +1831,25 @@ else:
                 with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing"):
                     verify_release_safe_ir(ir)
 
+    def test_release_safe_ir_accepts_static_panic_messages(self) -> None:
+        markers = [
+            "@llvm.uadd.with.overflow.i64",
+            "integer overflow",
+            '@0 = private constant [20 x i8] c"index out of bounds\\00"',
+            '@1 = private constant [24 x i8] c"attempt to unwrap error\\00"',
+            "attempt to use null value",
+            "reached unreachable code",
+        ]
+        ir = self.root / "candidate.ll"
+        ir.write_text("\n".join(markers))
+        verify_release_safe_ir(ir)
+
+        # A longer message that only starts with the same words is not the panic.
+        markers[2] = '@0 = private constant [26 x i8] c"index out of bounds today\\00"'
+        ir.write_text("\n".join(markers))
+        with self.assertRaisesRegex(PgsoError, "ReleaseSafe evidence missing: bounds panic"):
+            verify_release_safe_ir(ir)
+
     def test_instrumented_profile_sections_require_16_kib_alignment(self) -> None:
         good = "\n".join(
             f"sectname {name}\nsegname __DATA\nalign 2^14 (16384)"

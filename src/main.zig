@@ -12,8 +12,14 @@ const env_settings = @import("core/config/env_settings.zig");
 pub const version = "0.0.18";
 
 /// Panics save a crash record for `/trace`, except in tests, which keep the
-/// default handler.
-pub const panic = if (builtin.is_test) std.debug.FullPanic(std.debug.defaultPanic) else std.debug.FullPanic(crash_panic.handle);
+/// default handler. Debug and test builds keep formatted safety-panic messages;
+/// release builds use static messages with `pc_offset` in the crash record.
+pub const panic = if (builtin.is_test)
+    std.debug.FullPanic(std.debug.defaultPanic)
+else if (builtin.optimize == .debug)
+    std.debug.FullPanic(crash_panic.handle)
+else
+    crash_panic.SimplePanic(crash_panic.handle);
 /// Zig's segfault handler calls this override. It saves the crash record and then
 /// calls Zig's default handler, which prints the signal and its address, adds a
 /// stack trace only in builds with debug info, and aborts. Test builds keep that
