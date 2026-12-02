@@ -88,6 +88,7 @@ pub fn prepare(home: []const u8) void {
         std.c.getpid(),
     }) orelse return;
     tmp_name_offset = dir.len + 1;
+    if (computeImageBase()) |base| cached_image_base.store(base, .release);
     path_len = file_len;
 }
 
@@ -113,12 +114,35 @@ fn claimSave() bool {
 
 extern const __ehdr_start: u8;
 
-/// Load address of the main executable image, so crash PCs can be saved as
-/// ASLR-independent offsets (`pc - base`). Null outside native executables.
+var cached_image_base: std.atomic.Value(usize) = .init(0);
+
+/// Load address of the main executable image, computed at startup so crash
+/// handlers never call into dyld while panicking or handling a signal.
+fn computeImageBase() ?usize {
+    if (comptime builtin.output_mode != .Exe) return null;
+    return switch (comptime builtin.target.ofmt) {
+        .macho => blk: {
+            // Zig's std.c exports a weak dummy `_mh_execute_header` in __DATA,
+            // which sits above __TEXT when linked into an executable. Ask dyld
+            // once at startup for image 0's real Mach-O header instead.
+            const header = std.c._dyld_get_image_header(0) orelse break :blk null;
+            break :blk @intFromPtr(header);
+        },
+        .elf => @intFromPtr(&__ehdr_start),
+        else => null,
+    };
+}
+
+/// Async-signal-safe load address of the main executable image, so crash PCs
+/// can be saved as ASLR-independent offsets (`pc - base`). Null outside native
+/// executables or before `prepare` on Mach-O.
 fn imageBase() ?usize {
     if (comptime builtin.output_mode != .Exe) return null;
     return switch (comptime builtin.target.ofmt) {
-        .macho => @intFromPtr(&std.c._mh_execute_header),
+        .macho => blk: {
+            const base = cached_image_base.load(.acquire);
+            break :blk if (base != 0) base else null;
+        },
         .elf => @intFromPtr(&__ehdr_start),
         else => null,
     };
@@ -1036,10 +1060,16 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
     try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(null, 0x1000_0000));
     try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(0x1000_0200, null));
 
-    if (imageBase()) |base| {
-        const expected_base = std.process.getBaseAddress();
-        try std.testing.expectEqual(expected_base, base);
+    if (computeImageBase()) |base| {
+        if (comptime builtin.target.ofmt == .elf) {
+            try std.testing.expectEqual(std.process.getBaseAddress(), base);
+        }
         const fn_offset = pcOffsetFromBase(@intFromPtr(&handle), base).?;
         try std.testing.expect(fn_offset > 0);
+        try std.testing.expect(fn_offset < 128 * 1024 * 1024);
+
+        defer path_len = 0;
+        prepare("/tmp/fake-home");
+        try std.testing.expectEqual(@as(?usize, base), imageBase());
     }
 }
