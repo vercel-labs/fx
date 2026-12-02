@@ -24,7 +24,7 @@ reaching_in="$({
   saved_imports "$outside_imports" | grep -E '@import\("[^"]*indexer/[a-z_]+\.zig"\)' || true
 } | grep -v 'indexer/indexer\.zig")' || true)"
 if [[ -n "$reaching_in" ]]; then
-  printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s\n' "$folder" "$reaching_in" >&2
+  printf 'Only %s/indexer.zig may be imported from outside the indexer:\n%s\n' "$folder" "$reaching_in" | report
   exit 1
 fi
 
@@ -39,13 +39,13 @@ while IFS= read -r line; do
   fi
 done < <(saved_imports "$inside_imports")
 if [[ -n "$reaching_out" ]]; then
-  printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" >&2
+  printf 'The indexer may import only std, its own files, io.zig and debug_trace.zig:\n%s' "$reaching_out" | report
   exit 1
 fi
 
 spawning="$(git grep --untracked -n -E 'std\.process|posix_spawn|execv[pe]*\(|fork\(|popen\(' -- "$folder" || true)"
 if [[ -n "$spawning" ]]; then
-  printf 'The indexer must never start a process:\n%s\n' "$spawning" >&2
+  printf 'The indexer must never start a process:\n%s\n' "$spawning" | report
   exit 1
 fi
 
@@ -58,12 +58,12 @@ listing_features=(
 )
 feature_spawning=""
 for file in "${listing_features[@]}"; do
-  found="$(awk '/^test "/ { exit } /std\.process\.(run|spawn|Child)|safe_git/ { print FILENAME ":" FNR ": " $0 }' "$file")"
+  found="$(LC_ALL=C awk '/^test "/ { exit } /std\.process\.(run|spawn|Child)|safe_git/ { print FILENAME ":" FNR ": " $0 }' "$file")"
   if [[ -n "$found" ]]; then
     feature_spawning+="$found"$'\n'
   fi
 done
 if [[ -n "$feature_spawning" ]]; then
-  printf '@-completion, glob_files and grep_files must list files through the indexer and never start a process:\n%s' "$feature_spawning" >&2
+  printf '@-completion, glob_files and grep_files must list files through the indexer and never start a process:\n%s' "$feature_spawning" | report
   exit 1
 fi
