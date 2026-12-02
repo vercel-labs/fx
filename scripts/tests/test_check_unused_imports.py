@@ -207,6 +207,9 @@ class CheckUnusedImportsTests(unittest.TestCase):
         source = 'const a = @import("a.zig");\nconst s = "x\\\nconst b = a.f;\n'
         self.assertEqual(unused(source), [])
         self.assertEqual(unused('const a = @import("a.zig");\nconst s = "a.f\nconst t = 1;\n'), ["a"])
+        # A char literal ends at its line too.
+        self.assertEqual(unused('const a = @import("a.zig");\nconst c = \'x\nconst t = a.f;\n'), [])
+        self.assertEqual(unused('const a = @import("a.zig");\nconst c = \'a.f\nconst t = 1;\n'), ["a"])
         # An unclosed quoted name names nothing, so it hides no unused import.
         self.assertEqual(unused('const ab = @import("x.zig");\nconst s = @"abc\n'), ["ab"])
 
