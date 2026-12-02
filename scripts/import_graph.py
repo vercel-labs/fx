@@ -53,7 +53,9 @@ NOT_READ = (f"src/{IMPORTS_FILE}",)
 DOORS = {
     "src/core/agents": "src/core/agents/agents.zig",
     "src/core/compactor": "src/core/compactor/compactor.zig",
+    "src/core/continuation": "src/core/continuation/continuation.zig",
     "src/core/indexer": "src/core/indexer/indexer.zig",
+    "src/core/quiesce": "src/core/quiesce/quiesce.zig",
     "src/core/recovery": "src/core/recovery/recovery.zig",
     "src/core/session_manager": "src/core/session_manager/api.zig",
     "src/libfx": "src/libfx/lib.zig",
@@ -67,10 +69,10 @@ def is_cli(path: str) -> bool:
 
 
 def module_of(path: str) -> str | None:
-    for folder in DOORS:
-        if path.startswith(folder + "/"):
-            return folder
-    return None
+    """The innermost module folder that holds `path`: a module under
+    src/libfx/ keeps its own door."""
+    holding = [folder for folder in DOORS if path.startswith(folder + "/")]
+    return max(holding, key=len) if holding else None
 
 
 def import_targets(text: str) -> Iterator[str]:
