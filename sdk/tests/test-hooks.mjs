@@ -605,15 +605,16 @@ for (const reason of [undefined, "handoff"]) {
     assert.equal(effects, 3);
     const starts = eventsOf(events, "wait.start");
     const ends = eventsOf(events, "wait.end");
+    // The first approval is the host's permission question for the call. libfx asks it before the tool runs.
     assert.deepEqual(
       starts.map((event) => event.data.kind),
-      ["approval", "question", "question"],
+      ["approval", "approval", "question", "question"],
     );
     assert.deepEqual(
       ends.map((event) => event.data.outcome),
-      ["accepted", "denied", "failed"],
+      ["accepted", "accepted", "denied", "failed"],
     );
-    assert.equal(new Set(starts.map((event) => event.data.requestId)).size, 3);
+    assert.equal(new Set(starts.map((event) => event.data.requestId)).size, 4);
     for (const event of starts) assert.equal(event.data.callId, "parent-call");
     const child = eventsOf(events, "turn.start").find((event) => event.turnId === "child-turn");
     assert.ok(child);

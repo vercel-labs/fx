@@ -549,6 +549,25 @@ function createRuntime(options) {
     }).catch(() => -1);
   }
 
+  // The core's permission question during a turn. The engine answers it the way
+  // it answers a client's message, and the answer goes back as the result of
+  // session/request_permission. No answer refuses the call. -1 means the turn
+  // was cancelled while the question waited, so the core stops the turn.
+  function permissionAsk(paramsPtr, paramsLen, outPtr, outCap) {
+    if (typeof options.permissionAnswerer !== "function") return 0;
+    let params;
+    try { params = JSON.parse(text(paramsPtr, paramsLen)); } catch { return 0; }
+    return Promise.resolve(options.permissionAnswerer(params)).then((optionId) => {
+      if (optionId === undefined) return -1;
+      const answer = encoder.encode(JSON.stringify(typeof optionId === "string"
+        ? { outcome: { outcome: "selected", optionId } }
+        : { outcome: { outcome: "cancelled" } }));
+      if (answer.length > outCap) return 0;
+      bytes(outPtr, answer.length).set(answer);
+      return answer.length;
+    }).catch(() => 0);
+  }
+
   function openUrl(urlPtr, urlLen) {
     if (typeof options.openUrl !== "function") return 0;
     return Promise.resolve().then(() => options.openUrl(text(urlPtr, urlLen))).then((accepted) =>
@@ -947,6 +966,7 @@ function createRuntime(options) {
     fx_http_stream_retry_after: streamRetryAfter,
     fx_http_request: new WebAssembly.Suspending(httpRequest),
     fx_host_tool_call: new WebAssembly.Suspending(hostToolCall),
+    fx_permission_ask: new WebAssembly.Suspending(permissionAsk),
     fx_journal_flush: new WebAssembly.Suspending(journalFlush),
     fx_host_tool_result_read(offset, ptr, cap) {
       if (!pendingHostToolResult || offset < 0 || offset > pendingHostToolResult.length) return -1;

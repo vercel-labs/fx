@@ -279,6 +279,8 @@ When the model writes a number, integer, boolean, array, or object argument as J
 
 Validate the input and authorize the action inside `execute`. libfx orders the calls but grants nothing itself.
 
+Before libfx runs a tool, it asks the host for permission. With no `onPermission`, the SDK answers `"allow_once"`, so the tool runs as it did before the question existed. An app that wants to decide passes `onPermission`. It receives the request and returns the option id to choose, such as `"allow_once"` or `"reject_once"`. Returning nothing, returning an id the request does not offer, or throwing, refuses the call. The turn's `permission.request` and `permission.resolve` events show each question and its answer.
+
 On the native backend, calls to idempotent tools from one model response run at the same time, up to 16 at once. A tool that isn't idempotent runs alone, and so does one marked `writes: true`. Mark a tool `writes: false` to let it overlap with others anyway. On WebAssembly, calls run one after another.
 
 `tools` can also be an object keyed by tool name. Add `{ name: "web_search", providerExecuted: true }` for AI Gateway's web search, which runs at the provider instead of in your code.

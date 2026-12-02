@@ -48,6 +48,13 @@ Rules the model checks, in plain words:
   starting its turn.
 - A join does not change the queue, so a join never removes left work.
 - The session closes once no member remains and no left work runs or waits.
+  No other step closes it: the last holder's leave closes it, or, when left
+  work still runs or waits, the end of that work does, as the last holder
+  waits for a kept turn and then closes the session (releaseMembershipAt in
+  src/acp/server.zig). A leave that only lets go of a session with no member
+  left would leave it open with nobody holding it, and the process would never
+  exit (LastHolderCloses). A leave decides by the members at that moment, under
+  the audience lock, not by the standing it read earlier (ReadStanding).
 - After the main client leaves, the next client in join order takes the turn's
   permission requests. A request is denied only when no member remains.
 - The successor takes the mode and the settings. Closing the session for every
@@ -104,6 +111,15 @@ FreeMutant == (Mutant = "aFree" /\ Design = "A") \/ (Mutant = "bFree" /\ Design 
 \* The clients of left work that are still queued after a change to the queue.
 Pruned(left, q) == {d \in left : InQ(q, d)}
 
+\* The last holder closes a session that has no member left and no left work that runs or
+\* waits. Every step that can leave the session so calls it: a leave, and the end of a turn.
+CloseIfLast(x) ==
+  IF x.members = <<>> /\ x.turn = "idle" /\ x.queue = <<>> THEN [x EXCEPT !.sess = FALSE] ELSE x
+
+\* The two mutants of the last holder's close act on a standing their leaver read before the
+\* leave (ReadStanding), as two clients that end at once can.
+StaleMutant == Mutant \in {"holderKeepsOpen", "staleClose"}
+
 \* The next queued prompt starts a turn, or the turn goes idle.
 StartNext(x) ==
   IF x.queue = <<>>
@@ -121,7 +137,8 @@ Init ==
          turn |-> "idle", turnSender |-> "none", queue |-> <<>>, lastLeft |-> {},
          askOpen |-> FALSE, askTo |-> "none", askEnd |-> "none",
          procAlive |-> TRUE, crashed |-> FALSE, modeSetBy |-> "none",
-         joinsLeft |-> 2, promptsLeft |-> 3, asksLeft |-> 2]
+         joinsLeft |-> 2, promptsLeft |-> 3, asksLeft |-> 2,
+         saw |-> [c \in Clients |-> "none"]]
 
 \* A client joins the open session. A join never changes the queue. The mutant
 \* joinWithdraws empties the queue, and the left work in it, when a client joins a
@@ -182,13 +199,27 @@ LeaveOwn(c, kind) ==
                       ELSE [x1 EXCEPT !.askTo = IF Mutant = "aCaptured" /\ Design = "A"
                                                 THEN s.askTo ELSE NewMain(rest)]
                  ELSE x1
-  IN [x2 EXCEPT !.sess = IF FreeMutant /\ rest = <<>> /\ x2.turn = "running" THEN FALSE ELSE x2.sess]
+      x3 == [x2 EXCEPT !.sess = IF FreeMutant /\ rest = <<>> /\ x2.turn = "running" THEN FALSE ELSE x2.sess]
+      \* The mutant holderKeepsOpen is fx before releaseMembershipAt: a leaver that read the
+      \* session with another member only lets go of it, even when nobody is left. The mutant
+      \* staleClose closes the session when its leaver read it with no other member, even when a
+      \* client joined since.
+      x4 == IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
+            ELSE IF Mutant = "staleClose" /\ s.saw[c] = "alone" THEN [x3 EXCEPT !.sess = FALSE]
+            ELSE CloseIfLast(x3)
+  IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"]]
 
 \* A member leaves, by session/close or by its input ending.
 Leave(c, kind) ==
   /\ s.procAlive
   /\ c \in Mem(s)
   /\ s' = IF Design = "current" /\ c = s.owner THEN CurrentOwnerLeave(c, kind) ELSE LeaveOwn(c, kind)
+
+\* A member reads its standing: whether another member has the session. Only the two mutants
+\* of the last holder's close act on it, so the design configs leave the step out.
+ReadStanding(c) ==
+  /\ StaleMutant /\ s.procAlive /\ c \in Mem(s) /\ s.saw[c] = "none"
+  /\ s' = [s EXCEPT !.saw = [s.saw EXCEPT ![c] = IF Len(s.members) > 1 THEN "others" ELSE "alone"]]
 
 \* A client's input ends. A client that is not a member only loses its connection.
 InputEnd(c) ==
@@ -218,21 +249,17 @@ Answer(c) ==
   /\ s.procAlive /\ s.askOpen /\ s.askTo = c /\ s.conn[c] /\ c \in Mem(s)
   /\ s' = [s EXCEPT !.askOpen = FALSE, !.askTo = "none", !.askEnd = "answered"]
 
-\* The running turn ends once no question is open.
+\* The running turn ends once no question is open. With no member left, the last holder,
+\* which waited for it, closes the session once no left work remains.
 TurnFinish ==
   /\ s.procAlive /\ s.turn = "running" /\ ~s.askOpen
-  /\ s' = StartNext(s)
+  /\ s' = CloseIfLast(StartNext(s))
 
 \* A member sends session/cancel. The open question is cancelled, and the turn ends.
 CancelTurn(c) ==
   /\ s.procAlive /\ s.sess /\ s.turn = "running" /\ c \in Mem(s)
   /\ s' = StartNext([s EXCEPT !.askOpen = FALSE, !.askTo = "none",
                               !.askEnd = IF s.askOpen THEN "cancelled" ELSE s.askEnd])
-
-\* No member, no turn, no queued prompt: the session closes.
-SessEnd ==
-  /\ s.sess /\ s.members = <<>> /\ s.turn = "idle" /\ s.queue = <<>>
-  /\ s' = [s EXCEPT !.sess = FALSE]
 
 \* A member sets the mode. Only the main's change applies (MainChangesModeOnly).
 SetMode(c) ==
@@ -267,13 +294,13 @@ Next ==
   \/ \E c \in Clients : Answer(c)
   \/ TurnFinish
   \/ \E c \in Clients : CancelTurn(c)
-  \/ SessEnd
+  \/ \E c \in Clients : ReadStanding(c)
   \/ \E c \in Clients : SetMode(c)
   \/ Crash
   \/ ProcExit
   \/ ExitEarly
 
-Fairness == WF_s(TurnFinish) /\ WF_s(SessEnd) /\ WF_s(ProcExit) /\ WF_s(\E c \in Clients : Answer(c))
+Fairness == WF_s(TurnFinish) /\ WF_s(ProcExit) /\ WF_s(\E c \in Clients : Answer(c))
 
 Spec == Init /\ [][Next]_s /\ Fairness
 
@@ -282,6 +309,11 @@ StaysOpenWhileMember == s.members # <<>> => s.sess
 
 \* The session is freed only when no member remains and no left work runs or waits.
 SessionFreedWhenIdle == (~s.sess) => (s.members = <<>> /\ s.turn = "idle" /\ s.queue = <<>>)
+
+\* The last holder of a shared session closes it: an open session always has a member, or
+\* left work that runs or waits. Its turn has ended when it closes (NoDanglingClient). Its
+\* other half, that a session with a member left stays open, is StaysOpenWhileMember.
+LastHolderCloses == (s.sess /\ s.members = <<>>) => (s.turn = "running" \/ s.queue # <<>>)
 
 \* With members, exactly one main, the oldest in join order ("Following a session").
 OneMainInJoinOrder == s.members # <<>> => Main(s) = s.members[1]

@@ -44,9 +44,10 @@
 # landed Design A2 (log records + atomic batch of normal item and delivered
 # marker, restoring to composer before writing withdrawn), and rejected
 # designs A (single-line carrier item) and B (atomic pending file + carrier
-# item). accepted-current-survives shows fx before the fix loses accepted
-# prompts on a crash; accepted-design-a, accepted-design-a2, and
-# accepted-design-b must pass; the six accepted-mutant-* configs must fail on
+# item), with fx acp's HandBack and MergeGroup steps on A2.
+# accepted-current-survives shows fx before the fix loses accepted prompts on a
+# crash; accepted-design-a, accepted-design-a2, accepted-design-a2-merge, and
+# accepted-design-b must pass; the eight accepted-mutant-* configs must fail on
 # their planted bugs; accepted-simulate-ideal and accepted-simulate-nonideal
 # run random behaviors. Pass `accepted` to run only the AcceptedInput checks.
 #
@@ -64,7 +65,7 @@ if [ "$#" -gt 0 ]; then
     expanded=""
     for arg in "$@"; do
         if [ "$arg" = "accepted" ]; then
-            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-simulate-ideal accepted-simulate-nonideal"
+            expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-a2-merge accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-mutant-a2-handback-withdraws accepted-mutant-a2-merge-withdraw-first accepted-mutant-a2-waiting-unrecorded accepted-simulate-ideal accepted-simulate-nonideal"
         else
             expanded="$expanded $arg"
         fi
@@ -143,6 +144,7 @@ LiveSessions live-simulate simulate -simulate num=${SIM_RUNS:-20000} -depth 60 -
 AcceptedInput accepted-current-survives AcceptedSurvives
 AcceptedInput accepted-design-a -
 AcceptedInput accepted-design-a2 -
+AcceptedInput accepted-design-a2-merge -
 AcceptedInput accepted-design-b -
 AcceptedInput accepted-mutant-a-two-lines NeverDeliveredTwice
 AcceptedInput accepted-mutant-a-show-before-write AcceptedSurvives
@@ -150,6 +152,9 @@ AcceptedInput accepted-mutant-b-no-dedupe NeverDeliveredTwice
 AcceptedInput accepted-mutant-a-withdraw-after-drop WithdrawnStaysGone
 AcceptedInput accepted-mutant-a2-marker-later DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-withdraw-before-composer AcceptedSurvives
+AcceptedInput accepted-mutant-a2-handback-withdraws AcceptedSurvives
+AcceptedInput accepted-mutant-a2-merge-withdraw-first AcceptedSurvives
+AcceptedInput accepted-mutant-a2-waiting-unrecorded AcceptedSurvives
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted
 EOF
