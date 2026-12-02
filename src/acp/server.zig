@@ -2465,16 +2465,24 @@ pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: Fol
     // answers it, because the client is still there to read the answer; an ended input has no reader.
     // The withdrawal takes the line lock, so it runs before the audience hold. A member that leaves in
     // between makes this leaver the last one, and the close then answers its input the same way.
-    if (othersRemain(session, state.connection_id)) withdrawFollowerInput(ownMember(state, session), session, leave);
+    const others_before = othersRemain(session, state.connection_id);
+    if (others_before) withdrawFollowerInput(ownMember(state, session), session, leave);
     if (comptime builtin.is_test) if (leave_window_hook) |hook| hook(session);
-    var audience = lockAudience(session);
-    defer audience.unlock();
-    // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
-    // the record that left last (`mainLocked`), so its input must already say that it has ended.
-    if (leave == .left) {
-        if (findMemberLocked(session, state.connection_id)) |member| markInputEndedLocked(member);
-    }
-    return removeMemberLocked(session, state.connection_id);
+    const remains = blk: {
+        var audience = lockAudience(session);
+        defer audience.unlock();
+        // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
+        // the record that left last (`mainLocked`), so its input must already say that it has ended.
+        if (leave == .left) {
+            if (findMemberLocked(session, state.connection_id)) |member| markInputEndedLocked(member);
+        }
+        break :blk removeMemberLocked(session, state.connection_id);
+    };
+    // A client that joined between the check above and the audience hold is a member now, and its turn
+    // would take this leaver's waiting input. The line lock comes before the audience lock, so the
+    // withdrawal runs after the hold, with the leaver's membership still in place.
+    if (remains and !others_before) withdrawFollowerInput(ownMember(state, session), session, leave);
+    return remains;
 }
 
 /// Whether `session` lists `connection_id` and at least one other member. Takes `audience_mutex`.
@@ -5945,7 +5953,10 @@ fn promptWorkerMain(active: *ActivePrompt) void {
         var dropped_waiting: ?DroppedWaiting = null;
         const next = next: {
             const line = &session.waiting_prompts;
-            lockLine(session);
+            // Not `lockLine`: that settles the dropped followers first, and this hold hands back the
+            // turn's untaken steers before it settles. A follower dropped since the turn ended must lose
+            // its steer here, so the settle runs after the hand-back.
+            line.lock();
             defer line.unlock();
             if (finished) |*value| handBack: {
                 if (line.closing) {
@@ -5961,6 +5972,7 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                 host.alloc.free(value.untaken);
                 value.untaken = &.{};
             }
+            if (comptime follow_supported) settleLeftWaitingLocked(session);
             if (!line.closing) if (line.takeNextLocked()) |taken| {
                 var waiting = taken;
                 if (startNextTurn(active, session, &waiting)) {
@@ -14153,6 +14165,7 @@ test "a follower dropped during a load's replay does not wait for the line a ste
     const Steer = struct {
         fn run(f: *DropFixture, fl: *LockCycleFlags) void {
             _ = waitFlag(&fl.a_started, lock_cycle_timeout_ms);
+            // The owner's steer is traffic on the line. The test checks that the drop finishes, not this steer's outcome.
             _ = deliverSteerForTest(&f.owner, f.session, 21, "OWNER_STEER") catch {};
             fl.b_done.store(true, .release);
         }
@@ -14192,6 +14205,7 @@ test "a follower dropped by a turn's update does not wait for the line that setO
             _ = waitHeld(&f.session.waiting_prompts.mutex, 300);
             f.fail.store(true, .release);
             if (findMemberLocked(f.session, f.follower.connection_id)) |member| {
+                // The notice goes to the member the drop just failed. The test checks that the drop finishes, not this write.
                 audience.writeNotification(member, f.owner.alloc, "session/update", .none, "{}", null) catch {};
             }
             audience.unlock();
@@ -14387,10 +14401,11 @@ test "a follower dropped after a turn ends does not run its untaken steer as the
     fixture.failFollowerLocked();
     flushClientsListLocked(session);
     session.audience_mutex.unlock(io);
-    lockLine(session);
+    session.waiting_prompts.lock();
     try session.waiting_prompts.handBackLocked(alloc, finished.untaken);
     alloc.free(finished.untaken);
     finished.untaken = &.{};
+    if (comptime follow_supported) settleLeftWaitingLocked(session);
     var next = session.waiting_prompts.takeNextLocked();
     session.waiting_prompts.unlock();
     defer if (next) |*taken| taken.deinit(alloc);
