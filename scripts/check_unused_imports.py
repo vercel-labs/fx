@@ -41,6 +41,8 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+from scripts.check_libfx_boundary import string_value
+
 ROOT_DIR = "src"
 
 # A string, char literal, or quoted name that is not closed on its line runs
@@ -99,7 +101,9 @@ def tokens(source: str) -> list[Token]:
             # An unclosed quoted name or string names nothing; Zig rejects it.
             kind = "unclosed"
         if kind == "quoted":
-            out.append(Token("ident", text[2:-1], line))
+            # Zig compares a quoted name after decoding its escapes, so
+            # @"a\x62" and ab are one name.
+            out.append(Token("ident", string_value(text[2:-1]), line))
         elif kind in ("ident", "builtin", "punct", "string"):
             out.append(Token(kind, text, line))
         line += text.count("\n")

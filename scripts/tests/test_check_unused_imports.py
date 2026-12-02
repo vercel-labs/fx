@@ -222,6 +222,13 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const a = @import("x.zig\n);\n'), [])
         self.assertEqual(unused('const a = @import("x.zig\\"\n);\n'), [])
 
+    def test_a_quoted_name_is_read_with_its_escapes_decoded(self) -> None:
+        # Zig compares names after decoding, so these all name one import.
+        self.assertEqual(unused('const @"a b" = @import("std");\nconst t = @"a\\x20b".mem;\n'), [])
+        self.assertEqual(unused('const ab = @import("x.zig");\nconst t = @"a\\x62".f;\n'), [])
+        self.assertEqual(unused('const @"a\\u{62}" = @import("x.zig");\nconst t = ab.f;\n'), [])
+        self.assertEqual(unused('const @"a\\x20b" = @import("x.zig");\n'), ["a b"])
+
     def test_a_closed_quoted_name_is_a_name(self) -> None:
         self.assertEqual(unused('const @"a b" = @import("x.zig");\nconst t = @"a b".f;\n'), [])
         self.assertEqual(unused('const @"a b" = @import("x.zig");\n'), ["a b"])
