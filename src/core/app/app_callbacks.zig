@@ -333,77 +333,48 @@ pub fn Bindings(comptime App: type) type {
             return .committed;
         }
 
+        /// What one turn sets on its agent's socket: the stream of the
+        /// provider the turn uses, its cache warmer, where its compaction
+        /// failure goes, and a child run's live authority. Null keeps the
+        /// agent's own.
+        pub const TurnSocket = struct {
+            agent_stream_provider: ?agent_stream_provider.Provider = null,
+            cache_warmer: @FieldType(agent_runtime.AgentRuntimeDeps, "cache_warmer") = null,
+            compaction_failure: @FieldType(agent_runtime.AgentRuntimeDeps, "compaction_failure") = null,
+            live_tool_authority: @FieldType(agent_runtime.AgentRuntimeDeps, "live_tool_authority") = null,
+        };
+
         pub fn agentRuntimeDeps(app: *App, agent: *AppAgent) agent_runtime.AgentRuntimeDeps {
-            var deps: agent_runtime.AgentRuntimeDeps = .{
+            return agentTurnRuntimeDeps(app, agent, .{});
+        }
+
+        pub fn agentTurnRuntimeDeps(app: *App, agent: *AppAgent, turn: TurnSocket) agent_runtime.AgentRuntimeDeps {
+            return libfx.socket.build(socketCore(agent), socketConfig(app, agent, turn), socketOptions(agent, turn));
+        }
+
+        fn socketCore(agent: *AppAgent) libfx.socket.Core {
+            return .{
                 .ctx = @ptrCast(agent),
-                .agent_stream_provider = if (comptime @hasDecl(App, "agentStreamProvider"))
-                    app.agentStreamProvider()
-                else
-                    agent_stream_provider.unavailable_provider,
-                .cooperative_transport_pulse = if (comptime @hasDecl(App, "cooperativeTransportPulse")) .{
-                    .ctx = @ptrCast(agent),
-                    .run = cooperativeTransportPulse,
-                } else null,
-                .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
-                .context_registry = if (comptime @hasDecl(App, "contextRegistry")) app.contextRegistry() else null,
-                .context_enabled = if (comptime @hasField(App, "context_enabled")) app.context_enabled else false,
-                .image_folder_rules = comptime agents.hasAgentField(App, "pending_images"),
-                .snapshot_root_permission_mode = if (comptime @hasField(App, "permission_engine"))
-                    agentSnapshotRootPermissionMode
-                else
-                    null,
                 .finalize_turn = agentFinalizeTurn,
                 .take_steering_boundary = if (comptime @hasDecl(@TypeOf(agent.worker), "takeSteeringBoundary")) agentTakeSteeringBoundary else null,
-                .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
                 .validate_tool_call = agentValidateToolCall,
+                .validate_tool_call_texts = if (comptime @hasDecl(App, "validateToolCallTexts")) agentValidateToolCallTexts else null,
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
                 .resolve_unselected_mcp_tool = if (comptime @hasDecl(App, "resolveUnselectedMcpTool")) agentResolveUnselectedMcpTool else null,
                 .check_tool_availability = agentCheckToolAvailability,
                 .request_tool_permission = agentRequestToolPermission,
                 .request_prepared_file_mutation_permission = agentRequestPreparedFileMutationPermission,
-                .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget"))
-                    agentResolveToolActionDisplayTarget
-                else
-                    null,
-                .resolve_command_placement = if (comptime @hasDecl(App, "resolveCommandPlacement"))
-                    agentResolveCommandPlacement
-                else
-                    null,
-                .describe_tool_action = agentDescribeToolAction,
-                .describe_tool_action_completed = agentDescribeToolActionCompleted,
-                .describe_tool_action_denied = agentDescribeToolActionDenied,
-                .subagent_status_renderer = subagentStatusRenderer(agent),
                 .permission_target_for_call = agentPermissionTargetForCall,
                 .execute_tool_call = agentExecuteToolCall,
                 .publish_committed_file_handoff = agentPublishCommittedFileHandoff,
                 .propagate_history_turn = agentPropagateHistoryTurn,
                 .commit_context_compaction = .{ .commit = agentCommitContextCompaction },
-                .compaction_activity = if (comptime @hasDecl(@TypeOf(agent.worker), "beginCompactionActivity")) .{
-                    .begin = beginCompactionActivity,
-                    .running = runCompactionActivity,
-                    .settle = settleCompactionActivity,
-                    .written = if (comptime @hasDecl(@TypeOf(agent.worker), "writtenCompactionActivity")) writtenCompactionActivity else null,
-                    .asked = if (comptime @hasDecl(@TypeOf(agent.worker), "askedCompactionActivity")) askedCompactionActivity else null,
-                } else null,
-                .append_turn_piece = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null)
-                        agentAppendTurnPiece
-                    else if (comptime runtime_profile.allows(App, .js_host_sessions))
-                        agentSaveJsHostTurnPiece
-                    else
-                        null
-                else
-                    null,
-                .record_usage = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentRecordUsage else null
-                else
-                    null,
-                .save_prompt_images = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentSavePromptImages else null
-                else
-                    null,
+                .emit_event = agentEmit,
+                .refresh_gateway_credential = if (comptime @hasField(App, "auth")) refreshGatewayCredential else null,
+                .format_tool_execution_error = agentFormatToolExecutionError,
+                .propagate_grant = agentPropagateGrant,
                 .start_workspace_capture = if (comptime agents.hasAgentField(App, "session_persistence") and turn_capture.supported)
                     if (agent.session_persistence.v2 != null and agent.session_persistence.workspace_capture) agentStartWorkspaceCapture else null
                 else
@@ -412,72 +383,103 @@ pub fn Bindings(comptime App: type) type {
                     if (agent.session_persistence.v2 != null and agent.session_persistence.workspace_capture) agentReachWorkspace else null
                 else
                     null,
-                .save_recovery_record = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentSaveRecoveryRecord else null
-                else
-                    null,
-                .session_log_turns = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    agent.session_persistence.v2 != null
-                else
-                    false,
-                .mark_turn_yielded = if (comptime agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentMarkTurnYielded else null
-                else
-                    null,
-                // Only a host that upgrades itself restarts, so only it holds a turn.
-                .hold_for_restart = if (comptime agents.hasAgentField(App, "session_persistence") and runtime_profile.allows(App, .auto_upgrade))
-                    if (agent.session_persistence.v2 != null) agentHoldForRestart else null
-                else
-                    null,
-                .propagate_grant = agentPropagateGrant,
-                .emit_event = agentEmit,
-                .save_route_recovery_status = agentSaveRouteRecoveryStatus,
-                .restore_failed_prompt = agentRestoreFailedPrompt,
-                .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
-                    if (agent.session_persistence.v2 != null) agentWithdrawAcceptedInput else null
-                else
-                    null,
-                .refresh_gateway_credential = if (comptime @hasField(App, "auth"))
-                    refreshGatewayCredential
-                else
-                    null,
-                .ask_out_of_credits = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
-                    agentAskOutOfCredits
-                else
-                    null,
-                .ask_daily_limit = if (comptime @hasDecl(@TypeOf(agent.worker), "requestRouteRecoveryAnswerBlocking"))
-                    agentAskDailyLimit
-                else
-                    null,
-                .continue_selection = if (comptime provider_runtime.supported(App)) agentContinueSelection else null,
-                .stored_sign_in_resumed = if (comptime @hasDecl(@TypeOf(agent.worker), "markBeganWork"))
-                    agentStoredSignInResumed
-                else
-                    null,
                 .available_model_capabilities = agentAvailableModelCapabilities,
                 .resolve_model_capabilities = agentResolveModelCapabilities,
-                .model_catalog_failure = agentModelCatalogFailure,
-                .format_tool_execution_error = agentFormatToolExecutionError,
-                .record_tool_call_rejected = agentRecordToolCallRejected,
-                .record_tool_call_failed = agentRecordToolCallFailed,
-                .report_usage = agentReportUsage,
-                .report_inner_tool_usage = agentReportInnerToolUsage,
-                .diff_marker_styles = .{
-                    .added = ui_render.diff_added_marker_style,
-                    .removed = ui_render.diff_removed_marker_style,
+            };
+        }
+
+        fn socketConfig(app: *App, agent: *AppAgent, turn: TurnSocket) libfx.socket.SocketConfig {
+            const own_stream = if (comptime @hasDecl(App, "agentStreamProvider"))
+                app.agentStreamProvider()
+            else
+                agent_stream_provider.unavailable_provider;
+            return .{
+                .agent_stream_provider = turn.agent_stream_provider orelse own_stream,
+                .tool_registry = if (comptime @hasDecl(App, "toolRegistry")) app.toolRegistry(agent) else .{},
+                .context_registry = if (comptime @hasDecl(App, "contextRegistry")) app.contextRegistry() else null,
+                .context_enabled = if (comptime @hasField(App, "context_enabled")) app.context_enabled else false,
+                .cache_warmer = turn.cache_warmer,
+            };
+        }
+
+        fn socketStore(agent: *AppAgent) libfx.socket.Store {
+            if (comptime !agents.hasAgentField(App, "session_persistence")) return .none;
+            if (agent.session_persistence.v2 != null) return .{ .session_log = .{
+                .append_turn_piece = agentAppendTurnPiece,
+                .save_recovery_record = agentSaveRecoveryRecord,
+                .record_usage = agentRecordUsage,
+                .save_prompt_images = agentSavePromptImages,
+            } };
+            if (comptime runtime_profile.allows(App, .js_host_sessions)) return .{ .host_pieces = agentSaveJsHostTurnPiece };
+            return .none;
+        }
+
+        fn socketOptions(agent: *AppAgent, turn: TurnSocket) libfx.socket.HostOptions {
+            const v2 = if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.v2 != null else false;
+            const Worker = @TypeOf(agent.worker);
+            return .{
+                .store = socketStore(agent),
+                .images_by_path = comptime agents.hasAgentField(App, "pending_images"),
+                .live_root_mode = if (comptime @hasField(App, "permission_engine")) agentSnapshotRootPermissionMode else null,
+                .catalog_failure = agentModelCatalogFailure,
+                .route_recovery_status = agentSaveRouteRecoveryStatus,
+                .person = .{
+                    .ask_out_of_credits = if (comptime @hasDecl(Worker, "requestRouteRecoveryAnswerBlocking")) agentAskOutOfCredits else null,
+                    .ask_daily_limit = if (comptime @hasDecl(Worker, "requestRouteRecoveryAnswerBlocking")) agentAskDailyLimit else null,
+                    .continue_selection = if (comptime provider_runtime.supported(App)) agentContinueSelection else null,
+                    .stored_sign_in_resumed = if (comptime @hasDecl(Worker, "markBeganWork")) agentStoredSignInResumed else null,
+                    .restore_failed_prompt = agentRestoreFailedPrompt,
+                    .withdraw_accepted_input = if (comptime runtime_profile.allows(App, .durable_sessions) and agents.hasAgentField(App, "session_persistence"))
+                        if (v2) agentWithdrawAcceptedInput else null
+                    else
+                        null,
+                },
+                .steering = .{
+                    .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(Worker, "waitForJoinedMail")) agentWaitForHandoffMail else null,
+                    .turn_ends_by_explicit_cancel = if (comptime @hasDecl(App, "stopSteeringDetachedCommands")) agentTurnEndsByExplicitCancel else null,
+                    .stop_steering_detached_commands = if (comptime @hasDecl(App, "stopSteeringDetachedCommands")) agentStopSteeringDetachedCommands else null,
+                    .cooperative_transport_pulse = if (comptime @hasDecl(App, "cooperativeTransportPulse")) .{
+                        .ctx = @ptrCast(agent),
+                        .run = cooperativeTransportPulse,
+                    } else null,
+                },
+                .child = .{ .live_tool_authority = turn.live_tool_authority },
+                .restart = .{
+                    .mark_turn_yielded = if (v2) agentMarkTurnYielded else null,
+                    // Only a host that upgrades itself restarts, so only it holds a turn.
+                    .hold_for_restart = if (comptime agents.hasAgentField(App, "session_persistence") and runtime_profile.allows(App, .auto_upgrade))
+                        if (v2) agentHoldForRestart else null
+                    else
+                        null,
+                },
+                .terminals = if (comptime @hasDecl(App, "releaseAgentTerminalLease")) agentReleaseTerminalLease else null,
+                .reports = .{
+                    .record_tool_call_rejected = agentRecordToolCallRejected,
+                    .record_tool_call_failed = agentRecordToolCallFailed,
+                },
+                .presentation = .{
+                    .resolve_tool_action_display_target = if (comptime @hasDecl(App, "resolveToolActionDisplayTarget")) agentResolveToolActionDisplayTarget else null,
+                    .resolve_command_placement = if (comptime @hasDecl(App, "resolveCommandPlacement")) agentResolveCommandPlacement else null,
+                    .describe_tool_action = agentDescribeToolAction,
+                    .describe_tool_action_completed = agentDescribeToolActionCompleted,
+                    .describe_tool_action_denied = agentDescribeToolActionDenied,
+                    .subagent_status_renderer = subagentStatusRenderer(agent),
+                    .compaction_activity = if (comptime @hasDecl(Worker, "beginCompactionActivity")) .{
+                        .begin = beginCompactionActivity,
+                        .running = runCompactionActivity,
+                        .settle = settleCompactionActivity,
+                        .written = if (comptime @hasDecl(Worker, "writtenCompactionActivity")) writtenCompactionActivity else null,
+                        .asked = if (comptime @hasDecl(Worker, "askedCompactionActivity")) askedCompactionActivity else null,
+                    } else null,
+                    .compaction_failure = turn.compaction_failure,
+                    .report_usage = agentReportUsage,
+                    .report_inner_tool_usage = agentReportInnerToolUsage,
+                    .diff_marker_styles = .{
+                        .added = ui_render.diff_added_marker_style,
+                        .removed = ui_render.diff_removed_marker_style,
+                    },
                 },
             };
-            if (comptime @hasDecl(App, "validateToolCallTexts")) {
-                deps.validate_tool_call_texts = agentValidateToolCallTexts;
-            }
-            if (comptime @hasDecl(App, "releaseAgentTerminalLease")) {
-                deps.release_agent_terminal_lease = agentReleaseTerminalLease;
-            }
-            if (comptime @hasDecl(App, "stopSteeringDetachedCommands")) {
-                deps.turn_ends_by_explicit_cancel = agentTurnEndsByExplicitCancel;
-                deps.stop_steering_detached_commands = agentStopSteeringDetachedCommands;
-            }
-            return deps;
         }
 
         fn agentReleaseTerminalLease(ctx: *anyopaque, session_id: []const u8) !void {
@@ -3947,7 +3949,7 @@ test "the TUI's socket is the shared builder's, field for field" {
     try libfx.socket.expectSameSocket(handBuiltTuiSocket(FakeApp, &app, agent, .{}), B.agentRuntimeDeps(&app, agent));
     try libfx.socket.expectSameSocket(
         handBuiltTuiSocket(FakeApp, &app, agent, .{}),
-        libfx.socket.build(B.socketCore(&app, agent), B.socketConfig(&app, agent, .{}), B.socketOptions(&app, agent, .{})),
+        libfx.socket.build(B.socketCore(agent), B.socketConfig(&app, agent, .{}), B.socketOptions(agent, .{})),
     );
 
     // A child run's turn: its provider's stream, its compaction failure, and its live authority.

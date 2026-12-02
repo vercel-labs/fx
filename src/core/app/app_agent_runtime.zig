@@ -1403,14 +1403,15 @@ pub fn Runtime(comptime App: type) type {
                 else
                     null;
 
-            var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
-            if (comptime @hasDecl(App, "providerSet")) deps.agent_stream_provider = app.providerSet().select(job.provider).agent_stream_or_unavailable();
-            deps.cache_warmer = cacheWarmerFor(app, agent);
-            deps.compaction_failure = failure_provenance;
-            // Hiding a tool does not stop a call to it: a subagent's calls are
-            // decided against its admission, so `subagent` and any tool or
-            // integration outside it are refused.
-            if (childRun(agent)) |run| deps.live_tool_authority = childLiveToolAuthority(run);
+            const deps = app_callbacks.Bindings(App).agentTurnRuntimeDeps(app, agent, .{
+                .agent_stream_provider = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(job.provider).agent_stream_or_unavailable() else null,
+                .cache_warmer = cacheWarmerFor(app, agent),
+                .compaction_failure = failure_provenance,
+                // Hiding a tool does not stop a call to it: a subagent's calls are
+                // decided against its admission, so `subagent` and any tool or
+                // integration outside it are refused.
+                .live_tool_authority = if (childRun(agent)) |run| childLiveToolAuthority(run) else null,
+            });
             const semantic_presentation = app_callbacks.Bindings(App).semanticPresentationSink(agent);
             var config = buildQueuedPromptConfig(
                 app,
@@ -1508,12 +1509,11 @@ pub fn Runtime(comptime App: type) type {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            var deps = app_callbacks.Bindings(App).agentRuntimeDeps(app, agent);
-            const provider_capabilities: provider_set.Bundle.Capabilities = if (comptime @hasDecl(App, "providerSet")) blk: {
-                const bundle = app.providerSet().select(job.provider);
-                deps.agent_stream_provider = bundle.agent_stream_or_unavailable();
-                break :blk bundle.capabilities;
-            } else .{};
+            const bundle: ?provider_set.Bundle = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(job.provider) else null;
+            const deps = app_callbacks.Bindings(App).agentTurnRuntimeDeps(app, agent, .{
+                .agent_stream_provider = if (bundle) |selected| selected.agent_stream_or_unavailable() else null,
+            });
+            const provider_capabilities: provider_set.Bundle.Capabilities = if (bundle) |selected| selected.capabilities else .{};
             // A model whose provider writes the compaction block compacts
             // right before the next message is sent: only that request can
             // go to the provider exactly as the conversation went before.
