@@ -1123,6 +1123,12 @@ test "direct git push branch proof accepts only explicit literal operands" {
     }) |command| {
         try std.testing.expect(try directGitPushBranch(arena, command) == null);
     }
+    // The shell pushes `feature/media-ui\r`, so the proof keeps the `\r` and
+    // no longer matches the current branch.
+    try std.testing.expectEqualStrings(
+        "feature/media-ui\r",
+        (try directGitPushBranch(arena, "git push origin feature/media-ui\r")).?,
+    );
 }
 
 /// What `/trace` keeps of one review's result.

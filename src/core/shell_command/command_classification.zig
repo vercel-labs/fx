@@ -1,7 +1,8 @@
 const std = @import("std");
 const lex = @import("command_lex.zig");
 
-const whitespace = " \t\r\n";
+/// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
+const whitespace = " \t\n";
 
 pub const Token = struct {
     text: []const u8,
@@ -306,7 +307,7 @@ fn ansiCQuoteEnd(input: []const u8, start: usize) ?usize {
 }
 
 fn is_whitespace(ch: u8) bool {
-    return ch == ' ' or ch == '\t' or ch == '\r' or ch == '\n';
+    return std.mem.findScalar(u8, whitespace, ch) != null;
 }
 
 pub fn is_env_assignment(token: []const u8) bool {
@@ -636,6 +637,18 @@ test "word end reads a carriage return inside $(...) as part of a word" {
     // A newline after the `\r` still ends the line, with or without a backslash before the `\r`.
     try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a\r\n# 1)\nb) ls"));
     try std.testing.expectEqualStrings("ls", analysis_command_tail("CI=$(echo a \\\r\n# 1)\nb) ls"));
+}
+
+test "a carriage return stays inside a top-level shell word" {
+    // `\r` is not a blank to the shell, so `CI=a\r#b` is one assignment and
+    // the command after it is the one that runs.
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a\r#b rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=$(echo a)\r#b rm -rf /tmp/x"));
+    // A word that starts with `\r` is a word, not space before one.
+    try std.testing.expectEqualStrings("\r#x; rm -rf /tmp/x", analysis_command_tail("\r#x; rm -rf /tmp/x"));
+    // `CI=x\rrm` is one assignment, so `-rf` is the command the shell runs.
+    try std.testing.expectEqualStrings("-rf /tmp/x", analysis_command_tail("CI=x\rrm -rf /tmp/x"));
+    try std.testing.expect(base_command_token("CI=1\rls") == null);
 }
 
 /// Pieces of generated commands: the wrappers and environment assignments
