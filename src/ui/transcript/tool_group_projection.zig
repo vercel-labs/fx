@@ -9145,15 +9145,18 @@ const ShortTextScan = struct {
     /// so `a\<newline>#b` is the word `a#b`.
     fn atWordStart(self: *const ShortTextScan) bool {
         const before = command_lex.byteBeforeContinuations(self.command, self.index);
-        return before == 0 or std.mem.findScalar(u8, " \t\n;&|()<>", before) != null;
+        return before == 0 or std.mem.findScalar(u8, word_delimiters, before) != null;
     }
+
+    /// The bytes after which a new word starts: the shell's blanks and its operators.
+    const word_delimiters = command_lex.whitespace ++ ";&|()<>";
 
     /// Whether the `(` at the scan follows a word with no space, as a zsh
     /// glob qualifier or a ksh pattern does, and is no function's empty `()`.
     fn qualifiesWord(self: *const ShortTextScan) bool {
         const next = self.index + 1;
         if (self.index == 0 or next >= self.command.len or self.command[next] == ')') return false;
-        return std.mem.findScalar(u8, " \t\n;&|()<>", self.command[self.index - 1]) == null;
+        return std.mem.findScalar(u8, word_delimiters, self.command[self.index - 1]) == null;
     }
 
     /// Whether the `(` at the scan opens an array's words, as in
@@ -9165,7 +9168,7 @@ const ShortTextScan = struct {
         if (start > 0 and before[start - 1] == '+') start -= 1;
         const name_end = start;
         while (start > 0 and (std.ascii.isAlphanumeric(before[start - 1]) or before[start - 1] == '_')) start -= 1;
-        return start < name_end and (start == 0 or std.mem.findScalar(u8, " \t\n;&|(", before[start - 1]) != null);
+        return start < name_end and (start == 0 or std.mem.findScalar(u8, command_lex.whitespace ++ ";&|(", before[start - 1]) != null);
     }
 };
 
