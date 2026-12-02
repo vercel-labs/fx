@@ -9118,6 +9118,92 @@ test "two clients of a session get the same bytes for a command's output, a file
     , other_params);
 }
 
+// Pins the bytes each client of a shared session gets for a turn's progress,
+// its reasoning, two compactions, a recovery status, a hook's notice and an
+// HTTP failure: the owner lists `sh.fx/turnProgress` and
+// `sh.fx/modelResponseRecovery` and shows notices and compactions, the
+// follower takes none of them. The expected bytes are the ones fx sent before
+// the text and notice senders moved to `src/protocol/libfx/turn_updates.zig`.
+test "two clients of a session get the same bytes for progress, a compaction and a recovery notice" {
+    const alloc = std.testing.allocator;
+    var test_host = server.testHost(alloc);
+    defer test_host.deinit();
+    var state: server.ServerState = undefined;
+    try initTestAcpState(&test_host, &state, alloc, "/tmp/workspace", .ask);
+    state.connection_id = 1;
+    defer state.deinit();
+    var owner_wire = WireCapture{ .alloc = alloc };
+    defer owner_wire.deinit();
+    state.writer = frame_writer.Writer.initCallback(&owner_wire, WireCapture.write);
+    state.extensions = sh_fx.Set.initMany(&.{ .turn_progress, .model_response_recovery });
+    const session = server.firstSession(&state).?;
+    session.members.items[0].extensions = state.extensions;
+    session.members.items[0].client_notices = true;
+    session.members.items[0].client_compaction = true;
+
+    var follower_wire = WireCapture{ .alloc = alloc };
+    defer follower_wire.deinit();
+    var follower = server.ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = frame_writer.Writer.initCallback(&follower_wire, WireCapture.write),
+        .connection_id = 2,
+    };
+    defer follower.deinit();
+    try server.joinMemberForTest(session, &follower);
+
+    var turn_settings = try TurnSettings.capture(alloc, session);
+    defer turn_settings.deinit(alloc);
+    var ctx = AcpContext{ .alloc = alloc, .host = state.host, .session = session, .turn = &turn_settings, .session_id = "session_1", .updates = turnUpdates(alloc, session, "session_1") };
+    defer ctx.deinitPublishedToolCalls();
+    const raw: *anyopaque = @ptrCast(&ctx);
+
+    try pushWorkerEvent(raw, .{ .turn_phase_update = .{ .turn_id = 1, .step_id = 1, .phase = .thinking } });
+    try pushWorkerEvent(raw, .{ .turn_token_update = .{ .input_tokens = 120, .output_tokens = 7 } });
+    try emitEvent(raw, .{ .reasoning_delta = "Thinking it over." });
+
+    const done = compactionBegin(raw, .automatic, null);
+    compactionRunning(raw, done, .summary);
+    compactionSettle(raw, done, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed });
+    const failed = compactionBegin(raw, .manual, null);
+    compactionRunning(raw, failed, .summary);
+    compactionSettle(raw, failed, .{ .outcome = .failed, .stage = .summary });
+
+    var status: types.RouteRecoveryStatus = .{ .kind = .retrying, .attempt = 2 };
+    const status_text = "Retrying the request.";
+    @memcpy(status.text.bytes[0..status_text.len], status_text);
+    status.text.len = status_text.len;
+    try pushWorkerEvent(raw, .{ .route_recovery_status = status });
+    try pushWorkerEvent(raw, .clear_route_recovery_status);
+
+    try emitEvent(raw, .{ .hook_notice = .{ .tone = .warning, .text = "A hook stopped a tool." } });
+    try emitEvent(raw, .{ .http_error = .{ .status = .internal_server_error, .detail = "upstream down", .credential_source = null } });
+
+    const owner = try withMessageIdsHidden(alloc, owner_wire.bytes.items);
+    defer alloc.free(owner);
+    const follower_bytes = try withMessageIdsHidden(alloc, follower_wire.bytes.items);
+    defer alloc.free(follower_bytes);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/turn_progress","params":{"sessionId":"session_1","phase":"thinking","inputTokens":0,"outputTokens":0,"inputExact":true,"outputExact":true}}
+        \\{"jsonrpc":"2.0","method":"_sh.fx/session/turn_progress","params":{"sessionId":"session_1","phase":"thinking","inputTokens":120,"outputTokens":7,"inputExact":true,"outputExact":true}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking it over."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"compaction_update","compactionId":"compaction-1","status":"in_progress"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"compaction_update","compactionId":"compaction-1","status":"completed"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"compaction_update","compactionId":"compaction-1","status":"in_progress"}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"compaction_update","compactionId":"compaction-1","status":"failed","error":"Compaction failed."}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"session_info_update","_meta":{"sh.fx/modelResponseRecovery":{"state":"retrying","attempt":2,"message":"Retrying the request."}}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"session_info_update","_meta":{"sh.fx/modelResponseRecovery":null}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"notice","severity":"warning","title":"A hook stopped a tool."}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"HTTP 500: upstream down"}}}}
+    ++ "\n", owner);
+    try std.testing.expectEqualStrings(
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking it over."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"Context compacted (0s)"}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"A hook stopped a tool."}}}}
+        \\{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"session_1","update":{"sessionUpdate":"agent_message_chunk","messageId":"<id>","content":{"type":"text","text":"HTTP 500: upstream down"}}}}
+    ++ "\n", follower_bytes);
+}
+
 test "an audience member whose write fails is dropped, and the owner still gets the update" {
     const alloc = std.testing.allocator;
     var test_host = server.testHost(alloc);
