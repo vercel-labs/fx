@@ -136,8 +136,15 @@ pub const Store = struct {
                 else => err,
             };
         }
-        if (!(try self.contains(handle))) return error.ArtifactNotFound;
-        var dir = try self.openStoreDir();
+        try validateHandle(handle);
+        // One open of the folder, then of the file in it, so nothing can
+        // change between a check and the open. `openArtifactFile` gives the
+        // answers `contains` gives: a missing file is `ArtifactNotFound`, and
+        // a link, a FIFO, or a folder is `CorruptArtifactStore`.
+        var dir = self.openStoreDir() catch |err| switch (err) {
+            error.FileNotFound => return error.ArtifactNotFound,
+            else => return err,
+        };
         defer dir.close(io_mod.getIo());
         var file = try openArtifactFile(dir, handle);
         defer file.close(io_mod.getIo());
@@ -256,12 +263,15 @@ pub const Store = struct {
         var committed = false;
         errdefer if (!committed) self.rollback(bytes.len);
 
-        var cleanup_temp = true;
+        // Set only once this call has made the temp file, so a failed
+        // exclusive create never deletes a file another writer owns.
+        var cleanup_temp = false;
         // A temp file this cannot remove is removed by the next `reconcile`.
         defer if (cleanup_temp) dir.deleteFile(zio, temp_name) catch {};
 
         {
             var file = try dir.createFile(zio, temp_name, .{ .exclusive = true });
+            cleanup_temp = true;
             defer file.close(zio);
             try file.writeStreamingAll(zio, bytes);
             try file.sync(zio);
@@ -297,7 +307,7 @@ pub const Store = struct {
             return error.CorruptArtifactStore;
         const root = std.Io.Dir.path.dirname(session_dir) orelse
             return error.CorruptArtifactStore;
-        try ensureArtifactDir(self.allocator, root);
+        try ensureArtifactDir(root);
         try self.reconcile();
         self.ready = true;
     }
@@ -335,18 +345,24 @@ pub const Store = struct {
     }
 };
 
-fn ensureArtifactDir(alloc: Allocator, session_dir: []const u8) !void {
-    try ensureManagedDir(session_dir, "artifacts");
-    const artifacts_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, "artifacts" });
-    defer alloc.free(artifacts_dir);
-    try ensureManagedDir(artifacts_dir, "web-fetch");
+/// Makes `artifacts/web-fetch` under the session folder through open folders
+/// only: each step works inside the folder the step before checked, so a
+/// folder swapped for a link between two steps is never followed.
+fn ensureArtifactDir(session_path: []const u8) !void {
+    const zio = io_mod.getIo();
+    var session = try std.Io.Dir.openDirAbsolute(zio, session_path, .{ .iterate = true });
+    defer session.close(zio);
+    var artifacts = try ensureManagedDir(session, "artifacts");
+    defer artifacts.close(zio);
+    var web_fetch = try ensureManagedDir(artifacts, "web-fetch");
+    web_fetch.close(zio);
 }
 
-fn ensureManagedDir(parent_path: []const u8, child_name: []const u8) !void {
+/// Makes one managed folder of the store under `parent` when it is missing,
+/// checks that it is a private folder and not a link, and returns it open.
+/// The caller closes the returned folder.
+fn ensureManagedDir(parent: std.Io.Dir, child_name: []const u8) !std.Io.Dir {
     const zio = io_mod.getIo();
-    var parent = try std.Io.Dir.openDirAbsolute(zio, parent_path, .{ .iterate = true });
-    defer parent.close(zio);
-
     for (0..2) |_| {
         var child = openManagedChild(parent, child_name) catch |err| switch (err) {
             error.FileNotFound => {
@@ -360,14 +376,14 @@ fn ensureManagedDir(parent_path: []const u8, child_name: []const u8) !void {
             },
             else => return err,
         };
-        defer child.close(zio);
+        errdefer child.close(zio);
         child.setPermissions(zio, std.Io.File.Permissions.fromMode(0o700)) catch
             return error.CorruptArtifactStore;
         const stat = try child.stat(zio);
         if (stat.kind != .directory or stat.permissions.toMode() & 0o777 != 0o700) {
             return error.CorruptArtifactStore;
         }
-        return;
+        return child;
     }
     return error.CorruptArtifactStore;
 }
@@ -553,6 +569,54 @@ test "FXC-2810: a store folder swapped for a link after the store is ready takes
     defer outside.close(zio);
     var iter = outside.iterate();
     try std.testing.expect((try iter.next(zio)) == null);
+}
+
+test "FXC-2827: the store setup makes web-fetch inside the artifacts folder it checked, even after that name is swapped for a link" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(zio, "sess");
+    try tmp.dir.createDirPath(zio, "outside");
+    var session = try tmp.dir.openDir(zio, "sess", .{ .iterate = true });
+    defer session.close(zio);
+    var artifacts = try ensureManagedDir(session, "artifacts");
+    defer artifacts.close(zio);
+
+    // The swap that a concurrent writer could make between the two setup steps.
+    try std.Io.Dir.rename(tmp.dir, "sess/artifacts", tmp.dir, "sess/artifacts-checked", zio);
+    tmp.dir.symLink(zio, "../outside", "sess/artifacts", .{ .is_directory = true }) catch |err| switch (err) {
+        error.AccessDenied => return error.SkipZigTest,
+        else => return err,
+    };
+    var web_fetch = try ensureManagedDir(artifacts, "web-fetch");
+    web_fetch.close(zio);
+
+    var checked = try tmp.dir.openDir(zio, "sess/artifacts-checked/web-fetch", .{});
+    checked.close(zio);
+    var outside = try tmp.dir.openDir(zio, "outside", .{ .iterate = true });
+    defer outside.close(zio);
+    var iter = outside.iterate();
+    try std.testing.expect((try iter.next(zio)) == null);
+}
+
+test "FXC-2827: read gives ArtifactNotFound for a missing artifact, also before the store folder exists, and refuses a bad name" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const session_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(session_dir);
+    var store = try Store.init(alloc, session_dir);
+    defer store.deinit();
+    try std.testing.expectError(error.ArtifactNotFound, store.read(alloc, "artifact-missing.bin", 64));
+    try std.testing.expectError(error.InvalidArtifactHandle, store.read(alloc, "../artifact-escape.bin", 64));
+
+    var written = try store.write(alloc, "application/pdf", "body");
+    defer written.deinit(alloc);
+    try std.testing.expectError(error.ArtifactNotFound, store.read(alloc, "artifact-missing.bin", 64));
+    const body = try store.read(alloc, written.handle, 64);
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("body", body);
 }
 
 test "web_fetch binary artifact write is byte exact" {
