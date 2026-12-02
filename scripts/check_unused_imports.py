@@ -15,8 +15,9 @@ A wrong "unused" blocks good code, while a missed one only leaves dead code,
 so every other token with the name counts as a use unless it surely declares
 something else: a member or an enum literal (`.name`), a label (`name:` before
 a block, a loop, or a switch, and `break :name`), or a container field
-(`name:` right after `{`, `,`, `;`, `}`, or `comptime`). A name before `:`
-anywhere else, as in `[1 + name:0]u8` or `asm (name : ...)`, is a use. An enum,
+(`name:` right after `{`, `,`, `;`, or `}`, with or without `comptime` between).
+A name before `:` anywhere else, as in `[1 + name:0]u8`, `arr[0..comptime
+name :0]`, or `asm (name : ...)`, is a use. An enum,
 union, or error-set tag of the same name also counts as a use, so it can hide
 an unused import, but never flag a used one.
 
@@ -141,7 +142,7 @@ def top_level_imports(toks: list[Token]) -> list[int]:
 
 
 LABELED = ("{", "while", "for", "inline", "switch")
-BEFORE_FIELD = ("{", ",", ";", "}", "comptime")
+BEFORE_FIELD = ("{", ",", ";", "}")
 
 
 def is_use(toks: list[Token], i: int) -> bool:
@@ -160,6 +161,11 @@ def is_use(toks: list[Token], i: int) -> bool:
         if after in LABELED:
             # `name: while` or `name: {` declares a label.
             return False
+        if before == "comptime":
+            # `comptime` comes before a field and before a value alike, as in
+            # `{ comptime name: u8 = 1` and `arr[0..comptime name :0]`, so the
+            # token before it decides.
+            before = toks[i - 2].text if i > 1 else None
         if before in BEFORE_FIELD:
             # `{ name: u8` declares a container field.
             return False

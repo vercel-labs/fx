@@ -115,6 +115,10 @@ class CheckUnusedImportsTests(unittest.TestCase):
         self.assertEqual(unused('const max_len = @import("l.zig").max_len;\nvar buf: [1 + max_len:0]u8 = @splat(0);\n'), [])
         self.assertEqual(unused('const max_len = @import("l.zig").max_len;\nfn f(arr: [:0]const u8) void {\n    _ = arr[0 .. 1 + max_len : 0];\n}\n'), [])
 
+    def test_a_comptime_value_before_a_colon_is_a_use(self) -> None:
+        source = 'const max_len = @import("l.zig").max_len;\nfn f(arr: [:0]const u8) void {\n    _ = arr[0..comptime max_len :0];\n}\n'
+        self.assertEqual(unused(source), [])
+
     def test_an_asm_template_name_is_a_use(self) -> None:
         self.assertEqual(unused('const tpl = @import("t.zig").tpl;\nfn f() void {\n    asm volatile (tpl ::: .{ .memory = true });\n}\n'), [])
 
@@ -128,12 +132,34 @@ class CheckUnusedImportsTests(unittest.TestCase):
             source = 'const step = @import("step.zig");\nfn f() void {\n    step: ' + head + " " + body + "\n}\n"
             self.assertEqual(unused(source), ["step"], head)
 
+    def test_every_label_form_after_an_expression_start_is_no_use(self) -> None:
+        # After `return`, only the label rule can tell the name is not a use.
+        for labeled in (
+            "step: { break :step 1; }",
+            "step: while (true) { break :step 1; }",
+            "step: for (0..1) |_| { break :step 1; } else 0",
+            "step: inline for (.{1}) |_| { break :step 1; } else 0",
+            "step: switch (1) { else => break :step 1, }",
+        ):
+            source = 'const step = @import("step.zig");\nfn f() u8 {\n    return ' + labeled + ";\n}\n"
+            self.assertEqual(unused(source), ["step"], labeled)
+
+    def test_a_field_after_a_comma_is_no_use(self) -> None:
+        self.assertEqual(unused('const name = @import("name.zig");\nconst S = struct { a: u8, name: u8 };\n'), ["name"])
+        self.assertEqual(unused('const name = @import("name.zig");\nconst S = struct { a: u8, comptime name: u8 = 1 };\n'), ["name"])
+
+    def test_another_builtin_call_is_not_an_import(self) -> None:
+        self.assertEqual(unused('const data = @embedFile("a.txt");\n'), [])
+
     def test_every_field_form_is_no_use(self) -> None:
         source = (
             'const name = @import("name.zig");\n'
             "const S = struct {\n"
             "    const other = 1;\n"
             "    name: u8 = 0,\n"
+            "};\n"
+            "const U = struct {\n"
+            "    comptime name: u8 = 2,\n"
             "};\n"
             "const T = struct {\n"
             "    fn g() void {}\n"
