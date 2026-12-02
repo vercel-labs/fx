@@ -141,7 +141,10 @@ async function runPlan(plan: Plan, worktree: string, helpers: Helpers, dir: stri
   let completions: string[] = [];
   const gateway = helpers.startDynamicFakeGateway((body: string) => {
     completions.push(body);
-    gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model: (() => { try { return JSON.parse(body).model; } catch { return null; } })() });
+    // fx names the model in the ai-language-model-id header; the body has no
+    // model field. The gateway records each request before it calls this.
+    const model = gateway.requests.at(-1)?.headers.get("ai-language-model-id") ?? null;
+    gatewayLog.push({ n: gatewayLog.length + 1, lane: laneOf(body), model });
     return helpers.fakeGatewayFinalText(`reply ${gatewayLog.length}`);
   }, { models: () => CATALOG });
 
