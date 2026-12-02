@@ -2496,6 +2496,18 @@ fn sendCompactionHistory(state: *server.Member, alloc: Allocator, session_id: []
 }
 
 fn sendAgentHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
+    return writeAgentHistoryChunk(state, alloc, session_id, ids, text, .may_drop);
+}
+
+/// Sends a history chunk as `sendAgentHistoryChunk` does, except that a chunk dropped for a closed
+/// client comes back as `error.BrokenPipe`, so the caller knows that the client never got it.
+fn sendAgentHistoryChunkChecked(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8) !void {
+    return writeAgentHistoryChunk(state, alloc, session_id, ids, text, .must_reach);
+}
+
+const ChunkDrop = enum { may_drop, must_reach };
+
+fn writeAgentHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []const u8, ids: *ReplayIds, text: []const u8, drop: ChunkDrop) !void {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try out.writer.writeAll("{\"sessionId\":");
@@ -2507,7 +2519,10 @@ fn sendAgentHistoryChunk(state: *server.Member, alloc: Allocator, session_id: []
         text,
     );
     try out.writer.writeAll("}");
-    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+    switch (drop) {
+        .may_drop => try state.writer.writeNotification(alloc, "session/update", out.writer.buffered()),
+        .must_reach => try state.writer.writeNotificationChecked(alloc, "session/update", out.writer.buffered()),
+    }
 }
 
 fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 {
@@ -2524,7 +2539,11 @@ fn formatPendingInputsNotice(alloc: Allocator, texts: []const []const u8) ![]u8 
 
 /// Reports pending accepted prompts on load/resume through `agent_message_chunk`
 /// (same channel as `interruptedTurnNotice` and `ConversionNotice`), then marks
-/// them withdrawn so they are never sent to the model or re-reported.
+/// them withdrawn so they are never sent to the model or re-reported. When the
+/// notice cannot be made or sent, or is dropped because the client is gone
+/// (`sendAgentHistoryChunkChecked`), the client never saw it, so they stay pending
+/// and the next load reports them (`tests/tla/session/AcceptedInput.tla`
+/// NoSilentDrop, a2_withdraw_unshown).
 fn notifyPendingAcceptedInputs(
     member: *server.Member,
     active: *server.ActiveSessionState,
@@ -2553,20 +2572,26 @@ fn notifyPendingAcceptedInputs(
     defer pending.deinit(alloc);
     if (pending.ids.len == 0 and pending.unreadable_ids.len == 0) return;
 
+    var notice_sent = false;
     if (pending.ids.len > 0) {
         if (formatPendingInputsNotice(alloc, pending.texts)) |notice| {
             defer alloc.free(notice);
-            sendAgentHistoryChunk(member, alloc, session_id, &ids, notice) catch |err| {
+            if (sendAgentHistoryChunkChecked(member, alloc, session_id, &ids, notice)) {
+                notice_sent = true;
+            } else |err| {
                 debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
-            };
+            }
         } else |err| {
             debug_trace.logf("session", "event=restore_notice_failed surface=acp err={s}", .{@errorName(err)});
+        }
+        if (!notice_sent) {
+            debug_trace.logf("session", "event=pending_inputs_kept surface=acp count={d} reason=notice_not_sent", .{pending.ids.len});
         }
     }
 
     active.session_write_mutex.lockUncancelable(io_mod.getIo());
     defer active.session_write_mutex.unlock(io_mod.getIo());
-    if (pending.ids.len > 0) {
+    if (notice_sent) {
         v2.recordInputsWithdrawn(pending.ids) catch |err| {
             debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={s}", .{ pending.ids.len, @errorName(err) });
         };

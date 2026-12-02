@@ -74,6 +74,15 @@ pub const Writer = struct {
         } }, true);
     }
 
+    /// Writes a notification as `writeNotification` does, except that one dropped for a closed
+    /// client comes back as `BrokenPipe`, for a caller that must know whether the client got it.
+    pub fn writeNotificationChecked(self: *Writer, alloc: Allocator, method: []const u8, params_json: []const u8) !void {
+        try self.writeFrame(alloc, .{ .notification = .{
+            .method = method,
+            .params_json = params_json,
+        } }, false);
+    }
+
     pub fn writeRequest(self: *Writer, alloc: Allocator, id: RequestId, method: []const u8, params_json: []const u8) !void {
         try self.writeFrame(alloc, .{ .request = .{
             .id = id,
