@@ -8253,6 +8253,64 @@ describe("acp: model-independent", () => {
     LIVE_TIMEOUT,
   );
 
+  // A root turn's steer waits while a tool call runs (src/protocol/spec/sh-fx.md "Steers"), so
+  // it moves no command to the background, and session/cancel stops the running command as it
+  // stops any tool call: within 10 s, as a stop does in the TUI
+  // (tui-gateway-stream-lifecycle.test.ts, "a parent's stop of a subagent turn stops the command
+  // its steering moved to the background").
+  test(
+    "ACP: a steer leaves a root turn's running command in place, and session/cancel stops that command within 10 s",
+    async () => {
+      const root = createIsolatedRoot("fx-acp-root-steer-stop-");
+      const pidPath = join(root.workspace, "root-command.pid");
+      const tracePath = join(root.root, "trace.log");
+      const steer = "ROOT_STEER_FEEDBACK: check the config while it runs.";
+      let aliveWhenSteered: boolean | null = null;
+      const gateway = startDynamicFakeGateway(async (raw) => {
+        if (raw.includes("ROOT_STEER_FEEDBACK")) {
+          aliveWhenSteered = processAlive(Number(readFileSync(pidPath, "utf8").trim()));
+          return finalText("ROOT_STEER_DONE");
+        }
+        return fakeShellRun("rootsteer-shell", `printf %s $$ > ${JSON.stringify(pidPath)}; exec sleep 90`, { yield_time_ms: 60_000, timeout_ms: 600_000 });
+      });
+      let pid = 0;
+      try {
+        client = await AcpClient.create({
+          cwd: root.workspace,
+          env: { ...fakeGatewayEnv(root, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "agent,worker,tool,shell,acp" },
+        });
+        await client.request("initialize", { protocolVersion: 1 }, 1);
+        await client.request("session/new", { cwd: root.workspace, mcpServers: [] }, 2);
+        await client.readLine(); // consume session/update notification
+        await client.request("session/set_mode", { modeId: "full-access" }, 3);
+
+        sendPrompt(client, 40, "Run the long command.");
+        await waitForCondition("the command's pid", () => existsSync(pidPath) && readFileSync(pidPath, "utf8").trim() !== "", TIMEOUT);
+        pid = Number(readFileSync(pidPath, "utf8").trim());
+        sendSteeringPrompt(client, 41, steer);
+        client.send({ jsonrpc: "2.0", method: "session/cancel", params: {} });
+        const cancelledAt = Date.now();
+        await waitForCondition("the command's end after the cancel", () => !processAlive(pid), 10_000);
+        expect(Date.now() - cancelledAt).toBeLessThan(10_000);
+
+        const { responses } = await readUntilResponses(client, [40, 41]);
+        expect(responses.get(40)!.result.stopReason).toBe("cancelled");
+        // The steer waited for the command, so it ran as the next turn, after the command ended.
+        expect(responses.get(41)!.result._meta["sh.fx/steeringDelivery"]).toBe("next_turn");
+        expect(aliveWhenSteered).toBe(false);
+        // No command moved to the background, so none needed a steering-detached stop.
+        expect(readFileSync(tracePath, "utf8")).not.toContain("stopping steering-detached command");
+        expect(client.stderr).not.toContain("panic");
+      } finally {
+        await client?.close();
+        if (pid > 0 && processAlive(pid)) process.kill(pid, "SIGKILL");
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
   test(
     "ACP runs a waiting steer as the next turn when the turn is cancelled",
     async () => {
