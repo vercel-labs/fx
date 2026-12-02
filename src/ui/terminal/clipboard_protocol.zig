@@ -543,8 +543,27 @@ pub const Reader = struct {
         }
     }
 
+    /// Whether `poll` acts at `now_ms`. While a packet is open, only its own
+    /// deadline counts.
+    pub fn due(self: *const Reader, now_ms: i64) bool {
+        switch (self.owner) {
+            .none, .resync => {},
+            .packet => return now_ms >= self.owner_deadline_ms,
+        }
+        const busy_due = switch (self.busy_listing) {
+            .none => false,
+            .tentative, .confirmed => |deadline_ms| now_ms >= deadline_ms,
+        };
+        if (busy_due) return true;
+        return switch (self.phase) {
+            .idle => false,
+            .awaiting_mode, .awaiting_reply, .receiving, .listing, .discarding => |deadline_ms| now_ms >= deadline_ms,
+        };
+    }
+
     /// Applies the deadlines.
     pub fn poll(self: *Reader, alloc: Allocator, now_ms: i64) void {
+        if (!self.due(now_ms)) return;
         switch (self.owner) {
             .none => {},
             .packet => {
@@ -1283,6 +1302,21 @@ fn expectOutcome(reader: *Reader, expected: std.meta.Tag(Outcome)) !void {
     var outcome = reader.takeOutcome() orelse return error.TestExpectedOutcome;
     defer outcome.deinit(testing.allocator);
     try testing.expectEqual(expected, std.meta.activeTag(outcome));
+}
+
+test "an open clipboard packet is due at its idle deadline" {
+    const alloc = testing.allocator;
+    var reader = Reader{};
+    defer reader.deinit(alloc);
+    try testing.expect(!reader.due(std.math.maxInt(i64)));
+    reader.beginPacket(alloc, 10);
+    const deadline = 10 + packet_idle_timeout_ms;
+    try testing.expect(!reader.due(deadline - 1));
+    reader.poll(alloc, deadline - 1);
+    try testing.expectEqual(InputOwner.packet, reader.owner);
+    try testing.expect(reader.due(deadline));
+    reader.poll(alloc, deadline);
+    try testing.expectEqual(InputOwner.resync, reader.owner);
 }
 
 test "classifyReplyStart recognizes packets and mode reports one byte at a time" {
