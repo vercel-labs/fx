@@ -42,7 +42,8 @@ const skill_runtime = @import("../skills/skill_runtime.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const trace_report = @import("trace_report.zig");
 const session_commands = @import("../session/session_commands.zig");
-// The on/off helpers the settings menu, the statusline, and the typed commands share (app_agent_runtime.zig).
+// The on/off helpers the settings menu, the statusline, and the typed commands share
+// (setting_change.zig, and app_agent_runtime.zig for holding a setting).
 const onOffText = setting_change.onOffText;
 const previousOnOff = setting_change.previousOnOff;
 const holdOnOffSetting = app_agent_runtime.holdOnOffSetting;
