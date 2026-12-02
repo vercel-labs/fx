@@ -1735,6 +1735,7 @@ pub fn Runtime(comptime App: type) type {
                     base_context.credential_source,
                 ) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
+                    if (err == error.Cancelled) return error.Cancelled;
                     if (turn) |value| value.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));
                     return error.ProviderFailed;
                 };

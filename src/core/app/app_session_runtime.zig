@@ -4776,74 +4776,33 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn attachCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall) !void {
-                    var parsed = std.json.parseFromSlice(std.json.Value, self.projection.alloc, call.arguments_json, .{}) catch |err| {
-                        debug_trace.logf(
-                            "session",
-                            "historical command metadata parse failed entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        return;
-                    };
-                    defer parsed.deinit();
-                    if (parsed.value != .object) return;
-                    const command_value = parsed.value.object.get("command") orelse {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    };
-                    if (command_value != .string) {
-                        try self.attachSessionCommandDisplay(entry_id, call);
-                        return;
-                    }
                     // Use the app's live workspace root: the replayed status
                     // phrases are generated with that same root, so this keeps
-                    // both halves of the row consistent.
-                    const display = (tooling_presentation.formatRunCommandDetailBounded(
-                        self.projection.alloc,
-                        command_value.string,
-                        self.app.workspace_root,
-                        tooling_presentation.max_run_command_reflow_bytes,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    }) orelse {
-                        debug_trace.logf(
-                            "session",
-                            "historical command display withheld entry_id={d}",
-                            .{entry_id},
-                        );
-                        return;
-                    };
-                    defer self.projection.alloc.free(display);
-                    const label = tooling_presentation.runCommandCompletedActionLabel(
+                    // both halves of the row consistent. No live session runs
+                    // a saved call's command, so a session action's row reads
+                    // the session's recorded label.
+                    switch (tooling_presentation.startedCommandRow(
                         self.projection.alloc,
                         self.app.toolRegistry(agents.screenAgentOf(self.app)),
+                        self.app.workspace_root,
+                        null,
                         call,
-                    ) catch |err| blk: {
-                        debug_trace.logf(
-                            "session",
-                            "historical command action label unavailable entry_id={d} err={s}",
-                            .{ entry_id, @errorName(err) },
-                        );
-                        break :blk null;
-                    };
-                    if (label == null) debug_trace.logf(
-                        "session",
-                        "historical command action label withheld entry_id={d}",
-                        .{entry_id},
-                    );
-                    if (label) |value| self.projection.setHistoricalToolCommandMetadata(
-                        entry_id,
-                        display,
-                        value,
-                    ) catch |err| debug_trace.logf(
-                        "session",
-                        "historical command metadata unavailable entry_id={d} err={s}",
-                        .{ entry_id, @errorName(err) },
-                    );
+                    )) {
+                        .named => |row| {
+                            defer self.projection.alloc.free(row.display);
+                            self.projection.setHistoricalToolCommandMetadata(
+                                entry_id,
+                                row.display,
+                                row.action_label,
+                            ) catch |err| debug_trace.logf(
+                                "session",
+                                "historical command metadata unavailable entry_id={d} err={s}",
+                                .{ entry_id, @errorName(err) },
+                            );
+                        },
+                        .unnamed => {},
+                        .no_command => try self.attachSessionCommandDisplay(entry_id, call),
+                    }
                 }
 
                 fn appendNotice(self: *Self, notice: types.SemanticNotice) !void {
@@ -6992,10 +6951,7 @@ pub fn Runtime(comptime App: type) type {
                     next.history = history;
                     next.context_history_start = 0;
                     const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    if (owner.revision) |old| app.alloc.free(old);
-                    owner.state.deinit(app.alloc);
-                    owner.state = next;
-                    owner.revision = revision;
+                    owner.replaceCommitted(app.alloc, next, revision);
                     next_owned = false;
                 }
             }
@@ -7096,10 +7052,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
 
-            if (owner.revision) |old_revision| app.alloc.free(old_revision);
-            owner.state.deinit(app.alloc);
-            owner.state = next;
-            owner.revision = revision;
+            owner.replaceCommitted(app.alloc, next, revision);
             switch (checkpoint) {
                 .keep, .clear => {},
                 .set => |value| owner.saved_turn = value.turn,
@@ -8589,6 +8542,53 @@ test "js-host /new starts with what the closing session saved, not the workspace
     try std.testing.expectEqualStrings("resumed/model", fresh.preferences.model);
     try std.testing.expectEqual(types.ReasoningEffort.literal("high"), fresh.preferences.effort);
     try std.testing.expectEqualStrings("resumed/model", app.agent().session_persistence.session_preferences.?.model);
+}
+
+test "js-host snapshot commits keep activeSessionId memory stable across a turn" {
+    const alloc = std.testing.allocator;
+    var fake = FakeJsHostSessionStore{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try Runtime(TestApp).configureStartupPreferences(
+        &app,
+        (&app).agent(),
+        .gateway,
+        "test/model",
+        .user_global,
+        "test/model",
+        .auto,
+        false,
+        true,
+        false,
+        null,
+        null,
+        null,
+        null,
+    );
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, (&app).agent(), null);
+
+    // Borrowed at turn start by `lifecycleContext` and held across mid-turn commits.
+    const borrowed = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    const expected = try alloc.dupe(u8, borrowed);
+    defer alloc.free(expected);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, (&app).agent(), "turn_piece", .keep);
+    const after_snapshot = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_snapshot.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
+
+    try Runtime(TestApp).commitContextCompaction(
+        &app,
+        (&app).agent(),
+        .{ .summary = @constCast("summary"), .removed_turn_count = 0, .compaction_count = 1 },
+        null,
+        null,
+    );
+    const after_compaction = Runtime(TestApp).activeSessionId((&app).agent()).?;
+    try std.testing.expectEqual(borrowed.ptr, after_compaction.ptr);
+    try std.testing.expectEqualStrings(expected, borrowed);
 }
 
 test "js-host preference changes snapshot the updated session preferences" {

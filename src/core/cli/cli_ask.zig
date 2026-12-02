@@ -2144,7 +2144,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             .fast_mode = ctx.fast_mode,
             .ultrafast_mode = ctx.ultrafast_mode,
         }, options.output_mode == .terminal_no_color);
-        presenter.?.command_rows = .{ .registry = ctx.toolRegistry(), .workspace_root = ctx.workspace_root };
+        presenter.?.command_rows = .{
+            .registry = ctx.toolRegistry(),
+            .workspace_root = ctx.workspace_root,
+            .sessions = .{ .terminal_client = &ctx.terminal_client, .managed_executions = &ctx.managed_executions },
+        };
         ctx.presenter = &presenter.?;
     }
 

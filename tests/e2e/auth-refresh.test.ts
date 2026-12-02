@@ -9,6 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
@@ -1725,6 +1726,109 @@ test.skipIf(!existsSync("/proc/net/tcp"))(
   },
   TIMEOUT,
 );
+
+const GOOGLE_PLAN_SCOPE = "https://www.googleapis.com/auth/generative-language.peruserquota";
+const GOOGLE_PLAN_SUBJECT = "10769150350006150715113082367";
+
+/** Saves a plan login whose access token has expired, so the next load refreshes it. */
+function writeExpiredPlanLogin(home: string, provider: "codex" | "grok" | "google"): string {
+  if (provider !== "google") {
+    writeExpiredSubscriptionLogin(home, provider, subscriptionAccessToken(provider, "expired"));
+    return subscriptionAuthPath(home, provider);
+  }
+  const fxDir = join(home, ".fx");
+  mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+  // fx's DPoP key is the 32-byte P-256 scalar in base64url, which is the JWK `d` member.
+  const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
+  const dpopPrivateKey = privateKey.export({ format: "jwk" }).d;
+  const nowS = Math.floor(Date.now() / 1000);
+  const authPath = join(fxDir, "google-auth.json");
+  const record = {
+    schema_version: 1,
+    active_account_sub: GOOGLE_PLAN_SUBJECT,
+    accounts: {
+      [GOOGLE_PLAN_SUBJECT]: {
+        subject: GOOGLE_PLAN_SUBJECT,
+        email: "user@example.com",
+        client_id: "test-client-id",
+        refresh_token: "1//refresh-token",
+        refresh_token_expires_at_s: nowS + 7 * 86_400,
+        access_token: "ya29.expired",
+        access_token_expires_at_s: nowS - 10,
+        dpop_private_key: dpopPrivateKey,
+        granted_scopes: [GOOGLE_PLAN_SCOPE],
+      },
+    },
+  };
+  writeFileSync(authPath, JSON.stringify(record) + "\n", { mode: 0o600 });
+  chmodSync(authPath, 0o600);
+  return authPath;
+}
+
+// Each plan login's refresh endpoint is a stalled listener, so the connect never
+// completes and the refresh stays before its send. Ctrl-C must end the ask at once.
+const PRE_SEND_INTERRUPT_CASES: Array<{
+  provider: "codex" | "grok" | "google";
+  env: (tokenUrl: string) => Record<string, string>;
+}> = [
+  {
+    provider: "codex",
+    env: (tokenUrl) => ({ FX_PROVIDER: "codex", FX_MODEL: "gpt-5.4-mini", FX_TEST_CHATGPT_TOKEN_URL: tokenUrl }),
+  },
+  {
+    provider: "grok",
+    env: (tokenUrl) => ({ FX_PROVIDER: "grok", FX_MODEL: "grok-4.20", FX_TEST_GROK_TOKEN_URL: tokenUrl }),
+  },
+  {
+    provider: "google",
+    env: (tokenUrl) => ({
+      FX_PROVIDER: "google",
+      FX_MODEL: "gemini-4-hydrogen",
+      GEMINI_API_KEY: "env-gemini-key",
+      FX_TEST_GOOGLE_TOKEN_URL: tokenUrl,
+      FX_TEST_GOOGLE_CLIENT_ID: "test-client-id",
+      FX_TEST_GOOGLE_CLIENT_SECRET: "test-client-secret",
+    }),
+  },
+];
+
+for (const { provider, env } of PRE_SEND_INTERRUPT_CASES) {
+  test.skipIf(!existsSync("/proc/net/tcp"))(
+    `Ctrl-C ends a ${provider} ask whose expired login refresh is stalled before its send, leaves the login as it was, and logs no failed source`,
+    async () => {
+      const home = mkdtempSync(join(tmpdir(), `fx-auth-refresh-pre-send-${provider}-e2e-`));
+      const tokenEndpoint = await startStalledListener();
+      try {
+        const authFile = writeExpiredPlanLogin(home, provider);
+        const before = readFileSync(authFile);
+        const tracePath = join(home, "trace.log");
+        writeFileSync(tracePath, "");
+        const proc = spawnInterruptibleAsk(home, {
+          ...env(`${tokenEndpoint.url}/token`),
+          FX_TRACE_LOG: tracePath,
+        });
+        try {
+          await waitForSynSent(tokenEndpoint.port, 10_000);
+          const interruptedAt = Date.now();
+          proc.kill("SIGINT");
+          const exitCode = await proc.exited;
+          const elapsedMs = Date.now() - interruptedAt;
+          const stderr = await new Response(proc.stderr).text();
+          expect(exitCode, stderr).toBe(130);
+          expect(elapsedMs).toBeLessThan(2_000);
+          expect(readFileSync(authFile).equals(before)).toBe(true);
+          expect(readFileSync(tracePath, "utf8")).not.toContain("provider source load failed");
+        } finally {
+          if (proc.exitCode === null) proc.kill("SIGKILL");
+        }
+      } finally {
+        tokenEndpoint.stop();
+        rmSync(home, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+}
 
 /** `fx ask` with no terminal, ready for a Ctrl-C (SIGINT). */
 function spawnInterruptibleAsk(home: string, env: Record<string, string>) {
