@@ -87,6 +87,11 @@ pub const session_codec = @import("../core/session/session_codec.zig");
 pub const session_adapter = @import("../core/session/session_adapter.zig");
 pub const context_limits = @import("../core/config/context_limits.zig");
 pub const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
+pub const agent_runtime = @import("../core/agent/agent_runtime.zig");
+pub const display_width = @import("../core/shared/display_width.zig");
+pub const compaction_activity = @import("../core/output/compaction_activity.zig");
+pub const command_output_content = @import("../core/tooling/command_output_content.zig");
+pub const file_mutation_contract = @import("../core/tooling/file_mutation_contract.zig");
 
 test "the front door names today's owners" {
     std.testing.refAllDecls(@This());

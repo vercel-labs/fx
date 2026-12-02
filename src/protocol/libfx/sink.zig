@@ -1,7 +1,8 @@
 //! Where a session's turn sends its messages: every client of the session,
 //! each in the version its capabilities take. The fx host's audience of
 //! clients implements it (`sessionSink` in `src/acp/server.zig`), and the
-//! turn's senders in `src/acp/prompt.zig` reach the clients only through it.
+//! turn's senders in `turn_updates.zig` and `src/acp/prompt.zig` reach the
+//! clients only through it.
 //! A sender holds the sink for one message, with the questions it asks about
 //! the clients while it builds that message.
 const std = @import("std");
