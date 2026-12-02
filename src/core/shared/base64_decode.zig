@@ -162,3 +162,141 @@ test "compact base64_decode matches std.base64 on standard, url_safe_no_pad, and
     try std.testing.expectError(error.InvalidPadding, decodeStandard(&dec_buf, "Zm9="));
     try std.testing.expectError(error.InvalidPadding, decodeUrlSafeNoPad(&dec_buf, "A"));
 }
+
+test "saved-session image blob encoded by std.base64.standard.Encoder round-trips through base64_decode" {
+    const alloc = std.testing.allocator;
+    // Realistic saved-session image payload: PNG signature, IHDR chunk, and non-ASCII bytes.
+    const png_blob = "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\x0aIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png_blob.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, png_blob);
+
+    const decoded_len = try standard.calcSizeForSlice(encoded);
+    try std.testing.expectEqual(png_blob.len, decoded_len);
+    const decoded = try alloc.alloc(u8, decoded_len);
+    defer alloc.free(decoded);
+    try standard.decode(decoded, encoded);
+    try std.testing.expectEqualSlices(u8, png_blob, decoded);
+}
+
+test "base64_decode matches std.base64 across standard, url-safe, and ignore-whitespace decoders on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzBase64Decode, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Zm9vYmFy",
+            "Zm9vYg==",
+            "eyJzdWIiOiJ1c2VyXzEyMyIsImV4cCI6MTcwMDAwMDAwMH0",
+            " Zm9v \r\n YmFy \t ",
+            "Zm9!",
+            "====",
+            "Zm9=a",
+            "A",
+        }) ++ @import("fuzz_corpus").base64_decode.*),
+    });
+}
+
+test "every saved input of the base64_decode fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").base64_decode);
+}
+
+fn isMalformedError(err: Error) bool {
+    return err == error.InvalidCharacter or err == error.InvalidPadding;
+}
+
+fn expectSameErrorClass(expected: Error, actual: Error!void) !void {
+    if (actual) |_| return error.TestUnexpectedResult else |got| {
+        if (expected == error.NoSpaceLeft) {
+            try std.testing.expectEqual(error.NoSpaceLeft, got);
+        } else {
+            try std.testing.expect(isMalformedError(expected));
+            try std.testing.expect(isMalformedError(got));
+        }
+    }
+}
+
+fn fuzzBase64Decode(_: void, smith: *std.testing.Smith) anyerror!void {
+    var input_buf: [512]u8 = undefined;
+    const input = input_buf[0..@intCast(smith.slice(&input_buf))];
+
+    var ours_buf: [512]u8 = undefined;
+    var std_buf: [512]u8 = undefined;
+
+    // 1. Standard padded decoder + calcSizeForSlice
+    const std_sz = std.base64.standard.Decoder.calcSizeForSlice(input);
+    const our_sz = standard.calcSizeForSlice(input);
+    if (std_sz) |expected_len| {
+        const got_len = try our_sz;
+        try std.testing.expectEqual(expected_len, got_len);
+
+        const std_dec = std.base64.standard.Decoder.decode(std_buf[0..expected_len], input);
+        const our_dec = standard.decode(ours_buf[0..got_len], input);
+        if (std_dec) |_| {
+            try our_dec;
+            try std.testing.expectEqualSlices(u8, std_buf[0..expected_len], ours_buf[0..got_len]);
+            if (got_len > 0) {
+                try std.testing.expectError(error.NoSpaceLeft, standard.decode(ours_buf[0 .. got_len - 1], input));
+            }
+        } else |std_err| {
+            try expectSameErrorClass(std_err, our_dec);
+        }
+    } else |std_err| {
+        try std.testing.expectError(std_err, our_sz);
+        try expectSameErrorClass(std_err, standard.decode(&ours_buf, input));
+    }
+
+    // 2. URL-safe unpadded decoder + calcSizeForSlice
+    const std_url_sz = std.base64.url_safe_no_pad.Decoder.calcSizeForSlice(input);
+    const our_url_sz = url_safe_no_pad.calcSizeForSlice(input);
+    if (std_url_sz) |expected_len| {
+        const got_len = try our_url_sz;
+        try std.testing.expectEqual(expected_len, got_len);
+
+        const std_dec = std.base64.url_safe_no_pad.Decoder.decode(std_buf[0..expected_len], input);
+        const our_dec = url_safe_no_pad.decode(ours_buf[0..got_len], input);
+        if (std_dec) |_| {
+            try our_dec;
+            try std.testing.expectEqualSlices(u8, std_buf[0..expected_len], ours_buf[0..got_len]);
+            if (got_len > 0) {
+                try std.testing.expectError(error.NoSpaceLeft, url_safe_no_pad.decode(ours_buf[0 .. got_len - 1], input));
+            }
+        } else |std_err| {
+            try expectSameErrorClass(std_err, our_dec);
+        }
+    } else |std_err| {
+        try std.testing.expectError(std_err, our_url_sz);
+        try expectSameErrorClass(std_err, url_safe_no_pad.decode(&ours_buf, input));
+    }
+
+    // 3. Standard ignore-whitespace decoder (" \t\r\n") + upper bound
+    const ws_decoder = std.base64.standard.decoderWithIgnore(" \t\r\n");
+    const std_ws = ws_decoder.decode(&std_buf, input);
+    const our_ws = decodeIgnoringWs(&ours_buf, input);
+    if (std_ws) |expected_len| {
+        const got_len = try our_ws;
+        try std.testing.expectEqual(expected_len, got_len);
+        try std.testing.expectEqualSlices(u8, std_buf[0..expected_len], ours_buf[0..got_len]);
+        try std.testing.expect(calcSizeUpperBoundIgnoringWs(input.len) >= got_len);
+        if (got_len > 0) {
+            try std.testing.expectError(error.NoSpaceLeft, decodeIgnoringWs(ours_buf[0 .. got_len - 1], input));
+        }
+    } else |std_err| {
+        const as_void: Error!void = if (our_ws) |_| {} else |e| e;
+        try expectSameErrorClass(std_err, as_void);
+    }
+
+    // 4. Round-trip arbitrary raw bytes through standard and url-safe encoders.
+    if (input.len <= 380) {
+        var enc_buf: [512]u8 = undefined;
+        const std_enc = std.base64.standard.Encoder.encode(&enc_buf, input);
+        const std_n = try standard.calcSizeForSlice(std_enc);
+        try std.testing.expectEqual(input.len, std_n);
+        try standard.decode(ours_buf[0..std_n], std_enc);
+        try std.testing.expectEqualSlices(u8, input, ours_buf[0..std_n]);
+
+        const url_enc = std.base64.url_safe_no_pad.Encoder.encode(&enc_buf, input);
+        const url_n = try url_safe_no_pad.calcSizeForSlice(url_enc);
+        try std.testing.expectEqual(input.len, url_n);
+        try url_safe_no_pad.decode(ours_buf[0..url_n], url_enc);
+        try std.testing.expectEqualSlices(u8, input, ours_buf[0..url_n]);
+    }
+}
