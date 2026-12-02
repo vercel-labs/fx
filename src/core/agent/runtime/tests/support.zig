@@ -849,6 +849,9 @@ pub const FakeAgentRuntimeDeps = struct {
     steering_author: worker_runtime.MessageAuthor = .user,
     steering_take_at: usize = 1,
     steering_take_count: usize = 0,
+    /// The steering at `steering_take_at` cannot join the turn, as a
+    /// `$skill` or image steer cannot, so the turn hands off to it.
+    steering_handoff: bool = false,
     immediate_steering_messages: []const []const u8 = &.{},
     immediate_steering_cancel_flag: ?*std.atomic.Value(bool) = null,
     immediate_steering_take_count: usize = 0,
@@ -1184,6 +1187,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .model, .finalizing => blk: {
                 self.steering_take_count += 1;
                 if (self.steering_take_count != self.steering_take_at) return .none;
+                if (self.steering_handoff) return .handoff;
                 break :blk self.steering_messages;
             },
             .cancelled => blk: {
