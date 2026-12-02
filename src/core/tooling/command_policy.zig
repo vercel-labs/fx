@@ -781,6 +781,24 @@ test "command risk note reads a carriage return as part of a word" {
     try std.testing.expect(command_risk_note_for("printf a\r\n# x; rm -rf /tmp/x") == null);
 }
 
+test "command risk note keeps a carriage return inside a top-level word" {
+    // Each `\r` is part of a word to the shell, so no `#` after it starts a
+    // comment, no assignment ends at it, and `\r--help` is a path, not an option.
+    for ([_][]const u8{
+        "\r#x; rm -rf /tmp/x",
+        "rm -rf \r# /tmp/x",
+        "rm -rf \r--help /tmp/x",
+        "git clean -fd \r--dry-run .",
+        "CI=a\r#b rm -rf /tmp/x",
+        "CI=$(echo a)\r#b rm -rf /tmp/x",
+        "sudo CI=a\r#b rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    // `CI=x\rrm` is one assignment, so the shell runs `-rf`, not `rm`.
+    try std.testing.expect(command_risk_note_for("CI=x\rrm -rf /tmp/x") == null);
+}
+
 test "command risk note detects quoted su command payload" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'rm -rf /tmp'").?);
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c \"git reset --hard\"").?);

@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const whitespace = " \t\r\n";
+/// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
+const whitespace = " \t\n";
 
 pub const LexError = error{
     EmbeddedNul,
@@ -642,7 +643,7 @@ test "quoteWord leaves plain words bare and reads back every hostile word as one
         defer alloc.free(quoted);
         try std.testing.expectEqualStrings(word, quoted);
     }
-    const hostile = [_][]const u8{ "", "x; touch /tmp/p #", "$(id)", "`id`", "it's", "a\"b", "two words", "line\nbreak", "~/x", "a|b&c>d<e", "*?[x]", "\\" };
+    const hostile = [_][]const u8{ "", "x; touch /tmp/p #", "$(id)", "`id`", "it's", "a\"b", "two words", "line\nbreak", "~/x", "a|b&c>d<e", "*?[x]", "\\", "car\rriage" };
     for (hostile) |word| {
         const quoted = try quoteWord(alloc, word);
         defer alloc.free(quoted);
@@ -704,6 +705,15 @@ test "tokenize_argv handles escaped spaces without splitting" {
     try std.testing.expectEqual(@as(usize, 2), argv.tokens.len);
     try std.testing.expectEqualStrings("file name.txt", argv.tokens[1].value);
     try std.testing.expectEqualStrings("file\\ name.txt", argv.tokens[1].raw);
+}
+
+test "tokenize_argv keeps a carriage return inside a word" {
+    // The shell's blanks are only space, tab, and newline.
+    var argv = try tokenize_argv(std.testing.allocator, "ls alpha\rbeta \rgamma");
+    defer argv.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), argv.tokens.len);
+    try std.testing.expectEqualStrings("alpha\rbeta", argv.tokens[1].value);
+    try std.testing.expectEqualStrings("\rgamma", argv.tokens[2].value);
 }
 
 test "tokenize_argv emits redirection operators as tokens" {
