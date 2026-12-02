@@ -14,10 +14,15 @@ const word_start_delimiters = whitespace ++ ";&|()<>";
 /// command runs, so `word_end` keeps it in the word: `CI=a>out rm` still names `rm`.
 const control_operators = ";&|()";
 
-/// Whether the word that `word_end` ended at `cursor` stops at a control
-/// operator, so a command follows that the analysis cannot skip to.
-fn endsAtControlOperator(command: []const u8, cursor: usize) bool {
-    return cursor < command.len and std.mem.findScalar(u8, control_operators, command[cursor]) != null;
+/// Whether the `&` or `|` at `i` is part of a redirection, as in `>&2`,
+/// `<&0`, `>|out`, or `&>out`, and so ends no command. `before` is the byte
+/// before it when the shell read that byte as an operator, or else 0.
+fn inRedirection(input: []const u8, i: usize, before: u8) bool {
+    if (input[i] == '|') return before == '>';
+    if (before == '>' or before == '<') return true;
+    var next = i + 1;
+    while (joinsLines(input, next)) next += 2;
+    return next < input.len and input[next] == '>';
 }
 
 /// Whether the backslash at `i` is followed by a newline: the shell removes
@@ -145,14 +150,13 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
     var cursor = skip_whitespace(command, 0);
     var peeled = false;
 
-    // A skipped word that holds or ends at a control operator, as in
-    // `CI=a;rm -rf /tmp/x`, is followed by another command, so the whole
-    // command stays for the analysis, which splits it at its operators.
+    // A skipped word that ends at a control operator, as in
+    // `CI=a;rm -rf /tmp/x`, leaves the cursor on it, so the tail starts
+    // there, `;rm -rf /tmp/x`, and the analysis splits it at its operators.
     while (next_token(command, cursor)) |token| {
         if (is_env_assignment(token.text)) {
             if (!is_safe_env_assignment(token.text)) return original;
             cursor = word_end(command, token.start) orelse return original;
-            if (endsAtControlOperator(command, cursor)) return original;
             peeled = true;
             continue;
         }
@@ -161,22 +165,17 @@ pub fn analysis_command_tail(command: []const u8) []const u8 {
             const env_arg = next_token(command, token.end) orelse return original;
             if (!is_env_assignment(env_arg.text) or !is_safe_env_assignment(env_arg.text)) return original;
             cursor = word_end(command, env_arg.start) orelse return original;
-            if (endsAtControlOperator(command, cursor)) return original;
             peeled = true;
             continue;
         }
 
         if (is_safe_priority_prefix(token.text)) {
-            const after = skip_nice_args(command, token.end);
-            if (std.mem.findAny(u8, command[token.end..after], control_operators) != null) return original;
-            cursor = after;
+            cursor = skip_nice_args(command, token.end) orelse return original;
             peeled = true;
             continue;
         }
         if (is_safe_stdio_prefix(token.text)) {
-            const after = skip_stdbuf_args(command, token.end);
-            if (std.mem.findAny(u8, command[token.end..after], control_operators) != null) return original;
-            cursor = after;
+            cursor = skip_stdbuf_args(command, token.end) orelse return original;
             peeled = true;
             continue;
         }
@@ -274,7 +273,8 @@ pub fn next_token(input: []const u8, start: usize) ?Token {
 /// backslash escapes, and `$(...)`, `${...}`, and backquoted substitutions
 /// as the shell does, or null when one is never closed or the input ends in
 /// a backslash. The word ends at a blank or at an unquoted control operator
-/// (`control_operators`). `next_token` splits only on whitespace, so for
+/// (`control_operators`), but not at the `&` or `|` of a redirection such as
+/// `>&2` or `>|out` (`inRedirection`). `next_token` splits only on whitespace, so for
 /// `CI='x ls' rm` or `X=$(date +%s) rm` it would stop inside the value, and
 /// for `CI=a;rm` it would run past the `;`.
 pub fn word_end(input: []const u8, start: usize) ?usize {
@@ -297,6 +297,8 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
     // Inside `$(...)`, whether the next byte starts a word: only a `#` there
     // starts a comment, which runs to the end of its line and can hide a `)`.
     var word_start = true;
+    // The last byte read on its own, not quoted or escaped, for `inRedirection`.
+    var last_plain: u8 = 0;
     var i = start;
     while (i < input.len) {
         const ch = input[i];
@@ -310,7 +312,8 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             if (!joinsLines(input, i)) word_start = std.mem.findScalar(u8, word_start_delimiters, ch) != null;
         }
         switch (text) {
-            .word => if (is_whitespace(ch) or std.mem.findScalar(u8, control_operators, ch) != null) return i,
+            .word => if (is_whitespace(ch) or
+                (std.mem.findScalar(u8, control_operators, ch) != null and !inRedirection(input, i, last_plain))) return i,
             .double_quote => if (ch == '"') return i + 1,
             .parameter => if (ch == '}') return i + 1,
             .backquote => if (ch == '`') return i + 1,
@@ -323,6 +326,7 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
         }
         if (ch == '\\') {
             if (i + 1 >= input.len) return null;
+            if (!joinsLines(input, i)) last_plain = 0;
             i += 2;
             continue;
         }
@@ -331,7 +335,9 @@ fn shellTextEnd(input: []const u8, start: usize, text: ShellText, depth: usize) 
             i += 1;
             continue;
         }
-        i = pieceEnd(input, i, text, depth) orelse return null;
+        const end = pieceEnd(input, i, text, depth) orelse return null;
+        last_plain = if (end == i + 1) ch else 0;
+        i = end;
     }
     return if (text == .word) i else null;
 }
@@ -419,23 +425,36 @@ fn is_accepted_command_identifier(token: []const u8) bool {
     return saw_letter and !prev_hyphen;
 }
 
-fn skip_nice_args(command: []const u8, start: usize) usize {
-    const first = next_token(command, start) orelse return start;
-    if (std.mem.eql(u8, first.text, "-n")) {
-        const value = next_token(command, first.end) orelse return start;
-        return value.end;
+/// The end of the shell word that starts at or after `start`, past blanks,
+/// with where it starts. Null when the word is never closed.
+fn nextWord(command: []const u8, start: usize) ?struct { start: usize, end: usize } {
+    const word_start = skip_whitespace(command, start);
+    return .{ .start = word_start, .end = word_end(command, word_start) orelse return null };
+}
+
+/// Where `nice`'s own arguments, `-n N` or `-N`, end after `start`. They are
+/// read as shell words, so a quoted space stays in one, and a word ends at a
+/// control operator. Null when a word is never closed.
+fn skip_nice_args(command: []const u8, start: usize) ?usize {
+    const first = nextWord(command, start) orelse return null;
+    const text = command[first.start..first.end];
+    if (std.mem.eql(u8, text, "-n")) {
+        if (skip_whitespace(command, first.end) >= command.len) return start;
+        return (nextWord(command, first.end) orelse return null).end;
     }
-    if (first.text.len > 1 and first.text[0] == '-' and is_ascii_digit(first.text[1])) return first.end;
+    if (text.len > 1 and text[0] == '-' and is_ascii_digit(text[1])) return first.end;
     return start;
 }
 
-fn skip_stdbuf_args(command: []const u8, start: usize) usize {
+/// Where `stdbuf`'s own arguments, the words that start with `-`, end after
+/// `start`. Null when a word is never closed.
+fn skip_stdbuf_args(command: []const u8, start: usize) ?usize {
     var cursor = start;
-    while (next_token(command, cursor)) |token| {
-        if (!std.mem.startsWith(u8, token.text, "-")) break;
-        cursor = token.end;
+    while (true) {
+        const word = nextWord(command, cursor) orelse return null;
+        if (word.start >= command.len or command[word.start] != '-') return cursor;
+        cursor = word.end;
     }
-    return cursor;
 }
 
 fn is_timeout_duration(token: []const u8) bool {
@@ -766,18 +785,18 @@ test "a carriage return stays inside a top-level shell word" {
 
 test "a skipped word ends at an unquoted control operator" {
     // The shell ends a word at `;`, `&`, `|`, `(`, and `)`, so the command
-    // after the operator runs. The analysis keeps the whole command, and the
-    // risk note splits it at its operators.
-    for ([_][]const u8{
-        "CI=a;rm -rf /tmp/x",
-        "CI=a\r;rm -rf /tmp/x",
-        "CI=a\r&&rm -rf /tmp/x",
-        "CI=a\r|rm -rf /tmp/x",
-        "env CI=a\r;rm -rf /tmp/x",
-        "nice -n 5\r;rm -rf /tmp/x",
-        "stdbuf -oL\r;rm -rf /tmp/x",
-    }) |command| {
-        try std.testing.expectEqualStrings(command, analysis_command_tail(command));
+    // after the operator runs. The tail starts at the operator, and the risk
+    // note splits it there.
+    for ([_][2][]const u8{
+        .{ "CI=a;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "CI=a\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "CI=a\r&&rm -rf /tmp/x", "&&rm -rf /tmp/x" },
+        .{ "CI=a\r|rm -rf /tmp/x", "|rm -rf /tmp/x" },
+        .{ "env CI=a\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "nice -n 5\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "stdbuf -oL\r;rm -rf /tmp/x", ";rm -rf /tmp/x" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], analysis_command_tail(case[0]));
     }
     try std.testing.expectEqual(@as(?usize, 4), word_end("CI=a;rm", 0));
     // Quoted or escaped, an operator stays in the word.
@@ -785,6 +804,55 @@ test "a skipped word ends at an unquoted control operator" {
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a\\;b rm -rf /tmp/x"));
     // A redirection does not change which command runs, so it stays in the word.
     try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("CI=a>out rm -rf /tmp/x"));
+}
+
+test "the & or | of a redirection stays in a skipped word" {
+    // `>&2`, `<&0`, `>&-`, `>|out`, and `&>out` redirect a file descriptor
+    // and end no command, so `rm` still runs after the prefix.
+    for ([_][]const u8{
+        "CI=a>&2 rm -rf /tmp/x",
+        "CI=a<&0 rm -rf /tmp/x",
+        "CI=a>&- rm -rf /tmp/x",
+        "CI=a>|out rm -rf /tmp/x",
+        "CI=a&>out rm -rf /tmp/x",
+        "CI=a&>>out rm -rf /tmp/x",
+        "env CI=a>&2 rm -rf /tmp/x",
+        "nice -5>&2 rm -rf /tmp/x",
+        "stdbuf -oL>&2 rm -rf /tmp/x",
+        "stdbuf -oL>|out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail(command));
+    }
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=a>&2 grep foo").?);
+    try std.testing.expectEqualStrings("grep", base_command_token("CI=a>|out grep foo").?);
+    // An escaped `>` is a plain byte, so the `&` after it ends the command.
+    try std.testing.expectEqualStrings("&rm -rf /tmp/x", analysis_command_tail("CI=a\\>&rm -rf /tmp/x"));
+}
+
+test "the tail after a skipped word with a substitution starts at its operator" {
+    // The risk note gives up at `$`, a backquote, or a redirection, so the
+    // tail leaves out the skipped word and starts at the operator after it.
+    for ([_][2][]const u8{
+        .{ "CI=$(echo a);rm -rf /tmp/x", ";rm -rf /tmp/x" },
+        .{ "CI=$(echo a); rm -rf /tmp/x", "; rm -rf /tmp/x" },
+        .{ "CI=${X:-a}&&rm -rf /tmp/x", "&&rm -rf /tmp/x" },
+        .{ "CI=`echo a`|rm -rf /tmp/x", "|rm -rf /tmp/x" },
+        .{ "CI=a>out; rm -rf /tmp/x", "; rm -rf /tmp/x" },
+        .{ "env CI=$(echo a); rm -rf /tmp/x", "; rm -rf /tmp/x" },
+    }) |case| {
+        try std.testing.expectEqualStrings(case[1], analysis_command_tail(case[0]));
+    }
+}
+
+test "nice and stdbuf arguments are read as shell words" {
+    // A quoted space stays in the argument, so the `;` after it ends it.
+    for ([_][]const u8{ "nice -n '5 6';rm -rf /tmp/x", "nice -5' ';rm -rf /tmp/x", "stdbuf -o'L ';rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings(";rm -rf /tmp/x", analysis_command_tail(command));
+    }
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("nice -n 5 rm -rf /tmp/x"));
+    try std.testing.expectEqualStrings("rm -rf /tmp/x", analysis_command_tail("stdbuf -oL -eL rm -rf /tmp/x"));
+    // A quote that never closes leaves the whole command.
+    try std.testing.expectEqualStrings("nice -n '5 rm -rf /tmp/x", analysis_command_tail("nice -n '5 rm -rf /tmp/x"));
 }
 
 /// Pieces of generated commands: the wrappers and environment assignments
