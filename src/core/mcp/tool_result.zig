@@ -136,7 +136,7 @@ pub fn commandData(alloc: Allocator, options: CommandDataOptions) !tool_mcp_runt
 
 /// The answer as the `result` object the model's envelope holds: its
 /// content, its structured content when it has one, and its error flag.
-fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
     var result: std.json.ObjectMap = .empty;
     try result.put(scratch, "content", try parseAnswerJson(scratch, options.content_json));
     if (options.structured_json) |structured| try result.put(scratch, "structuredContent", try parseAnswerJson(scratch, structured));
@@ -146,11 +146,30 @@ fn commandResult(scratch: Allocator, options: CommandDataOptions) error{ OutOfMe
 
 /// Numbers stay as the server wrote them, and a string that needs no
 /// unescaping stays in `json`.
-fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope }!std.json.Value {
+fn parseAnswerJson(scratch: Allocator, json: []const u8) error{ OutOfMemory, InvalidEnvelope, NestingTooDeep }!std.json.Value {
+    // The result object wraps this value, so one level less keeps the whole result within the server limit
+    // that `checkCallResult` applies after the parse.
+    if (json_depth.exceedsDepth(json, server_json_depth.max_server_json_depth - 1)) {
+        server_json_depth.traceRefused(.result);
+        return error.NestingTooDeep;
+    }
     return std.json.parseFromSliceLeaky(std.json.Value, scratch, json, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidEnvelope,
     };
+}
+
+test "fx mcp call's answer content past the server limit is refused before it parses, and content at the limit reaches the parse" {
+    const limit = server_json_depth.max_server_json_depth;
+    const past = text_utils.repeat("[", limit) ++ text_utils.repeat("]", limit);
+    const at = text_utils.repeat("[", limit - 1) ++ text_utils.repeat("]", limit - 1);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    if (parseAnswerJson(failing.allocator(), past)) |_| return error.TestUnexpectedResult else |err| {
+        try std.testing.expectEqualStrings("NestingTooDeep", @errorName(err));
+    }
+    try std.testing.expect(!failing.has_induced_failure);
+    var reached = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseAnswerJson(reached.allocator(), at));
 }
 
 /// The data `commandData` gives, in memory the caller owns.
