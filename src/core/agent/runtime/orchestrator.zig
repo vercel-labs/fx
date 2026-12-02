@@ -9816,6 +9816,10 @@ const StepExitScope = struct {
             if (set.*) self.stream_result.?.deinit(self.arena);
         }
         if (self.request_recovery) |rr| {
+            // `deinit` clears a status still shown on every exit; an error exit
+            // reports `failed` first, unless the person cancelled: an error that
+            // leaves the step after the cancel ends the request as cancelled
+            // (`tests/tla/compaction/CompactionCancel.tla` RecoveryNeverFailsOnCancel).
             if (self.on_error) {
                 self.finalization.request_closed = rr.isClosed();
                 if (self.cancel_flag.load(.seq_cst)) {
