@@ -22,7 +22,7 @@
 import { join, resolve } from "node:path";
 import { REPO_ROOT, outDir, writeJson } from "../lib/tlc";
 import { runAcpCase } from "./acp-run";
-import { ACP_CASE_NAMES, EXPECT, MUTANTS, SDK_CASES } from "./cases";
+import { ACP_CASE_NAMES, EXPECT, MUTANTS, NEEDS, SDK_CASES, missingNeeds } from "./cases";
 import { type ConfigName, type Result, type Trace, validate } from "./trace";
 
 type Args = { configs: ConfigName[]; artifacts: string[]; selfCheck: boolean; worktree: string };
@@ -131,14 +131,18 @@ async function main() {
   rows.push(`${pad("artifact", 8)} ${pad("case", 28)} ${pad("config", 7)} ${pad("verdict", 9)} ${pad("violated", 26)} ${pad("expected", 9)} status`);
   const results: Array<Record<string, unknown>> = [];
   for (const run of runs) {
+    // A case must make its call, and fx must answer it, before its trace is checked.
+    const missing = missingNeeds(run.trace, NEEDS[run.name] ?? []);
+    if (missing.length) console.log(`${run.artifact} ${run.name}: the trace lacks ${missing.join(", ")}`);
     for (const config of args.configs) {
       const result = await validate(run.trace, config, join(root, `${run.artifact}-${run.name}-${config}`));
       const expected = EXPECT[run.name]!;
-      const ok = matches(result, expected);
+      const ok = missing.length === 0 && matches(result, expected);
       if (!ok) failures += 1;
       const shown = config === "today" ? expected.today : expected.design;
-      rows.push(`${pad(run.artifact, 8)} ${pad(run.name, 28)} ${pad(config, 7)} ${pad(result.verdict, 9)} ${pad(result.violated.join(",") || "-", 26)} ${pad(shown, 9)} ${ok ? "ok" : "FAIL"}`);
-      results.push({ artifact: run.artifact, case: run.name, config, verdict: result.verdict, violated: result.violated, expected: shown, ok, evidence: run.evidence });
+      const status = ok ? "ok" : missing.length ? "FAIL (no call)" : "FAIL";
+      rows.push(`${pad(run.artifact, 8)} ${pad(run.name, 28)} ${pad(config, 7)} ${pad(result.verdict, 9)} ${pad(result.violated.join(",") || "-", 26)} ${pad(shown, 9)} ${status}`);
+      results.push({ artifact: run.artifact, case: run.name, config, verdict: result.verdict, violated: result.violated, expected: shown, missing, ok, evidence: run.evidence });
     }
   }
   console.log(rows.join("\n"));

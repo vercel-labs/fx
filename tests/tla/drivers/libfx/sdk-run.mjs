@@ -115,9 +115,20 @@ const callNumber = (id) => {
   const match = /^call-(\d+)$/.exec(String(id));
   return match ? Number(match[1]) : null;
 };
-// The tools a request lists are the ones the host made available. A name only
-// counts when the request lists it as a tool.
-const offeredIn = (body) => tools.map((tool) => tool.name).filter((name) => body.includes(`"name":"${name}"`));
+// The Gateway's name for a provider tool. A request lists the Gateway's name, so
+// the model name counts as offered when the request lists it.
+const GATEWAY_NAMES = { web_search: "exa_search" };
+// Every tool name the request lists, as the request sends it, and the model
+// name of each provider tool it lists. A tool libfx adds to the request shows here too.
+function offeredNames(body) {
+  let request;
+  try { request = JSON.parse(body); } catch { return []; }
+  const listed = (Array.isArray(request.tools) ? request.tools : [])
+    .map((tool) => tool?.name ?? tool?.function?.name)
+    .filter((name) => typeof name === "string");
+  const modelNames = Object.keys(GATEWAY_NAMES).filter((name) => listed.includes(GATEWAY_NAMES[name]));
+  return [...new Set([...listed, ...modelNames])];
+}
 const starts = events.filter((event) => event.type === "tool_start");
 const ends = new Map(events.filter((event) => event.type === "tool_end").map((event) => [String(event.id), event]));
 
@@ -126,18 +137,22 @@ for (const name of spec.tools) ops.push({ op: "register", name });
 for (const name of spec.providers) ops.push({ op: "provider", name });
 // The n-th call, in the order the model made them. A host tool's call and end
 // come from the turn's stream and the host's executor. A provider tool runs at
-// the provider, so its call and its result are seen at the Gateway that
-// answered the model: the stream carries no event for it.
+// the provider, and the stream carries no event for it: libfx consumed the
+// response that held the provider call and its result when the answer text
+// came back. A call that did not happen leaves no call op, and sockets.ts fails
+// the case for the missing call.
+const providerAnswered = events.some((event) => event.type === "text_delta" && event.delta === "searched");
 spec.calls.forEach((name, index) => {
   const id = index + 1;
-  const offered = offeredIn(bodies[index] ?? "");
+  const offered = offeredNames(bodies[index] ?? "");
   if (spec.providers.includes(name)) {
+    if (!providerAnswered) return;
     ops.push({ op: "call", name, id, offered });
     ops.push({ op: "run", id, ekind: "network", eby: "hostPower" });
     return;
   }
   const start = starts.find((event) => String(event.id) === `call-${id}`);
-  if (!start) throw new Error(`no tool_start for call-${id} (${name})`);
+  if (!start) return;
   ops.push({ op: "call", name: start.name, id, offered });
   // The stream decides whether the call ran: a call that ends without an
   // error ran, whoever ran it. A host tool's own effect is what its executor
@@ -165,6 +180,7 @@ const trace = {
     posts,
     executed: [...executed],
     providerCalls: spec.calls.filter((name) => spec.providers.includes(name)).length,
+    providerAnswered,
     onPermissionCalls: onPermissionCalls.length,
     eventTypes: [...new Set(events.map((event) => event.type))],
     workdir,
