@@ -51,7 +51,6 @@ const credits_path = "/coding-agent/v1/credits";
 pub const retry_count: usize = 3;
 pub const chat_url_env = "FX_GATEWAY_CHAT_URL";
 pub const default_model_catalog_base_url = "https://ai-gateway.vercel.sh";
-const base_url_env = "FX_GATEWAY_BASE_URL";
 const e2e_gateway_models_url_env = "FX_TEST_GATEWAY_MODELS_URL";
 const oauth_request_timeout_ms = oauth_transport.default_request_timeout_ms;
 const oauth_response_max_bytes: usize = 64 * 1024;
@@ -2869,7 +2868,7 @@ fn fetchModelCatalogResponse(
     const model_catalog_url = try modelCatalogUrl(
         alloc,
         team_path orelse path,
-        io_mod.getenv(base_url_env),
+        io_mod.getenv(gateway_base_url.env_name),
     );
     defer alloc.free(model_catalog_url);
 
@@ -3098,7 +3097,7 @@ fn modelCatalogUrl(alloc: Allocator, path: []const u8, base_url_override: ?[]con
         .accepted => |url| url,
         .unset => default_model_catalog_base_url,
         .refused => |refusal| blk: {
-            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ base_url_env, @tagName(refusal) });
+            debug_trace.logf("gateway", "ignoring {s}: {s}", .{ gateway_base_url.env_name, @tagName(refusal) });
             break :blk default_model_catalog_base_url;
         },
     };

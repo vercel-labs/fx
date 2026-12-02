@@ -334,6 +334,30 @@ describe("fx ask presentation", () => {
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
   }, TIMEOUT);
 
+  // A `://` later in a password or a query is no scheme: the warning still hides everything up to the last `@`.
+  test("a FX_GATEWAY_BASE_URL with no scheme shows no credentials or query before a later ://", async () => {
+    const root = createRoot();
+    const gateway = startFakeGateway([fakeGatewayFinalText("Still answering.\n")]);
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--json", "--no-save", "--no-color", "Say hello."],
+      {
+        cwd: root.workspace,
+        env: envWithBaseUrl(root.home, gateway, "user:SECRET_ALPHA@example.com/v1?cb=https://other.com"),
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    expect(result.code).toBe(0);
+    const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toStartWith("fx ask: warning: FX_GATEWAY_BASE_URL=[redacted]@example.com/v1?[redacted] is ignored:");
+    expect(result.stderr).not.toContain("SECRET_ALPHA");
+    expect(result.stderr).not.toContain("other.com");
+    expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
+  }, TIMEOUT);
+
   async function askWithBaseUrl(base: (gateway: ReturnType<typeof startFakeGateway>) => string | undefined) {
     const root = createRoot();
     const gateway = startFakeGateway([fakeGatewayFinalText("Quiet.\n")]);
