@@ -14936,7 +14936,9 @@ test.skipIf(!tmuxAvailable())(
       const noticeLine = pane.split("\n").find((line) => line.includes(LOOP_NOTICE)) ?? "";
       expect(noticeLine).not.toMatch(/Enter|Esc/);
       expect(pane).not.toContain("request failed");
-      await Bun.sleep(1_000);
+      // The composer is back once the stopped turn has ended, so no later
+      // request can come from it.
+      await active.waitForComposer(TIMEOUT);
       expect(gateway.requests.length).toBe(beforeGuard);
       expect(readFileSync(guarded.stderrPath, "utf8")).toBe("");
 
@@ -14944,7 +14946,8 @@ test.skipIf(!tmuxAvailable())(
       await endFx(active, "SIGHUP");
       const fourth = await launchFx(fixture, gateway, "-c", "fourth");
       active = fourth.session;
-      await Bun.sleep(1_000);
+      // A launch that resumes nothing is ready for a message at once.
+      await active.waitForComposer(TIMEOUT);
       expect(await active.capturePane()).not.toContain("crashed fx three times");
       expect(gateway.requests.length).toBe(beforeGuard);
 
@@ -15028,7 +15031,8 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await waitForCondition(() => crashSends === 3, "the resumed send");
       await active.waitForText("Out of credits. What should fx do?", TIMEOUT);
-      await Bun.sleep(500);
+      // The resumed request has taken the early Enter and dropped it.
+      await waitForCondition(() => /event=answer_dropped/.test(readFileSync(tracePath, "utf8")), "the early Enter dropped");
       expect(crashSends).toBe(3);
       // The user's own answer retries it.
       await active.sendKeys("1 Enter");
