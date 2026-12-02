@@ -20,6 +20,10 @@ const js_host_tools = if (host_target.is_wasm)
     @import("../core/hosts/js_host_tools.zig")
 else
     struct {};
+const js_host_permission = if (host_target.is_wasm)
+    @import("../core/hosts/js_host_permission.zig")
+else
+    struct {};
 const js_host_journal = if (host_target.is_wasm)
     @import("../core/hosts/js_host_journal.zig")
 else
@@ -1431,7 +1435,7 @@ pub fn handlePromptWithInputId(
     var hook_bridge: libfx_hooks.Bridge = undefined;
     // A load of this session can set its hooks while a turn runs.
     const observer_hooks = hooks: {
-        session.waiting_prompts.lock();
+        server.lockLine(session);
         defer session.waiting_prompts.unlock();
         break :hooks session.observer_hooks;
     };
@@ -3116,6 +3120,11 @@ fn requestAcpPermission(
     try writeValidatedToolArguments(alloc, &validated_arguments.writer, call.arguments_json);
 
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    // The libfx WebAssembly core cannot wait for a client's answer mid-turn,
+    // so the host answers through the import instead.
+    if (comptime host_target.is_wasm) {
+        if (ctx.host.cfg.minimalKernel()) return askJsHostPermission(ctx, alloc, request, call, validated_arguments.written());
+    }
     prompt_test_controls.pauseBeforePermissionInsert();
     // A cancel answers only the questions already pending, so none is asked after it.
     if (ctx.session.cancel_flag.load(.seq_cst)) return error.Cancelled;
@@ -3161,6 +3170,35 @@ fn requestAcpPermission(
                 debug_trace.logf("acp", "approval check card not failed call_id={s} err={s}", .{ tool_call_id, @errorName(err) }),
         }
     }
+    return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
+}
+
+/// The libfx WebAssembly core's permission question: the card is sent, and the host's
+/// answer decides. Nothing is written to a client and nothing waits for one. Any answer
+/// the host does not give, or that does not parse, refuses the call.
+fn askJsHostPermission(
+    ctx: *AcpContext,
+    alloc: Allocator,
+    request: permission_request.PermissionRequest,
+    call: ToolCall,
+    arguments_json: []const u8,
+) !permission_request.OwnedPermissionResponse {
+    if (ctx.session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+    var pending_arena = std.heap.ArenaAllocator.init(alloc);
+    defer pending_arena.deinit();
+    const tool_call_id = ctx.sendToolCallPending(pending_arena.allocator(), call) catch |err| switch (err) {
+        error.BrokenPipe => call.id,
+        else => return err,
+    };
+    const params = try permissionQuestionParams(alloc, ctx, request, call, tool_call_id, arguments_json, true);
+    defer alloc.free(params);
+    const answer = try js_host_permission.ask(alloc, params);
+    defer if (answer) |bytes| alloc.free(bytes);
+    const decision: types.ToolPermissionDecision = if (answer) |bytes| decided: {
+        const parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch break :decided .deny;
+        defer parsed.deinit();
+        break :decided server.parsePermissionDecision(parsed.value) orelse .deny;
+    } else .deny;
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }
 
