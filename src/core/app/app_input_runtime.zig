@@ -674,11 +674,14 @@ pub fn Runtime(comptime App: type) type {
             try endStalledPaste(app, now);
         }
 
-        /// Ends a sign-in paste that has had no bytes for a while: its end
-        /// marker is lost, so the keys that follow are the person's. Its text
-        /// was a secret and is only part of the paste, so it is dropped.
+        /// Ends a paste that has had no bytes for a while: its end marker is
+        /// lost, so the keys that follow are the person's. Its text is only
+        /// part of the paste, so it is dropped. Bytes that wait unread mean
+        /// fx was slow to read, not that the sender stopped, so the paste
+        /// goes on and the next read moves its clock.
         fn endStalledPaste(app: *App, now: i64) !void {
             if (!app.input_runtime.paste.stalled(now)) return;
+            if (terminalInputWaiting(app)) return;
             // A paste with nowhere to go, such as one over a device sign-in,
             // gets the notice it gets when it ends: pasting again won't help.
             const takes_text = paste_rt.captureTakesText(app, app.input_runtime.paste.owner);
@@ -691,6 +694,11 @@ pub fn Runtime(comptime App: type) type {
                 .tone = if (takes_text) .warning else .neutral,
                 .body = if (takes_text) "The paste stopped before it finished, so fx dropped it. Paste again." else input_paste_runtime.no_text_notice,
             }, true);
+        }
+
+        fn terminalInputWaiting(app: *App) bool {
+            if (comptime !@hasDecl(App, "terminalInputWaiting")) return false;
+            return app.terminalInputWaiting();
         }
 
         fn terminalDecodeContext(
@@ -4580,6 +4588,8 @@ const RoutingFakeApp = struct {
     pub const input_byte_limit: usize = 4096;
 
     alloc: std.mem.Allocator,
+    /// Stands for terminal bytes that wait unread while fx is slow.
+    terminal_input_waiting: bool = false,
     metrics: types.Metrics = .{},
     approval_screen: interaction_state.ApprovalScreenState = .{},
     input_runtime: core_input_runtime.Runtime = .{},
@@ -4706,6 +4716,10 @@ const RoutingFakeApp = struct {
         self.wait_card_answers += 1;
         self.main_agent.wait_card_prompt.clear();
         return true;
+    }
+
+    pub fn terminalInputWaiting(self: *RoutingFakeApp) bool {
+        return self.terminal_input_waiting;
     }
 
     fn init(alloc: std.mem.Allocator) !RoutingFakeApp {
@@ -13266,6 +13280,32 @@ test "app_input_runtime a composer paste that never ends stops after a stall, ke
     const trace = try readTraceFileForTest(alloc, trace_path);
     defer alloc.free(trace);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "composer paste dropped bytes=5 reason=stalled"));
+}
+
+test "app_input_runtime a paste whose bytes wait unread while fx is slow does not stall" {
+    const alloc = std.testing.allocator;
+    var app = try RoutingFakeApp.init(alloc);
+    defer app.deinit();
+    try feedRoutingBytes(&app, "keep");
+    try feedRoutingBytes(&app, "\x1b[200~hel");
+    // fx was slow for over a second while the rest of the paste came: its
+    // bytes wait in the terminal, so the sender has not stopped.
+    app.terminal_input_waiting = true;
+    try passStalledPaste(&app);
+    try std.testing.expect(app.input_runtime.paste.active());
+    try std.testing.expectEqual(@as(usize, 0), app.notice_write_count);
+
+    // The loop reads them, and the paste ends on its own end marker.
+    app.terminal_input_waiting = false;
+    try feedRoutingBytes(&app, "lo\x1b[201~");
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("keephello", app.input_runtime.edit_state.input.items);
+
+    // With nothing waiting, a paste that stops still ends after a second.
+    try feedRoutingBytes(&app, "\x1b[200~more");
+    try passStalledPaste(&app);
+    try std.testing.expect(!app.input_runtime.paste.active());
+    try std.testing.expectEqualStrings("keephello", app.input_runtime.edit_state.input.items);
 }
 
 test "app_input_runtime a picker paste that never ends stops after a stall, so typed keys close the field and answer a later card" {
