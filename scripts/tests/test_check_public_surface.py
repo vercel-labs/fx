@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import pathlib
+import shlex
 import subprocess
 import tarfile
 import tempfile
@@ -146,12 +147,15 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         self.assertIn("\nfx-render-bug-20260510-075848/frames/one.txt:1:" + PERSONAL_PATH, output)
 
     def test_an_extract_folder_with_a_space_and_glob_characters_is_cut_as_text(self) -> None:
-        # macOS `mktemp -d` ignores TMPDIR, so a stand-in on PATH names the folder on every system.
-        odd = self.root / "tmp x [a]* y"
-        bin_dir = self.root / "bin"
+        # macOS `mktemp -d` ignores TMPDIR, so a stand-in on PATH names the folder on every system. It lives
+        # outside the repository, so the audit never scans it, and its folder is quoted for any TMPDIR.
+        tools = tempfile.TemporaryDirectory()
+        self.addCleanup(tools.cleanup)
+        odd = shlex.quote(str(pathlib.Path(tools.name) / "tmp x [a]* y"))
+        bin_dir = pathlib.Path(tools.name) / "bin"
         bin_dir.mkdir()
         stand_in = bin_dir / "mktemp"
-        stand_in.write_text(f"#!/bin/sh\nmkdir -p '{odd}' && printf '%s\\n' '{odd}'\n")
+        stand_in.write_text(f"#!/bin/sh\nmkdir -p {odd} && printf '%s\\n' {odd}\n")
         stand_in.chmod(0o755)
         self.archive({"final-grid.txt": b"sanitized-v1\n", "frames/one.txt": ("a " + PERSONAL_PATH + "\n").encode()})
         for shell in ("bash", "/bin/bash"):
