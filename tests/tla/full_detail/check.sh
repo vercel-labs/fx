@@ -22,6 +22,8 @@ FullDetailOrder SavedAtCommit ReplayMatchesSaved
 FullDetailOrder NoFailureSplit ReplayMatchesSaved
 FullDetailOrder FailedTextAbove ReplayMatchesSaved
 FullDetailOrder RowsAfterCancel ReplayMatchesSaved
+FullDetailOrder TailOnly ReplayMatchesSaved
+FullDetailOrder NoticeAboveEnd NoticeAfterEnd
 FullDetailLog FullDetailLog -
 FullDetailLog RecordsAfterSteering AppendOnly
 RetryRows RetryRows -

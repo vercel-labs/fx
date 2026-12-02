@@ -6,26 +6,29 @@
 \* call settles (its record: time, model, tokens, gen ID), and every step but
 \* the last starts tools. A failed attempt can show text first, as a blocked
 \* reply does, and when no attempt follows it the turn keeps that text; the
-\* person's Esc can then end the turn, as it can after any failure, and the
-\* turn ends with its Cancelled line. The worker sends these as events in
-\* the order they happen; the app shows them in that order (the live view).
-\* A failed attempt's line waits until fx knows what came of it, so it shows
-\* right before what comes next. The session saves the turn so far at
-\* moments the model leaves free; fx may crash at any moment before the turn
-\* commits. A resume rebuilds the view from what was saved: per step, how
-\* many attempts failed and whether the last one showed text, whether its
-\* text, its record and its tools were saved, and whether the turn ended
-\* cancelled.
+\* person's Esc can then end the turn, as it can after any failure. The
+\* worker sends these as events in the order they happen, and the app shows
+\* each where it belongs (the live view). A failed attempt's line waits until
+\* fx knows what came of it, so it shows right before what comes next. The
+\* app writes the turn's Cancelled line at the Esc itself, and the waiting
+\* line settles after it; meanwhile a command, such as /skills, can write a
+\* notice of its own, which is not the turn's. The session saves the turn so
+\* far at moments the model leaves free; fx may crash at any moment before
+\* the turn commits. A resume rebuilds the view from what was saved: per
+\* step, how many attempts failed and whether the last one showed text,
+\* whether its text, its record and its tools were saved, and whether the
+\* turn ended cancelled.
 \*
 \* The design: records are saved with every write of the turn (as items of
 \* the execution memory at their step's boundary), each saying whether its
 \* reply showed text, and a replay places a step's text above the call that
 \* wrote it: failed attempts that showed none go before it, and the call
 \* that wrote it after it (`full_transcript_metadata.stepModelCalls`). Every
-\* line of a cancelled turn shows above its Cancelled line, live too, where
-\* the app writes that line at the Esc and puts a call line that comes later
-\* above it (`src/ui/transcript/store.zig` appendFullOnlyNoticeAtomic). Then
-\* a replay shows exactly what the live view showed up to the last save.
+\* line of a cancelled turn shows above its Cancelled line, live too: a line
+\* of the stopped turn that comes after that line goes just above it, past
+\* the notices that came after it, and every other notice stays after it
+\* (`src/ui/transcript/store.zig` appendFullOnlyNoticeAtomic). Then a replay
+\* shows exactly what the live view showed of the turn up to the last save.
 \*
 \* Planted bugs, one constant each:
 \*   PinTop           records go to the top of the live view (fx before this)
@@ -36,20 +39,29 @@
 \*                    above it (#3571)
 \*   RowsAfterCancel  the live view shows a failed attempt's waiting line
 \*                    under the turn's Cancelled line (#3571)
+\*   TailOnly         only a line that comes right after the turn's
+\*                    Cancelled line goes above it, so a command's notice
+\*                    between them leaves the line under the turn's end
+\*   NoticeAboveEnd   a command's notice that comes right after the turn's
+\*                    Cancelled line goes above it too (#3631)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Steps, MaxFails, PinTop, RecordsSaved, SplitFailures, FailedTextAbove, RowsAfterCancel
+CONSTANTS Steps, MaxFails, PinTop, RecordsSaved, SplitFailures, FailedTextAbove, RowsAfterCancel, TailOnly, NoticeAboveEnd
 
 ASSUME Steps \in Nat \ {0} /\ MaxFails \in Nat
 ASSUME PinTop \in BOOLEAN /\ SplitFailures \in BOOLEAN
 ASSUME FailedTextAbove \in BOOLEAN /\ RowsAfterCancel \in BOOLEAN
+ASSUME TailOnly \in BOOLEAN /\ NoticeAboveEnd \in BOOLEAN
 ASSUME RecordsSaved \in {"always", "commit", "never"}
 
 Item(k, t, a) == [k |-> k, t |-> t, a |-> a]
 Prompt == Item(0, "prompt", 0)
 Cancelled == Item(0, "cancel", 0)
+\* A command's notice, written after the Esc; it is not the turn's.
+Notice == Item(0, "notice", 0)
 IsRecord(it) == it.t \in {"fail", "tfail", "rec"}
 IsFailure(it) == it.t \in {"fail", "tfail"}
+Has(seq, it) == \E i \in 1..Len(seq) : seq[i] = it
 
 VARIABLES
     events,     \* what happened, in time order
@@ -126,26 +138,54 @@ Tools ==
     /\ stage' = "send"
     /\ UNCHANGED <<live, held, saved, committed, crashed, replay>>
 
-\* Esc after a failure ends the turn. The waiting line shows above the
-\* turn's Cancelled line; with RowsAfterCancel, under it.
+\* Esc after a failure ends the turn: the app writes the turn's Cancelled
+\* line at once, and the waiting line has not settled yet.
 Cancel ==
     /\ Running /\ stage \in {"send", "stopped"} /\ held # <<>>
-    /\ events' = IF RowsAfterCancel THEN events \o <<Cancelled>> \o held ELSE events \o held \o <<Cancelled>>
-    /\ held' = <<>>
+    /\ events' = Append(events, Cancelled)
     /\ stage' = "cancelled"
-    /\ UNCHANGED <<live, step, fails, saved, committed, crashed, replay>>
+    /\ UNCHANGED <<live, step, fails, held, saved, committed, crashed, replay>>
 
-\* The app shows the next event. With PinTop, records go to the top.
+\* The stopped attempt's waiting line settles, after the Cancelled line.
+SettleStopped ==
+    /\ Running /\ stage = "cancelled" /\ held # <<>>
+    /\ events' = events \o held
+    /\ held' = <<>>
+    /\ UNCHANGED <<live, step, fails, stage, saved, committed, crashed, replay>>
+
+\* After the Esc, a command writes a notice of its own, once; it can come
+\* before the stopped attempt's line settles.
+Later ==
+    /\ ~crashed /\ stage = "cancelled" /\ ~Has(events, Notice)
+    /\ events' = Append(events, Notice)
+    /\ UNCHANGED <<live, step, fails, held, stage, saved, committed, crashed, replay>>
+
+\* Where the app shows the next line. The turn's Cancelled line is its end
+\* when only notices come after it; a record that comes then is of the
+\* stopped turn and goes just above that line. With PinTop, records go to
+\* the top.
+EndAt(view) ==
+    LET ends == {i \in 1..Len(view) : view[i] = Cancelled /\ \A j \in (i + 1)..Len(view) : view[j] = Notice}
+    IN IF ends = {} THEN 0 ELSE CHOOSE i \in ends : TRUE
+InsertAt(view, i, it) == SubSeq(view, 1, i - 1) \o <<it>> \o SubSeq(view, i, Len(view))
+Show(view, it) ==
+    LET end == EndAt(view) IN
+    CASE PinTop /\ IsRecord(it) -> <<it>> \o view
+      [] IsRecord(it) /\ end > 0 /\ ~RowsAfterCancel /\ (~TailOnly \/ end = Len(view)) -> InsertAt(view, end, it)
+      [] it = Notice /\ NoticeAboveEnd /\ end > 0 /\ end = Len(view) -> InsertAt(view, end, it)
+      [] OTHER -> Append(view, it)
+RECURSIVE ShowAll(_)
+ShowAll(seq) == IF seq = <<>> THEN <<>> ELSE Show(ShowAll(SubSeq(seq, 1, Len(seq) - 1)), seq[Len(seq)])
+
+\* The app shows the next event.
 Deliver ==
     /\ Len(live) < Len(events)
-    /\ LET it == events[Len(live) + 1] IN
-         live' = IF PinTop /\ IsRecord(it) THEN <<it>> \o live ELSE Append(live, it)
+    /\ live' = Show(live, events[Len(live) + 1])
     /\ UNCHANGED <<events, step, fails, held, stage, saved, committed, crashed, replay>>
 
 \* The structure a write saves from the first n events: per step, the failed
 \* attempts, whether the last one showed text, and whether its text, record
 \* and tools are there; and whether the turn ended cancelled.
-Has(prefix, it) == \E i \in 1..Len(prefix) : prefix[i] = it
 FailsIn(prefix, k) == Cardinality({i \in 1..Len(prefix) : prefix[i].k = k /\ IsFailure(prefix[i])})
 TextFailIn(prefix, k) == \E i \in 1..Len(prefix) : prefix[i].k = k /\ prefix[i].t = "tfail"
 Encode(prefix, records) ==
@@ -188,9 +228,10 @@ RecordsIn(isCommit) ==
       [] RecordsSaved = "commit" -> isCommit
       [] OTHER -> FALSE
 
-\* The turn ends: answered, or cancelled and saved as interrupted.
+\* The turn ends: answered, or cancelled and saved as interrupted once the
+\* stopped attempt's line has settled.
 Commit ==
-    /\ Running /\ stage \in {"done", "cancelled"}
+    /\ Running /\ stage \in {"done", "cancelled"} /\ held = <<>>
     /\ committed' = TRUE
     /\ saved' = Len(events)
     /\ replay' = Place(Encode(events, RecordsIn(TRUE)))
@@ -205,22 +246,26 @@ Crash ==
                  ELSE Place(Encode(SubSeq(events, 1, saved), RecordsIn(FALSE)))
     /\ UNCHANGED <<events, live, step, fails, held, stage, saved, committed>>
 
-Next == Fail \/ FailAfterText \/ Text \/ Settle \/ Tools \/ Cancel \/ Deliver \/ Save \/ Commit \/ Crash
+Next == Fail \/ FailAfterText \/ Text \/ Settle \/ Tools \/ Cancel \/ SettleStopped \/ Later \/ Deliver \/ Save \/ Commit \/ Crash
 
 Spec == Init /\ [][Next]_vars
 
 TypeOK ==
-    /\ live \in Seq([k : 0..Steps, t : {"prompt", "fail", "tfail", "text", "rec", "tool", "cancel"}, a : 0..MaxFails])
+    /\ live \in Seq([k : 0..Steps, t : {"prompt", "fail", "tfail", "text", "rec", "tool", "cancel", "notice"}, a : 0..MaxFails])
     /\ saved \in 0..Len(events)
-
-\* The live view shows what happened, in the order it happened.
-LivePrefixOfEvents == live = SubSeq(events, 1, Len(live))
 
 \* Nothing is shown above the prompt.
 PromptFirst == live[1] = Prompt
 
-\* After a resume, Ctrl+O shows what the live view showed up to the last
-\* write: the same records, in the same places.
+\* The turn's own lines in a view, without the notices of commands.
+OfTurn(view) == SelectSeq(view, LAMBDA it : it # Notice)
+
+\* After a resume, Ctrl+O shows what the live view showed of the turn up to
+\* the last write: the same records, in the same places.
 ReplayMatchesSaved ==
-    (committed \/ crashed) => replay = SubSeq(events, 1, saved)
+    (committed \/ crashed) => replay = OfTurn(ShowAll(SubSeq(events, 1, saved)))
+
+\* A command's notice shows after the turn's Cancelled line, where it came.
+NoticeAfterEnd ==
+    \A i, j \in 1..Len(live) : live[i] = Notice /\ live[j] = Cancelled => j < i
 ====

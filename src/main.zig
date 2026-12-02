@@ -129,7 +129,6 @@ const shell_snapshot = @import("core/terminal/shell_snapshot.zig");
 const command_runner = @import("core/execution/command_runner.zig");
 const command_admission = @import("core/permissions/command_admission.zig");
 const permission_auto_classifier = @import("core/permissions/auto_classifier.zig");
-const auto_classifier_context = @import("core/permissions/auto_classifier_context.zig");
 const agent_runtime = @import("core/agent/agent_runtime.zig");
 const assistant_presentation = @import("core/agent/assistant_presentation.zig");
 const auto_upgrade = @import("core/upgrade/auto_upgrade.zig");
@@ -173,7 +172,6 @@ const footer_runtime = @import("ui/footer/runtime.zig");
 const ui_input = @import("ui/input/runtime.zig");
 const input_action = @import("core/input/input_action.zig");
 const paste_framing = @import("core/input/paste_framing.zig");
-const composer_stash = @import("core/input/composer_stash.zig");
 const registered_entities = @import("core/input/registered_entities.zig");
 const ui_render = @import("ui/render.zig");
 const shell_runtime = @import("ui/shell_runtime.zig");
@@ -2267,6 +2265,11 @@ const App = struct {
         self.mcp.openHostMenu();
     }
 
+    /// Whether terminal bytes wait for the event loop to read them.
+    pub fn terminalInputWaiting(self: *App) bool {
+        return self.terminal.inputWaiting();
+    }
+
     /// The composer's text is the menu's filter.
     pub fn mcpHostMenuKey(self: *App, key: mcp_host.menu.Key) !void {
         const was = self.mcp.host_menu.screen;
@@ -3387,9 +3390,10 @@ const App = struct {
     }
 
     /// Writes a call's Ctrl+O line that the pacer held until its text was
-    /// shown.
+    /// shown. Esc clears the pacer, and a stopped turn's later text never
+    /// reaches it, so a line it holds is never of a turn the person stopped.
     pub fn pacerModelCall(ctx: *anyopaque, record: types.ModelCallRecord) anyerror!void {
-        try app_worker_runtime.writeModelCallNotice(ctx, App.pacerNotice, record);
+        try app_worker_runtime.writeModelCallNotice(ctx, App.pacerNotice, record, false);
     }
 
     fn pacerNotice(ctx: *anyopaque, notice: types.SemanticNotice) anyerror!void {

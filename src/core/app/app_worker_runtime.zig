@@ -27,7 +27,6 @@ const ui_render = @import("../../ui/render.zig");
 const activity_runtime = @import("../output/activity_runtime.zig");
 const worker_status = @import("../output/worker_status.zig");
 const core_input_runtime = @import("../input/runtime.zig");
-const pasted_blocks = @import("../input/pasted_blocks.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
 const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const render_request = @import("../../ui/render_request.zig");
@@ -135,11 +134,14 @@ fn recordRouteRecoveryNotice(app: anytype, status: types.RouteRecoveryStatus) !v
 }
 
 /// One settled model call as the full-only notice Ctrl+O shows where it
-/// happened (`full_transcript_metadata.modelCallTone`).
+/// happened (`full_transcript_metadata.modelCallTone`). `of_stopped_turn`
+/// says that the call is of the turn the person stopped, whose `Cancelled`
+/// line fx already wrote (`types.SemanticNotice.of_stopped_turn`).
 pub fn writeModelCallNotice(
     ctx: *anyopaque,
     write: *const fn (*anyopaque, types.SemanticNotice) anyerror!void,
     record: types.ModelCallRecord,
+    of_stopped_turn: bool,
 ) !void {
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
@@ -152,6 +154,7 @@ pub fn writeModelCallNotice(
         // The line can show well after the call settled, once fx knows
         // what came of it; it keeps the call's time, as a resume shows it.
         .at_ms = record.at_ms,
+        .of_stopped_turn = of_stopped_turn,
     });
 }
 
@@ -1474,7 +1477,9 @@ pub fn Runtime(comptime App: type) type {
                         // out instead of showing that text early, as in
                         // front of an approval.
                         if (!try handlers.hold_model_call(handlers.ctx, record)) {
-                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record);
+                            // A call of a turn the person stopped can settle
+                            // after fx wrote the turn's Cancelled line.
+                            try writeModelCallNotice(handlers.ctx, handlers.semantic_notice, record, interrupted_segment);
                         }
                     },
                     .route_recovery_status => |status| {
@@ -3655,10 +3660,45 @@ test "a failed call fx sends again shows as a warning in Ctrl+O, and only a fina
     const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
     var retried = failed;
     retried.next_try = 2;
-    try writeModelCallNotice(&ctx, Capture.write, retried);
-    try writeModelCallNotice(&ctx, Capture.write, failed);
+    try writeModelCallNotice(&ctx, Capture.write, retried, false);
+    try writeModelCallNotice(&ctx, Capture.write, failed, false);
     try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
     try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
+}
+
+test "a call line of the turn the person stopped is marked for its place above that turn's end, and a later turn's is not" {
+    const Capture = struct {
+        var marks: [2]bool = undefined;
+        var count: usize = 0;
+        fn write(_: *anyopaque, notice: types.SemanticNotice) !void {
+            marks[count] = notice.of_stopped_turn;
+            count += 1;
+        }
+    };
+    Capture.count = 0;
+    var app = FakeApp.init(std.testing.allocator);
+    defer app.deinit();
+    var handlers = NoopBridge.handlers(&app);
+    handlers.semantic_notice = Capture.write;
+    const call: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "unavailable" };
+
+    // Esc stopped turn 1; its failed call settles as the turn ends.
+    app.agent().worker.processing = true;
+    app.agent().worker.active_turn_id = 1;
+    app.agent().worker.worker_cancel_requested.store(true, .seq_cst);
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try queueTurnFinished(&app, 1, .interrupted);
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+
+    // The next turn's call, with nothing stopped.
+    app.agent().worker.worker_cancel_requested.store(false, .seq_cst);
+    app.agent().worker.active_turn_id = 2;
+    try app.agent().worker.pushEvent(std.heap.c_allocator, .{ .model_call = call });
+    try Runtime(FakeApp).tick(&app, app.agent(), handlers);
+
+    try std.testing.expectEqual(@as(usize, 2), Capture.count);
+    try std.testing.expect(Capture.marks[0]);
+    try std.testing.expect(!Capture.marks[1]);
 }
 
 const test_held_call: types.ModelCallRecord = .{

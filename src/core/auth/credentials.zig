@@ -442,7 +442,7 @@ pub fn resolveForProvider(
         if (preferred) |explicit| {
             if (model_provider.authorizesCredential(.google, explicit) and explicit != .host_managed) {
                 const chosen = loadPreferredSource(alloc, transport, secret_store, mode, explicit) catch |err| {
-                    if (err == error.OutOfMemory) return err;
+                    if (err == error.OutOfMemory or err == error.Cancelled) return err;
                     debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ explicit, @errorName(err) });
                     return .{ .failure = .{ .source = explicit, .err = err } };
                 };
@@ -452,14 +452,14 @@ pub fn resolveForProvider(
         // Prefer the Google AI Ultra plan login over a Gemini API key when both exist,
         // and never fall back between sources once the plan login fails (SEC-31).
         const plan = loadPreferredSource(alloc, transport, secret_store, mode, .google_subscription) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source=google_subscription err={s}", .{@errorName(err)});
             return .{ .failure = .{ .source = .google_subscription, .err = err } };
         };
         if (plan) |credential| return .{ .credential = credential };
 
         const api_key = loadPreferredSource(alloc, transport, secret_store, mode, .gemini_api_key) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source=gemini_api_key err={s}", .{@errorName(err)});
             return .{ .failure = .{ .source = .gemini_api_key, .err = err } };
         };
@@ -468,7 +468,7 @@ pub fn resolveForProvider(
     if (provider != .gateway) {
         const source = provider_catalog.find(provider).login_source;
         const credential = loadPreferredSource(alloc, transport, secret_store, mode, source) catch |err| {
-            if (err == error.OutOfMemory) return err;
+            if (err == error.OutOfMemory or err == error.Cancelled) return err;
             debug_trace.logf("auth", "provider source load failed source={t} err={s}", .{ source, @errorName(err) });
             return .{ .failure = .{ .source = source, .err = err } };
         };
@@ -2458,6 +2458,80 @@ test "gemini api key prefers GEMINI_API_KEY env over stored key and stays isolat
         try std.testing.expect(access.teamContext() == null);
         try std.testing.expect(access.accountId() == null);
         try std.testing.expect(access.publicFallbackAfterRejection() == null);
+    }
+}
+
+/// A transport that a cancel already stopped: every request ends as a cancel.
+const CancelledTransport = struct {
+    fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+test "a cancel during a Codex or Grok login refresh ends resolveForProvider as a cancel" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { which: Subscription, provider: model_provider.ProviderId }{
+        .{ .which = .codex, .provider = .codex },
+        .{ .which = .grok, .provider = .grok },
+    }) |case| {
+        var fixture = try savedSubscriptionLogin(alloc, case.which, "expired-access", 1);
+        defer fixture.deinit();
+        try std.testing.expectError(
+            error.Cancelled,
+            resolveForProvider(alloc, CancelledTransport.provider, host.unavailable_secret_store, .refresh_if_needed, case.provider, null),
+        );
+    }
+}
+
+test "a cancel during a Google plan login refresh ends resolveForProvider as a cancel" {
+    const dpop = @import("dpop.zig");
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(home);
+    const env = try CredentialTestEnv.install(alloc, &.{
+        .{ "HOME", home },
+        .{ "GEMINI_API_KEY", "env-gemini-key" },
+        .{ "FX_TEST_GOOGLE_TOKEN_URL", "http://127.0.0.1:1/token" },
+        .{ "FX_TEST_GOOGLE_CLIENT_ID", "test-client-id" },
+        .{ "FX_TEST_GOOGLE_CLIENT_SECRET", "test-client-secret" },
+    });
+    defer env.deinit();
+
+    const now_s = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    const seed: [dpop.seed_bytes]u8 = @splat(0x42);
+    const kp = try dpop.keyPairFromSeed(seed);
+    const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
+    defer secret.zeroAndFree(alloc, dpop_key);
+    // The access token has expired and the refresh token has not, so the load refreshes.
+    {
+        var mutation = try google_session.beginMutation(alloc);
+        defer mutation.deinit(alloc);
+        var record = google_session.Record{};
+        defer record.deinit(alloc);
+        try record.upsertAccount(alloc, .{
+            .subject = "10769150350006150715113082367",
+            .email = "user@example.com",
+            .client_id = "test-client-id",
+            .refresh_token = "1//refresh-token",
+            .refresh_token_expires_at_s = now_s + 7 * std.time.s_per_day,
+            .access_token = "ya29.old",
+            .access_token_expires_at_s = now_s - 10,
+            .dpop_private_key = dpop_key,
+            .granted_scopes = &.{google_oauth.required_scope},
+        }, true);
+        try mutation.save(alloc, record);
+    }
+
+    // Automatic precedence, then the plan login chosen in the hub.
+    for ([_]?Source{ null, .google_subscription }) |preferred| {
+        try std.testing.expectError(
+            error.Cancelled,
+            resolveForProvider(alloc, CancelledTransport.provider, host.unavailable_secret_store, .refresh_if_needed, .google, preferred),
+        );
     }
 }
 

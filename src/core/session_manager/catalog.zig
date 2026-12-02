@@ -1417,6 +1417,7 @@ const catalog_model_tests = struct {
 
         var ids: [3][]u8 = undefined;
         for (&ids) |*id| id.* = try publish(m);
+        defer for (ids) |id| gpa.free(id);
         const truth = try listedFacts(m, ids[0]);
         const owned: []const []const u8 = &.{ ids[0], ids[1], ids[2] };
         var stale = try writeStaleEntries(&tmp, owned, truth.?.updated);
@@ -1429,12 +1430,20 @@ const catalog_model_tests = struct {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
         try testing.expectEqual(@as(usize, 3), page.items.len);
-        for (page.items) |item| try testing.expectEqual(truth.?.turns, item.turns);
+        // Each of the three appears exactly once, so a listing that answered
+        // with a wrong session, or the same one twice, cannot pass on counts.
+        for (ids) |id| {
+            var seen: usize = 0;
+            for (page.items) |item| if (std.mem.eql(u8, item.id, id)) {
+                seen += 1;
+                try testing.expectEqual(truth.?.turns, item.turns);
+            };
+            try testing.expectEqual(@as(usize, 1), seen);
+        }
         // Not one line more: the first refusal stopped the rest of the pass.
         const after = try tmp.dir.readFileAlloc(io, "sessions/v2/index.jsonl", gpa, .limited(1 << 20));
         defer gpa.free(after);
         try testing.expectEqualStrings(stale.items, after);
-        for (ids) |id| gpa.free(id);
     }
 
     test "a listing with several gone folders waits out the store once (D107, R2.3)" {

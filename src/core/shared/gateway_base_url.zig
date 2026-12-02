@@ -48,6 +48,8 @@ pub fn decide(value: ?[]const u8) Decision {
 /// The first rule `url` breaks, or null when it is a loopback http URL with a port. The gateway client trusts a
 /// base URL only when this is null, because the base URL carries the bearer token.
 fn refusalOf(url: []const u8) ?Refusal {
+    // std.http writes the path into the request line as it is, so a CR or LF there would start a header.
+    if (url_authority.hasSpaceOrControl(url)) return .invalid_url;
     if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return .invalid_url;
     const uri = std.Uri.parse(url) catch return .invalid_url;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return .not_http;
@@ -135,6 +137,21 @@ test "decide refuses a loopback value whose port is not all digits" {
         try std.testing.expectEqual(Refusal.invalid_url, decision.refused);
     }
     try std.testing.expectEqual(std.meta.Tag(Decision).accepted, tagOf(decide("http://127.0.0.1:8080")));
+}
+
+test "decide refuses a loopback value with a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:8080/v1\r\nX-Injected: 1",
+        "http://127.0.0.1:8080/v1\nX-Injected: 1",
+        "http://127.0.0.1:8080/my path",
+        "http://localhost:8080/v1\x7f",
+        "http://[::1]:8080/\x00",
+    }) |value| {
+        const decision = decide(value);
+        try std.testing.expectEqual(std.meta.Tag(Decision).refused, tagOf(decision));
+        try std.testing.expectEqual(Refusal.invalid_url, decision.refused);
+    }
+    try std.testing.expectEqual(std.meta.Tag(Decision).accepted, tagOf(decide("http://127.0.0.1:8080/my%20path")));
 }
 
 test "decide treats a missing, empty, or blank value as unset" {

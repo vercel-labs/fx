@@ -1377,6 +1377,7 @@ fn validUri(value: []const u8) bool {
 }
 
 fn simpleEmail(value: []const u8) bool {
+    if (url_authority.hasSpaceOrControl(value)) return false;
     const at = std.mem.findScalar(u8, value, '@') orelse return false;
     if (at == 0 or at + 1 >= value.len) return false;
     if (std.mem.findScalar(u8, value[at + 1 ..], '@') != null) return false;
@@ -1737,6 +1738,16 @@ test "known formats use bounded structural validation" {
     try std.testing.expect(!validFormat(.date, "2023-02-29"));
     try std.testing.expect(validFormat(.date_time, "2026-08-02T12:34:56.123-04:00"));
     try std.testing.expect(!validFormat(.date_time, "2026-08-02T99:34:56Z"));
+}
+
+test "an email field refuses a space or a control character, as an answer and as a default" {
+    for ([_][]const u8{ "a b@example.test", "user@example.test\r\n", "user@exa\tmple.test", "user@example.test\x7f", "\x00user@example.test" }) |value| {
+        try std.testing.expect(!validFormat(.email, value));
+    }
+    try std.testing.expect(validFormat(.email, "user@example.test"));
+    const alloc = std.testing.allocator;
+    const with_default = "{\"type\":\"object\",\"properties\":{\"e\":{\"type\":\"string\",\"format\":\"email\",\"default\":\"user@example.test\\r\\n\"}}}";
+    try std.testing.expectError(error.InvalidResponse, parseFormSchema(alloc, .modern_mcp, with_default, .{}));
 }
 
 test "a uri field takes a URI of any scheme and refuses a bracketed authority that std.Uri reads wrongly" {
