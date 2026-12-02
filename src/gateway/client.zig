@@ -1094,13 +1094,13 @@ fn traceReusedConnectionFailure(
 ) void {
     const socket_err = if (evidence.socket_error) |cause| @errorName(cause) else "none";
     switch (evidence.stage) {
-        .send => debug_trace.eventf("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
+        .send => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=send err={s} socket_err={s} idle_closed={d}", .{
             attempt + 1,
             @errorName(evidence.transport_error),
             socket_err,
             idle_closed,
         }),
-        .head => debug_trace.eventf("gateway", event, trace_ctx, "attempt={d} stage=head err={s} socket_err={s} received_bytes={d} elapsed_ms={d} idle_closed={d}", .{
+        .head => debug_trace.eventfDynamic("gateway", event, trace_ctx, "attempt={d} stage=head err={s} socket_err={s} received_bytes={d} elapsed_ms={d} idle_closed={d}", .{
             attempt + 1,
             @errorName(evidence.transport_error),
             socket_err,

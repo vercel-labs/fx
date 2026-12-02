@@ -3171,6 +3171,7 @@ pub const Session = struct {
     /// `traceDroppedCaptures` for token `turn`'s captures only, or every
     /// token's when null.
     fn traceDroppedCapturesOf(self: *const Session, turn: ?u64, reason: []const u8) void {
+        if (!debug_trace.isScopeEnabled("session")) return;
         self.logDroppedCaptures(reason, self.droppedCaptureCounts(turn));
     }
 
