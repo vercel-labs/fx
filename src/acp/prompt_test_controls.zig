@@ -158,6 +158,15 @@ pub fn noteHolderLetsGo() void {
     }
 }
 
+/// Set by a unit test. Each `closeSession` adds one. Null outside a test.
+pub var session_closes: ?*std.atomic.Value(usize) = null;
+
+pub fn noteSessionClose() void {
+    if (comptime builtin.is_test) {
+        if (session_closes) |count| _ = count.fetchAdd(1, .seq_cst);
+    }
+}
+
 /// Set by a unit test. A session request parks after its first target decision, before it checks
 /// what its connection follows (`requireParsedSessionTarget`). A leave in that window can make the
 /// connection the main, and then the decision is read again. Null outside a test.

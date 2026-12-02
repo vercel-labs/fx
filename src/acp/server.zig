@@ -2122,6 +2122,7 @@ fn freeSessionCredential(alloc: Allocator, session: *ActiveSessionState) void {
 /// ends every member. Its last holder frees it. Every other session runs on
 /// (`tests/tla/acp/AcpSessions.tla` OthersUntouched).
 pub fn closeSession(state: *ServerState, session: *ActiveSessionState) void {
+    prompt_test_controls.noteSessionClose();
     startClose(state, session);
     cancelAndReapPrompt(state, session);
     clearPendingLegacyUrls(session);
@@ -11285,6 +11286,67 @@ test "two holders that let go of a session at once leave one of them to close it
     try std.testing.expect(sessionsEndWithin(&test_host, lock_cycle_timeout_ms));
     try std.testing.expectEqual(@as(usize, 0), state.memberships.items.len);
     try std.testing.expectEqual(@as(usize, 0), follower.memberships.items.len);
+}
+
+// X113. The owner's input ends while it is the only member, so its membership stays, as left, until
+// its connection's end closes the session. A client joins before that close, and its own input then
+// ends while it is the only member, so it holds a left membership too. Each connection's end then
+// closes a session with no member left. Only one of the two may close it: two closes at once both
+// stop the session's subagent host (`disableSubagentHost`), which takes no lock.
+test "two connections whose members left a session close it only once" {
+    if (comptime !follow_supported) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var test_host = testHost(alloc);
+    defer test_host.deinit();
+    var owner_wire = AnswerWire{ .alloc = alloc };
+    defer owner_wire.deinit();
+    var first_wire = AnswerWire{ .alloc = alloc };
+    defer first_wire.deinit();
+    var joiner_wire = AnswerWire{ .alloc = alloc };
+    defer joiner_wire.deinit();
+    const launch_root = try alloc.dupe(u8, "/tmp/workspace");
+    var state = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&owner_wire, AnswerWire.write),
+        .launch = .{ .root = launch_root },
+        .connection_id = 1,
+    };
+    defer state.deinit();
+    var first = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&first_wire, AnswerWire.write),
+        .connection_id = 2,
+    };
+    defer first.deinit();
+    var joiner = ServerState{
+        .alloc = alloc,
+        .host = &test_host,
+        .writer = transport.Writer.initCallback(&joiner_wire, AnswerWire.write),
+        .connection_id = 3,
+    };
+    defer joiner.deinit();
+    const session = try openAnswerSession(alloc, &state, &first);
+    var closes = std.atomic.Value(usize).init(0);
+    prompt_test_controls.session_closes = &closes;
+    defer prompt_test_controls.session_closes = null;
+
+    // The first follower leaves and lets go, so the owner is the only member. Its input ends, as the
+    // stdio end loop has it, and its membership stays as left.
+    detachFollower(&first, "session_answers", .left);
+    try std.testing.expect(!leaveMember(&state, session, .left));
+    // A client joins before the owner's end closes the session, and its input ends as the only member.
+    try joinMemberForTest(session, &joiner);
+    try std.testing.expect(!leaveMember(&joiner, session, .left));
+
+    closeAllSessions(&joiner);
+    closeAllSessions(&state);
+
+    try std.testing.expectEqual(@as(usize, 1), closes.load(.seq_cst));
+    try std.testing.expect(sessionsEndWithin(&test_host, lock_cycle_timeout_ms));
+    try std.testing.expectEqual(@as(usize, 0), state.memberships.items.len);
+    try std.testing.expectEqual(@as(usize, 0), joiner.memberships.items.len);
 }
 
 /// Stands in for a turn's worker in the last-leave tests. It waits until the turn is stopped
