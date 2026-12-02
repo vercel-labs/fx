@@ -6183,6 +6183,24 @@ fn expectShownWhole(piece: []const u8, shown: []const u8) !void {
     return error.PieceSplit;
 }
 
+test "renderTableForTranscript breaks a long token instead of widening its column" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, token_breaks_table_source);
+    defer table.deinit(alloc);
+
+    var columns: [3]table_layout.Column = undefined;
+    measureTableColumns(table, &columns);
+    var widths: [3]usize = undefined;
+    try std.testing.expectEqual(table_layout.Layout.boxed, table_layout.choose(&columns, 160, &widths));
+    // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
+    try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
+
+    const out = try renderTableForTranscript(alloc, table, 160);
+    defer alloc.free(out);
+    _ = try expectGridLines(out, 160);
+    try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
+}
+
 test "renderTableForTranscript never splits a word piece of up to 16 cells at 24 columns or wider" {
     const alloc = std.testing.allocator;
     const sources = [_][]const u8{

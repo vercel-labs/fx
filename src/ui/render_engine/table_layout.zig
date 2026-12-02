@@ -493,4 +493,23 @@ test "a token-heavy column keeps its longest token up to an even share" {
     // At 100 the path fits in an even share, so it stays whole and the prose wraps.
     try std.testing.expectEqual(Layout.boxed, choose(&.{ path, why }, 100, &widths));
     try std.testing.expectEqualSlices(usize, &.{ 42, 51 }, &widths);
+    // At 120 the prose still cannot fit on one line beside the whole path, so it wraps again.
+    try std.testing.expectEqual(Layout.boxed, choose(&.{ path, why }, 120, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 42, 71 }, &widths);
+    // Prose that fits on one line beside the longest token keeps its natural width.
+    const tokens = Column{ .natural = 60, .word = 30, .piece = 10, .body_words = 2, .long_words = 2 };
+    const prose = Column{ .natural = 50, .word = 10, .piece = 10 };
+    try std.testing.expectEqual(Layout.boxed, choose(&.{ tokens, prose }, 107, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 50, 50 }, &widths);
+}
+
+test "leftover cells go to the open prose column, not to a settled token-heavy column" {
+    const columns = [_]Column{
+        .{ .natural = 102, .word = 44, .piece = 3, .body_words = 2, .long_words = 2 },
+        .{ .natural = 60, .word = 57, .piece = 3 },
+        .{ .natural = 24, .word = 22, .piece = 3 },
+    };
+    var widths: [3]usize = undefined;
+    try std.testing.expectEqual(Layout.boxed, choose(&columns, 39, &widths));
+    try std.testing.expectEqualSlices(usize, &.{ 16, 10, 3 }, &widths);
 }
