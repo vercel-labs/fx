@@ -7,7 +7,6 @@ const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
 const tool_mcp_runtime = @import("../../core/tooling/tool_mcp_runtime.zig");
 const tool_result_limits = @import("../../core/tooling/tool_result_limits.zig");
 const skill_search = @import("../skills/skill_search.zig");
-const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 /// Searches skills and MCP tools for `request`, as toolbox search answers.
