@@ -229,17 +229,22 @@ test("conversation language survives an ordinary saved turn and resume", async (
   }
 }, TIMEOUT);
 
-/// Adds `set` lines to the end of session `id`'s log, sealed as fx seals
-/// its own, for settings another writer saved.
-function appendSettings(home: string, id: string, settings: Record<string, unknown>) {
+/// Adds lines to the end of session `id`'s log, sealed as fx seals its
+/// own, as another writer could have saved them.
+function appendLines(home: string, id: string, extra: Record<string, unknown>[]) {
   const lines = readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").split("\n").filter(Boolean)
     .map((text) => JSON.parse(text)).filter((line) => line.kind !== "snapshot");
   let seen = 0;
   rebuildLog(home, id, (line) => {
     seen += 1;
     if (seen < lines.length) return line;
-    return [line, ...Object.entries(settings).map(([key, value]) => ({ v: line.v, seq: 0, ts: line.ts, kind: "set", key, value }))];
+    return [line, ...extra.map((added) => ({ v: line.v, seq: 0, ts: line.ts, ...added }))];
   });
+}
+
+/// Adds `set` lines for settings another writer saved.
+function appendSettings(home: string, id: string, settings: Record<string, unknown>) {
+  appendLines(home, id, Object.entries(settings).map(([key, value]) => ({ kind: "set", key, value })));
 }
 
 /// The newest `set` value for `key` in session `id`'s log.
@@ -333,6 +338,43 @@ test("a saved title, language or client prompt that is a list of bytes is never 
     }
   }
 }, TIMEOUT * 20);
+
+test("a saved compaction summary that is a list of bytes damages the session, and is never read as text", async () => {
+  // A summary as fx writes it, bytes that are not UTF-8, and a terminal's
+  // escape sequence, which is UTF-8.
+  for (const summary of ["EARLIER_WORK_SUMMARY", [255], [27, 91, 50, 74]]) {
+    const fixture = createFixture("fx-saved-summary-bytes-");
+    const gateway = startFakeGateway([fakeGatewayFinalText("FIRST_ANSWER"), fakeGatewayFinalText("RESUMED_ANSWER")]);
+    const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: gatewayEnv(fixture, gateway), timeoutMs: TIMEOUT });
+    try {
+      const seeded = await run(["ask", "--json", "hello"]);
+      expect(seeded.code).toBe(0);
+      const id = JSON.parse(seeded.stdout).session_id;
+      appendLines(fixture.home, id, [{ kind: "compacted", data: { summary, removed_turn_count: 1, compaction_count: 1 } }]);
+      const readable = typeof summary === "string";
+      const shown = await run(["session", "--id", id, "--json"]);
+      expect(shown.signal).toBeNull();
+      expect(shown.stdout).not.toContain("\\u001b");
+      if (readable) {
+        expect(shown.code).toBe(0);
+        expect(shown.stdout).toContain("EARLIER_WORK_SUMMARY");
+      } else {
+        expect(shown.code).toBe(1);
+        expect(JSON.parse(shown.stdout).code).toBe("InvalidSessionFormat");
+      }
+      const resumed = await run(["ask", "--json", "--resume", id, "again"]);
+      expect(resumed.signal).toBeNull();
+      expect(resumed.stderr).not.toContain("panic");
+      expect(resumed.code).toBe(readable ? 0 : 1);
+      // The model reads the summary only when it is text.
+      expect(gateway.requests).toHaveLength(readable ? 2 : 1);
+      if (readable) expect(gateway.requests[1]!.body).toContain("EARLIER_WORK_SUMMARY");
+    } finally {
+      gateway.stop();
+      rmSync(fixture.root, { recursive: true, force: true });
+    }
+  }
+}, TIMEOUT * 6);
 
 const LEGACY_ANSWER = "LEGACY_COMMITTED_ANSWER";
 const LEGACY_PARTIAL = "LEGACY_PARTIAL_EVIDENCE";
