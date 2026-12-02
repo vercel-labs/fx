@@ -292,6 +292,41 @@ test "a second /hook job is refused while one runs, and Esc twice stops only a t
     state.finish();
 }
 
+test "a cancelled /hook test prints no result, even for a hook set to block on failure" {
+    const alloc = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    // The hook writes its pid and sleeps, so only the cancel can end it, and its stop would read as a
+    // block-on-failure deny. The cancel waits for that line, so the hook is running when it is stopped.
+    var pid_signal = try hooks_host.test_signal.Signal.create(alloc, home, "hook.pid");
+    defer pid_signal.deinit(alloc);
+    const command = try std.mem.concat(alloc, u8, &.{ "echo $$ > '", pid_signal.path, "'; exec sleep 30" });
+    defer alloc.free(command);
+    const text = try std.mem.concat(alloc, u8, &.{
+        "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"shell\",\"hooks\":[{\"type\":\"command\",\"id\":\"slow-block\",\"command\":\"",
+        command,
+        "\",\"on_failure\":\"block\"}]}]}}",
+    });
+    defer alloc.free(text);
+    try writeProfileHook(alloc, tmp.dir, home, text);
+
+    var state: State = .{};
+    defer state.deinit();
+    const test_words = [_][:0]const u8{ "test", "PreToolUse", "--match", "shell" };
+    try state.start(home, home, false, &test_words);
+    var line: [64]u8 = undefined;
+    const started = pid_signal.waitLine(&line, 5000);
+    try testing.expect(state.cancel());
+    _ = try started;
+    const output = try waitFinished(&state);
+    try testing.expect(output.cancelled);
+    try testing.expectEqualStrings("", output.out);
+    try testing.expect(std.mem.find(u8, output.err, "set to block on failure") == null);
+    state.finish();
+}
+
 test "a /hook job inside fx's own agent runs trust and refuses disable, and both run outside it" {
     const alloc = testing.allocator;
     var tmp = testing.tmpDir(.{});

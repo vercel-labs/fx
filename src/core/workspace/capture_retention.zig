@@ -1452,6 +1452,10 @@ test "capture retention reads back every ref line and usage it accepts on fuzzed
     });
 }
 
+test "every saved input of the capture_retention_parse fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").capture_retention_parse);
+}
+
 /// The clock `fuzzParse` reads usage against.
 const fuzz_now_ms: i64 = 1_800_000_000_000;
 

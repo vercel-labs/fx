@@ -243,9 +243,10 @@ pub const Agent = struct {
     }
 
     /// The menu a compaction of `history` keeps with its summary (D103): this
-    /// conversation's, restored first when this process has sent none.
-    /// Borrows the agent's bytes.
+    /// conversation's, restored first when this process has sent none. None
+    /// in a build without the toolbox tool. Borrows the agent's bytes.
     pub fn compactionToolboxMenu(self: *Agent, arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?compactor.ToolboxMenu {
+        if (comptime !toolbox.built) return null;
         try self.restoreToolboxMenu(arena, history, null);
         const text = self.toolbox_menu.get() orelse return null;
         return .{ .text = text, .entries_hash = self.toolbox_menu.entries_hash };

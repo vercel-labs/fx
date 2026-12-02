@@ -13,7 +13,7 @@ pub const killLiveGroups = @import("live_groups.zig").killAll;
 pub const installExitSignals = @import("exit_signals.zig").installExitSignals;
 pub const restoreExitSignals = @import("exit_signals.zig").restoreExitSignals;
 pub const surface_exit_signals = @import("exit_signals.zig").surface_signals;
-pub const hangup_exit_signals = @import("exit_signals.zig").hangup_signals;
+pub const exitBySignal = @import("exit_signals.zig").exitBySignal;
 
 test {
     _ = @import("exit_signals.zig");

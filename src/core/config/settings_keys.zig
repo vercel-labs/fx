@@ -173,7 +173,7 @@ pub const keys = [_]Key{
     .{ .name = "permission", .where = .profile, .kind = .object, .map = true, .description = "Permission rules; manage them with /permissions" },
     .{ .name = "permission_mode", .where = .profile, .kind = .string, .values = &.{ "ask", "auto", "full-access", "yolo" }, .description = "How fx handles tool calls that need permission; yolo is an older name for full-access" },
     .{ .name = "prompt_history", .where = .profile, .kind = .switches, .children = &.{"enabled"}, .child_descriptions = &.{"Save prompts and slash commands for input history"}, .description = "Input history" },
-    .{ .name = "provider", .where = .profile, .kind = .string, .description = "The service for model requests: gateway, codex, grok, or a name under providers" },
+    .{ .name = "provider", .where = .profile, .kind = .string, .description = "The service for model requests: gateway, google, codex, grok, or a name under providers" },
     .{ .name = "provider_order", .where = .project_safe, .kind = .strings, .max_items = 8, .description = "Preferred AI Gateway providers, in order" },
     .{ .name = "provider_strict", .where = .project_safe, .kind = .boolean, .description = "Send AI Gateway requests only to the providers in provider_order" },
     .{ .name = "providers", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "Named custom model connections" },
@@ -481,4 +481,16 @@ test "a resource name is 1 to 100 bytes of letters, digits, dash, underscore, an
     try std.testing.expectEqualStrings("^(?:[.]*[A-Za-z0-9_-][A-Za-z0-9._-]*|[.]{3,})$", resource_name_pattern);
     try std.testing.expect(fitsText(.any, ""));
     try std.testing.expect(fitsText(.any, "anything at all"));
+}
+
+// This file imports only std, so the description spells the providers out;
+// the test keeps it in the catalog's order.
+test "the provider description names the providers in catalog order" {
+    const provider_catalog = @import("../auth/provider_catalog.zig");
+    for (keys) |key| {
+        if (!std.mem.eql(u8, key.name, "provider")) continue;
+        try std.testing.expect(std.mem.find(u8, key.description, provider_catalog.provider_name_list) != null);
+        return;
+    }
+    return error.TestUnexpectedResult;
 }

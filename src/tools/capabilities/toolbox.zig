@@ -773,6 +773,10 @@ test "a toolbox call is carried as a run exactly when its decode reads a run" {
     });
 }
 
+test "every saved input of the toolbox_run_shape fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").toolbox_run_shape);
+}
+
 /// A runner that describes `glob_files` only, for the search tests.
 const DescribingRunner = struct {
     fn explainNothing(_: *anyopaque, _: Allocator, _: []const u8) anyerror!model_context_encoding.ModelAndDisplay {
@@ -823,7 +827,7 @@ test "a failed toolbox open says why and what to do next, by the name it was giv
     var context: u8 = 0;
     const with_mcp: tool_dispatch.DispatchContext = .{
         .allocator = std.testing.allocator,
-        .mcp_call_capability = .{ .context = &context, .agent = 0, .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
+        .mcp_call_capability = .{ .context = &context, .agent = "", .authorize_fn = Failing.authorize, .call_fn = Failing.call, .lookup_fn = Failing.lookup },
     };
     const Case = struct { ctx: tool_dispatch.DispatchContext, args: []const u8, says: []const []const u8 };
     const cases = [_]Case{
@@ -958,7 +962,7 @@ const BallastFixture = struct {
     const glob_definition = "{\"type\":\"function\",\"name\":\"glob_files\",\"description\":\"Find files.\",\"inputSchema\":{\"type\":\"object\"}}";
     var unused: u8 = 0;
     const runner: tool_dispatch.ToolboxRun = .{ .context = &unused, .explain_texts_fn = explain, .describe_fn = describe, .search_fn = searchBuiltins };
-    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = 0, .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
+    const mcp: mcp_call_capability.Capability = .{ .context = &unused, .agent = "", .authorize_fn = authorize, .call_fn = callTool, .lookup_fn = lookup };
 
     fn fill(arena: Allocator) Allocator.Error!void {
         @memset(try arena.alloc(u8, ballast_bytes), 'b');

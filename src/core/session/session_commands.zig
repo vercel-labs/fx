@@ -1242,12 +1242,24 @@ pub fn Commands(comptime App: type) type {
             fast_mode: bool,
             ultrafast_mode: bool,
         ) !void {
+            return selectModelFromPickerFrom(app, agent, model, model_capabilities.resolveForApp(App, app, model), effort, fast_mode, ultrafast_mode);
+        }
+
+        /// `selectModelFromPicker` for a model whose capabilities `picked` the caller already read.
+        pub fn selectModelFromPickerFrom(
+            app: *App,
+            agent: *AppAgent,
+            model: []const u8,
+            picked: model_capabilities.Capabilities,
+            effort: types.ReasoningEffort,
+            fast_mode: bool,
+            ultrafast_mode: bool,
+        ) !void {
             // The picker's choice belongs to the agent it was opened for: a
             // view changes a subagent's model without touching the screen's.
             const target = modelChoiceTarget(app) orelse agent;
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
             // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
-            const picked = model_capabilities.resolveForApp(App, app, model);
             const pick: setting_change.PickedModel = .{ .model = model, .fast_mode = fast_mode, .ultrafast_mode = ultrafast_mode };
             if (picked.reasoning_efforts.len > 0 and try holdEffortChange(app, target, effort, .none, pick)) return;
             try continuePickedModel(app, target, pick, effort, picked);

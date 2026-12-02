@@ -1144,6 +1144,10 @@ test "Vision JSON parsers tolerate arbitrary bounded bytes" {
     });
 }
 
+test "every saved input of the vision_json fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vision_json);
+}
+
 test "Vision request parsing preserves ordered ids and bounded focus" {
     const request = try parse_vision_request(
         std.testing.allocator,

@@ -325,6 +325,8 @@ pub const PermissionRequestVerdict = union(enum) {
     /// A hook that changed since it was trusted did not run, so it did not deny the request: fx stops the
     /// request. The reason fx gives the model.
     stopped: []const u8,
+    /// The turn was cancelled while the hooks ran, so the request ends as a person's cancelled prompt does.
+    cancelled,
 };
 
 /// Asks the user's hooks about one permission prompt before a person sees it.
@@ -4760,6 +4762,10 @@ test "stored answer reads stay inside their limits and their text on fuzzed revi
     });
 }
 
+test "every saved input of the stored_answer_reads fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").stored_answer_reads);
+}
+
 const fuzz_answers_json = "[{\"question\":\"Which branch?\",\"answer\":\"main\"},{\"question\":\"Delete fixtures?\",\"answer\":\"No, keep them\"}]";
 const fuzz_foreign_handle = "answers-2";
 const fuzz_max_text_bytes: usize = 70 * 1024;
@@ -6426,6 +6432,10 @@ fn fuzzCommandEnvironmentEvidence(_: void, smith: *std.testing.Smith) anyerror!v
     const input_len: usize = @intCast(smith.slice(&input_buffer));
     const environment = fuzzedCommandEnvironment(input_buffer[0..input_len]);
     try expectCommandEnvironmentEvidence(std.testing.allocator, environment);
+}
+
+test "every saved input of the command_environment_evidence fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_environment_evidence);
 }
 
 test "command environment evidence keeps its lines on fuzzed shells" {

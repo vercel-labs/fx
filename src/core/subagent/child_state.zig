@@ -1051,6 +1051,10 @@ test "a purpose stays one short line of whole characters for fuzzed text" {
     });
 }
 
+test "every saved input of the subagent_purpose fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_purpose);
+}
+
 /// Pure: who started the work a `child_spawned` line's `data` opens. A
 /// line without `by`, or one this fx can't read, is the parent's.
 pub fn spawnStartedBy(data: ?[]const u8) reports.StartedBy {

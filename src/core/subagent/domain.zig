@@ -4,10 +4,11 @@ const model_provider = @import("../config/model_provider.zig");
 const session_layout = @import("../session/session_layout.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const types = @import("../shared/types.zig");
+const durable_model = @import("../shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_model_bytes: usize = 256;
+pub const max_model_bytes: usize = durable_model.max_bytes;
 pub const max_prompt_bytes: usize = 64 * 1024;
 pub const max_message_bytes: usize = 64 * 1024;
 pub const max_agent_name_bytes: usize = 64;
@@ -262,6 +263,26 @@ test "captured admission owns independent authority slices" {
     });
     defer snapshot.deinit(alloc);
     try std.testing.expectEqualStrings("read_file", snapshot.tool_names[0]);
+}
+
+test "a subagent model override up to the durable model bound is admitted and a longer one is refused" {
+    const alloc = std.testing.allocator;
+    const accepted_model: [300]u8 = @splat('m');
+    var snapshot = try captureAdmission(alloc, .{
+        .parent_id = "01J00000000000000000000000",
+        .source_id = "01J00000000000000000000000",
+        .model = &accepted_model,
+        .effort = .auto,
+    });
+    defer snapshot.deinit(alloc);
+    try std.testing.expectEqual(accepted_model.len, snapshot.model.len);
+    const refused_model: [1025]u8 = @splat('m');
+    try std.testing.expectError(error.InvalidModel, captureAdmission(alloc, .{
+        .parent_id = "01J00000000000000000000000",
+        .source_id = "01J00000000000000000000000",
+        .model = &refused_model,
+        .effort = .auto,
+    }));
 }
 
 test "admission accepts more integration names than the admission item cap" {

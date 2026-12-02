@@ -17,6 +17,7 @@ const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
 const diag = @import("diag.zig");
 const lock_wait = @import("lock_wait.zig");
+const testing_corpus = @import("testing_corpus.zig");
 
 const index_name = "index.jsonl";
 const index_tmp_name = "index.jsonl.tmp";
@@ -346,8 +347,9 @@ pub const Catalog = struct {
     /// Reads and folds the index without its lock. The file only grows,
     /// or is replaced whole by a rename, so a reader always sees a prefix
     /// of whole lines plus at most one torn line, which the fold ignores.
-    /// Damaged lines are dropped by rewriting the index, reported once.
-    pub fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
+    /// Damaged lines are dropped by rewriting the index, reported once, and
+    /// a rewrite the store refuses clears `write_allowed` for the pass.
+    fn load(cat: Catalog, gpa: std.mem.Allocator, write_allowed: *bool) Error!Index {
         const bytes = try cat.readIndex(gpa);
         defer gpa.free(bytes);
         var index = try Index.fold(gpa, bytes);
@@ -1016,7 +1018,7 @@ fn fuzzRecord(_: void, smith: *testing.Smith) anyerror!void {
     // A seed or a mutation often carries its own closing brace and newline,
     // which the framing adds again; take them off so the payload is what a
     // real line holds.
-    const payload = std.mem.trimEnd(u8, raw, " \t\r\n");
+    const payload = std.mem.trimEnd(u8, raw, schema.json_space);
     const body = if (payload.len > 0 and payload[payload.len - 1] == '}')
         payload[0 .. payload.len - 1]
     else
@@ -1090,6 +1092,10 @@ test "an index line with a malformed stamp is dropped, not read as unstamped (D1
 
 test "an index record decodes or is refused on fuzzed bytes" {
     try testing.fuzz({}, fuzzRecord, .{ .corpus = &(.{""} ++ @import("build_options").fuzz_corpus_index_record.*) });
+}
+
+test "every saved input of the index_record fuzz target starts with the length of the bytes it holds" {
+    try testing_corpus.expectSavedSlices(@import("build_options").fuzz_corpus_index_record);
 }
 
 const catalog_model_tests = struct {

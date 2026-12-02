@@ -54,6 +54,27 @@ pub const entries = [_]Entry{
     },
 };
 
+/// The sign-in names joined with `|`, as `fx login` and `/logout` usage shows them.
+pub const slug_choices: []const u8 = blk: {
+    var text: []const u8 = "";
+    for (entries, 0..) |entry, index| text = text ++ (if (index == 0) "" else "|") ++ entry.slug;
+    break :blk text;
+};
+
+/// The provider names, as `--provider`, `fx provider`, and settings take them.
+pub const provider_names: [entries.len][]const u8 = blk: {
+    var names: [entries.len][]const u8 = undefined;
+    for (&names, entries) |*name, entry| name.* = entry.id.label();
+    break :blk names;
+};
+
+/// The provider names joined with commas, for messages.
+pub const provider_name_list: []const u8 = blk: {
+    var text: []const u8 = "";
+    for (provider_names, 0..) |name, index| text = text ++ (if (index == 0) "" else ", ") ++ name;
+    break :blk text;
+};
+
 pub fn parse(value: []const u8) ?model_provider.ProviderId {
     for (&entries) |*entry| {
         if (std.ascii.eqlIgnoreCase(value, entry.slug)) return entry.id;
@@ -107,4 +128,10 @@ test "catalog lists Vercel first, then Google, Codex, and Grok" {
     const expected = [_]model_provider.ProviderId{ .gateway, .google, .codex, .grok };
     try std.testing.expectEqual(expected.len, entries.len);
     for (expected, entries) |id, entry| try std.testing.expect(entry.id.eql(id));
+}
+
+test "the catalog names its providers in its own order" {
+    try std.testing.expectEqualStrings("vercel|google|codex|grok", slug_choices);
+    try std.testing.expectEqualStrings("gateway, google, codex, grok", provider_name_list);
+    for (provider_names, entries) |name, entry| try std.testing.expect(model_provider.parse(name).?.eql(entry.id));
 }

@@ -105,6 +105,7 @@ else
     struct {};
 const types = @import("../core/shared/types.zig");
 const history_range = @import("../core/shared/history_range.zig");
+const recovery_rules = @import("../core/recovery/recovery.zig");
 const worker_runtime = @import("../core/agent/worker_runtime.zig");
 const agent_stream_provider = @import("../core/agent/stream_provider.zig");
 const libfx_hooks = @import("libfx_hooks.zig");
@@ -369,6 +370,10 @@ test "a notice title is trimmed text or none on fuzzed text" {
             "The model stopped without a reply (provider reason: \"\\\x01\x7f). Asking it to continue.",
         }) ++ @import("fuzz_corpus").acp_notice_title.*),
     });
+}
+
+test "every saved input of the acp_notice_title fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").acp_notice_title);
 }
 
 const AgentMessageKind = enum {
@@ -1892,16 +1897,12 @@ pub fn handlePromptWithInputId(
     var continued_turn: ?continuation.Stop = null;
     var recovery_resume: ?types.RecoveryResume = null;
     // A native resume takes its turn out of the history until the continued
-    // turn reaches it. An error, or a turn whose save fails, puts the turn
-    // back and drops the continuation's base, so the next prompt still reads
-    // the stopped turn.
+    // turn reaches it. An error, or a turn whose save fails, ends the
+    // continuation and puts the turn back, so the next prompt, a retry, and a
+    // reload all still read the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
     defer if (comptime server.has_v2_session_store) {
-        if (native_taken) |taken| {
-            session.session_rt.returnNewestTurn(taken);
-            session.v2.?.setContinuesYielded(null);
-            debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});
-        }
+        if (native_taken) |taken| returnStoppedTurn(state.alloc, session, taken);
     };
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
@@ -1963,7 +1964,7 @@ pub fn handlePromptWithInputId(
         v2.setContinuesYielded(&entry.execution);
         continued_turn = if (found.yielded) .yielded else .interrupted;
         // No age is passed, so a turn of any age continues at once.
-        recovery_resume = .{ .record = found.record, .stale = false };
+        recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .stale = false };
     } else if (prompt_input.continue_recovery) {
         return .{
             .rpc_error = .{
@@ -2037,11 +2038,14 @@ pub fn handlePromptWithInputId(
     defer types.freeHistoryTurnSlice(alloc, context_history);
     var context_snapshot = try state.context_snapshot.dupe(alloc);
     defer context_snapshot.deinit(alloc);
-    const root_user_intent_context = try auto_classifier_context.buildCanonicalRootUserContext(
-        alloc,
-        owned_prompt,
-        session.session_rt.agent.history.items,
-    );
+    // A continued turn keeps the author of the message that opened it. One a
+    // subagent's report opened trusts the user's last request, never the
+    // report, as the report's own turn did (`runReportTurns`).
+    const prompt_author: types.MessageAuthor = if (recovery_checkpoint) |checkpoint| checkpoint.user.author else .user;
+    const root_user_intent_context = if (prompt_author == .user)
+        try auto_classifier_context.buildCanonicalRootUserContext(alloc, owned_prompt, session.session_rt.agent.history.items)
+    else
+        try auto_classifier_context.buildAgentTurnRootUserContext(alloc, session.session_rt.agent.history.items);
     defer alloc.free(root_user_intent_context);
 
     const current_images = if (recovery_checkpoint) |checkpoint| checkpoint.user.images else prompt_input.images;
@@ -2059,6 +2063,7 @@ pub fn handlePromptWithInputId(
         .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else 0,
         .input_id = unused_v2_input_id,
         .prompt = @constCast(owned_prompt),
+        .author = prompt_author,
         .images = @constCast(current_images),
         .authorized_image_catalog = authorized_image_catalog,
         .model = session.model,
@@ -2979,7 +2984,6 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .cooperative_transport_pulse = if (comptime host_target.is_wasm) .{ .ctx = @ptrCast(ctx), .run = pulseHostSteering } else null,
         .append_runtime_context = appendRuntimeContext,
         .append_static_context = appendStaticContext,
-        .validate_tool_call = validateToolCall,
         .validate_tool_call_texts = validateToolCallTexts,
         .snapshot_mcp_definition = snapshotMcpDefinition,
         .resolve_unselected_mcp_tool = resolveUnselectedMcpTool,
@@ -3428,12 +3432,6 @@ fn snapshotMcpDefinition(raw_ctx: *anyopaque, arena: Allocator, name: []const u8
 fn resolveUnselectedMcpTool(raw_ctx: *anyopaque, arena: Allocator, name: []const u8) !?tool_mcp_runtime.SelectedTool {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return tool_runtime.resolveUnselectedMcpTool(try ctx.toolContext(arena), arena, name);
-}
-
-fn validateToolCall(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationResult {
-    const texts = try validateToolCallTexts(raw_ctx, arena, call);
-    if (texts.display_output) |d| arena.free(d);
-    return texts.result;
 }
 
 fn validateToolCallTexts(raw_ctx: *anyopaque, arena: Allocator, call: ToolCall) !agent_runtime.ToolCallValidationTexts {
@@ -4449,6 +4447,37 @@ fn commitCancelledJournalTurn(alloc: Allocator, session_alloc: Allocator, sessio
     };
     defer cancelled.deinit(session_alloc);
     try persistAcpHistoryTurn(alloc, session, cancelled.interruptedTurn(), prompt_input, session_alloc);
+}
+
+/// The saved record a native resume continues from. A record whose resume
+/// asks the user first, as one after repeated crashes or one saved while a
+/// terminal waited for its user does, would wait for an answer ACP has no
+/// way to send. The client's request to continue is that answer, so the
+/// request starts without the record, as a new one does.
+fn resumeRecord(saved: ?recovery_rules.Record, yielded: bool) ?recovery_rules.Record {
+    const record = saved orelse return null;
+    var probe: recovery_rules.State = .{};
+    const plan = recovery_rules.step(&probe, .{ .start = .{ .resume_from = record, .continues = yielded } }, 0);
+    if (plan.send != null) return record;
+    debug_trace.logf("session", "event=acp_resume_record_dropped reason=asks_user need={s}", .{if (probe.need) |need| @tagName(need) else "none"});
+    return null;
+}
+
+/// Gives the history back the stopped turn a native resume took, when the
+/// continued turn did not reach the history: the continuation ends, and the
+/// turn goes back whole, as a reload reads it
+/// (`session_adapter.Session.endFailedContinuation`). A turn that cannot go
+/// back is freed, with a trace line.
+fn returnStoppedTurn(session_alloc: Allocator, session: *server.ActiveSessionState, taken: session_runtime.SessionRuntime.TakenTurn) void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    session.v2.?.endFailedContinuation();
+    session.session_rt.restoreTakenTurn(session_alloc, taken) catch |err| {
+        debug_trace.logf("session", "event=acp_resume_turn_dropped reason=history_append_failed err={s}", .{@errorName(err)});
+        types.freeHistoryTurn(session_alloc, taken.turn);
+        return;
+    };
+    debug_trace.logf("session", "event=acp_resume_turn_returned reason=continued_turn_not_in_history", .{});
 }
 
 fn sessionChildCapability(session: *server.ActiveSessionState) ?*session_child_store.SessionChildCapability {
@@ -5616,6 +5645,24 @@ test "ACP lifecycle action preserves dynamic MCP availability boundaries" {
     const builtin = dynamicMcpToolAvailable(builtin_tools.registry, "terminal", &.{"shell"}, @ptrCast(&fixture), Fixture.hasTool, .unrestricted);
     try std.testing.expect(!builtin);
     try std.testing.expectEqual(@as(usize, 1), fixture.calls);
+}
+
+test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
+    // A request a crash cut off, then the resume of it that crashed too.
+    var first: recovery_rules.State = .{};
+    const sending = recovery_rules.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var second: recovery_rules.State = .{};
+    const resumed_once = recovery_rules.step(&second, .{ .start = .{ .resume_from = sending } }, 2_000).save.?;
+    // A request that waited for its user to fix the account.
+    var third: recovery_rules.State = .{};
+    _ = recovery_rules.step(&third, .{ .start = .{} }, 1_000);
+    const waiting = recovery_rules.step(&third, .{ .failed = .{ .kind = .quota } }, 1_500).save.?;
+
+    try std.testing.expectEqual(sending, resumeRecord(sending, false).?);
+    try std.testing.expectEqual(sending, resumeRecord(sending, true).?);
+    try std.testing.expect(resumeRecord(resumed_once, false) == null);
+    try std.testing.expect(resumeRecord(waiting, false) == null);
+    try std.testing.expect(resumeRecord(null, false) == null);
 }
 
 /// Keeps a test's frames off stdout, which the test runner reads as its protocol.
@@ -6793,22 +6840,22 @@ test "ACP plan mode validates registered tools against mode policy" {
     defer validation_arena.deinit();
     const arena = validation_arena.allocator();
 
-    const allowed = try validateToolCall(&ctx, arena, .{
+    const allowed = try validateToolCallTexts(&ctx, arena, .{
         .id = "call_read",
         .name = "read_file",
         .arguments_json = "{\"path\":\"README.md\"}",
     });
-    switch (allowed) {
+    switch (allowed.result) {
         .valid => {},
         else => return error.TestExpectedEqual,
     }
 
-    const denied = try validateToolCall(&ctx, arena, .{
+    const denied = try validateToolCallTexts(&ctx, arena, .{
         .id = "call_write",
         .name = "write_file",
         .arguments_json = "{}",
     });
-    switch (denied) {
+    switch (denied.result) {
         .failure => |body| {
             // The validation arena owns `body`.
             try std.testing.expect(std.mem.find(u8, body, "\"tool_name\":\"write_file\"") != null);
@@ -7694,12 +7741,12 @@ test "ACP deps validate malformed registered calls" {
 
     const deps = agentRuntimeDeps(&ctx);
     try deps.finalize_turn(deps.ctx, 8, .completed, null);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, arena, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const result = (try validate(deps.ctx, arena, .{
         .id = "fetch",
         .name = "web_fetch",
         .arguments_json = "{\"url\":1}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_fetch field \"url\" must be a string", result.failure);
 }
 
@@ -7793,12 +7840,12 @@ test "ACP deps reject malformed native web_search calls" {
     var ctx = AcpContext{ .alloc = alloc, .state = &state, .session_id = "session_1" };
 
     const deps = agentRuntimeDeps(&ctx);
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const result = try validate(deps.ctx, arena, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const result = (try validate(deps.ctx, arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", result.failure);
 }
 
@@ -7880,12 +7927,12 @@ test "ACP prompt projection configures web search then blocks native execution" 
         try std.testing.expectEqualStrings("stale-key", live.api_key);
     }
 
-    const validate = deps.validate_tool_call orelse return error.TestExpectedEqual;
-    const validation = try validate(deps.ctx, arena, .{
+    const validate = deps.validate_tool_call_texts orelse return error.TestExpectedEqual;
+    const validation = (try validate(deps.ctx, arena, .{
         .id = "search",
         .name = "web_search",
         .arguments_json = "{\"query\":\"x\"}",
-    });
+    })).result;
     const session = state.active_session orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("web_search field \"query\" must contain at least two characters", validation.failure);
     try expectWebSearchInputs(alloc, &state.web_search_runtime, .{

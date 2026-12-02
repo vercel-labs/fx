@@ -41,6 +41,7 @@ else
 const runtime_config = @import("../config.zig");
 const runtime_deps = @import("../deps.zig");
 const runtime_lifecycle = @import("../lifecycle.zig");
+const runtime_observation = @import("../observation.zig");
 const runtime_agent = @import("../agent.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_request_recovery = @import("../request_recovery.zig");
@@ -59,7 +60,6 @@ const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
 const Config = runtime_config.Config;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const ToolExecutionRequest = runtime_tool_contracts.ToolExecutionRequest;
-const ToolCallValidationResult = runtime_tool_contracts.ToolCallValidationResult;
 const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
 
@@ -274,6 +274,14 @@ pub const FakeGateway = struct {
     /// routes do, without looking at the cancel; the Gateway's own build
     /// returns `error.Cancelled` once the cancel is set.
     build_sees_cancel: bool = true,
+    /// The person cancels once, while the first request after this many
+    /// requests is built; the Gateway's build then sees the cancel, unless
+    /// `build_sees_cancel` is false.
+    cancel_build_after_requests: ?usize = null,
+    /// The person cancels once, during the first build whose body holds this
+    /// text, such as the rebuild that leaves an image out; that build sees
+    /// the cancel.
+    cancel_at_build_with: ?[]const u8 = null,
 
     pub fn init(alloc: Allocator, completions: []const FakeCompletion) FakeGateway {
         return .{ .alloc = alloc, .completions = completions };
@@ -299,7 +307,27 @@ pub const FakeGateway = struct {
         result.context = self;
         result.stream_fn = fakeGatewayStream;
         if (!self.build_sees_cancel) result.build_request_fn = buildIgnoringCancel;
+        if (self.cancel_build_after_requests != null or self.cancel_at_build_with != null) result.build_request_fn = buildCancelling;
         return result;
+    }
+
+    fn buildCancelling(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
+        const self: *FakeGateway = @ptrCast(@alignCast(raw.?));
+        if (self.cancel_build_after_requests) |after| if (self.request_bodies.items.len >= after) {
+            self.cancel_build_after_requests = null;
+            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+        };
+        const body = if (self.build_sees_cancel)
+            try builtin_gateway.buildAgentRequest(alloc, request)
+        else
+            try buildIgnoringCancel(raw, alloc, request);
+        if (self.cancel_at_build_with) |text| if (std.mem.find(u8, body, text) != null) {
+            self.cancel_at_build_with = null;
+            request.budget.?.cancel_flag.?.store(true, .seq_cst);
+            alloc.free(body);
+            return error.Cancelled;
+        };
+        return body;
     }
 
     fn buildIgnoringCancel(_: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.RequestData) anyerror![]u8 {
@@ -323,12 +351,18 @@ pub const FakeGateway = struct {
         try self.request_bodies.append(self.alloc, try self.alloc.dupe(u8, payload));
         try self.request_models.append(self.alloc, try self.alloc.dupe(u8, request.model));
         try self.request_api_keys.append(self.alloc, try self.alloc.dupe(u8, request.credential.secret() orelse ""));
-        const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
-        errdefer if (team) |value| self.alloc.free(value);
-        try self.request_teams.append(self.alloc, team);
-        const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
-        errdefer if (session_id) |id| self.alloc.free(id);
-        try self.request_session_ids.append(self.alloc, session_id);
+        // Each copy is the list's once it is in it, so a request that then
+        // fails frees it only at `deinit`.
+        {
+            const team = if (request.credential.tenant()) |value| try self.alloc.dupe(u8, value) else null;
+            errdefer if (team) |value| self.alloc.free(value);
+            try self.request_teams.append(self.alloc, team);
+        }
+        {
+            const session_id = if (request.session_id) |id| try self.alloc.dupe(u8, id) else null;
+            errdefer if (session_id) |id| self.alloc.free(id);
+            try self.request_session_ids.append(self.alloc, session_id);
+        }
         if (self.index >= self.completions.len) return error.TestUnexpectedGatewayRequest;
         const completion = self.completions[self.index];
         self.index += 1;
@@ -658,6 +692,8 @@ pub const FakeAgentRuntimeDeps = struct {
     continue_on_need_user: ?*std.atomic.Value(bool) = null,
     /// Presses Esc (sets the flag) when a request waits for the user.
     cancel_on_need_user: ?*std.atomic.Value(bool) = null,
+    /// The host's instrumentation, which sees each step start.
+    observer: ?*runtime_observation.Observer = null,
     /// Asks for a compaction when a request is sent again, as a `/compact`
     /// the person sends while it retries does: `runFakePrompt` points
     /// `pending_compaction` at the running agent's `compaction_requested`.
@@ -760,6 +796,9 @@ pub const FakeAgentRuntimeDeps = struct {
     /// until its end (`session_log_turns`), counting the pieces it takes.
     enable_session_log: bool = false,
     session_log_pieces: usize = 0,
+    /// Records the session log took with its pieces: a send's record goes in
+    /// the write before that send.
+    session_log_record_saves: usize = 0,
     /// Wires `save_prompt_images`, counting the saves: a session writes each
     /// prompt image before the request, which opens an image turn on disk.
     enable_prompt_image_save: bool = false,
@@ -784,6 +823,13 @@ pub const FakeAgentRuntimeDeps = struct {
     /// `recovery_record_writes` when the turn held, so a test can see the
     /// writes after it.
     recovery_record_writes_at_hold: usize = 0,
+    /// Each record save in order: `S` for one the module made, `P` for one a
+    /// turn piece carried (`appendSessionLogPiece`). `record_saves_at_hold`
+    /// and `checkpoints_at_hold` count them when the turn held.
+    record_saves: [64]u8 = @splat(0),
+    record_save_count: usize = 0,
+    record_saves_at_hold: usize = 0,
+    checkpoints_at_hold: usize = 0,
     /// Returned by every session writer check; null confirms the writer.
     session_writer_error: ?anyerror = null,
     session_writer_checks: usize = 0,
@@ -926,8 +972,7 @@ pub const FakeAgentRuntimeDeps = struct {
             .stop_steering_detached_commands = if (self.steering_detached_explicit_cancel != null) stopSteeringDetachedCommands else null,
             .append_runtime_context = appendRuntimeContext,
             .append_static_context = appendStaticContext,
-            .validate_tool_call = validateToolCall,
-            .validate_tool_call_texts = self.validate_tool_call_texts_override,
+            .validate_tool_call_texts = self.validate_tool_call_texts_override orelse &validateToolCallTexts,
             .check_tool_availability = checkToolAvailability,
             .request_tool_permission = requestPermission,
             .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
@@ -1177,9 +1222,19 @@ pub const FakeAgentRuntimeDeps = struct {
         };
     }
 
-    fn appendSessionLogPiece(raw: *anyopaque, _: runtime_deps.TurnProgress) !void {
+    fn appendSessionLogPiece(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.session_log_pieces += 1;
+        if (progress.recovery_record == .save) {
+            self.session_log_record_saves += 1;
+            self.noteRecordSave('P');
+        }
+    }
+
+    fn noteRecordSave(self: *FakeAgentRuntimeDeps, kind: u8) void {
+        if (self.record_save_count == self.record_saves.len) return;
+        self.record_saves[self.record_save_count] = kind;
+        self.record_save_count += 1;
     }
 
     fn savePromptImages(raw: *anyopaque, _: Allocator, _: []types.ImageAttachment) !void {
@@ -1200,6 +1255,7 @@ pub const FakeAgentRuntimeDeps = struct {
                 }
                 self.recovery_record = bytes;
                 self.recovery_record_writes += 1;
+                self.noteRecordSave('S');
             },
             .clear => {
                 self.recovery_record = null;
@@ -1224,6 +1280,8 @@ pub const FakeAgentRuntimeDeps = struct {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         self.restart_holds += 1;
         self.recovery_record_writes_at_hold = self.recovery_record_writes;
+        self.record_saves_at_hold = self.record_save_count;
+        self.checkpoints_at_hold = self.recovery_checkpoints.items.len;
         const end = self.restart_hold_end.?;
         if (end != .stop) if (self.restart_yield_flag) |flag| flag.store(false, .seq_cst);
         return end;
@@ -1333,7 +1391,7 @@ pub const FakeAgentRuntimeDeps = struct {
         }
     }
 
-    fn validateToolCall(raw: *anyopaque, arena: Allocator, call: ToolCall) !ToolCallValidationResult {
+    fn validateToolCallTexts(raw: *anyopaque, arena: Allocator, call: ToolCall) !runtime_tool_contracts.ToolCallValidationTexts {
         const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
         try self.validated_names.append(self.alloc, try self.alloc.dupe(u8, call.name));
         if (self.validation_error) |err| return err;
@@ -1344,15 +1402,15 @@ pub const FakeAgentRuntimeDeps = struct {
             const result = self.validation_results[self.validation_result_index];
             self.validation_result_index += 1;
             if (result) |failure| {
-                return .{ .failure = try arena.dupe(u8, failure) };
+                return .{ .result = .{ .failure = try arena.dupe(u8, failure) } };
             }
         }
         for (self.validation_not_registered_names) |name| {
-            if (std.mem.eql(u8, name, call.name)) return .not_registered;
+            if (std.mem.eql(u8, name, call.name)) return .{ .result = .not_registered };
         }
         for (self.validation_failure_names) |name| {
             if (std.mem.eql(u8, name, call.name)) {
-                return .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) };
+                return .{ .result = .{ .failure = try arena.print("{s} arguments failed registered-tool validation", .{call.name}) } };
             }
         }
         const mcp_runtime_generation = if (self.validation_mcp_tool_name) |name|
@@ -1362,9 +1420,9 @@ pub const FakeAgentRuntimeDeps = struct {
                 null
         else
             null;
-        return .{ .valid = .{
+        return .{ .result = .{ .valid = .{
             .mcp_runtime_generation = mcp_runtime_generation,
-        } };
+        } } };
     }
 
     fn checkToolAvailability(raw: *anyopaque, arena: Allocator, call: ToolCall) !?[]const u8 {
@@ -2388,6 +2446,7 @@ pub fn runFakePromptWithLifecycle(
     hooks.workspace_root = config.workspace_root;
     var deps = hooks.deps();
     deps.agent_stream_provider = gateway.provider();
+    if (hooks.observer) |observer| deps.observer = observer;
     if (hooks.execute_delegate) |delegate| {
         if (delegate.set_agent_stream_provider) |set_provider| {
             set_provider(delegate.ctx, deps.agent_stream_provider);
@@ -2478,6 +2537,34 @@ pub fn expectBodyContainsInOrder(gateway: *const FakeGateway, index: usize, need
         const found = std.mem.findPos(u8, body, cursor, needle) orelse return error.TestExpectedBodyNeedleMissing;
         cursor = found + needle.len;
     }
+}
+
+pub fn expectSingleTerminalOutcome(
+    events: []const types.ToolLifecycleEvent,
+    call_id: []const u8,
+    expected_kind: types.ToolOutcomeKind,
+) !void {
+    var matches: usize = 0;
+    for (events) |event| {
+        if (event != .terminal) continue;
+        const terminal = event.terminal;
+        if (!std.mem.eql(u8, terminal.id.call_id, call_id)) continue;
+        matches += 1;
+        try std.testing.expectEqual(expected_kind, terminal.outcome.kind);
+    }
+    try std.testing.expectEqual(@as(usize, 1), matches);
+}
+
+/// The text shown just before the first text that holds `needle` is a
+/// newline, which ends the text shown before it.
+pub fn expectNewlineBeforeText(hooks: *const FakeAgentRuntimeDeps, needle: []const u8) !void {
+    for (hooks.texts.items, 0..) |text, index| {
+        if (std.mem.find(u8, text, needle) == null) continue;
+        try std.testing.expect(index > 0);
+        try std.testing.expectEqualStrings("\n", hooks.texts.items[index - 1]);
+        return;
+    }
+    return error.TestExpectedTextMissing;
 }
 
 fn countPromptContentText(value: std.json.Value, needle: []const u8) usize {

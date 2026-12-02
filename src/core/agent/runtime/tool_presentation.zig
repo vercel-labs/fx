@@ -7,6 +7,7 @@ const permission_auto_classifier = @import("../../permissions/auto_classifier.zi
 const types = @import("../../shared/types.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const execution_memory = @import("../execution_memory.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_args = @import("../../tooling/tool_args.zig");
 const tool_specs = @import("../../tooling/tool_specs.zig");
@@ -171,7 +172,7 @@ pub const ProvisionalToolStatuses = struct {
         // A toolbox call's row, once its arguments arrive, reads as what it
         // opens, runs, or searches, since the first string in them may be
         // any of those.
-        const is_toolbox = std.mem.eql(u8, tool_name, toolbox.tool_name);
+        const is_toolbox = toolbox.isCall(tool_name);
         var observed_label = if (is_toolbox) null else label_value;
         var observed_kind = activity_kind;
         var shown_tool_name = tool_name;
@@ -215,12 +216,14 @@ pub const ProvisionalToolStatuses = struct {
         else
             null else null;
         if (streamed_value) |value| observed_label = value;
+        // Every target is cut to fit the row's label, such as the whole query
+        // of a provider's own search, which no builtin spec names.
         const shown_label = if (is_subagent and observed_label != null)
             (try text_utils.encodeTerminalSafe(scratch.allocator(), observed_label.?, 64)).bytes
-        else if (streamed_value) |value|
-            (try text_utils.encodeTerminalSafe(scratch.allocator(), value, 240)).bytes
+        else if (observed_label) |value|
+            (try text_utils.encodeTerminalSafe(scratch.allocator(), value, provisional_target_max_bytes)).bytes
         else
-            observed_label;
+            null;
         const label = argument_label orelse try formatProvisionalProgressLabel(&buf, action_label, shown_label);
         const recorded = try self.recordTracked(
             alloc,
@@ -279,7 +282,7 @@ pub const ProvisionalToolStatuses = struct {
         if (status.label_value != null) return;
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
             if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
-        } else if (std.mem.eql(u8, status.tool_name, toolbox.tool_name)) {
+        } else if (toolbox.isCall(status.tool_name)) {
             const action = try tooling_presentation.toolboxStreamedAction(alloc, arguments) orelse return;
             alloc.free(action);
         } else {
@@ -868,7 +871,6 @@ pub fn activityKindForCall(
     registry: tool_dispatch.Registry,
     call: ToolCall,
 ) types.ToolActivityKind {
-    if (tooling_presentation.isProviderSearchAlias(call.name)) return .read;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer scratch_state.deinit();
     const shown = toolbox.shownBuiltinRun(scratch_state.allocator(), registry, call) catch |err| blk: {
@@ -978,6 +980,11 @@ fn toolboxBuiltinRunRow(
         .label_value = value,
     };
 }
+
+/// The most bytes of a call's target that a provisional row's label shows, so
+/// the label always fits the buffer `ProvisionalToolStatuses.publish` prints
+/// it into. A label that did not fit lost the call's arguments too.
+const provisional_target_max_bytes = 240;
 
 fn formatProvisionalProgressLabel(
     buf: []u8,
@@ -1227,7 +1234,9 @@ pub noinline fn startToolVisibleLifecycle(
 ) !bool {
     const activity_kind = activityKindForCall(arena, hooks.tool_registry, call);
     if (activity_kind == .ask) return false;
-    const redacted_arguments = try text_utils.maskSecrets(arena, call.arguments_json);
+    // Masked by its JSON strings, so a host can still read it: masked as
+    // text, a cut at the `\` of a `\"` closed the string early.
+    const redacted_arguments = try execution_memory.redactToolArgumentsJson(arena, call.name, call.arguments_json);
     const activity_line = if (call.argument_integrity == .valid) try hooks.describe_tool_action(
         hooks.ctx,
         arena,
@@ -1242,6 +1251,7 @@ pub noinline fn startToolVisibleLifecycle(
         .tool_name = call.name,
         .activity_kind = activity_kind,
         .arguments_json = redacted_arguments,
+        .own_arguments_json = if (std.mem.eql(u8, redacted_arguments, call.arguments_json)) null else call.arguments_json,
         .place_after_current_transcript = false,
         .resolved_display_target = call.resolved_display_target,
         .command_placement = call.command_placement,
@@ -1687,6 +1697,37 @@ test "shell lifecycle start and end carry command placement" {
         &.{},
     );
     try std.testing.expectEqual(@as(?types.CommandPlacement, .remote), capture.events.items[2].terminal.result_memory.?.command_placement);
+}
+
+test "a started call's masked arguments stay JSON, and its own come along only when the mask changed them" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    // A message with escaped quotes after a key name that the mask reads as
+    // a secret's. Masked as text, the arguments closed their string at the
+    // escape and no longer read as JSON, so no host could name the command.
+    const message =
+        \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"Reviewer: fix it (for example API_KEY=\\\"...\\\") now\" | tail -1;"}
+    ;
+    const plain =
+        \\{"action":"run","command":"python3 ./rexboard/board.py send 925 \"hi there\""}
+    ;
+    for ([_][]const u8{ message, plain }, [_][]const u8{ "masked", "plain" }) |arguments_json, id| {
+        const call = ToolCall{ .id = id, .name = "shell", .arguments_json = arguments_json };
+        try std.testing.expect(try startToolVisibleLifecycle(&hooks, arena, 5, null, call, null, &.{}));
+    }
+    const masked = capture.events.items[0].authoritative_started;
+    errdefer std.debug.print("masked arguments: {s}\n", .{masked.arguments_json.?});
+    try std.testing.expect(try std.json.validate(arena, masked.arguments_json.?));
+    try std.testing.expect(!std.mem.eql(u8, message, masked.arguments_json.?));
+    try std.testing.expectEqualStrings(message, masked.own_arguments_json orelse return error.TestExpectedOwnArguments);
+    const unmasked = capture.events.items[2].authoritative_started;
+    try std.testing.expectEqualStrings(plain, unmasked.arguments_json.?);
+    try std.testing.expect(unmasked.own_arguments_json == null);
 }
 
 fn presentedToolResult(
@@ -2782,6 +2823,35 @@ test "a streaming builtin call's row names its target once that value arrives, a
         defer alloc.free(more);
         try statuses.observeArguments(&hooks, alloc, 7, "call_1", more);
         try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    }
+}
+
+test "a provider's search with a long query still gives its row the call's whole arguments" {
+    const alloc = std.testing.allocator;
+    // One long word, and words with spaces, as a model writes a query.
+    for ([_][]const u8{ "x", "zig " }) |word| {
+        var query: std.ArrayList(u8) = .empty;
+        defer query.deinit(alloc);
+        while (query.items.len < 600) try query.appendSlice(alloc, word);
+        const arguments = try alloc.print("{{\"query\":\"{s}\",\"include_domains\":[\"github.com\"]}}", .{query.items});
+        defer alloc.free(arguments);
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        const action = eligibleActionLabel("exa_search");
+        // The stream names the call when its input starts, then sends the
+        // whole call, with its first string as the row's label.
+        try statuses.publish(&hooks, alloc, 7, "call_1", "exa_search", .read, action, null, null);
+        try statuses.publish(&hooks, alloc, 7, "call_1", "exa_search", .read, action, query.items, arguments);
+        var last_arguments: ?[]const u8 = null;
+        for (capture.events.items) |event| switch (event) {
+            .provisional => |provisional| last_arguments = provisional.arguments_json,
+            else => {},
+        };
+        errdefer std.debug.print("word: \"{s}\"\n", .{word});
+        try std.testing.expectEqualStrings(arguments, last_arguments orelse "(none)");
     }
 }
 

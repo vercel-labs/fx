@@ -568,6 +568,10 @@ test "read_tool_result requests sent as JSON text decode and label alike" {
     });
 }
 
+test "every saved input of the read_tool_result_request_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").read_tool_result_request_text);
+}
+
 /// The same bytes read as the head of a saved record a call reopens
 /// (D105): a call it names is one the head holds, named by a target within
 /// the limit a saved session keeps.

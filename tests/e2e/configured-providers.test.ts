@@ -347,6 +347,26 @@ describe("configured providers", () => {
     } finally { f.close(); }
   }, 25000);
 
+  // Gemini on Google's and Vertex's OpenAI-compatible endpoints counts its
+  // thinking in total_tokens but not in completion_tokens: the reply stands,
+  // and the uncounted tokens are output.
+  test("a usage total above prompt and completion keeps the reply and counts the rest as output", async () => {
+    const f = fixture(body => chatStream([
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: { role: "assistant", content: "thought reply" }, finish_reason: null }] },
+      { id: "chat-local", model: body.model, choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+      { id: "chat-local", model: body.model, choices: [], usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 5 } },
+    ]));
+    try {
+      const result = await runFx(["ask", "--json", "--no-save", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(result.stderr).toBe("");
+      const parsed = JSON.parse(result.stdout);
+      expect(parsed.final_output).toBe("thought reply");
+      expect(parsed.usage).toMatchObject({ input_tokens: 3, output_tokens: 2 });
+      expect(f.requests).toHaveLength(1);
+    } finally { f.close(); }
+  }, 25000);
+
   // The relaxed shapes keep their strict neighbors: a cut-off stream, a legacy
   // call that says something, and late content in a trailer still fail the turn.
   const brokenStreams: Record<string, { failure: string; respond(model: string): Response }> = {
@@ -427,13 +447,13 @@ describe("configured providers", () => {
       expect(selection.code).toBe(2);
       expect(selection.stdout).toBe("");
       expect(selection.stderr).toBe(
-        'fx provider: unknown provider remte; expected gateway, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx provider: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       // fx ask --provider names it the same way.
       const ask = await runFx(["ask", "--provider", "remte", "hi"], { cwd: f.workspace, env: f.env });
       expect(ask.code).toBe(2);
       expect(ask.stderr).toBe(
-        'fx ask: unknown provider remte; expected gateway, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
+        'fx ask: unknown provider remte; expected gateway, google, codex, grok, or a name under "providers" in ~/.fx/settings.json\n',
       );
       expect(readFileSync(f.settingsPath, "utf8")).toBe(before);
       expect(f.requests).toHaveLength(0);
@@ -2506,8 +2526,8 @@ describe("custom connection command auth", () => {
       const child = Bun.spawn([FX_BIN, "ask", "--no-save", "hello"], { cwd: f.workspace, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
 
       expect(await waitForHelperPids(pids, 5000)).toBe(true);
-      // Nothing in `fx ask` handles SIGHUP, so it reaches fx at its default,
-      // which a run in flight passes on to the helper's group.
+      // `fx ask` closes on SIGHUP: the closer stops the helper's group, and
+      // only the closer ends fx, by the signal.
       child.kill("SIGHUP");
       const exitedInTime = await Promise.race([child.exited.then(() => true), Bun.sleep(10000).then(() => false)]);
       if (!exitedInTime) {
@@ -3095,6 +3115,47 @@ describe("served model on openai-chat-completions", () => {
       expect(result.stderr).not.toContain("but the server answered with");
     } finally { f.close(); }
   });
+
+  // A saved run writes its call record with the model ID, up to the 1024-byte model ID bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => completion(body.model, "local reply"));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+    } finally { f.close(); }
+  }, 60000);
+
+  // A reply with reasoning saves its replay with the model ID, under the same bound.
+  test.each([300, 1024])("a saved run with a %d-byte model ID whose reply carries reasoning saves its session and resumes it", async length => {
+    const longModel = `local-${"m".repeat(length - "local-".length)}`;
+    const f = fixture(body => withReasoning(completion(body.model, "local reply"), { reasoning_content: "Thinking about the greeting." }));
+    try {
+      f.settings.models.local = longModel;
+      (f.settings.providers.local.model_metadata as Record<string, unknown>)[longModel] = { context_window: 262144, max_output_tokens: 8192, supports_tool_use: true };
+      f.save();
+      const first = await runFx(["ask", "--json", "say hello"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      expect(longModel).toHaveLength(length);
+      const session = JSON.parse(first.stdout).session_id;
+      expect(session.length).toBeGreaterThan(0);
+      const second = await runFx(["ask", "--json", "--resume", session, "continue"], { cwd: f.workspace, env: f.env, timeoutMs: 20000 });
+      if (second.code !== 0) throw new Error(second.stdout + second.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1].body.model).toBe(longModel);
+      expect(f.requests[1].body.messages.at(-2)?.reasoning_content).toBe("Thinking about the greeting.");
+    } finally { f.close(); }
+  }, 60000);
 
   // The JSON names the model of the run's last model call only.
   test.each([

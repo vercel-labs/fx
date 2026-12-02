@@ -8056,7 +8056,12 @@ describe("a subagent's wait shows in the view the person is on", () => {
   // Main and the subagent run different models. The subagent's refused request
   // raises the wait card, and its "Change model" picker marks the subagent's
   // model, not main's, so Enter at once retries the subagent on its own model.
-  async function changeModelAnchorsOnSubagent(agent: string, childModel: string, models: Array<{ id: string; type: "language"; tags: string[] }>) {
+  async function changeModelAnchorsOnSubagent(
+    agent: string,
+    childModel: string,
+    models: Array<{ id: string; type: "language"; tags: string[] }>,
+    expectation: { mainRow: "listed" } | { mainRow: "absent"; rowAboveChild: string },
+  ) {
     const marker = `WAIT_ANCHOR_${agent.toUpperCase()}`;
     const plain = (line: string) => line.replace(/\x1b\[[0-9;]*m/g, "");
     let childCalls = 0;
@@ -8082,14 +8087,23 @@ describe("a subagent's wait shows in the view the person is on", () => {
         await session.sendKeys(cardDigit(card, "Change model"));
         await session.waitForPane((pane) => composerContains(pane, "/model") && pane.includes(childModel), 15_000);
         const picker = (await session.capturePaneEscapes()).split("\n");
-        const childRow = picker.find((line) => plain(line).includes(childModel));
-        expect(childRow?.includes("\x1b[1m")).toBe(true);
-        const mainRow = picker.find((line) => plain(line).trim() === FAKE_GATEWAY_MODEL);
-        expect(mainRow).toBeDefined();
-        expect(mainRow?.includes("\x1b[1m")).toBe(false);
+        const isModelRow = (line: string) => models.some((model) => plain(line).trim() === model.id);
+        const childIndex = picker.findIndex((line) => plain(line).trim() === childModel);
+        expect(childIndex).toBeGreaterThanOrEqual(0);
+        expect(picker[childIndex]?.includes("\x1b[1m")).toBe(true);
+        const mainIndex = picker.findIndex((line) => plain(line).trim() === FAKE_GATEWAY_MODEL);
+        if (expectation.mainRow === "listed") {
+          expect(mainIndex).toBeGreaterThanOrEqual(0);
+          expect(picker[mainIndex]?.includes("\x1b[1m")).toBe(false);
+        } else {
+          expect(mainIndex).toBe(-1);
+          expect(picker.filter(isModelRow).at(-1)).toBe(picker[childIndex]);
+          expect(plain(picker[childIndex - 1] ?? "").trim()).toBe(expectation.rowAboveChild);
+        }
         await session.sendKeys("Enter");
         const childRequests = () => context.requests.filter((request) => request.body.includes(marker) && !isMainRequest(request.body));
         await until(`${agent}'s retry`, () => childRequests().length >= 2, 30_000);
+        expect(childRequests()[0]?.headers.get("ai-language-model-id")).toBe(childModel);
         expect(childRequests()[1]?.headers.get("ai-language-model-id")).toBe(childModel);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(15_000)).toBe(true);
@@ -8110,11 +8124,16 @@ describe("a subagent's wait shows in the view the person is on", () => {
   test(
     "wait card: Change model opens on the subagent's model, and Enter at once retries the subagent on it",
     async () => {
-      await changeModelAnchorsOnSubagent("lister", "openai/gpt-5-mini", [
-        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
-        { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
-        { id: "openai/gpt-5-alt", type: "language", tags: ["tool-use"] },
-      ]);
+      await changeModelAnchorsOnSubagent(
+        "lister",
+        "openai/gpt-5-mini",
+        [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-mini", type: "language", tags: ["tool-use"] },
+          { id: "openai/gpt-5-alt", type: "language", tags: ["tool-use"] },
+        ],
+        { mainRow: "listed" },
+      );
     },
     TIMEOUT,
   );
@@ -8122,15 +8141,19 @@ describe("a subagent's wait shows in the view the person is on", () => {
   test(
     "wait card: Change model opens on the subagent's model when it is past the first 32 models",
     async () => {
-      await changeModelAnchorsOnSubagent("tailer", "zzz/hidden-tail-model", [
-        { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
-        ...Array.from({ length: 34 }, (_, index) => ({
-          id: `test/filler-${String(index).padStart(2, "0")}`,
-          type: "language" as const,
-          tags: ["tool-use"],
-        })),
-        { id: "zzz/hidden-tail-model", type: "language", tags: ["tool-use"] },
-      ]);
+      await changeModelAnchorsOnSubagent(
+        "tailer",
+        "test/filler-33",
+        [
+          { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+          ...Array.from({ length: 34 }, (_, index) => ({
+            id: `test/filler-${String(index).padStart(2, "0")}`,
+            type: "language" as const,
+            tags: ["tool-use"],
+          })),
+        ],
+        { mainRow: "absent", rowAboveChild: "test/filler-29" },
+      );
     },
     TIMEOUT,
   );

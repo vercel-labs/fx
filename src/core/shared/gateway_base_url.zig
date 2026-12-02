@@ -48,7 +48,7 @@ pub fn decide(value: ?[]const u8) Decision {
 /// The first rule `url` breaks, or null when it is a loopback http URL with a port. The gateway client trusts a
 /// base URL only when this is null, because the base URL carries the bearer token.
 fn refusalOf(url: []const u8) ?Refusal {
-    if (url_authority.bracketedAuthorityIsBad(url)) return .invalid_url;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return .invalid_url;
     const uri = std.Uri.parse(url) catch return .invalid_url;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return .not_http;
     if (uri.user != null or uri.password != null) return .has_credentials;
@@ -126,6 +126,15 @@ fn cutAtCharBoundary(text: []const u8, max: usize) usize {
 
 fn tagOf(decision: Decision) std.meta.Tag(Decision) {
     return std.meta.activeTag(decision);
+}
+
+test "decide refuses a loopback value whose port is not all digits" {
+    for ([_][]const u8{ "http://127.0.0.1:+8080", "http://127.0.0.1:80_80", "http://localhost:8080a", "http://127.0.0.1:-1" }) |value| {
+        const decision = decide(value);
+        try std.testing.expectEqual(std.meta.Tag(Decision).refused, tagOf(decision));
+        try std.testing.expectEqual(Refusal.invalid_url, decision.refused);
+    }
+    try std.testing.expectEqual(std.meta.Tag(Decision).accepted, tagOf(decide("http://127.0.0.1:8080")));
 }
 
 test "decide treats a missing, empty, or blank value as unset" {

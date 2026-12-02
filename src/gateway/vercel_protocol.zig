@@ -1126,6 +1126,10 @@ test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
     });
 }
 
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
+}
+
 /// A reply fx takes for a block goes back to its provider as that block,
 /// with the identity the provider gave it, or fx refuses the parts as it
 /// refuses any bad replay: never a request without the block.
