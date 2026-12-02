@@ -550,6 +550,9 @@ fn childSocketOptions(context: *Context) libfx.socket.HostOptions {
         },
         .terminals = releaseAgentTerminalLease,
         .presentation = .{
+            // A child has no terminal: its text reaches its parent and its log
+            // as written, as a turn of fx acp does.
+            .render_assistant_text = false,
             .resolve_tool_action_display_target = resolveToolActionDisplayTarget,
             .resolve_command_placement = resolveCommandPlacement,
             .describe_tool_action = describeToolAction,
@@ -710,10 +713,12 @@ test "child runtime capability callbacks preserve fallback and child cancellatio
 }
 
 /// A subagent's socket as `runtimeDeps` built it by hand before the shared
-/// builder, with the fixes since: the parent's catalog failure (X96).
+/// builder, with the fixes since: the parent's catalog failure (X96) and
+/// assistant text left unrendered (X97).
 fn handBuiltChildSocket(context: *Context) agent_runtime.AgentRuntimeDeps {
     return .{
         .ctx = context,
+        .render_assistant_text = false,
         .observer = context.config.tool_context.observer,
         .agent_stream_provider = context.config.tool_context.agent_stream_provider,
         .tool_registry = context.config.tool_context.tool_registry,
@@ -874,6 +879,8 @@ test "a subagent's socket is the shared builder's, field for field, for a turn t
     try std.testing.expect(without_capture.record_usage != null);
     try std.testing.expect(without_capture.append_turn_piece == null);
     try std.testing.expect(!without_capture.session_log_turns);
+    // A child renders no terminal text: nobody reads it.
+    try std.testing.expect(!without_capture.render_assistant_text);
     // The comparison sees the child's parts.
     var other = without_capture;
     other.tool_activity_recorder = null;
