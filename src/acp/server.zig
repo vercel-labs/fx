@@ -14456,14 +14456,14 @@ test "a late steer of a member that leaves while another client joins does not w
     var leaver = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 1,
     };
     defer leaver.deinit();
     var joiner = ServerState{
         .alloc = alloc,
         .host = &test_host,
-        .writer = transport.Writer.initCallback(null, DiscardTestFrames.write),
+        .writer = frame_writer.Writer.initCallback(null, DiscardTestFrames.write),
         .connection_id = 3,
     };
     defer joiner.deinit();
