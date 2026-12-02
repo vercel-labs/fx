@@ -1735,8 +1735,8 @@ pub fn Runtime(comptime App: type) type {
                 if (comptime !@hasDecl(@TypeOf(app.shell), "worker_status_state")) return false;
                 return app.shell.worker_status_state().waitsForSignIn();
             }
-            const child = hostedOf(app, agent) orelse return false;
-            return screenOf(app, child).transcript.notebook.worker_status.waitsForSignIn();
+            const slot = hiddenSlotOf(app, agent) orelse return false;
+            return slot.transcript.notebook.worker_status.waitsForSignIn();
         }
 
         /// `agent`'s fast mode: the app's for the agent in context, else the
@@ -1744,8 +1744,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn fastModeOf(app: *App, agent: *const AppAgent) bool {
             if (comptime !@hasField(App, "fast_mode")) return false;
             if (agent == agents.screenAgentOf(app)) return app.fast_mode;
-            const child = hostedOf(app, agent) orelse return app.fast_mode;
-            return child.screen.fast_mode;
+            const slot = hiddenSlotOf(app, agent) orelse return app.fast_mode;
+            return slot.fast_mode;
         }
 
         pub fn setFastModeFor(app: *App, agent: *AppAgent, enabled: bool) void {
@@ -1754,7 +1754,19 @@ pub fn Runtime(comptime App: type) type {
                 app.fast_mode = enabled;
                 return;
             }
-            if (hostedOf(app, agent)) |child| child.screen.fast_mode = enabled;
+            if (hiddenSlotOf(app, agent)) |slot| slot.fast_mode = enabled;
+        }
+
+        /// The slot that keeps a hidden `agent`'s screen state: the first
+        /// instance's own slot while another instance is on show, or a
+        /// hosted child's. Null for a closed first instance, whose slot
+        /// holds nothing, and for an agent the app does not host.
+        fn hiddenSlotOf(app: *App, agent: *const AppAgent) ?*ScreenSlot {
+            if (comptime @hasField(App, "main_screen")) {
+                if (agent == &app.main_agent) return if (firstOpen(app)) &app.main_screen else null;
+            }
+            const child = hostedOf(app, agent) orelse return null;
+            return screenOf(app, child);
         }
 
         /// Runs the choice the person pressed on a view's card in the context
