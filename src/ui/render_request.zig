@@ -116,6 +116,10 @@ pub const RenderRequestState = struct {
     next_animation_generation: u64 = 1,
     consecutive_input_pending_aborts: u8 = 0,
     observed_compaction_revision: u64 = 0,
+    /// Committed frames that drew the footer, which holds the composer. A
+    /// restore of undelivered prompts waits for this count to move before it
+    /// withdraws them from the session log.
+    committed_footer_frames: u64 = 0,
 
     pub fn observeCompactionRevision(self: *RenderRequestState, revision: u64) void {
         if (self.observed_compaction_revision == revision) return;
@@ -317,6 +321,9 @@ pub const RenderRequestState = struct {
     ) void {
         std.debug.assert(self.attempt_active);
         const was_visible = self.animation_visible;
+        if (snapshot.reasons.contains(.footer) or snapshot.reasons.contains(.first_frame)) {
+            self.committed_footer_frames += 1;
+        }
 
         if (snapshot.animation_candidate) |candidate| {
             self.committed_animation_phase = candidate.phase;

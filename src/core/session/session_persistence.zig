@@ -1560,10 +1560,76 @@ pub const PendingInputRestore = struct {
         running: *Task,
     };
 
+    /// Restored prompts that stay accepted in the session log until a frame
+    /// has drawn them in the composer, so a crash before the person sees them
+    /// restores them again on the next resume.
+    pub const AwaitingFrame = struct {
+        session_id: []u8,
+        ids: []u64,
+        unreadable_ids: []u64,
+        /// The composer's committed frame count when the prompts came back.
+        frames_at_restore: u64,
+
+        pub fn deinit(self: *AwaitingFrame) void {
+            alloc.free(self.session_id);
+            alloc.free(self.ids);
+            alloc.free(self.unreadable_ids);
+            self.* = undefined;
+        }
+    };
+
     state: State = .idle,
     retired_head: ?*Task = null,
+    awaiting_frame: ?AwaitingFrame = null,
 
     const alloc = std.heap.c_allocator;
+
+    /// Keeps copies of the restored ids until the composer's frame count moves
+    /// past `frames_at_restore`.
+    pub fn awaitFrame(
+        self: *PendingInputRestore,
+        session_id: []const u8,
+        ids: []const u64,
+        unreadable_ids: []const u64,
+        frames_at_restore: u64,
+    ) !void {
+        if (comptime !runtime_profile.host.durable_sessions) return;
+        self.dropAwaitingFrame("replaced");
+        const id_copy = try alloc.dupe(u8, session_id);
+        errdefer alloc.free(id_copy);
+        const ids_copy = try alloc.dupe(u64, ids);
+        errdefer alloc.free(ids_copy);
+        const unreadable_copy = try alloc.dupe(u64, unreadable_ids);
+        self.awaiting_frame = .{
+            .session_id = id_copy,
+            .ids = ids_copy,
+            .unreadable_ids = unreadable_copy,
+            .frames_at_restore = frames_at_restore,
+        };
+    }
+
+    /// The prompts to withdraw once a frame drew the composer after their
+    /// restore. The caller owns the result and must call `deinit`.
+    pub fn takeAfterFrame(self: *PendingInputRestore, committed_frames: u64) ?AwaitingFrame {
+        if (comptime !runtime_profile.host.durable_sessions) return null;
+        const waiting = self.awaiting_frame orelse return null;
+        if (committed_frames == waiting.frames_at_restore) return null;
+        self.awaiting_frame = null;
+        return waiting;
+    }
+
+    /// The prompts stay accepted in the session log, so the next resume of
+    /// that session restores them again.
+    fn dropAwaitingFrame(self: *PendingInputRestore, reason: []const u8) void {
+        var waiting = self.awaiting_frame orelse return;
+        debug_trace.logf("session", "event=restored_input_withdrawal_dropped reason={s} session={s} count={d}", .{
+            reason,
+            waiting.session_id,
+            waiting.ids.len + waiting.unreadable_ids.len,
+        });
+        waiting.deinit();
+        self.awaiting_frame = null;
+    }
 
     pub fn isActive(self: *const PendingInputRestore) bool {
         if (comptime !runtime_profile.host.durable_sessions) return false;
@@ -1690,6 +1756,7 @@ pub const PendingInputRestore = struct {
 
     pub fn deinit(self: *PendingInputRestore) void {
         if (comptime !runtime_profile.host.durable_sessions) return;
+        self.dropAwaitingFrame("deinit");
         switch (self.state) {
             .idle => {},
             .queued => |*queued| {
