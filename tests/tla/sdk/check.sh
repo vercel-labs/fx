@@ -318,4 +318,18 @@ RetryOutcome RetryOutcome-mutant-unsure-fresh UnsureRule
 RetryOutcome RetryOutcome-mutant-unsure-fresh-others -
 RetryOutcome RetryOutcome-witness-unsure NoUnsureState
 VERDICTS
+
+# DurableStops.tla: when sdk/durable.js's fold reports the open turn as halted
+# (maxHarnessStops + maxCancelStops stops) or stuck (maxHarnessStops stops).
+# The planted bug moves halted one stop later: it fails HaltedRule only, and
+# the -others config checks StuckRule still holds under it. The witnesses show
+# a halted and a stuck state are reachable.
+echo "== DurableStops"
+tlc_verdicts <<'VERDICTS' || status=1
+DurableStops DurableStops -
+DurableStops DurableStops-mutant-halt-late HaltedRule
+DurableStops DurableStops-mutant-halt-late-others -
+DurableStops DurableStops-witness-halted NoHalted
+DurableStops DurableStops-witness-stuck NoStuck
+VERDICTS
 exit "$status"
