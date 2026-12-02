@@ -34,8 +34,9 @@
 EXTENDS Naturals
 
 CONSTANTS Design,   \* "current" | "design-a" | "design-b"
-          Mutant,   \* "none" | "no-check" | "unlocked" | "cancel-latch" | "b-no-loop" | "drop-answered"
-          Class     \* "all" | "ideal" | "nonideal"
+          Mutant,   \* "none" | "no-check" | "unlocked" | "cancel-latch" | "b-no-loop" | "drop-answered" | "eof-cancels" | "eof-closes-cancelled"
+          Class,    \* "all" | "ideal" | "nonideal"
+          Host      \* "fx_acp": the `fx acp` process, which has a closer | "libfx": the server inside a host's process
 
 ReqKinds == {"permission", "host_tool", "journal"}
 
@@ -51,10 +52,12 @@ VARIABLES readerPhase,     \* "reading" | "close_reap" | "eof_cancelling" | "eof
           sweepsLeft,      \* 0..2: remaining sweeps allowed in Design B ("b-no-loop" has 1)
           savedOutcome,    \* "none" | "completed" | "cancelled"
           rejectedOpen,    \* BOOLEAN: TRUE if an open-connection request was refused as closed
-          turnsStarted     \* 0..2: bounded number of prompts in a trace
+          turnsStarted,    \* 0..2: bounded number of prompts in a trace
+          eofDuringTurn    \* BOOLEAN: stdin hit EOF while a prompt ran
 
 vars == <<readerPhase, promptPhase, reqKind, reqStatus, clientAlive, cancelFlag,
-          outboundClosed, sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+          outboundClosed, sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted,
+          eofDuringTurn>>
 
 TypeOK ==
     /\ readerPhase \in {"reading", "close_reap", "eof_cancelling", "eof_reaping", "exited"}
@@ -67,9 +70,10 @@ TypeOK ==
     /\ outboundClosed \in BOOLEAN
     /\ sweepArmed \in BOOLEAN
     /\ sweepsLeft \in 0..2
-    /\ savedOutcome \in {"none", "completed", "cancelled"}
+    /\ savedOutcome \in {"none", "completed", "cancelled", "open"}
     /\ rejectedOpen \in BOOLEAN
     /\ turnsStarted \in 0..2
+    /\ eofDuringTurn \in BOOLEAN
 
 Init ==
     /\ readerPhase = "reading"
@@ -84,6 +88,7 @@ Init ==
     /\ savedOutcome = "none"
     /\ rejectedOpen = FALSE
     /\ turnsStarted = 0
+    /\ eofDuringTurn = FALSE
 
 \* Client sends session/prompt while reading and no prompt is active.
 StartPrompt ==
@@ -96,11 +101,12 @@ StartPrompt ==
     /\ reqStatus' = "none"
     /\ savedOutcome' = "none"
     /\ turnsStarted' = turnsStarted + 1
-    /\ UNCHANGED <<readerPhase, clientAlive, outboundClosed, sweepArmed, sweepsLeft, rejectedOpen>>
+    /\ UNCHANGED <<readerPhase, clientAlive, outboundClosed, sweepArmed, sweepsLeft, rejectedOpen, eofDuringTurn>>
 
 \* Prompt decides to ask the client (permission, host tool, or journal flush).
 \* Represents entering requestAcpPermission / callHostTool / flushJournal before locking outbound_mutex.
 DecideToAsk(k) ==
+    /\ readerPhase # "exited"
     /\ Class /= "ideal" \/ clientAlive
     /\ promptPhase = "running"
     /\ ~cancelFlag
@@ -108,10 +114,11 @@ DecideToAsk(k) ==
     /\ promptPhase' = "decided_to_ask"
     /\ reqKind' = k
     /\ UNCHANGED <<readerPhase, reqStatus, clientAlive, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Non-atomic mutant: reads outboundClosed before acquiring outbound_mutex.
 CheckUnlocked ==
+    /\ readerPhase # "exited"
     /\ Design = "design-a" /\ Mutant = "unlocked"
     /\ promptPhase = "decided_to_ask"
     /\ IF outboundClosed
@@ -124,10 +131,11 @@ CheckUnlocked ==
             /\ reqKind' = reqKind
             /\ reqStatus' = reqStatus
     /\ UNCHANGED <<readerPhase, clientAlive, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Prompt inserts the outbound request under outbound_mutex and waits in awaitOutboundResponse.
 BeginOutbound ==
+    /\ readerPhase # "exited"
     /\ (promptPhase = "decided_to_ask" /\ ~(Design = "design-a" /\ Mutant = "unlocked"))
        \/ (promptPhase = "checked_unlocked" /\ Design = "design-a" /\ Mutant = "unlocked")
     /\ LET refuseAsClosed ==
@@ -149,17 +157,18 @@ BeginOutbound ==
                /\ savedOutcome' = savedOutcome
                /\ reqKind' = reqKind
     /\ UNCHANGED <<readerPhase, clientAlive, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, turnsStarted>>
+                   sweepArmed, sweepsLeft, turnsStarted, eofDuringTurn>>
 
 \* Client answers the waiting outbound request (only possible while stdin is open).
 ClientAnswer ==
+    /\ readerPhase # "exited"
     /\ clientAlive
     /\ readerPhase = "reading"
     /\ promptPhase = "waiting"
     /\ reqStatus = "open"
     /\ reqStatus' = "answered"
     /\ UNCHANGED <<readerPhase, promptPhase, reqKind, clientAlive, cancelFlag,
-                   outboundClosed, sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+                   outboundClosed, sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Prompt resumes after outbound response arrives (answered or cancelled). A
 \* cancel marks only requests nobody answered, so an answered one is a finished
@@ -167,6 +176,7 @@ ClientAnswer ==
 \* at its next flag check (PromptObserveCancel). The mutant is main's old rule:
 \* it also ends the turn cancelled when the flag is set, and drops the answer.
 ResumeAfterResponse ==
+    /\ readerPhase # "exited"
     /\ promptPhase = "waiting"
     /\ reqStatus \in {"answered", "cancelled"}
     /\ IF reqStatus = "cancelled" \/ (Mutant = "drop-answered" /\ cancelFlag)
@@ -177,10 +187,11 @@ ResumeAfterResponse ==
     /\ reqStatus' = "none"
     /\ reqKind' = "none"
     /\ UNCHANGED <<readerPhase, clientAlive, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Prompt observes cancelFlag while running (without waiting on outbound).
 PromptObserveCancel ==
+    /\ readerPhase # "exited"
     /\ promptPhase \in {"running", "decided_to_ask"}
     /\ cancelFlag
     /\ promptPhase' = "finished_cancelled"
@@ -188,16 +199,17 @@ PromptObserveCancel ==
     /\ reqKind' = "none"
     /\ reqStatus' = "none"
     /\ UNCHANGED <<readerPhase, clientAlive, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Prompt finishes normally when not cancelled.
 PromptFinishDone ==
+    /\ readerPhase # "exited"
     /\ promptPhase = "running"
     /\ ~cancelFlag
     /\ promptPhase' = "finished_done"
     /\ savedOutcome' = "completed"
     /\ UNCHANGED <<readerPhase, reqKind, reqStatus, clientAlive, cancelFlag,
-                   outboundClosed, sweepArmed, sweepsLeft, rejectedOpen, turnsStarted>>
+                   outboundClosed, sweepArmed, sweepsLeft, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Client sends session/cancel while reading.
 SessionCancel ==
@@ -210,7 +222,7 @@ SessionCancel ==
        THEN outboundClosed' = TRUE
        ELSE outboundClosed' = outboundClosed
     /\ UNCHANGED <<readerPhase, promptPhase, reqKind, clientAlive,
-                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Client sends session/close or session/load while reading -> cancelAndReapActivePrompt.
 SessionCloseOrLoadStart ==
@@ -226,7 +238,7 @@ SessionCloseOrLoadStart ==
        ELSE /\ sweepArmed' = sweepArmed
             /\ sweepsLeft' = sweepsLeft
     /\ UNCHANGED <<promptPhase, reqKind, clientAlive, outboundClosed,
-                   savedOutcome, rejectedOpen, turnsStarted>>
+                   savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 SessionCloseOrLoadDone ==
     /\ readerPhase = "close_reap"
@@ -238,16 +250,32 @@ SessionCloseOrLoadDone ==
     /\ sweepsLeft' = 0
     /\ savedOutcome' = "none"
     /\ UNCHANGED <<reqKind, reqStatus, clientAlive, outboundClosed,
-                   rejectedOpen, turnsStarted>>
+                   rejectedOpen, turnsStarted, eofDuringTurn>>
 
-\* Stdin hits EOF (may happen at any step while reading).
+PromptRuns == promptPhase \in {"running", "decided_to_ask", "checked_unlocked", "waiting"}
+
+\* Stdin hits EOF (may happen at any step while reading). In `fx acp`, the end
+\* of input while a prompt runs closes fx: the closer saves the turn's request
+\* marked clean and fx ends at once, so the turn stays open for the next
+\* launch (server.zig endOfInput, tests/tla/recovery/HeadlessClose.tla
+\* CloseResumes). A prompt the client already cancelled ends cancelled, so
+\* nothing continues it. Inside libfx, whose process is the host's, and with no
+\* prompt running, the end of input cancels and reaps as before. Mutant
+\* eof-cancels: `fx acp` cancels too, as fx before the close did. Mutant
+\* eof-closes-cancelled: the close also keeps a prompt the client cancelled.
 EofReadLoop ==
     /\ Class /= "ideal"
     /\ readerPhase = "reading"
     /\ clientAlive' = FALSE
-    /\ readerPhase' = "eof_cancelling"
+    /\ eofDuringTurn' = (PromptRuns /\ ~cancelFlag)
+    /\ IF /\ Host = "fx_acp" /\ PromptRuns /\ Mutant # "eof-cancels"
+          /\ (~cancelFlag \/ Mutant = "eof-closes-cancelled")
+       THEN /\ readerPhase' = "exited"
+            /\ savedOutcome' = "open"
+       ELSE /\ readerPhase' = "eof_cancelling"
+            /\ UNCHANGED savedOutcome
     /\ UNCHANGED <<promptPhase, reqKind, reqStatus, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, rejectedOpen, turnsStarted>>
 
 \* Ideal-class clean quit when idle (for simulate-ideal).
 CleanShutdown ==
@@ -256,7 +284,7 @@ CleanShutdown ==
     /\ clientAlive' = FALSE
     /\ readerPhase' = "eof_cancelling"
     /\ UNCHANGED <<promptPhase, reqKind, reqStatus, cancelFlag, outboundClosed,
-                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+                   sweepArmed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* handleCancel(&state, false) runs once after read loop exits on EOF, then enters reapActivePrompt.
 EofHandleCancel ==
@@ -274,7 +302,7 @@ EofHandleCancel ==
             /\ sweepsLeft' = IF Mutant = "b-no-loop" THEN 1 ELSE 2
        ELSE /\ sweepArmed' = FALSE
             /\ sweepsLeft' = 0
-    /\ UNCHANGED <<promptPhase, reqKind, clientAlive, savedOutcome, rejectedOpen, turnsStarted>>
+    /\ UNCHANGED <<promptPhase, reqKind, clientAlive, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* Design B bounded join timeout fires during eof_reaping and re-sweeps pending_outbound.
 \* In design-b it repeats in a loop until the prompt thread finishes; in mutant b-no-loop
@@ -293,7 +321,7 @@ ReapTimeoutSweep ==
        ELSE /\ sweepsLeft' = sweepsLeft
             /\ sweepArmed' = TRUE
     /\ UNCHANGED <<readerPhase, promptPhase, reqKind, clientAlive, cancelFlag,
-                   outboundClosed, savedOutcome, rejectedOpen, turnsStarted>>
+                   outboundClosed, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 \* reapActivePrompt(self, true) joins once prompt thread is done -> process exits.
 ReapFinishExit ==
@@ -302,7 +330,7 @@ ReapFinishExit ==
     /\ readerPhase' = "exited"
     /\ sweepArmed' = FALSE
     /\ UNCHANGED <<promptPhase, reqKind, reqStatus, clientAlive, cancelFlag,
-                   outboundClosed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted>>
+                   outboundClosed, sweepsLeft, savedOutcome, rejectedOpen, turnsStarted, eofDuringTurn>>
 
 Done ==
     /\ readerPhase = "exited"
@@ -369,6 +397,17 @@ CancelledTurnSaved ==
 \* means the answer came first.
 AnsweredNeverEndsCancelled ==
     [][(promptPhase = "waiting" /\ reqStatus = "answered") => promptPhase' /= "finished_cancelled"]_vars
+
+\* In `fx acp`, a prompt that runs when the client's input ends is left open,
+\* saved clean, for the next launch to continue, unless the client cancelled
+\* it.
+EofLeavesRunningTurnOpen ==
+    (Host = "fx_acp" /\ eofDuringTurn /\ readerPhase = "exited") => savedOutcome = "open"
+
+\* A prompt the client cancelled is never left open for a launch to continue
+\* (tests/tla/recovery/Resume.tla CancelNeverResumes).
+CancelledNeverLeftOpen ==
+    (savedOutcome = "open") => ~cancelFlag
 
 \* After EOF, the process always reaches exited.
 BoundedExit ==

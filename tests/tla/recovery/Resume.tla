@@ -51,6 +51,11 @@
 (*   in one write with that send's record; a turn that asks first is       *)
 (*   written when the question shows.                                      *)
 (*                                                                         *)
+(* A host that cannot ask the user, `fx acp` or libfx, has nobody to       *)
+(* answer a launch's question: Enter cannot reach it there. So the turn    *)
+(* ends at the question, as Esc ends it, and fx sends nothing. CanAsk is   *)
+(* TRUE for the interactive app; a config puts NoAsker in its place.       *)
+(*                                                                         *)
 (* A save and the send it goes with are one step: the record cannot tell a *)
 (* send that was saved but not yet sent from one on the wire, so a death   *)
 (* in that window counts as an in-flight death, as Recovery.tla's Visible  *)
@@ -71,7 +76,8 @@ Bugs == {"none", "no_closing", "no_clear", "send_before_save",
          "reset_on_resume", "resume_answered", "resume_cancelled",
          "ignore_age", "no_lock", "yield_unclean", "yield_first",
          "yield_unsaved", "note_turn", "cancel_strands",
-         "cancel_keeps_relaunch", "cancel_unsaved", "fail_open"}
+         "cancel_keeps_relaunch", "cancel_unsaved", "fail_open",
+         "no_asker_waits"}
 
 Procs == {1, 2}
 Reqs  == 1..MaxReq
@@ -82,6 +88,11 @@ ASSUME /\ Policy \in {"today", "proposed"}
        /\ Bug # "none" => Policy = "proposed"
 
 CrashLoopAfter == 2   \* recovery.zig crash_loop_after
+
+\* Whether the host can ask the user (RequestRecovery.canAskUser). A config
+\* replaces CanAsk with NoAsker for `fx acp` and libfx.
+CanAsk == TRUE
+NoAsker == FALSE
 
 Min(a, b) == IF a < b THEN a ELSE b
 
@@ -228,7 +239,10 @@ Init ==
 
 \* The launch opens the session, the manager ends an open turn as a crash,
 \* and fx decides whether to continue it. Planted defect no_lock: a second
-\* process opens a session another holds.
+\* process opens a session another holds. On a host that cannot ask, a
+\* question ends the turn as Esc does (orchestrator.zig, after
+\* request_recovery.start). Planted defect no_asker_waits: it shows the
+\* question and waits for an answer that cannot come.
 Launch(p) ==
     LET t == [turn EXCEPT !.st = IF @ = "open" THEN "crash" ELSE @]
         resumable ==
@@ -251,6 +265,15 @@ Launch(p) ==
                   /\ ps' = [ps EXCEPT ![p] = [pc |-> "ask", req |-> t.req, cont |-> FALSE,
                                               md |-> c, q |-> q, auto |-> FALSE, old |-> isOld,
                                               fresh |-> FALSE]]
+                  /\ UNCHANGED <<fate, seen>>
+        unasked == /\ turn' = [t EXCEPT !.st = "cancel", !.rec = NoRec, !.at = wall]
+                   /\ ps' = [ps EXCEPT ![p] = Idle(t.req)]
+                   /\ fate' = [fate EXCEPT ![t.req] = "cancel"]
+                   /\ seen' = 0
+        question == CASE asksOld                   -> "old"
+                      [] c >= CrashLoopAfter       -> "crash"
+                      [] t.rec.ph = "need"         -> t.rec.need
+                      [] OTHER                     -> "none"
     IN
     /\ ps[p].pc = "off"
     /\ lock = {} \/ Bug = "no_lock"
@@ -259,19 +282,20 @@ Launch(p) ==
           THEN /\ turn' = t
                /\ ps' = [ps EXCEPT ![p] = Idle(t.req)]
                /\ stranded' = (stranded \/ (resumable /\ ~isOld))
+               /\ UNCHANGED <<fate, seen>>
           ELSE /\ UNCHANGED stranded
-               /\ CASE asksOld                   -> ask("old")
-                    [] c >= CrashLoopAfter       -> ask("crash")
-                    [] t.rec.ph = "need"         -> ask(t.rec.need)
-                    [] OTHER ->
+               /\ CASE question = "none" ->
                          /\ turn' = t
                          /\ ps' = [ps EXCEPT ![p] = [pc |-> "save", req |-> t.req,
                                        cont |-> TRUE, md |-> c, q |-> "none",
                                        auto |-> TRUE, old |-> isOld, fresh |-> FALSE]]
+                         /\ UNCHANGED <<fate, seen>>
+                    [] CanAsk \/ Bug = "no_asker_waits" -> ask(question)
+                    [] OTHER -> unasked
     \* A relaunch's request goes on in this launch, at once or after asking.
     /\ up' = [up EXCEPT !.yielded = 0,
                         !.lost = @ \/ (up.yielded # 0 /\ ~(resumable /\ t.req = up.yielded))]
-    /\ UNCHANGED <<wall, faults, fate, answered, seen, split>>
+    /\ UNCHANGED <<wall, faults, answered, split>>
 
 -----------------------------------------------------------------------------
 (* The user.                                                               *)
@@ -303,6 +327,8 @@ UserContinue(p) ==
 Enter(p) ==
     LET loop == ps[p].q = "crash" IN
     /\ ps[p].pc \in {"ask", "need"}
+    \* Only a person answers a launch's question.
+    /\ (ps[p].pc = "ask" => CanAsk)
     /\ ps' = [ps EXCEPT ![p].pc = "save", ![p].q = "none", ![p].auto = FALSE,
                         ![p].md = IF loop THEN 0 ELSE @, ![p].fresh = loop]
     /\ UNCHANGED <<turn, lock, wall, faults, fate, answered, seen, stranded, up, split>>
@@ -635,5 +661,9 @@ HeldOnlyWhileRestartWaits == \A p \in Procs : ps[p].pc = "held" => up.pending
 
 \* An exit after a cancelled restart is a plain exit, not the restart.
 CancelledRestartStays == ~up.stray
+
+\* A host that cannot ask the user never waits at a question: the launch
+\* ends the turn instead, and CrashLoopAsks still keeps it from sending.
+NoWaitWithoutAsker == ~CanAsk => \A p \in Procs : ps[p].pc # "ask"
 
 =============================================================================

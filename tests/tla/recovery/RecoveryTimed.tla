@@ -158,7 +158,7 @@ TNext ==
     \/ Follow(SignInPoll, FALSE)
     \/ Follow(Crash, FALSE) \/ Follow(Close, FALSE) \/ Follow(Relaunch, FALSE)
     \/ Follow(UserCancels, FALSE) \/ Follow(UserActs, FALSE)
-    \/ Follow(HostEnds, FALSE)
+    \/ Follow(HostEnds, FALSE) \/ Follow(HostStops, FALSE)
     \/ Tick
     \/ Follow(Finished, FALSE)
 

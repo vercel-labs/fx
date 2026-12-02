@@ -25,10 +25,14 @@
 (* (FilterBounded). The interactive app then waits for the user            *)
 (* (AskingHostWaits). A host that cannot ask (`unattended`), such as       *)
 (* `fx ask`, ACP, a subagent, or libfx, has nobody to answer, so fx ends   *)
-(* the turn on its own error (HostEnds, CannotAskEnds). Such a host keeps  *)
-(* no record and never resumes a request, and the turn loop ends a sign-in *)
-(* or quota failure there before the module hears of it, so this model     *)
-(* gives it neither process deaths nor that trouble.                       *)
+(* the request (HostEnds, HostStops, CannotAskEnds). `fx acp` and libfx    *)
+(* keep the record and continue a request at a client's                    *)
+(* `continueRecovery`, so their deaths count, and the crash-loop question  *)
+(* at their relaunch ends the request the same way. `fx ask` (`budgeted`)  *)
+(* never continues a request itself (Resume.tla's interactive app does),   *)
+(* so this model gives it no deaths. The turn loop ends a sign-in or quota *)
+(* failure on a host that cannot ask before the module hears of it, so     *)
+(* this model gives it no such trouble.                                    *)
 (*                                                                         *)
 (* The turn loop routes each request's network, gateway, and rate-limit    *)
 (* failures through the module, and fx saves the module's record with the  *)
@@ -564,12 +568,13 @@ RefusalClears ==
 
 -----------------------------------------------------------------------------
 (* Process death and relaunch. The saved record survives; the in-flight    *)
-(* send and the screen do not. Only a host that can ask keeps the record   *)
-(* and resumes a request.                                                  *)
+(* send and the screen do not. Every host but `fx ask` keeps the record    *)
+(* and resumes a request: the interactive app, and `fx acp` and libfx at a *)
+(* client's `continueRecovery`.                                            *)
 
 \* A crash: no event reaches the module.
 Crash ==
-    /\ alive /\ ~unattended /\ phase \in Active /\ faults < MaxFaults
+    /\ alive /\ ~budgeted /\ phase \in Active /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ alive' = FALSE
     /\ cleanExit' = FALSE
@@ -586,7 +591,7 @@ Crash ==
 
 \* SIGHUP or SIGTERM: fx sends `closing` and saves the plan before exiting.
 Close ==
-    /\ alive /\ ~unattended /\ phase \in Active /\ faults < MaxFaults
+    /\ alive /\ ~budgeted /\ phase \in Active /\ faults < MaxFaults
     /\ faults' = faults + 1
     /\ alive' = FALSE
     /\ cleanExit' = TRUE
@@ -734,11 +739,10 @@ UserActs ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
 
-\* The request needs the user on a host that cannot ask, which happens only
-\* after the content filter's last allowed block: fx ends the turn on its
-\* own content-filter error, as it did before the resends
-\* (orchestrator.zig), and that error replaces the module's question on the
-\* status line. Such a host keeps no record.
+\* The request needs the user on a host that cannot ask, after the content
+\* filter's last allowed block: fx ends the turn on its own content-filter
+\* error, as it did before the resends (orchestrator.zig), and that error
+\* replaces the module's question on the status line.
 HostEnds ==
     /\ alive /\ unattended /\ phase = "need_user"
     /\ phase' = "done_failed" /\ status' = "failed"
@@ -746,6 +750,24 @@ HostEnds ==
                    savedInflight, savedClean, seenDeaths, deaths, cleanExit,
                    net, gateway, needUser, faults, alive, cancelled,
                    askedSignIn, polling>>
+    /\ UNCHANGED filterVars
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+
+\* A relaunch on a host that cannot ask asks, for example after two crashes:
+\* fx ends the request there as Esc does, by giving the module
+\* `user_cancel`, so its turn stays in the log (orchestrator.zig, after
+\* request_recovery.start). fx does this only at a relaunch; the model lets
+\* it end any question there, which the rules allow.
+HostStops ==
+    /\ alive /\ unattended /\ phase = "need_user"
+    /\ phase' = "done_cancel" /\ status' = "clear"
+    /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
+    /\ askedSignIn' = FALSE /\ polling' = FALSE
+    /\ UNCHANGED <<attempt, sameFail, lastSendWaited, savedClean, seenDeaths,
+                   deaths, cleanExit, net, gateway, needUser, faults, alive,
+                   cancelled>>
     /\ UNCHANGED filterVars
     /\ UNCHANGED budgetVars
     /\ UNCHANGED yielded
@@ -776,7 +798,7 @@ Next ==
     \/ NetDown \/ NetUp \/ GatewayBreak \/ GatewayHeal \/ NeedUserFault
     \/ TroubleClears \/ FilterFault \/ FilterClears \/ RefusalFault \/ RefusalClears
     \/ Crash \/ Close \/ Relaunch \/ Yield \/ Continue
-    \/ UserCancels \/ UserActs \/ HostEnds \/ HostResends
+    \/ UserCancels \/ UserActs \/ HostEnds \/ HostStops \/ HostResends
     \/ Finished
 
 \* Time passes, answers arrive, the world heals, fx gets relaunched, and the
@@ -796,11 +818,12 @@ Spec == Init /\ [][Next]_vars /\ Fairness
 (* The rules the module and fx keep together.                             *)
 
 \* Only Esc or quitting ends a request without success, except on a host
-\* that cannot ask, where fx ends one that needs the user on its own error
-\* or when its retry budget is spent.
+\* that cannot ask, where fx ends one that needs the user on its own error,
+\* or as Esc does at a relaunch that asks, or when its retry budget is
+\* spent.
 NeverGivesUp ==
     /\ phase # "stopped"
-    /\ (phase = "done_cancel" => cancelled)
+    /\ (phase = "done_cancel" => cancelled \/ unattended)
     /\ (phase = "done_failed" => unattended)
 
 \* Only a budgeted host ends on transient failures before needing the user.

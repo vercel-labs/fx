@@ -465,6 +465,12 @@ pub fn currentTry(state: *const State) u16 {
     return state.attempt;
 }
 
+/// What the request waits for the user on, or null when it does not wait
+/// for the user.
+pub fn waitingNeed(state: *const State) ?Status.Need {
+    return if (state.phase == .need_user) state.need else null;
+}
+
 fn onSignInClosed(state: *State, now_ms: u64) Plan {
     if (state.phase != .need_user or state.need != .sign_in) return .{};
     return poll(state, now_ms);

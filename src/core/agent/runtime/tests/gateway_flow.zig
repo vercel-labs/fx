@@ -5561,6 +5561,47 @@ test "a cancel while a resumed request asks before it resends keeps the text its
     }
 }
 
+test "a host that cannot ask ends a request that crashed fx twice at its question, sends nothing, and says why" {
+    const alloc = std.testing.allocator;
+    // The record of a send on the wire as fx dies, and the record its resend
+    // leaves as fx dies again: the next launch asks before a third send.
+    var first: recovery.State = .{};
+    const died_once = recovery.step(&first, .{ .start = .{} }, 1_000).save.?;
+    var second: recovery.State = .{};
+    const died_twice = recovery.step(&second, .{ .start = .{ .resume_from = died_once } }, 2_000).save.?;
+    for ([_]bool{ true, false }) |can_ask| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        var fixture = PromptFixture{};
+        var continue_flag: std.atomic.Value(bool) = .init(false);
+        var config = fixture.config();
+        if (can_ask) config.recovery_continue_flag = &continue_flag;
+        // Esc at the question on a host that can ask. On one that cannot,
+        // the same cancel stands in for the client's session/cancel, so a
+        // turn that waits for an answer still ends.
+        hooks.cancel_on_need_user = &fixture.cancel_flag;
+        var job = fixture.job();
+        job.recovery_resume = .{ .record = died_twice };
+        job.recovery_checkpoint = resumedCheckpoint(job, "RESUMED_PARTIAL", .none);
+        var gateway = FakeGateway.init(alloc, &.{});
+        defer gateway.deinit();
+
+        try runFakePrompt(&gateway, &hooks, config, job);
+
+        // No third send, and the turn stays in the log with its text.
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        try expectAnyModuleStatus(&hooks, .need_user, "This request crashed fx twice · Enter to retry, Esc to cancel");
+        const ended = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(ended == .interrupted);
+        try std.testing.expectEqualStrings("RESUMED_PARTIAL", ended.interrupted.assistant orelse "");
+        // Only the host that cannot ask is told why, since nobody there
+        // answers the question.
+        var told = false;
+        for (hooks.texts.items) |text| told = told or std.mem.find(u8, text, "crashed fx twice, so fx did not send it again") != null;
+        try std.testing.expectEqual(!can_ask, told);
+    }
+}
+
 /// A host's instrumentation that sets the cancel as the first step starts,
 /// as steering sent just then does.
 const CancelAtFirstStep = struct {
@@ -11742,6 +11783,7 @@ const ClosingPrompt = struct {
     /// holding.
     fn waitHeldOrDone(self: *ClosingPrompt) void {
         while (RequestRecovery.heldTurnsForTest() == 0 and !self.done.load(.seq_cst)) {
+            // A yield that fails only spins this loop once more.
             std.Thread.yield() catch {};
         }
     }

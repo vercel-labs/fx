@@ -12,7 +12,7 @@
 // the lab holds. The model starts on either kind of host, one that can ask
 // the user and one that cannot, so the graph has an initial state for each.
 // The module treats both alike; only fx's end of a request that needs the
-// user differs (HostEnds).
+// user differs (HostEnds, HostStops).
 //
 // Usage (from the repository root):
 //   bun tests/tla/drivers/recovery/driver.ts
@@ -137,9 +137,10 @@ async function loadGraph(out: string): Promise<Graph> {
 // fix, then a broken gateway, otherwise a complete answer. A broken gateway
 // fails as a 5xx or as a refused login, and a sign-in wait resends at the end
 // of its wait or when the sign-in fx opened closes, by the attempt's parity,
-// so both of each are walked. A block is a content filter's failure, and
-// fx ending a request nobody can answer drops the module's state, since
-// that host keeps no record.
+// so both of each are walked. A block is a content filter's failure. fx
+// ending a request nobody can answer on its own error drops the module's
+// state (HostEnds), and ending it as Esc does gives the module
+// `user_cancel` (HostStops).
 function opsFor(label: string, s: Model): Op[] {
   switch (label) {
     // A minute of silence on the wire first, as on a slow link: a resend's
@@ -156,6 +157,8 @@ function opsFor(label: string, s: Model): Op[] {
     case "Blocked": return [{ op: "failed", kind: "content_filter" }];
     case "Refused": return [{ op: "failed", kind: "rejected", updates_refused: true }];
     case "HostEnds": return [{ op: "abandon" }];
+    // fx ends a relaunch's question nobody can answer as Esc does.
+    case "HostStops": return [{ op: "event", name: "user_cancel" }];
     case "Drop": return [{ op: "failed", kind: "dropped" }];
     case "TimerFires": return [{ op: "wait" }];
     case "Crash": return [{ op: "exit" }];

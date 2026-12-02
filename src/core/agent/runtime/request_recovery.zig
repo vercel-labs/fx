@@ -488,6 +488,14 @@ pub const RequestRecovery = struct {
         return self.continue_flag != null;
     }
 
+    /// What the request waits for the user on, or null when it does not.
+    pub fn waitingNeed(self: *RequestRecovery) ?recovery.Status.Need {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return recovery.waitingNeed(&self.state);
+    }
+
     /// The user answered a request that waits for them, other than through
     /// the continue flag, for example with a picker choice. Returns the
     /// module's send.
@@ -950,6 +958,15 @@ pub const RequestRecovery = struct {
         io_mod.getIo().sleep(.fromNanoseconds(@as(i96, ms) * std.time.ns_per_ms), .awake) catch {};
     }
 };
+
+/// What a host that cannot ask says when a continued request waits for the
+/// user: fx sent nothing, and a new message goes on.
+pub fn unaskedNotice(need: ?recovery.Status.Need) []const u8 {
+    return if (need == .crash_loop)
+        "This request crashed fx twice, so fx did not send it again. Send a message to try again.\n"
+    else
+        "This request waits for an answer fx cannot ask for here, so fx did not send it again. Send a message to go on.\n";
+}
 
 const close_wait_ms: u64 = 1_000;
 /// How often a held turn looks at the latch again; only a test lifts it.

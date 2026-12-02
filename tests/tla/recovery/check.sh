@@ -34,7 +34,8 @@
 #
 # Resume.tla models the app around the module across process exits,
 # including the restart Ctrl+G makes for an upgrade.
-# resume.cfg and resume-deep.cfg are the design and must pass;
+# resume.cfg and resume-deep.cfg are the design and must pass, and so must
+# resume-no-asker.cfg, the design on a host that cannot ask (`fx acp`, libfx);
 # resume-today.cfg is fx before it, which leaves an interrupted request for
 # the user (AutoResumes). Each resume-mutation-*.cfg plants one defect:
 #
@@ -54,6 +55,8 @@
 #   cancel-keeps-relaunch  a quit after a cancel relaunches                CancelledRestartStays
 #   cancel-unsaved      a held turn sends with its clean record            CrashLoopAsks
 #   fail-open           a turn that failed for good left open              CancelNeverResumes
+#   no-asker-waits      a host that cannot ask waits at a launch's
+#                       question for an answer that cannot come            NoWaitWithoutAsker
 #
 # RestartWait.tla models one process's main loop against the workers it
 # asks to stop, subagents included, for the restart, and the cancel, with
@@ -177,6 +180,8 @@ Resume resume-mutation-cancel-strands HeldOnlyWhileRestartWaits
 Resume resume-mutation-cancel-keeps-relaunch CancelledRestartStays
 Resume resume-mutation-cancel-unsaved CrashLoopAsks
 Resume resume-mutation-fail-open CancelNeverResumes
+Resume resume-no-asker -
+Resume resume-mutation-no-asker-waits NoWaitWithoutAsker
 RestartWait restart-wait -
 RestartWait restart-wait-current NoStopWhileCancellable
 RestartWait restart-wait-subagents-not-asked NoTurnPassesBoundaryWhileWaiting
