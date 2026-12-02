@@ -1,0 +1,124 @@
+"""Tests for scripts/check_libfx_folder.py on small fixture trees."""
+
+from __future__ import annotations
+
+import io
+import pathlib
+import tempfile
+import unittest
+from contextlib import redirect_stderr
+
+from scripts import check_libfx_folder
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+
+PENDING = "# engine folders not moved yet\nsrc/core/agent/\n!src/core/agent/presentation/\nsrc/core/shared/\n"
+BASE = {
+    "src/libfx/lib.zig": (
+        'const std = @import("std");\n'
+        'const options = @import("build_options");\n'
+        'const socket = @import("socket.zig");\n'
+        'const recovery = @import("recovery/recovery.zig");\n'
+        'const agent = @import("../core/agent/agent_runtime.zig");\n'
+        'const io = @import("../core/shared/io.zig");\n'
+        '// const config = @import("../core/config/config.zig");\n'
+    ),
+    "src/libfx/socket.zig": "",
+    "src/libfx/recovery/recovery.zig": 'const own = @import("own.zig");\n',
+    "src/libfx/recovery/own.zig": "",
+    "src/core/agent/agent_runtime.zig": "",
+    "src/core/agent/presentation/code_highlight.zig": "",
+    "src/core/shared/io.zig": "",
+    "src/core/config/config.zig": "",
+    "scripts/libfx-folder-pending.txt": PENDING,
+    "scripts/libfx-folder-baseline.txt": "",
+}
+
+
+def write_tree(root: pathlib.Path, files: dict[str, str]) -> None:
+    for path, text in files.items():
+        target = root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+
+
+class CheckLibfxFolderTests(unittest.TestCase):
+    def run_check(self, files: dict[str, str], *args: str) -> tuple[int, str, pathlib.Path]:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = pathlib.Path(tmp.name)
+        write_tree(root, {**BASE, **files})
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = check_libfx_folder.main(["--repo", str(root), *args])
+        return code, err.getvalue(), root
+
+    def test_imports_of_libfx_and_of_engine_folders_not_moved_yet_pass(self) -> None:
+        code, err, _ = self.run_check({})
+        self.assertEqual(0, code, err)
+
+    def test_a_planted_import_of_a_host_file_fails(self) -> None:
+        code, err, _ = self.run_check({"src/libfx/socket.zig": 'const config = @import("../core/config/config.zig");\n'})
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig:1 imports src/core/config/config.zig", err)
+
+    def test_a_baseline_line_allows_a_host_import(self) -> None:
+        code, err, _ = self.run_check(
+            {
+                "src/libfx/socket.zig": 'const config = @import("../core/config/config.zig");\n',
+                "scripts/libfx-folder-baseline.txt": "# edges\nsrc/libfx/socket.zig -> src/core/config/config.zig\n",
+            }
+        )
+        self.assertEqual(0, code, err)
+
+    def test_a_planted_baseline_line_with_no_import_fails(self) -> None:
+        code, err, _ = self.run_check({"scripts/libfx-folder-baseline.txt": "src/libfx/socket.zig -> src/core/config/config.zig\n"})
+        self.assertEqual(1, code)
+        self.assertIn("src/libfx/socket.zig -> src/core/config/config.zig", err)
+        self.assertIn("--write-baseline", err)
+
+    def test_a_planted_allow_list_line_for_a_folder_that_is_gone_fails(self) -> None:
+        code, err, _ = self.run_check({"scripts/libfx-folder-pending.txt": PENDING + "src/core/recovery/\n"})
+        self.assertEqual(1, code)
+        self.assertIn("src/core/recovery/", err)
+
+    def test_a_planted_kept_line_outside_the_allow_list_fails(self) -> None:
+        code, err, _ = self.run_check({"scripts/libfx-folder-pending.txt": PENDING + "!src/core/config/config.zig\n"})
+        self.assertEqual(1, code)
+        self.assertIn("!src/core/config/config.zig", err)
+
+    def test_a_file_the_host_keeps_inside_an_engine_folder_is_a_host_import(self) -> None:
+        code, err, _ = self.run_check(
+            {"src/libfx/socket.zig": 'const highlight = @import("../core/agent/presentation/code_highlight.zig");\n'}
+        )
+        self.assertEqual(1, code)
+        self.assertIn("src/core/agent/presentation/code_highlight.zig", err)
+
+    def test_write_baseline_records_each_host_import_once(self) -> None:
+        files = {
+            "src/libfx/socket.zig": (
+                'const config = @import("../core/config/config.zig");\n'
+                'const again = @import("../core/config/config.zig");\n'
+            )
+        }
+        code, err, root = self.run_check(files, "--write-baseline")
+        self.assertEqual(0, code, err)
+        lines = [
+            line
+            for line in (root / "scripts/libfx-folder-baseline.txt").read_text(encoding="utf-8").splitlines()
+            if line and not line.startswith("#")
+        ]
+        self.assertEqual(["src/libfx/socket.zig -> src/core/config/config.zig"], lines)
+        err_buffer = io.StringIO()
+        with redirect_stderr(err_buffer):
+            self.assertEqual(0, check_libfx_folder.main(["--repo", str(root)]))
+
+    def test_the_repository_passes(self) -> None:
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = check_libfx_folder.main(["--repo", str(REPO_ROOT)])
+        self.assertEqual(0, code, err.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()
