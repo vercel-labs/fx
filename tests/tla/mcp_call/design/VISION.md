@@ -20,7 +20,8 @@ The agent treats every MCP tool as a command. It looks a tool up with `fx mcp ca
 ## Tradeoffs it makes on purpose
 
 - **Bash, not a code sandbox.** Bash already exists in the shell tool, models write it well, and it composes with files, `jq`, and git. The cost is that the shell is not a sandbox, so the bridge must check every call itself (L4) instead of relying on a box around the code.
-- **Pause for approval.** A command waits while the user decides. A prompt can hold a slot for as long as it waits. The slot is freed by an answer, by Ctrl+C on the command, or by the session ending (L15).
-- **Abandoned work keeps its slot until it ends.** When a client leaves mid-call, the call is cancelled but keeps counting against capacity until the MCP engine reports it ended. This makes `busy` come sooner, but the capacity bound is honest about real concurrent calls (L13).
+- **Pause for approval.** A command waits while the user decides. A prompt holds an entry for as long as it waits, but no room in flight, so calls behind it still run (L20). The entry is freed by an answer, by Ctrl+C on the command, or by the session ending (L15).
+- **Wait, not refuse.** A call past the calls in flight waits its turn, first in first out, for up to 2 minutes, because a script must not fail only because fx is full. A wait that runs out names the limit and says that nothing ran (L19, L20).
+- **Abandoned work keeps its room until it ends.** When a client leaves mid-call, the call is cancelled but keeps counting against the calls in flight until the MCP engine reports it ended. Calls behind it wait a little longer, but the bound is honest about real concurrent calls (L13).
 - **Versioned protocol, refused rather than guessed.** `fx` on `PATH` may be a different build from the running session. A version mismatch is refused with a reason, and only after the token is checked, so the reason leaks nothing to strangers (L2).
 - **Ids per process, not per session.** Ids never repeat within a process, even across `/new` and `/resume`, so a late answer can never reach a later request (L3). A crash starts over, and its clients' connections die with it.

@@ -315,6 +315,9 @@ pub const Error = Allocator.Error || error{
     TerminalHungUp,
     /// The engine refused the request; the trace says why.
     Failed,
+    /// The server already runs as many calls as its engine takes at once, so
+    /// the call was not sent and can go again once one ends.
+    ServerFull,
     /// The saved sign-ins can't be read, damaged or saved by a newer fx, so a
     /// sign-in or sign-out changes nothing.
     CredentialStoreUnreadable,
@@ -1434,7 +1437,11 @@ pub const Runtime = struct {
                 }
                 r.handle(req) catch |err| {
                     debug_trace.logf("mcp", "MCP request failed kind={s} err={s}", .{ @tagName(req.kind), @errorName(err) });
-                    r.finish(req, .{ .failed = if (err == error.OutOfMemory) error.OutOfMemory else error.Failed });
+                    r.finish(req, .{ .failed = switch (err) {
+                        error.OutOfMemory => error.OutOfMemory,
+                        error.TooManyCalls => error.ServerFull,
+                        else => error.Failed,
+                    } });
                 };
             }
             if (stopping or !after_reload) return stopping;
