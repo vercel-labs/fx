@@ -442,6 +442,10 @@ fn fetchTextWithin(
                 return error.FetchFailed;
             },
         };
+        // The cancel is read first here too: a shutdown that woke this read
+        // may have been the user's, and a byte already in hand does not make
+        // the stall the answer.
+        if (controlCancelled(active)) return error.Cancelled;
         if (watch.fired.load(.acquire)) return error.FetchFailed;
         if (n == 0) continue;
         watch.touch();
@@ -637,6 +641,10 @@ fn downloadFileWithin(client: *std.http.Client, url: []const u8, dest_path: []co
                 return error.DownloadFailed;
             },
         };
+        // The cancel is read first here too: a shutdown that woke this read
+        // may have been the user's, and a byte already in hand does not make
+        // the stall the answer.
+        if (controlCancelled(active)) return error.Cancelled;
         if (watch.fired.load(.acquire)) return error.DownloadFailed;
         if (n == 0) continue;
         watch.touch();
@@ -1470,6 +1478,42 @@ test "a slot whose transfer just read something is left alone" {
     var empty: TransferInterrupt = .{};
     try std.testing.expect(!empty.interrupt());
     try std.testing.expect(!fired.load(.acquire));
+}
+
+test "a download canceled while it reads answers as a cancel, too" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var stalled: StalledBody = undefined;
+    try stalled.start("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n", "first bytes");
+    defer stalled.stop();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const dest = try std.Io.Dir.path.join(alloc, &.{ root, "fx.tar.gz" });
+    defer alloc.free(dest);
+    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    defer client.deinit();
+    var stopping: std.atomic.Value(bool) = .init(false);
+    var slot: TransferInterrupt = .{};
+    const control: TransferControl = .{ .cancel = &stopping, .interrupt = &slot };
+    const args: DownloadCancelCall = .{ .client = &client, .url = stalled.url, .dest = dest, .control = control };
+    var task = try io_mod.getIo().concurrent(downloadCancelable, .{args});
+    try std.testing.expect(testing_listener.waitFor(&stalled.published, 5_000));
+    stopping.store(true, .release);
+    _ = slot.interrupt();
+    try std.testing.expectError(error.Cancelled, task.await(io_mod.getIo()));
+}
+
+const DownloadCancelCall = struct {
+    client: *std.http.Client,
+    url: []const u8,
+    dest: []const u8,
+    control: TransferControl,
+};
+
+fn downloadCancelable(args: DownloadCancelCall) anyerror!void {
+    return downloadFileWithin(args.client, args.url, args.dest, null, args.control, 30_000);
 }
 
 test "a transfer canceled while it reads answers as a cancel, not as a short answer" {
