@@ -21898,6 +21898,33 @@ describe("acp: model-independent", () => {
   );
 
   test(
+    "a prompt that the client cancels as it sends it ends with stopReason cancelled, not an error",
+    async () => {
+      const root = createShortIsolatedRoot("fx-acp-cancel-answer-");
+      const gateway = startFakeGateway([finalText("CANCEL_DONE")]);
+      let acp: AcpClient | undefined;
+      try {
+        acp = await AcpClient.create({ cwd: root.workspace, env: fakeGatewayEnv(root, gateway) });
+        await acp.request("initialize", { protocolVersion: 1 }, 1);
+        const created = (await acp.request("session/new", { mcpServers: [] }, 2)) as any;
+        const sessionId = created.result.sessionId as string;
+        await acp.readLine(); // the session/update notification that session/new sends
+        // The prompt and its cancel leave in one write, so the cancel can land before the turn starts.
+        sendPrompt(acp, 3, "CANCEL_AS_SENT");
+        acp.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
+        const answer = await readResponse(acp, 3);
+        expect(answer.error).toBeUndefined();
+        expect(answer.result.stopReason).toBe("cancelled");
+      } finally {
+        await acp?.close();
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "a follower whose answer is cut is treated as gone: its queued prompt never runs, and the owner keeps its session",
     async () => {
       const root = createShortIsolatedRoot("fx-acp-cut-member-");
