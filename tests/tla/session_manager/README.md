@@ -81,15 +81,18 @@ to report the matching invariant or action property as violated. The first
 
 Every spec also checks `TypeOK` where one is defined.
 
-`StorageSocket.tla` models a socket that has not landed: today the format
-half calls `storage.zig` directly, and those calls are its `Bug = "none"`
+`StorageSocket.tla` states the rules of the storage socket that the session
+manager reaches storage through (`src/core/session_manager/storage_socket.zig`).
+fx's file system host (`src/core/session_storage/`) is its `Bug = "none"`
 config. It plants one storage defect per rule in its own configs, not in
 `mutants.py`: a sync that returns before the bytes are durable, a rename that
 copies, an unlock with lines still unsynced, a `setLength` that does not cut,
 and a write kept in a process buffer. `check.sh StorageSocket` requires each
 `StorageSocket-mutant-<bug>.cfg` to break its rule and each
 `StorageSocket-mutant-<bug>-others.cfg`, which checks every other rule, to
-pass.
+pass. `../drivers/session_manager/storage-socket.test.ts` plants the same
+defects under the real session manager (`storage_socket_lab.zig`, Linux
+only) and requires the same verdicts on the real files.
 
 **What the `PowerLoss` action means.** It models a machine crash: the OS
 goes down without flushing the page cache, and only synced bytes survive.
@@ -149,6 +152,7 @@ current format, such as `v0.0.14`.
 
 ```sh
 bun test ../drivers/session_manager/       # from this folder; needs tmux
+bun test ../drivers/session_manager/storage-socket.test.ts  # the storage socket on Linux
 FX_RELEASE_ZIG=/path/to/zig-0.16 bun test ../drivers/session_manager/conversion/
 ```
 

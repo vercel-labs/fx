@@ -264,6 +264,24 @@ pub fn build(b: *std.Build) void {
     const bench_step = b.step("bench-file-index", "Build file_index search benchmark");
     bench_step.dependOn(&install_bench.step);
 
+    // --- storage socket lab (test-only executable) ---
+    // The real session manager over the file system host, with or without a
+    // planted storage defect (`tests/tla/drivers/session_manager/storage-socket.test.ts`).
+    const storage_socket_lab_modules = sessionManagerTestModules(b, target, optimize, null, true, fuzz_corpora);
+    const storage_socket_lab = b.addExecutable(.{
+        .name = "storage-socket-lab",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("tests/tla/drivers/session_manager/storage_socket_lab.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    storage_socket_lab.root_module.addImport("session_manager", storage_socket_lab_modules.session_manager);
+    storage_socket_lab.root_module.addImport("session_storage", storage_socket_lab_modules.session_storage);
+    b.step("storage-socket-lab", "Build the storage socket driver's lab executable")
+        .dependOn(&b.addInstallArtifact(storage_socket_lab, .{}).step);
+
     // --- flight recorder lab (test-only executable) ---
     const flight_recorder_lab = b.addExecutable(.{
         .name = "flight-recorder-lab",

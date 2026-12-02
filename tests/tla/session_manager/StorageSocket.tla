@@ -2,13 +2,14 @@
 (***************************************************************************)
 (* What the session manager's format half asks of its storage.             *)
 (*                                                                         *)
-(* The socket has not landed. Today log.zig, session.zig, catalog.zig,     *)
-(* api.zig and trace.zig in src/core/session_manager/ call the `Storage`   *)
-(* of storage.zig directly. A later change moves those calls behind a      *)
-(* socket that the host fills. This model states the rules that socket     *)
-(* must keep, so that any host can be checked against them. Today's        *)
-(* direct calls keep every rule: they are the Bug = "none" config, and no  *)
-(* separate Today config is needed.                                        *)
+(* The files of src/core/session_manager/ reach storage only through the   *)
+(* socket in storage_socket.zig, which the host fills. This model states   *)
+(* the rules each host must keep. fx's host, the file system in            *)
+(* src/core/session_storage/storage.zig, keeps every rule: it is the       *)
+(* Bug = "none" config. tests/tla/drivers/session_manager/                 *)
+(* storage-socket.test.ts runs the real format code over that host and     *)
+(* over it with each planted defect below, and checks these rules on the   *)
+(* real files.                                                             *)
 (*                                                                         *)
 (* What the format half asks of storage:                                   *)
 (*   - length and readAt see every byte written to the file, synced or     *)
@@ -16,7 +17,7 @@
 (*     length, and index appends are never synced);                        *)
 (*   - writeAt places bytes at an offset the caller names: the log writes  *)
 (*     at its own `end` (log.zig `Log.append`), the index at its last      *)
-(*     line's end, so a host write that always appends does not fit;      *)
+(*     line's end, so a host write that always appends does not fit;       *)
 (*   - writeAt has handed the bytes to the system when it returns, so      *)
 (*     they outlive the process (a crash of fx keeps the page cache);      *)
 (*   - setLength cuts the file (log.zig `Log.open` cuts a torn tail;       *)
@@ -26,8 +27,9 @@
 (*   - rename replaces the target whole, and syncDir makes the new name    *)
 (*     durable (catalog.zig `writeFresh`; session.zig blob writes and      *)
 (*     `stage`);                                                           *)
-(*   - tryLock is exclusive across processes and the system releases it    *)
-(*     when its process dies (storage.zig `tryLock`; session.zig           *)
+(*   - tryLock, and lock, which waits a budget for it, are exclusive       *)
+(*     across processes, and the system releases a lock when its process   *)
+(*     dies (session_storage/storage.zig `tryLock`; session.zig            *)
 (*     `acquireLock`).                                                     *)
 (*                                                                         *)
 (* The order rules the code relies on, one invariant each:                 *)
@@ -150,7 +152,7 @@ Init ==
     /\ ix = "idle"
     /\ idxReported = FALSE
 
-(* The session log. *)
+(* The session log.                                                        *)
 
 \* session.zig `acquireLock`: tryLock, exclusive across processes.
 Lock(p) ==
@@ -236,7 +238,7 @@ ProcessCrash(p) ==
     /\ UNCHANGED <<dur, nextId, completed, reported>>
     /\ UNCHANGED <<idxVars, crashes>>
 
-(* The index replace: catalog.zig `writeFresh`. *)
+(* The index replace: catalog.zig `writeFresh`.                            *)
 
 WriteTmpBegin ==
     /\ ix = "idle"
@@ -295,7 +297,7 @@ RewriterCrash ==
     /\ UNCHANGED <<tmpVol, tmpDur, idxPtr, idxPtrDur, idxReported>>
     /\ UNCHANGED <<logVars, crashes>>
 
-(* The OS goes down: only synced bytes and synced names survive. *)
+(* The OS goes down: only synced bytes and synced names survive.           *)
 MachineCrash ==
     /\ crashes < MaxMachineCrashes
     /\ vol' = dur
