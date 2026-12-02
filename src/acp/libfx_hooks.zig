@@ -7,9 +7,9 @@ const limits = @import("../core/config/context_limits.zig");
 const schemas = @import("../core/tooling/model_tool_schema.zig");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
-const jsonrpc = @import("jsonrpc.zig");
-const acp_types = @import("types.zig");
-const sh_fx = @import("sh_fx.zig");
+const jsonrpc = @import("../protocol/jsonrpc.zig");
+const acp_types = @import("../protocol/acp/types.zig");
+const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const journal = @import("../core/agent/runtime/journal.zig");
 
 pub const Config = struct { capture_content: bool = false };

@@ -7,7 +7,7 @@
 const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
-const jsonrpc = @import("jsonrpc.zig");
+const jsonrpc = @import("../protocol/jsonrpc.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
 

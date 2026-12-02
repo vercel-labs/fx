@@ -4,8 +4,8 @@
 //! The events themselves are `core/agent/runtime/journal.zig`'s.
 const std = @import("std");
 const observation = @import("../core/agent/runtime/observation.zig");
-const jsonrpc = @import("jsonrpc.zig");
-const sh_fx = @import("sh_fx.zig");
+const jsonrpc = @import("../protocol/jsonrpc.zig");
+const sh_fx = @import("../protocol/fx/sh_fx.zig");
 const journal = @import("../core/agent/runtime/journal.zig");
 const session_runtime = @import("../core/session/session.zig");
 const session_codec = @import("../core/session/session_codec.zig");

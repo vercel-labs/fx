@@ -9,7 +9,7 @@ const debug_trace = @import("../../core/shared/debug_trace.zig");
 const poll_once = @import("../../core/shared/poll_once.zig");
 const signal_storm = @import("../../core/shared/testing_signal_storm.zig");
 const host_target = @import("../../core/hosts/target.zig");
-const jsonrpc = @import("../../acp/jsonrpc.zig");
+const jsonrpc = @import("../../protocol/jsonrpc.zig");
 
 pub const State = enum { idle, working, blocked };
 

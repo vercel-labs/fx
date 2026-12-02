@@ -1,16 +1,16 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const jsonrpc = @import("jsonrpc.zig");
-const core_types = @import("../core/shared/types.zig");
-const io_mod = @import("../core/shared/io.zig");
-const local_time = @import("../core/shared/local_time.zig");
-const debug_trace = @import("../core/shared/debug_trace.zig");
+const jsonrpc = @import("../jsonrpc.zig");
+const core_types = @import("../../core/shared/types.zig");
+const io_mod = @import("../../core/shared/io.zig");
+const local_time = @import("../../core/shared/local_time.zig");
+const debug_trace = @import("../../core/shared/debug_trace.zig");
 
 const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
-const sh_fx = @import("sh_fx.zig");
-const command_contract = @import("../core/execution/command_contract.zig");
-const json_decode = @import("../core/shared/json_decode.zig");
+const sh_fx = @import("../fx/sh_fx.zig");
+const command_contract = @import("../../core/execution/command_contract.zig");
+const json_decode = @import("../../core/shared/json_decode.zig");
 
 pub const MessageIdBuffer = [32]u8;
 
