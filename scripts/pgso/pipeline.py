@@ -1480,8 +1480,10 @@ def verify_release_safe_ir(ir_path: pathlib.Path) -> None:
             r"llvm\.[su](?:add|sub|mul)\.with\.overflow"
         ),
         "integer overflow panic": re.compile(r"integer overflow"),
-        "bounds panic": re.compile(r"index out of bounds: index "),
-        "error-unwrapping panic": re.compile(r"attempt to unwrap error: "),
+        # Release builds panic through crash_panic.SimplePanic, whose messages
+        # are whole string constants; FullPanic formats a value after a colon.
+        "bounds panic": re.compile(r'index out of bounds(?:: index |\\00")'),
+        "error-unwrapping panic": re.compile(r'attempt to unwrap error(?:: |\\00")'),
         "null-unwrapping panic": re.compile(r"attempt to use null value"),
         "unreachable panic": re.compile(r"reached unreachable code"),
     }
