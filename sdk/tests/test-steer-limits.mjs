@@ -20,6 +20,28 @@ const wasm = backend === "wasm"
   : undefined;
 const coreAnswered = Symbol.for("libfx.coreAnswered");
 
+// The SDK keeps its own copy of the steer limits. This fails when the copy differs from the core's
+// src/core/shared/steering_limits.zig, the one source both Zig queues take their limits from.
+const steeringLimits = await readFile(resolve(scriptDir, "../../src/core/shared/steering_limits.zig"), "utf8");
+const engineSource = await readFile(resolve(scriptDir, "../engine.js"), "utf8");
+const zigLimit = (name) => {
+  const match = new RegExp(`pub const ${name}: usize = (\\d+)(?: \\* (\\d+))?;`).exec(steeringLimits);
+  assert.ok(match, `steering_limits.zig names ${name}`);
+  return Number(match[1]) * (match[2] ? Number(match[2]) : 1);
+};
+const sdkLimit = (name) => {
+  const match = new RegExp(`const ${name} = (\\d+)(?: \\* (\\d+))?;`).exec(engineSource);
+  assert.ok(match, `engine.js names ${name}`);
+  return Number(match[1]) * (match[2] ? Number(match[2]) : 1);
+};
+for (const [zigName, sdkName] of [
+  ["max_message_bytes", "maxSteeringMessageBytes"],
+  ["max_messages", "maxSteeringMessages"],
+  ["max_queued_bytes", "maxSteeringQueueBytes"],
+]) {
+  assert.equal(sdkLimit(sdkName), zigLimit(zigName), `the SDK's ${sdkName} differs from steering_limits.zig ${zigName}`);
+}
+
 const deferred = () => {
   let resolve;
   const promise = new Promise((resolvePromise) => { resolve = resolvePromise; });
