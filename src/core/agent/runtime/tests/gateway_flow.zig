@@ -5765,6 +5765,40 @@ test "a steer that hands off as a resumed turn's first step starts keeps the tex
     try expectSavedWithEarlierText(&hooks, &gateway, "EARLIER_RUN_TEXT");
 }
 
+test "a resumed turn at the crash-loop guard takes no step, whatever waits, and keeps the text its earlier run wrote" {
+    const alloc = std.testing.allocator;
+    const completions = [_]FakeCompletion{.{ .content = "SENT_AT_THE_GUARD" }};
+    const steering = [_][]const u8{"STEER_AT_THE_GUARD"};
+    // What can wait for a resumed turn's first step: steering, a saved reply
+    // to deliver, or only the earlier run's text with its request to resend.
+    const Case = enum { steering, saved_reply, earlier_text };
+    for ([_]Case{ .steering, .saved_reply, .earlier_text }) |case| {
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        if (case == .steering) hooks.steering_messages = &steering;
+        var fixture = PromptFixture{};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var job = fixture.job();
+        const action: types.ModelRecoveryAction = if (case == .saved_reply) .delivering_response else .retrying_request;
+        job.recovery_checkpoint = earlierRunCheckpoint(job, action, .none);
+        job.recovery_resume = .{
+            .record = if (case == .saved_reply) recordOnTheWire() else quotaWaitRecord(),
+            .crashes = recovery.crash_loop_after,
+        };
+
+        try std.testing.expectError(error.CrashLoop, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+
+        try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        try std.testing.expect(hooks.texts_at_steering_take == null);
+        try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+        try std.testing.expectEqualStrings(recovery.crash_loop_notice, hooks.system_notices.items[0]);
+        const saved = hooks.history_turns.items[hooks.history_turns.items.len - 1];
+        try std.testing.expect(saved == .interrupted);
+        try std.testing.expectEqualStrings("EARLIER_RUN_TEXT", saved.interrupted.assistant orelse "");
+    }
+}
+
 /// A resumed checkpoint whose earlier run wrote EARLIER_RUN_TEXT, ended as
 /// `action` with its calls in `tool_state`.
 fn earlierRunCheckpoint(job: QueuedPrompt, action: types.ModelRecoveryAction, tool_state: session_codec.RecoveryToolState) session_codec.RecoveryCheckpoint {
