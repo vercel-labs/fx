@@ -2179,7 +2179,7 @@ pub fn writeVerifiedImageFilePartJsonWithBudget(
     while (offset < snapshot.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, snapshot.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, snapshot.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, snapshot.bytes[offset..end]);
         offset = end;
     }
 
@@ -4769,9 +4769,9 @@ test "native serialization keeps verified bytes after same-inode mutation" {
     try writer.interface.flush();
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, original);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, original);
     var unexpected_buf: [128]u8 = undefined;
-    const unexpected = std.base64.standard.Encoder.encode(&unexpected_buf, replacement);
+    const unexpected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&unexpected_buf, replacement);
     try std.testing.expect(writer.mutated);
     try std.testing.expect(!writer.mutation_failed);
     try std.testing.expect(std.mem.find(u8, writer.written(), expected) != null);
@@ -4885,7 +4885,7 @@ test "writeImageFilePartJson preserves attached bytes after source replacement" 
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png_a);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png_a);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "aW1hZ2UtYg==") == null);
 }
@@ -4962,7 +4962,7 @@ test "writeImageFilePartJson preserves attached bytes after source deletion" {
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
 }
 

@@ -1258,8 +1258,8 @@ test "fx config set writes each key with the type the settings list gives it" {
         var buffer: [32]u8 = undefined;
         const sample: []const u8 = switch (kind) {
             .boolean => "true",
-            .integer => try std.mem.print(&buffer, "{d}", .{key.minimum orelse 0}),
-            .string => if (key.values.len > 0) key.values[0] else "dark",
+            .integer => try std.mem.print(&buffer, "{d}", .{key.minimum() orelse 0}),
+            .string => if (key.values().len > 0) key.values()[0] else "dark",
             .string_or_null => "auto",
             else => return error.TestUnexpectedResult,
         };
@@ -1389,7 +1389,7 @@ test "every plain setting is resolved or deliberately shown from the files" {
         }
         if (key.kind == .refused) continue;
         if (key.kind == .switches) {
-            for (key.children) |child| {
+            for (key.children()) |child| {
                 var buf: [96]u8 = undefined;
                 const path = try std.mem.print(&buf, "{s}.{s}", .{ key.name, child });
                 try std.testing.expect(inList(&resolved_keys, path) or inList(&files_only_keys, key.name));

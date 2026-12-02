@@ -706,7 +706,7 @@ pub fn writeDurableBytes(writer: *std.Io.Writer, bytes: []const u8) !void {
     }
 
     try writer.writeAll("{\"encoding\":\"base64\",\"data\":\"");
-    try std.base64.standard.Encoder.encodeWriter(writer, bytes);
+    try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes);
     try writer.writeAll("\"}");
 }
 
@@ -731,11 +731,12 @@ pub fn parseDurableBytes(alloc: Allocator, value: std.json.Value) ![]u8 {
             }
 
             const encoded = data_entry.value_ptr.string;
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            const decoder = @import("../shared/base64_decode.zig").standard;
+            const decoded_len = decoder.calcSizeForSlice(encoded) catch
                 return error.InvalidDurableBytes;
             const decoded = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(decoded);
-            std.base64.standard.Decoder.decode(decoded, encoded) catch
+            decoder.decode(decoded, encoded) catch
                 return error.InvalidDurableBytes;
             if (std.unicode.utf8ValidateSlice(decoded)) return error.InvalidDurableBytes;
 
@@ -3608,7 +3609,7 @@ fn writeToolImagesTo(writer: *std.Io.Writer, images: []const types.ToolImage, na
             try writeJsonString(writer, &image.name.?);
             try writer.writeAll(",\"dropped\":true");
         } else if (naming and image.name != null) {
-            const size = std.base64.standard.Decoder.calcSizeForSlice(image.data) catch return error.InvalidImage;
+            const size = @import("../shared/base64_decode.zig").standard.calcSizeForSlice(image.data) catch return error.InvalidImage;
             try writer.writeAll(",\"inline_ref\":");
             try writeJsonString(writer, &image.name.?);
             try writer.print(",\"inline_size\":{d}", .{size});
@@ -3727,8 +3728,8 @@ fn parseNamedToolImage(alloc: Allocator, object: std.json.ObjectMap, sources: Im
     const bytes = resolved orelse return ownedToolImage(alloc, try alloc.dupe(u8, ""), mime_type, source_ref, name);
     defer alloc.free(bytes);
     if (bytes.len != size) return error.InvalidSessionFormat;
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
-    _ = std.base64.standard.Encoder.encode(encoded, bytes);
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(bytes.len));
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, bytes);
     // The same admission as an image written inline.
     image_data.validateImage(alloc, encoded, mime_type) catch |err| {
         alloc.free(encoded);

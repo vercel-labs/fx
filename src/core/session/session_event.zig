@@ -2052,7 +2052,7 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
             });
             try writeHexString(writer, &payload.chunk_sha256);
             try writer.writeAll(",\"base64\":\"");
-            try std.base64.standard.Encoder.encodeWriter(writer, payload.bytes);
+            try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, payload.bytes);
             try writer.writeAll("\"}");
         },
         .state_replacement_committed => |payload| {
@@ -2231,11 +2231,12 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 "base64",
             });
             const encoded = try requireString(object, "base64");
-            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(encoded) catch
+            const decoder = @import("../shared/base64_decode.zig").standard;
+            const decoded_len = decoder.calcSizeForSlice(encoded) catch
                 return error.InvalidEventFrame;
             const bytes = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(bytes);
-            std.base64.standard.Decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
+            decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
             break :blk .{ .state_replacement_chunk = .{
                 .replacement_id = try parseIdentifier(try requireString(object, "replacement_id")),
                 .chunk_index = try requireU64(object, "chunk_index"),

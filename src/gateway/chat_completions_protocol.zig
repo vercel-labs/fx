@@ -368,7 +368,7 @@ fn write_image_url_part_raw(writer: *std.Io.Writer, media_type: []const u8, byte
     var offset: usize = 0;
     while (offset < bytes.len) {
         const end = @min(offset + 3 * 1024, bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, bytes[offset..end]);
         offset = end;
     }
     try writer.writeAll("\"}}");

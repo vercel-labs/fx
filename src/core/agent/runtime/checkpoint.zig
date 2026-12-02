@@ -746,7 +746,7 @@ const TestToolImageHistory = struct {
         var digest: [Sha256.digest_length]u8 = undefined;
         Sha256.hash(png, &digest, .{});
         self.digest_hex = std.fmt.bytesToHex(digest, .lower);
-        const data = std.base64.standard.Encoder.encode(&self.encoded, png);
+        const data = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&self.encoded, png);
         self.images = .{.{ .data = @constCast(data), .mime_type = @constCast("image/png"), .name = self.digest_hex }};
         self.calls = .{.{ .id = "call-1", .name = "screenshot", .arguments_json = "{}" }};
         self.results = .{.{

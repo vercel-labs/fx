@@ -768,7 +768,7 @@ pub fn newId(io: std.Io, out: *[new_id_len]u8) void {
     var random_bytes: [9]u8 = undefined;
     while (true) {
         io.random(&random_bytes);
-        _ = std.base64.url_safe_no_pad.Encoder.encode(out, &random_bytes);
+        _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(out, &random_bytes);
         if (out[0] != '-') return;
     }
 }

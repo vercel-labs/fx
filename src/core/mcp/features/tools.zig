@@ -574,10 +574,11 @@ fn stringifyValueAlloc(alloc: Allocator, value: std.json.Value, max_bytes: usize
 }
 
 fn validBase64(alloc: Allocator, value: []const u8) Error!bool {
-    const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(value) catch return false;
+    const decoder = @import("../../shared/base64_decode.zig").standard;
+    const decoded_len = decoder.calcSizeForSlice(value) catch return false;
     const decoded = try alloc.alloc(u8, decoded_len);
     defer alloc.free(decoded);
-    std.base64.standard.Decoder.decode(decoded, value) catch return false;
+    decoder.decode(decoded, value) catch return false;
     return true;
 }
 

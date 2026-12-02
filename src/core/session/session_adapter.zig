@@ -8967,7 +8967,10 @@ const WireUser = struct {
         }
     };
 
-    const codec = std.base64.standard;
+    const codec = struct {
+        const Encoder = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=');
+        const Decoder = @import("../shared/base64_decode.zig").standard;
+    };
 
     fn of(a: Allocator, user: session_event.ConversationUser) !WireUser {
         const images = try a.alloc(WireImage, user.images.len);

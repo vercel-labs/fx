@@ -1025,7 +1025,7 @@ const Feed = struct {
             }
             self.chunk = next.?;
         }
-        const decoder = &std.base64.standard.Decoder;
+        const decoder = @import("../../shared/base64_decode.zig").standard;
         var count: usize = 0;
         while (self.chunk.len > 0 and count + 3 <= decode_bytes) {
             const byte = self.chunk[0];

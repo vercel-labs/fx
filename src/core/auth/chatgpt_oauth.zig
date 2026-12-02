@@ -785,10 +785,10 @@ test "ChatGPT account id is extracted from the namespaced JWT claim" {
     const payload =
         \\{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}
     ;
-    const encoded_len = std.base64.url_safe_no_pad.Encoder.calcSize(payload.len);
+    const encoded_len = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(payload.len);
     const encoded = try alloc.alloc(u8, encoded_len);
     defer alloc.free(encoded);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, payload);
     const token = try alloc.print("header.{s}.signature", .{encoded});
     defer alloc.free(token);
 
@@ -802,9 +802,9 @@ test "reading the claims of a Codex access token gives back no block that still 
     const accessToken = struct {
         fn make(claims: []const u8) ![]u8 {
             const a = std.testing.allocator;
-            const encoded = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(claims.len));
+            const encoded = try a.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(claims.len));
             defer a.free(encoded);
-            _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, claims);
+            _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, claims);
             return a.print("header.{s}.signature", .{encoded});
         }
     }.make;
@@ -840,9 +840,9 @@ test "ChatGPT sign-in refuses an account id unsafe for HTTP headers before savin
         fn make(a: Allocator, account_id_json: []const u8) !oauth.TokenSet {
             const payload = try a.print("{{\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"{s}\"}}}}", .{account_id_json});
             defer a.free(payload);
-            const encoded = try a.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(payload.len));
+            const encoded = try a.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(payload.len));
             defer a.free(encoded);
-            _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
+            _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, payload);
             const access_token = try a.print("header.{s}.signature", .{encoded});
             errdefer a.free(access_token);
             return .{
@@ -927,9 +927,9 @@ test "Codex refresh frees each token once when the reply's lifetime is unusable"
     const payload =
         \\{"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test"}}
     ;
-    const encoded = try alloc.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(payload.len));
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(payload.len));
     defer alloc.free(encoded);
-    _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, payload);
+    _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, payload);
     const access_token = try alloc.print("header.{s}.signature", .{encoded});
     defer alloc.free(access_token);
 
@@ -990,9 +990,9 @@ fn fuzzRefreshReply(_: void, smith: *std.testing.Smith) !void {
         try claims.writer.print("{{\"https://api.openai.com/auth\":{{\"chatgpt_account_id\":\"{s}\"}}", .{account});
         if (smith.value(bool)) try claims.writer.print(",\"exp\":{d}", .{smith.value(i64)});
         try claims.writer.writeAll("}");
-        const encoded = try alloc.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(claims.written().len));
+        const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).calcSize(claims.written().len));
         defer alloc.free(encoded);
-        _ = std.base64.url_safe_no_pad.Encoder.encode(encoded, claims.written());
+        _ = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(encoded, claims.written());
 
         try body.writer.print("{{\"access_token\":\"header.{s}.signature\"", .{encoded});
         if (rotated) try body.writer.writeAll(",\"refresh_token\":\"rotated-refresh\"");
