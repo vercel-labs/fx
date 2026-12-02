@@ -785,6 +785,8 @@ pub const FakeAgentRuntimeDeps = struct {
     enable_recovery_record: bool = false,
     /// The newest record the hook saved; null once cleared.
     recovery_record: ?[32]u8 = null,
+    /// The own resend's try the newest saved record went with.
+    recovery_own_resend_try: ?u16 = null,
     recovery_record_writes: usize = 0,
     recovery_record_clears: usize = 0,
     /// The next record saves through `save_recovery_record` fail, as a
@@ -1229,6 +1231,10 @@ pub const FakeAgentRuntimeDeps = struct {
             self.session_log_record_saves += 1;
             self.noteRecordSave('P');
         }
+        switch (progress.recovery_record) {
+            .save => |saved| if (saved.own_resend_try) |try_number| try self.record("turn_piece:own_resend_try={d}", .{try_number}),
+            .keep, .clear => {},
+        }
     }
 
     fn noteRecordSave(self: *FakeAgentRuntimeDeps, kind: u8) void {
@@ -1248,12 +1254,13 @@ pub const FakeAgentRuntimeDeps = struct {
         if (!self.recovery_turn_written) return false;
         switch (write) {
             .keep => return false,
-            .save => |bytes| {
+            .save => |saved| {
                 if (self.recovery_record_save_failures > 0) {
                     self.recovery_record_save_failures -= 1;
                     return error.WriteFailed;
                 }
-                self.recovery_record = bytes;
+                self.recovery_record = saved.record;
+                self.recovery_own_resend_try = saved.own_resend_try;
                 self.recovery_record_writes += 1;
                 self.noteRecordSave('S');
             },
