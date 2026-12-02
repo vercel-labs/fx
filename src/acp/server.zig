@@ -1583,7 +1583,7 @@ pub fn lockLine(session: *ActiveSessionState) void {
     if (comptime follow_supported) settleLeftWaitingLocked(session);
 }
 
-/// Withdraws, as `withdrawFollowerInput` does for a follower that `left`, the input the line holds
+/// Withdraws, as `finishFollowerWithdrawal` does for a follower that `left`, the input the line holds
 /// for each connection in `left_waiting`. The caller holds the line lock.
 fn settleLeftWaitingLocked(session: *ActiveSessionState) void {
     if (!session.left_waiting.pending.load(.acquire)) return;
@@ -2462,25 +2462,77 @@ fn isOnlyMember(session: *ActiveSessionState, connection_id: ConnectionId) bool 
 /// removes the session from its own lists, on its own thread.
 pub fn leaveMember(state: *ServerState, session: *ActiveSessionState, leave: FollowerLeave) bool {
     // The leaver's waiting input is withdrawn only when another member remains to take the turn. A close
-    // answers it, because the client is still there to read the answer; an ended input has no reader.
-    // The withdrawal takes the line lock, so it runs before the audience hold. A member that leaves in
-    // between makes this leaver the last one, and the close then answers its input the same way.
-    if (othersRemain(session, state.connection_id)) withdrawFollowerInput(ownMember(state, session), session, leave);
-    var audience = lockAudience(session);
-    defer audience.unlock();
-    // An ended input is recorded on the record before it leaves. A kept turn that is left with no member reads
-    // the record that left last (`mainLocked`), so its input must already say that it has ended.
-    if (leave == .left) {
-        if (findMemberLocked(session, state.connection_id)) |member| markInputEndedLocked(member);
-    }
-    return removeMemberLocked(session, state.connection_id);
+    // answers it, because the client is still there to read the answer; an ended input has no reader. The
+    // last member's close leaves it to the session's close, which ends all work.
+    const member = ownMember(state, session);
+    var taken: prompt_line.Drained = .{};
+    defer taken.deinit(member.alloc);
+    const remains = leaveWithInput(member, session, leave, .others_remain, true, &taken);
+    finishFollowerWithdrawal(member, session, &taken, leave);
+    return remains;
 }
 
-/// Whether `session` lists `connection_id` and at least one other member. Takes `audience_mutex`.
-fn othersRemain(session: *ActiveSessionState, connection_id: ConnectionId) bool {
+/// Which leaves take the leaver's waiting input with it.
+const LeaveInputRule = enum {
+    /// Only while another member remains (`leaveMember`).
+    others_remain,
+    /// On a close, or while another member remains (`detachFollowerAt`).
+    close_or_others_remain,
+};
+
+/// Takes `member`'s record out of `session`'s audience, and its waiting input with it when `rule` says
+/// so for the members at that moment. A leaver that leaves no member behind is the last member, and the
+/// last member's input end keeps its queued prompts and steers, which run (src/protocol/spec/sh-fx.md
+/// "Keeping turns after a disconnect"; `tests/tla/acp/AcpSessionStaysOpen.tla` LastInputEndKeepsQueue).
+/// The decision, the removal and the take are one step for every other leave and every turn: the line
+/// lock is held around the audience hold that decides and removes, and the steering runtime's lock is
+/// taken inside that (line, audience, steering; see `session_write_mutex`). With `mark_ended`, an ended
+/// input is recorded on the record before it leaves. The withdrawn input goes to `taken`, for
+/// `finishFollowerWithdrawal`. Returns whether a member remains.
+fn leaveWithInput(
+    member: *Member,
+    session: *ActiveSessionState,
+    leave: FollowerLeave,
+    rule: LeaveInputRule,
+    mark_ended: bool,
+    taken: *prompt_line.Drained,
+) bool {
+    lockLine(session);
+    var line_held = true;
+    defer if (line_held) session.waiting_prompts.unlock();
     var audience = lockAudience(session);
     defer audience.unlock();
-    return session.members.items.len > 1 and findMemberLocked(session, connection_id) != null;
+    const listed = findMemberLocked(session, member.connection_id);
+    const others = listed != null and session.members.items.len > 1;
+    const withdraws = follow_supported and listed != null and switch (rule) {
+        .others_remain => others,
+        .close_or_others_remain => leave == .closed or others,
+    };
+    if (withdraws) takeLeaverInputLocked(member, session, taken);
+    // A kept turn that is left with no member reads the record that left last (`mainLocked`), so its
+    // input must already say that it has ended.
+    if (mark_ended and leave == .left) {
+        if (listed) |record| markInputEndedLocked(record);
+    }
+    const remains = removeMemberLocked(session, member.connection_id);
+    // The line goes first: the audience's unlock may write the list of clients.
+    session.waiting_prompts.unlock();
+    line_held = false;
+    return remains;
+}
+
+/// Moves `member`'s late steers and queued prompts out of the line, and its steers that the running
+/// turn has not taken out of the steering runtime, into `taken`. Both moves allocate before they remove
+/// anything, so a failure leaves that part of the input where it was, and it is traced. The caller holds
+/// the line lock.
+fn takeLeaverInputLocked(member: *Member, session: *ActiveSessionState, taken: *prompt_line.Drained) void {
+    taken.* = session.waiting_prompts.takeFromLocked(member.alloc, member.connection_id) catch |err| {
+        debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
+        return;
+    };
+    session.steering.takeRequestsFrom(member.alloc, member.connection_id, &taken.late) catch |err| {
+        debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
+    };
 }
 
 /// Answers each request that `leaver` still owes `session` and nobody has answered yet with `no_client`, and
@@ -2578,7 +2630,8 @@ pub fn forgetFollowing(state: *ServerState, session_id: []const u8) void {
 pub const FollowerLeave = enum { closed, left };
 
 /// Ends `state`'s follow of `session_id`: its record leaves the session, and the input it still
-/// has waiting is withdrawn (`withdrawFollowerInput`). Its membership ends too.
+/// has waiting is withdrawn, unless it is the last member and its input ended (`leaveWithInput`).
+/// Its membership ends too.
 pub fn detachFollower(state: *ServerState, session_id: []const u8, leave: FollowerLeave) void {
     // A follower can exist only where `follow_supported` holds.
     if (comptime !follow_supported) return;
@@ -2596,13 +2649,14 @@ fn detachFollowerAt(state: *ServerState, index: usize, leave: FollowerLeave) voi
         },
     });
     if (leave == .closed) answerClosingTurn(state, membership.session);
-    // Before the audience hold, since the withdrawal takes the line lock. A record that a drop
-    // already took out has nothing left to withdraw.
-    withdrawFollowerInput(membership.member, membership.session, leave);
+    // The standing this connection read may be stale: whether its input leaves with it is decided by
+    // the members at the leave. A record that a drop already took out has nothing left to withdraw.
     {
-        var audience = lockAudience(membership.session);
-        defer audience.unlock();
-        _ = removeMemberLocked(membership.session, state.connection_id);
+        const alloc = membership.member.alloc;
+        var taken: prompt_line.Drained = .{};
+        defer taken.deinit(alloc);
+        _ = leaveWithInput(membership.member, membership.session, leave, .close_or_others_remain, false, &taken);
+        finishFollowerWithdrawal(membership.member, membership.session, &taken, leave);
     }
     releaseMembershipAt(state, index, leave);
 }
@@ -2619,8 +2673,11 @@ pub fn releaseMembershipForSession(state: *ServerState, session: *ActiveSessionS
 /// session its connection left with no member. Two clients that end at once can each see the other as
 /// a member while they read their own standing, and each then only lets go of the session; the holder
 /// count, read under `audience_mutex`, names one of them last. When the leaver's input ended (`left`),
-/// a turn that it keeps, or that a client that keeps started, runs to its end first, as the end of
-/// input lets it; a close stops the turn, as every close does.
+/// the running turn runs to its end only when the leaver kept it or a client that keeps started it;
+/// otherwise it stops. The queued prompts and steers run after it either way, and the session closes
+/// when they end (src/protocol/spec/sh-fx.md "Keeping turns after a disconnect";
+/// `tests/tla/acp/AcpSessionStaysOpen.tla` LastLeaveStopsUnkeptTurn and LastInputEndKeepsQueue). A
+/// close stops all work, as every last close does (LastCloseEndsQueuedWork).
 fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) void {
     const membership = state.memberships.items[index];
     const orphaned = orphaned: {
@@ -2631,8 +2688,12 @@ fn releaseMembershipAt(state: *ServerState, index: usize, leave: FollowerLeave) 
     };
     if (!orphaned) return removeMembershipAt(state, index);
     debug_trace.logf("acp", "event=session_closed_by_last_holder session={s}", .{membership.session.session_id});
-    const keeps = membership.member.extensions.contains(.keep_turn_on_disconnect) or runningTurnKeeps(membership.session);
-    if (leave == .left and keeps) reapSessionPrompt(membership.session, true);
+    if (leave == .left) {
+        const keeps = membership.member.extensions.contains(.keep_turn_on_disconnect) or runningTurnKeeps(membership.session);
+        // Each call takes the line lock first, with no other lock of the session held.
+        if (!keeps and sessionPromptRunning(membership.session)) handleCancel(membership.session, false);
+        reapSessionPrompt(membership.session, true);
+    }
     closeSession(state, membership.session);
 }
 
@@ -2654,35 +2715,15 @@ pub fn freeMembers(session: *ActiveSessionState, alloc: Allocator) void {
     session.last_main = null;
 }
 
-/// Withdraws the input that a following connection still has waiting: its late
-/// steers, its queued prompts, and its steers that the running turn has not taken.
-/// A steer a turn took stays with the turn. Each withdrawn entry is traced. For a
-/// `closed` follower, which is still connected, each withdrawn prompt and steer gets
-/// the cancelled answer that the owner's close gives its drained input, and the
-/// answers are written before the close's own answer. A follower that `left` gets no
-/// write.
-///
-/// The caller holds none of the session's locks: this takes the line lock, and the
-/// steering runtime's lock inside it (see `session_write_mutex` for the order). A
-/// member dropped under the audience lock goes through `dropFollowerInputLocked`.
-fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: FollowerLeave) void {
-    // A follower can exist only where `follow_supported` holds.
+/// Ends the input that a leaving client took with it (`leaveWithInput`): its late steers, its queued
+/// prompts, and its steers that the running turn had not taken. A steer a turn took stays with the
+/// turn. Each withdrawn entry's record is marked withdrawn in the session log, and each is traced. For
+/// a `closed` client, which is still connected, each withdrawn prompt and steer gets the cancelled
+/// answer that the owner's close gives its drained input, and the answers are written before the
+/// close's own answer. A client that `left` gets no write. The caller holds none of the session's
+/// locks. A member dropped under the audience lock goes through `dropFollowerInputLocked`.
+fn finishFollowerWithdrawal(state: *Member, session: *ActiveSessionState, taken: *const prompt_line.Drained, leave: FollowerLeave) void {
     if (comptime !follow_supported) return;
-    var taken: prompt_line.Drained = .{};
-    defer taken.deinit(state.alloc);
-    {
-        lockLine(session);
-        defer session.waiting_prompts.unlock();
-        // Both moves allocate before they remove anything, so a failure leaves that
-        // part of the input where it was, and it is traced.
-        taken = session.waiting_prompts.takeFromLocked(state.alloc, state.connection_id) catch |err| {
-            debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
-            return;
-        };
-        session.steering.takeRequestsFrom(state.alloc, state.connection_id, &taken.late) catch |err| {
-            debug_trace.logf("acp", "event=waiting_input_kept session={s} reason=out_of_memory err={s}", .{ session.session_id, @errorName(err) });
-        };
-    }
     withdrawLeavingInputs(session, taken.late.items, taken.queue.items);
     for (taken.late.items) |steer| {
         traceWaitingInputDropped(session, steer.request_id, leave);
@@ -2695,7 +2736,7 @@ fn withdrawFollowerInput(state: *Member, session: *ActiveSessionState, leave: Fo
 }
 
 /// Withdraws what a member that the audience dropped (a failed write, or a client that is gone)
-/// still has waiting, as `withdrawFollowerInput` does for one that `left`. The caller holds the
+/// still has waiting, as `finishFollowerWithdrawal` does for one that `left`. The caller holds the
 /// audience lock, which comes after the line lock, so the member's steers in the running turn
 /// leave now, and its late steers and queued prompts leave the line at the line's next hold
 /// (`left_waiting`, `lockLine`), before anything can take them.
