@@ -8818,6 +8818,38 @@ fn childSeed(model: []u8, instructions: []const u8) Seed {
     return seed;
 }
 
+test "a second writer of a saved session is refused by the store itself, and the first writer goes on (D38)" {
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = testing.allocator;
+    var model = "test-model".*;
+    const first = try Session.create(alloc, &t.store, "/w", .acp, testSeed(&model));
+    var first_open = true;
+    defer if (first_open) first.close();
+    try first.commitTurn(assistantTurn("first prompt", "first reply"), types.ConversationLanguage.default());
+    const id = try alloc.dupe(u8, first.id());
+    defer alloc.free(id);
+
+    // Another process: its own store over the same home. No host check is
+    // needed: the store refuses it while the first writer holds the session.
+    var other = try Store.open(alloc, t.home);
+    defer other.deinit(alloc);
+    try testing.expectError(error.SessionBusy, Session.resumeSessionWithoutWaiting(alloc, &other, .{ .id = id }, "/w", .acp));
+    try testing.expectError(error.SessionBusy, Session.resumeSession(alloc, &other, .{ .id = id }, "/w", .acp));
+
+    // The first writer still writes, and once it lets go the other one opens
+    // the session with both turns.
+    try first.commitTurn(assistantTurn("second prompt", "second reply"), types.ConversationLanguage.default());
+    first.close();
+    first_open = false;
+    const second = try Session.resumeSessionWithoutWaiting(alloc, &other, .{ .id = id }, "/w", .acp);
+    defer second.close();
+    var restored = try second.restore(alloc);
+    defer restored.deinit(alloc);
+    try testing.expectEqual(@as(usize, 2), restored.history.len);
+}
+
 test "a child opens under the id its parent names, and its parent folds its lines (D22, D34)" {
     var t: TestHome = undefined;
     try t.init();
