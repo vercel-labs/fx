@@ -1725,6 +1725,67 @@ fn withdrawUnusedV2Input(session: *server.ActiveSessionState, maybe_id: ?u64) vo
     };
 }
 
+const PromptExitScope = struct {
+    state: *server.ServerState,
+    session: *server.ActiveSessionState,
+    alloc: Allocator,
+    unused_v2_input_id: ?u64 = null,
+    prior_image_catalog: ?*?[]types.ImageAttachment = null,
+    prompt_input: ?*ParsedPromptInput = null,
+    clear_pending_prompt_id: bool = false,
+    ctx: ?*AcpContext = null,
+    end_observer_turn: bool = false,
+    recovery_checkpoint: ?*?session_codec.RecoveryCheckpoint = null,
+    native_taken: ?*?session_runtime.SessionRuntime.TakenTurn = null,
+    tool_projection: ?*tool_projection_mod.EffectiveToolProjection = null,
+    owned_prompt: ?[]const u8 = null,
+    skill_catalog: ?*skill_runtime.CatalogLease = null,
+    host_instructions: ?[]const u8 = null,
+    context_history: ?[]types.HistoryTurn = null,
+    context_snapshot: ?*context_contract.GatheredContextSnapshot = null,
+    authorized_image_catalog: ?[]types.ImageAttachment = null,
+    sign_in: ?*TurnSignIn = null,
+    first_grants: ?[]types.PermissionGrant = null,
+    dynamic_tool_arena: ?*std.heap.ArenaAllocator = null,
+    complete_title_task: bool = false,
+
+    noinline fn release(self: *const PromptExitScope) void {
+        if (self.complete_title_task and self.session.title_task != null) {
+            completeAcpTitleTask(self.state, self.session);
+        }
+        if (self.dynamic_tool_arena) |arena| arena.deinit();
+        if (self.first_grants) |grants| types.freePermissionGrantSlice(self.alloc, grants);
+        if (self.sign_in) |s| s.deinit(self.alloc);
+        if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.context_snapshot) |snap| snap.deinit(self.alloc);
+        if (self.context_history) |hist| types.freeHistoryTurnSlice(self.alloc, hist);
+        if (self.host_instructions) |s| self.alloc.free(s);
+        if (self.skill_catalog) |cat| cat.deinit();
+        if (self.owned_prompt) |s| self.alloc.free(s);
+        if (self.tool_projection) |proj| proj.deinit(self.alloc);
+        if (comptime server.has_v2_session_store) {
+            if (self.native_taken) |taken_ptr| {
+                if (taken_ptr.*) |taken| returnStoppedTurn(self.state.alloc, self.session, taken);
+            }
+        }
+        if (self.recovery_checkpoint) |cp_ptr| {
+            if (cp_ptr.*) |*cp| cp.deinit(self.alloc);
+        }
+        if (self.end_observer_turn) {
+            if (self.ctx.?.observer) |observer| {
+                observer.endTurn(if (self.session.cancel_flag.load(.seq_cst)) .cancelled else .failed, null);
+            }
+        }
+        if (self.ctx) |ctx| ctx.deinitPublishedToolCalls();
+        if (self.clear_pending_prompt_id) self.session.pending_prompt_id = null;
+        if (self.prompt_input) |pi| pi.deinit(self.alloc);
+        if (self.prior_image_catalog) |cat_ptr| {
+            if (cat_ptr.*) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        }
+        if (self.unused_v2_input_id) |id| withdrawUnusedV2Input(self.session, id);
+    }
+};
+
 pub fn handlePromptWithInputId(
     state: *server.ServerState,
     alloc: Allocator,
@@ -1737,29 +1798,28 @@ pub fn handlePromptWithInputId(
     const session = if (state.active_session) |*active| active else return .{
         .rpc_error = no_active_session_rpc_error,
     };
-    var unused_v2_input_id = v2_input_id;
-    errdefer withdrawUnusedV2Input(session, unused_v2_input_id);
+    var scope: PromptExitScope = .{
+        .state = state,
+        .session = session,
+        .alloc = alloc,
+        .unused_v2_input_id = v2_input_id,
+    };
+    defer scope.release();
     const selected = server.selectCredentialForProvider(state, session.provider) catch |err| {
         const message = switch (err) {
             error.GoogleSignInRequired => credentials.google_sign_in_required_message,
             error.GoogleSessionDamaged => credentials.google_session_damaged_message,
             else => return err,
         };
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{ .rpc_error = .{ .code = ErrorCode.invalid_request, .message = message } };
     };
     if (!selected) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
             .message = server.missingCredentialMessage(session.provider),
         } };
     }
     if (!ultrafastPromptAllowed(state, session)) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{ .rpc_error = .{
             .code = ErrorCode.invalid_request,
             .message = "Ultrafast mode requires a verified compatible Gateway model",
@@ -1767,8 +1827,6 @@ pub fn handlePromptWithInputId(
     }
 
     const params = msg.params_raw orelse {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{
             .rpc_error = .{
                 .code = ErrorCode.invalid_params,
@@ -1777,16 +1835,17 @@ pub fn handlePromptWithInputId(
         };
     };
 
-    var prior_image_catalog = try session.session_rt.snapshotImageCatalog(alloc, &.{});
-    defer types.freeImageAttachmentSlice(alloc, prior_image_catalog);
+    var prior_image_catalog_opt: ?[]types.ImageAttachment = try session.session_rt.snapshotImageCatalog(alloc, &.{});
+    scope.prior_image_catalog = &prior_image_catalog_opt;
     // A journaled session's open turn carries the images it was given.
     if (session.journal) |journal| {
         if (journal.pending_resume) |pending| {
-            const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog, pending.interruptedTurn());
-            types.freeImageAttachmentSlice(alloc, prior_image_catalog);
-            prior_image_catalog = merged;
+            const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog_opt.?, pending.interruptedTurn());
+            types.freeImageAttachmentSlice(alloc, prior_image_catalog_opt.?);
+            prior_image_catalog_opt = merged;
         }
     }
+    const prior_image_catalog = prior_image_catalog_opt.?;
     const next_image_id = (try image_attachments.calculate_next_image_id(prior_image_catalog)).next_id;
     var prompt_input = parsePromptInputWithFirstImageId(
         alloc,
@@ -1794,30 +1853,22 @@ pub fn handlePromptWithInputId(
         next_image_id,
         state.cfg.host_attachments,
     ) catch |err| {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return promptInputFailure(err);
     };
-    defer prompt_input.deinit(alloc);
+    scope.prompt_input = &prompt_input;
     if (prompt_input.pending_images.len > 0) {
         if (session.wasm_state == null and session.v2 == null) {
             // libfx kernel session: images stay in memory and ride the kernel
             // checkpoint, so no filesystem snapshot backend is needed.
             if (!fitsLibfxPrompt(prompt_input.pending_images)) {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(error.PromptImagesTooLarge);
             }
             prompt_input.captureImagesInline(alloc) catch |err| {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(err);
             };
             if (session.journal) |*journal| try prompt_input.noteStoredImages(state.alloc, journal);
         } else {
             if (comptime host_target.is_wasm) {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(error.UnsupportedPromptImage);
             }
             var temporary_snapshot_dir: ?[]u8 = null;
@@ -1827,13 +1878,9 @@ pub fn handlePromptWithInputId(
             const snapshot_dir = try session_store.imageSnapshotTempDir(alloc, &temporary_snapshot_dir);
             defer alloc.free(snapshot_dir);
             prompt_input.captureImages(alloc, snapshot_dir) catch |err| {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(err);
             };
             image_attachments.inlineCapturedSnapshots(alloc, prompt_input.images) catch |err| {
-                withdrawUnusedV2Input(session, unused_v2_input_id);
-                unused_v2_input_id = null;
                 return promptInputFailure(err);
             };
         }
@@ -1841,8 +1888,6 @@ pub fn handlePromptWithInputId(
     const prompt_text = prompt_input.text;
 
     if (prompt_input.continue_recovery and prompt_text.len != 0) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{
             .rpc_error = .{
                 .code = ErrorCode.invalid_params,
@@ -1851,8 +1896,6 @@ pub fn handlePromptWithInputId(
         };
     }
     if (!prompt_input.continue_recovery and prompt_text.len == 0) {
-        withdrawUnusedV2Input(session, unused_v2_input_id);
-        unused_v2_input_id = null;
         return .{
             .rpc_error = .{
                 .code = ErrorCode.invalid_params,
@@ -1866,7 +1909,7 @@ pub fn handlePromptWithInputId(
     try refreshProjectContext(state, alloc, session);
 
     session.pending_prompt_id = msg.id;
-    defer session.pending_prompt_id = null;
+    scope.clear_pending_prompt_id = true;
 
     var ctx = AcpContext{
         .alloc = alloc,
@@ -1877,7 +1920,7 @@ pub fn handlePromptWithInputId(
         .captured_permission_mode = captured_permission_mode,
         .current_prompt_input = &prompt_input,
     };
-    defer ctx.deinitPublishedToolCalls();
+    scope.ctx = &ctx;
 
     var hook_bridge: libfx_hooks.Bridge = undefined;
     if (session.observer_hooks) |hook_config| {
@@ -1885,10 +1928,10 @@ pub fn handlePromptWithInputId(
         hook_bridge.init(alloc, &state.writer, session.session_id, turn_id, hook_config);
         if (hook_bridge.enabled) ctx.observer = &hook_bridge.observer;
     }
-    defer if (ctx.observer) |observer| observer.endTurn(if (session.cancel_flag.load(.seq_cst)) .cancelled else .failed, null);
+    scope.end_observer_turn = true;
 
     var recovery_checkpoint: ?session_codec.RecoveryCheckpoint = null;
-    defer if (recovery_checkpoint) |*checkpoint| checkpoint.deinit(alloc);
+    scope.recovery_checkpoint = &recovery_checkpoint;
     var continued_turn: ?continuation.Stop = null;
     var recovery_resume: ?types.RecoveryResume = null;
     // A native resume takes its turn out of the history until the continued
@@ -1896,9 +1939,7 @@ pub fn handlePromptWithInputId(
     // continuation and puts the turn back, so the next prompt, a retry, and a
     // reload all still read the stopped turn.
     var native_taken: ?session_runtime.SessionRuntime.TakenTurn = null;
-    defer if (comptime server.has_v2_session_store) {
-        if (native_taken) |taken| returnStoppedTurn(state.alloc, session, taken);
-    };
+    scope.native_taken = &native_taken;
     if (session.journal) |*journal| {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -2010,29 +2051,29 @@ pub fn handlePromptWithInputId(
         .subagent_available = state.subagent_host != null,
         .behind_toolbox = state.toolbox_behind.slice(),
     }, .{ .runner = if (comptime host_target.is_wasm) false else state.sandbox_policy != null });
-    defer tool_projection.deinit(alloc);
+    scope.tool_projection = &tool_projection;
 
     const owned_prompt = try alloc.dupe(
         u8,
         if (recovery_checkpoint) |checkpoint| checkpoint.user.text else prompt_text,
     );
-    defer alloc.free(owned_prompt);
+    scope.owned_prompt = owned_prompt;
 
     var skill_catalog: skill_runtime.CatalogLease = if (!state.cfg.minimalKernel()) state.skills.acquireCatalog() else .{};
-    defer if (!state.cfg.minimalKernel()) skill_catalog.deinit();
+    if (!state.cfg.minimalKernel()) scope.skill_catalog = &skill_catalog;
     const host_instructions = try client_instructions.compose(
         alloc,
         state.host_instructions,
         session.client_system_prompt,
     );
-    defer alloc.free(host_instructions);
+    scope.host_instructions = host_instructions;
     for (state.context_snapshot.notices) |notice| try pushContextNotice(@ptrCast(&ctx), notice);
 
     session.session_rt.setConversationLanguageFromUserMessage(owned_prompt);
     const context_history = try session.session_rt.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, context_history);
+    scope.context_history = context_history;
     var context_snapshot = try state.context_snapshot.dupe(alloc);
-    defer context_snapshot.deinit(alloc);
+    scope.context_snapshot = &context_snapshot;
     // The ACP client sends what its person typed. A continued turn keeps the
     // author of the message that opened it, so one a subagent's report opened
     // trusts the user's last request when it starts, never the report, as the
@@ -2044,15 +2085,15 @@ pub fn handlePromptWithInputId(
         prior_image_catalog
     else
         try session.session_rt.snapshotImageCatalog(alloc, current_images);
-    defer if (recovery_checkpoint == null) types.freeImageAttachmentSlice(alloc, authorized_image_catalog);
+    if (recovery_checkpoint == null) scope.authorized_image_catalog = authorized_image_catalog;
 
     var sign_in = try TurnSignIn.capture(alloc, state, session);
-    defer sign_in.deinit(alloc);
+    scope.sign_in = &sign_in;
     const first_grants = try copySessionGrants(alloc, state, session);
-    defer types.freePermissionGrantSlice(alloc, first_grants);
+    scope.first_grants = first_grants;
     var job: worker_runtime.QueuedPrompt = .{
         .turn_id = if (recovery_checkpoint) |checkpoint| checkpoint.turn_id else 0,
-        .input_id = unused_v2_input_id,
+        .input_id = scope.unused_v2_input_id,
         .prompt = @constCast(owned_prompt),
         .author = prompt_author,
         .images = @constCast(current_images),
@@ -2083,7 +2124,7 @@ pub fn handlePromptWithInputId(
     session.context_used.store(0, .release);
     const deps = agentRuntimeDeps(&ctx);
     var dynamic_tool_arena = std.heap.ArenaAllocator.init(alloc);
-    defer dynamic_tool_arena.deinit();
+    scope.dynamic_tool_arena = &dynamic_tool_arena;
     const initial_dynamic_tools = try initialDynamicTools(&ctx, dynamic_tool_arena.allocator());
     var agent_config = buildAgentConfig(state, session, .{
         .skill_catalog = .{ .skills = skill_catalog.items, .diagnostics = skill_catalog.diagnostics },
@@ -2103,8 +2144,8 @@ pub fn handlePromptWithInputId(
         agent_config.toolbox_mcp_servers = try h.catalog.serverNames(toolbox_arena);
     };
     maybeStartAcpTitleTask(state, session, owned_prompt, recovery_checkpoint != null, ctx.observer);
-    defer if (session.title_task != null) completeAcpTitleTask(state, session);
-    unused_v2_input_id = null;
+    scope.complete_title_task = true;
+    scope.unused_v2_input_id = null;
     const first_turn = agent_runtime.processAgentPrompt(&session.session_rt.agent, &deps, null, .{
         .view = state.lifecycle_view,
         .scope = .{

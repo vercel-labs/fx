@@ -1870,10 +1870,63 @@ fn missingCredentialResult(
     };
 }
 
+const AskExitScope = struct {
+    alloc: Allocator,
+    owned_prompt: ?[]u8 = null,
+    startup: ?*startup_state.StartupState = null,
+    shutdown_command_auth: bool = false,
+    gateway_pool: ?*http_pool.HttpPool = null,
+    owned_resumed_model: ?[]u8 = null,
+    presenter: ?*?ask_presentation.Runtime = null,
+    ctx: ?*AskContext = null,
+    routed_credential: ?*?credentials.Credential = null,
+    token_pass_run: ?*?token_pass_check.Check = null,
+    restored_image_catalog: ?[]types.ImageAttachment = null,
+    current_images: ?[]types.ImageAttachment = null,
+    delete_unreferenced_images: bool = false,
+    authorized_image_catalog: ?[]types.ImageAttachment = null,
+    tool_projection: ?*tool_projection_mod.EffectiveToolProjection = null,
+    context_history: ?[]types.HistoryTurn = null,
+    title_task: ?*session_title_generation.Task = null,
+    toolbox_arena_state: ?*std.heap.ArenaAllocator = null,
+
+    noinline fn release(self: *const AskExitScope) void {
+        if (self.toolbox_arena_state) |arena| arena.deinit();
+        if (self.title_task) |task| completeAskTitleTask(self.ctx.?, task);
+        if (self.context_history) |h| types.freeHistoryTurnSlice(self.alloc, h);
+        if (self.tool_projection) |proj| proj.deinit(self.alloc);
+        if (self.authorized_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.delete_unreferenced_images and !self.ctx.?.prompt_snapshot_committed) {
+            image_attachments.deleteUnreferencedImageSnapshots(self.current_images.?, self.restored_image_catalog.?);
+        }
+        if (self.current_images) |imgs| types.freeImageAttachmentSlice(self.alloc, imgs);
+        if (self.restored_image_catalog) |cat| types.freeImageAttachmentSlice(self.alloc, cat);
+        if (self.token_pass_run) |tp_ptr| {
+            if (tp_ptr.*) |*check| check.finish(self.alloc, "ask_finished");
+        }
+        if (self.routed_credential) |cred_ptr| {
+            if (cred_ptr.*) |*cred| cred.deinit(self.alloc);
+        }
+        if (self.ctx) |c| c.deinit();
+        if (self.presenter) |p_ptr| {
+            if (p_ptr.*) |*value| value.deinit();
+        }
+        if (self.owned_resumed_model) |m| self.alloc.free(m);
+        if (self.gateway_pool) |pool| {
+            if (pool.deinit() == .destroyed) self.alloc.destroy(pool);
+        }
+        if (self.shutdown_command_auth) command_auth.shutdown();
+        if (self.startup) |s| s.deinit(self.alloc);
+        if (self.owned_prompt) |p| self.alloc.free(p);
+    }
+};
+
 fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: ?PermissionMode, initial_cfg: Config, options: RunOptions) !PromptRunResult {
     var cfg = initial_cfg;
+    var scope: AskExitScope = .{ .alloc = alloc };
+    defer scope.release();
     const owned_prompt = try alloc.dupe(u8, prompt);
-    defer alloc.free(owned_prompt);
+    scope.owned_prompt = owned_prompt;
 
     try checkHeadlessCancellation(options.deps);
     // A Ctrl-C ends a startup login refresh that has not sent yet. Once the
@@ -1908,21 +1961,17 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
             options.model_override,
             options.settings_overrides,
         );
-    defer startup.deinit(alloc);
-    defer command_auth.shutdown();
+    scope.startup = &startup;
+    scope.shutdown_command_auth = true;
     try checkHeadlessCancellation(options.deps);
     applyAskThemeChoice(startup.theme);
     cfg.provider_set.definitions = startup.configured_providers.definitions;
     // Bind gateway chat traffic to a per-process connection pool and warm one
     // connection in the background while the rest of startup continues.
-    var gateway_pool: ?*http_pool.HttpPool = null;
-    defer if (gateway_pool) |pool| {
-        if (pool.deinit() == .destroyed) alloc.destroy(pool);
-    };
     if (io_mod.getenv("FX_BENCH") == null and startup.provider == .gateway) {
         if (alloc.create(http_pool.HttpPool)) |pool| {
             pool.* = http_pool.HttpPool.init(alloc);
-            gateway_pool = pool;
+            scope.gateway_pool = pool;
             if (cfg.provider_set.gateway.agent_stream) |stream| {
                 var stamped = stream;
                 stamped.context = pool;
@@ -1980,13 +2029,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         return missingCredentialResult(alloc, options, startup.provider, startup.credential_source_preference);
     }
 
-    var owned_resumed_model: ?[]u8 = null;
-    defer if (owned_resumed_model) |model| alloc.free(model);
     // The presenter outlives the context, so the context joins every subagent before the presenter is freed.
     var presenter: ?ask_presentation.Runtime = null;
-    defer if (presenter) |*value| value.deinit();
+    scope.presenter = &presenter;
     var ctx = AskContext.init(alloc, cfg, options.deps, startup.workspace_root);
-    defer ctx.deinit();
+    scope.ctx = &ctx;
     ctx.use_process_interrupt_flag = options.deps.install_headless_interrupt;
     try ctx.checkCancellation();
     var worker_events_drained = false;
@@ -2047,8 +2094,8 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         if (startup.model_source == .process_override) {
             ctx.model = startup.selected_model;
         } else if (ctx.requested_resume != null) {
-            owned_resumed_model = try alloc.dupe(u8, ctx.model);
-            ctx.model = owned_resumed_model.?;
+            scope.owned_resumed_model = try alloc.dupe(u8, ctx.model);
+            ctx.model = scope.owned_resumed_model.?;
         }
         // Environment precedence survives resume without rewriting the saved
         // profile preference. CLI flags below remain the final per-run layer.
@@ -2102,7 +2149,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     var routed_credential: ?credentials.Credential = null;
-    defer if (routed_credential) |*credential| credential.deinit(alloc);
+    scope.routed_credential = &routed_credential;
     if (cfg.auth_mode == .host_managed) {
         ctx.api_key = "";
         ctx.gateway_team = null;
@@ -2151,7 +2198,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     // when nothing chose the model. The check refreshes the saved answer
     // while the turn runs, and waits for it only when fx has none.
     var token_pass_run: ?token_pass_check.Check = null;
-    defer if (token_pass_run) |*check| check.finish(alloc, "ask_finished");
+    scope.token_pass_run = &token_pass_run;
     // Unit tests share the real provider bundles, so a test's check would ask
     // AI Gateway, and a request it walked away from frees into the test
     // allocator after the test ended.
@@ -2198,14 +2245,12 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     const restored_image_catalog = try ctx.session.snapshotImageCatalog(alloc, &.{});
-    defer types.freeImageAttachmentSlice(alloc, restored_image_catalog);
+    scope.restored_image_catalog = restored_image_catalog;
     const restored_image_bounds = try image_attachments.calculate_next_image_id(restored_image_catalog);
 
     const current_images = try types.dupeImageAttachmentSlice(alloc, options.images);
-    defer types.freeImageAttachmentSlice(alloc, current_images);
-    defer if (options.save_session and !ctx.prompt_snapshot_committed) {
-        image_attachments.deleteUnreferencedImageSnapshots(current_images, restored_image_catalog);
-    };
+    scope.current_images = current_images;
+    scope.delete_unreferenced_images = options.save_session;
     if (current_images.len > 0) {
         try ctx.checkCancellation();
         _ = std.math.add(
@@ -2219,7 +2264,7 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     }
 
     const authorized_image_catalog = try ctx.session.snapshotImageCatalog(alloc, current_images);
-    defer types.freeImageAttachmentSlice(alloc, authorized_image_catalog);
+    scope.authorized_image_catalog = authorized_image_catalog;
 
     try ctx.checkCancellation();
     ctx.loaded_skills = try options.deps.load_skills(
@@ -2258,10 +2303,10 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .subagent_available = ctx.subagent_host != null,
         .behind_toolbox = ctx.toolbox_behind.slice(),
     }, session_child_capability != null, ctx.sandbox_policy != null);
-    defer tool_projection.deinit(alloc);
+    scope.tool_projection = &tool_projection;
 
     const context_history = try ctx.session.snapshotHistory(alloc);
-    defer types.freeHistoryTurnSlice(alloc, context_history);
+    scope.context_history = context_history;
     ctx.active_turn_id = debug_trace.nextTurnId();
     ctx.user_turn_id = ctx.active_turn_id;
 
@@ -2298,9 +2343,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         owned_prompt,
         options.save_session and ctx.requested_resume == null,
     );
-    defer if (title_task) |task| completeAskTitleTask(&ctx, task);
+    scope.title_task = title_task;
     var toolbox_arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer toolbox_arena_state.deinit();
+    scope.toolbox_arena_state = &toolbox_arena_state;
     const toolbox_mcp_servers = try toolboxMcpServerNames(toolbox_arena_state.allocator(), &ctx);
     const turn_config: agent_runtime.Config = .{
         .system_prompt = cfg.prompt_policy.system_prompt,
