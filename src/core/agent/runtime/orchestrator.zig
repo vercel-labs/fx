@@ -10283,13 +10283,7 @@ fn processQueuedPromptLoop(
                 step_ctx,
                 request_recovery.sendRecord(),
             );
-            // A host that cannot ask, such as `fx acp` or libfx, has nobody
-            // to answer, so the turn ends here as Esc ends it: nothing is
-            // sent, the turn stays in the log, and the host is told why
-            // (`tests/tla/recovery/Resume.tla` NoWaitWithoutAsker).
-            const can_ask = request_recovery.canAskUser();
-            if (!can_ask) try deps.push_text(deps.ctx, .{ .operational = runtime_request_recovery.unaskedNotice(request_recovery.waitingNeed()) });
-            if (!can_ask or try request_recovery.waitForSend() == null) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
+            if (try request_recovery.waitForSend() == null) switch (try step_cancel.end(try step_cancel.stopRequest(&request_recovery, &stream_ctx), .turn)) {
                 .steered => continue :agent_steps_loop,
                 .interrupted => return,
             };

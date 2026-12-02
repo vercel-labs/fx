@@ -10,11 +10,7 @@
 //   open with its record marked clean (NoFalseCrash), and a prompt with
 //   `continueRecovery` sends the request again (CloseResumes);
 // - SIGKILL leaves the record of the send on the wire, so the next launch
-//   counts the death (KillCounts);
-// - after a second kill of the continued request, the crash guard asks
-//   before a third send, and `fx acp`, which cannot ask, ends the turn there
-//   at once and says why (`tests/tla/recovery/Resume.tla`
-//   NoWaitWithoutAsker, CrashLoopAsks).
+//   counts the death (KillCounts).
 //
 //   bun test ./tests/tla/drivers/acp_eof/headless_close.test.ts
 //
@@ -132,8 +128,7 @@ type Run = {
   stop: () => void;
 };
 
-// The gateway holds the prompt's first `holds` requests and answers the next.
-async function startRun(name: string, holds = 1): Promise<Run> {
+async function startRun(name: string): Promise<Run> {
   const helpers = await targetHelpers();
   const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-tla-acp-close-${name}-`)));
   const home = join(root, "home");
@@ -148,7 +143,7 @@ async function startRun(name: string, holds = 1): Promise<Run> {
   const gateway = helpers.startDynamicFakeGateway(async (body: string) => {
     if (body.includes(prompt)) {
       count += 1;
-      if (count <= holds) {
+      if (count === 1) {
         heldNow();
         return new Promise<Response>(() => {});
       }
@@ -257,62 +252,3 @@ test("a killed fx acp leaves the record of its send, so the next launch counts t
     rmSync(run.root, { recursive: true, force: true });
   }
 }, TIMEOUT * 2);
-
-test("a request that killed fx acp twice is not sent a third time: continuing ends the turn and says why", async () => {
-  const run = await startRun("crash-loop", 2);
-  try {
-    const { sessionId } = await promptAndEnd(run, "SIGKILL");
-    // The second launch continues the request, which kills fx again.
-    const second = startAcp(run.workspace, run.env);
-    second.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
-    await within(second.response(1), "initialize");
-    second.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: run.workspace, mcpServers: [] } });
-    await within(second.response(2), "session/load");
-    second.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [], _meta: { fx: { continueRecovery: true } } } });
-    const deadline = Date.now() + TIMEOUT;
-    while (run.requests() < 2 && Date.now() < deadline) await Bun.sleep(10);
-    expect(run.requests()).toBe(2);
-    second.proc.kill("SIGKILL");
-    await within(second.exited, "the second fx acp to die");
-    const log = readFileSync(join((await targetModule("saved-sessions.ts")).sessionDir(run.home, sessionId), "log.jsonl"), "utf8");
-    expect({ rule: "KillCounts", record: newestRecord(log) }).toEqual({
-      rule: "KillCounts",
-      record: { phase: 1, clean: false, deaths: 1 },
-    });
-
-    // The third launch: the crash guard asks, nobody can answer over ACP,
-    // so the prompt ends at once with no third send.
-    const third = startAcp(run.workspace, run.env);
-    const updates: string[] = [];
-    third.proc.stdout!.on("data", (chunk: Buffer) => updates.push(chunk.toString("utf8")));
-    try {
-      third.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } });
-      await within(third.response(1), "initialize");
-      third.send({ jsonrpc: "2.0", id: 2, method: "session/load", params: { sessionId, cwd: run.workspace, mcpServers: [] } });
-      await within(third.response(2), "session/load");
-      third.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId, prompt: [], _meta: { fx: { continueRecovery: true } } } });
-      const ended = await within(third.response(3), "the continued turn to end without an answer (NoWaitWithoutAsker)");
-      expect({ rule: "NoWaitWithoutAsker", error: ended.error ?? null, stop: ended.result?.stopReason }).toEqual({
-        rule: "NoWaitWithoutAsker",
-        error: null,
-        stop: "end_turn",
-      });
-      expect({ rule: "CrashLoopAsks", requests: run.requests() }).toEqual({ rule: "CrashLoopAsks", requests: 2 });
-      const said = updates.join("");
-      expect(said).toContain('"need":"crash_loop"');
-      expect(said).toContain("This request crashed fx twice, so fx did not send it again.");
-      expect(third.stderr()).toBe("");
-      // The turn ended as Esc ends it, so nothing continues it again.
-      third.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId, prompt: [], _meta: { fx: { continueRecovery: true } } } });
-      const again = await within(third.response(4), "a second continue");
-      expect(again.error?.message).toBe("No interrupted turn to resume");
-      expect(run.requests()).toBe(2);
-    } finally {
-      third.proc.stdin!.end();
-      await within(third.exited, "the third fx acp to end");
-    }
-  } finally {
-    run.stop();
-    rmSync(run.root, { recursive: true, force: true });
-  }
-}, TIMEOUT * 4);
