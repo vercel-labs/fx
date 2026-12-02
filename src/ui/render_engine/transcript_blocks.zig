@@ -6179,7 +6179,6 @@ fn expectShownWhole(piece: []const u8, shown: []const u8) !void {
     while (lines.next()) |line| {
         if (std.mem.find(u8, line, piece) != null) return;
     }
-    std.debug.print("split piece: {s}\n{s}\n", .{ piece, shown });
     return error.PieceSplit;
 }
 
