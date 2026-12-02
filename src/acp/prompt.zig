@@ -199,6 +199,13 @@ fn promptExecutionFailure(err: anyerror) anyerror!TerminalOutcome {
             .code = ErrorCode.invalid_params,
             .message = "Image prompts are unavailable for the selected model",
         } },
+        // The guard's notice is the message; `crash_loop` tells a client why.
+        // A server error code: the request's parameters were fine.
+        error.CrashLoop => .{ .rpc_error = .{
+            .code = ErrorCode.crash_loop,
+            .message = recovery_rules.crash_loop_notice,
+            .data = .{ .code = "crash_loop" },
+        } },
         else => err,
     };
 }
@@ -2251,6 +2258,10 @@ pub fn handlePromptWithInputId(
         defer journal_events.freePendingInputs(state.alloc, inputs);
         recovery_checkpoint = try libfx_journal.resumeCheckpoint(alloc, pending, inputs, journal.pending_resume_yielded);
         const answered_step = journal.pending_resume_answered;
+        const yielded_turn = journal.pending_resume_yielded;
+        // A host that stopped the turn itself closed it, so that stop is not a death.
+        const stop: recovery_rules.Stop = if (yielded_turn) .yield else if (prompt_input.host_stopped) .close else .crash;
+        const crashes = recovery_rules.crashesAfter(journal.pending_resume_crashes, stop);
         {
             session.session_write_mutex.lockUncancelable(io_mod.getIo());
             defer session.session_write_mutex.unlock(io_mod.getIo());
@@ -2258,12 +2269,18 @@ pub fn handlePromptWithInputId(
             defer alloc.free(ids);
             for (inputs, ids) |input, *id| id.* = input.id;
             try journal.notePlaced(state.alloc, ids);
+            // Stored before a rerun or a send, so a death after it still counts.
+            try journal.noteResumed(state.alloc, session.session_id, crashes);
         }
         journal.dropPendingResume(state.alloc);
+        recovery_resume = .{ .crashes = crashes };
+        continued_turn = if (yielded_turn) .yielded else .interrupted;
+        // At the crash-loop guard the turn ends with no rerun and no send.
+        const rerun_step = if (recovery_rules.stopsTurn(crashes)) null else answered_step;
         // Calls the crash left running that the host asked to run again do
         // so before the turn continues, and their results replace the answer
         // that they may have partly run.
-        if (answered_step) |step| if (prompt_input.rerun_call_ids.len > 0) {
+        if (rerun_step) |step| if (prompt_input.rerun_call_ids.len > 0) {
             if (ctx.observer) |observer| observer.beginTurn(recovery_checkpoint.?.user.text, true);
             _ = try libfx_journal.rerunCalls(alloc, &recovery_checkpoint.?, step, ResumeRerun{
                 .ctx = &ctx,
@@ -2293,10 +2310,9 @@ pub fn handlePromptWithInputId(
             if (found.yielded) .yielded else .interrupted,
         );
         // The log holds the turn's own pieces; the continuation writes only the notice.
-        v2.setContinuesYielded(&entry.execution);
+        v2.setContinuesYielded(&entry.execution, found.crashes);
         continued_turn = if (found.yielded) .yielded else .interrupted;
-        // No age is passed, so a turn of any age continues at once.
-        recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .stale = false };
+        recovery_resume = .{ .record = resumeRecord(found.record, found.yielded), .crashes = found.crashes };
     } else if (prompt_input.continue_recovery) {
         return .{
             .rpc_error = .{
@@ -2855,6 +2871,9 @@ const max_host_time_ms: i64 = (1 << 53) - 1;
 const ParsedPromptInput = struct {
     text: []u8,
     continue_recovery: bool = false,
+    /// A resume whose host stopped the turn itself, as a close or a deadline
+    /// cut-off (`_meta.fx.hostStopped`).
+    host_stopped: bool = false,
     /// A resume whose host holds none of the turn's earlier output, such as
     /// an engine in a new process: the turn sends its saved reply again.
     fresh_output: bool = false,
@@ -3061,6 +3080,7 @@ fn parsePromptInputWithFirstImageId(
     if (parsed.value != .object) return .{ .text = try alloc.dupe(u8, "") };
 
     const continue_recovery = acp_types.fxMetaBool(parsed.value.object, "continueRecovery") orelse false;
+    const host_stopped = acp_types.fxMetaBool(parsed.value.object, "hostStopped") orelse false;
     const fresh_output = acp_types.fxMetaBool(parsed.value.object, "freshOutput") orelse false;
     const input_id: ?[]const u8 = if (acp_types.fxMetaField(parsed.value.object, "inputId")) |value|
         if (value == .string and libfx_steering.validInputId(value.string)) value.string else null
@@ -3079,8 +3099,8 @@ fn parsePromptInputWithFirstImageId(
         null;
 
     const prompt_arr = parsed.value.object.get("prompt") orelse
-        return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
-    if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .fresh_output = fresh_output };
+        return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .host_stopped = host_stopped, .fresh_output = fresh_output };
+    if (prompt_arr != .array) return .{ .text = try alloc.dupe(u8, ""), .continue_recovery = continue_recovery, .host_stopped = host_stopped, .fresh_output = fresh_output };
 
     var text_buf: std.ArrayList(u8) = .empty;
     defer text_buf.deinit(alloc);
@@ -3209,6 +3229,7 @@ fn parsePromptInputWithFirstImageId(
     var result = ParsedPromptInput{
         .text = try alloc.dupe(u8, text_buf.items),
         .continue_recovery = continue_recovery,
+        .host_stopped = host_stopped,
         .fresh_output = fresh_output,
         .input_accepted = input_accepted,
         .yield_at_ms = yield_at_ms,
@@ -4786,9 +4807,8 @@ fn commitCancelledJournalTurn(alloc: Allocator, session_alloc: Allocator, sessio
 }
 
 /// The saved record a native resume continues from. A record whose resume
-/// asks the user first, as one after repeated crashes or one saved while a
-/// terminal waited for its user does, would wait for an answer ACP has no
-/// way to send. The client's request to continue is that answer, so the
+/// asks the user first, as one saved while a terminal waited for its user
+/// does, would wait for an answer ACP has no way to send. The client's request to continue is that answer, so the
 /// request starts without the record, as a new one does.
 fn resumeRecord(saved: ?recovery_rules.Record, yielded: bool) ?recovery_rules.Record {
     const record = saved orelse return null;
@@ -5984,7 +6004,8 @@ test "ACP lifecycle action preserves dynamic MCP availability boundaries" {
 }
 
 test "a native resume keeps a saved record that sends at once and drops one that would wait for the user" {
-    // A request a crash cut off, then the resume of it that crashed too.
+    // A request a crash cut off, then the resume of it that crashed too. Both
+    // send at once: the host counts crashes, and the guard stops the turn.
     var first: recovery_rules.State = .{};
     const sending = recovery_rules.step(&first, .{ .start = .{} }, 1_000).save.?;
     var second: recovery_rules.State = .{};
@@ -5996,7 +6017,7 @@ test "a native resume keeps a saved record that sends at once and drops one that
 
     try std.testing.expectEqual(sending, resumeRecord(sending, false).?);
     try std.testing.expectEqual(sending, resumeRecord(sending, true).?);
-    try std.testing.expect(resumeRecord(resumed_once, false) == null);
+    try std.testing.expectEqual(resumed_once, resumeRecord(resumed_once, false).?);
     try std.testing.expect(resumeRecord(waiting, false) == null);
     try std.testing.expect(resumeRecord(null, false) == null);
 }
@@ -6180,6 +6201,20 @@ test "mapToolKind maps common tools" {
     try std.testing.expectEqual(acp_types.ToolCallKind.other, mapToolKind("unknown_tool"));
 }
 
+test "ACP ends a turn stopped at the crash-loop guard with the notice and its code" {
+    const outcome = try promptExecutionFailure(error.CrashLoop);
+    switch (outcome) {
+        .rpc_error => |rpc_error| {
+            try std.testing.expectEqual(ErrorCode.crash_loop, rpc_error.code);
+            try std.testing.expectEqualStrings(recovery_rules.crash_loop_notice, rpc_error.message);
+            try std.testing.expectEqualStrings("crash_loop", rpc_error.data.?.code);
+            try std.testing.expect(rpc_error.data.?.model == null);
+            try std.testing.expect(rpc_error.data.?.capability == null);
+        },
+        .stop_reason => return error.UnexpectedStopReason,
+    }
+}
+
 test "ACP maps selected-model image capability failures to one stable error" {
     const failures = [_]anyerror{
         error.ModelImageCapabilityUnavailable,
@@ -6259,6 +6294,19 @@ test "parsePromptInput reads whether a resume's host holds the turn's earlier ou
     defer result.deinit(alloc);
     try std.testing.expect(result.continue_recovery);
     try std.testing.expect(result.fresh_output);
+}
+
+test "parsePromptInput reads whether the host stopped a resumed turn itself, as a close" {
+    const alloc = std.testing.allocator;
+    const params =
+        "{\"sessionId\":\"s1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true,\"hostStopped\":true}}}";
+    var stopped = try parsePromptInput(alloc, params);
+    defer stopped.deinit(alloc);
+    try std.testing.expect(stopped.continue_recovery);
+    try std.testing.expect(stopped.host_stopped);
+    var plain = try parsePromptInput(alloc, "{\"sessionId\":\"s1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}");
+    defer plain.deinit(alloc);
+    try std.testing.expect(!plain.host_stopped);
 }
 
 test "parsePromptInput keeps the call ids a resume runs again and drops the rest" {

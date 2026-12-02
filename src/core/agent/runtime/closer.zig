@@ -6,13 +6,15 @@
 //!
 //! The signal handler only wakes the closer thread. Outside signal context,
 //! that thread saves every request in flight marked clean
-//! (`RequestRecovery.closeActive`), so the next launch resumes each without
-//! counting a crash, and from then on every turn holds before its next send
-//! or tool start. It then stops fx's process groups and calls the host's
+//! (`RequestRecovery.closeActive`) and marks every open session turn as
+//! closed (`session_adapter.closeOpenTurns`), so the next launch resumes each
+//! without counting a crash, and from then on every turn holds before its
+//! next send or tool start. It then stops fx's process groups and calls the host's
 //! `Finish`, which ends fx by the signal.
 
 const std = @import("std");
 const request_recovery = @import("request_recovery.zig");
+const session_adapter = @import("../../session/session_adapter.zig");
 const process_group = @import("../../shared/process_group.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 
@@ -40,11 +42,15 @@ pub fn handler(sig: std.posix.SIG) callconv(.c) void {
 /// first with a status of its own.
 pub const holdWhileClosing = request_recovery.RequestRecovery.holdWhileClosing;
 
-/// Saves every request in flight marked clean, then stops fx's process
+/// Saves every request in flight marked clean and marks every open session
+/// turn as closed, so a close during a tool is not read as a crash
+/// (`tests/tla/recovery/Resume.tla` NoFalseCrash), then stops fx's process
 /// groups. Returns how many records it saved. A terminal that hangs up
 /// closes through this on the main thread.
 pub fn saveAndStop() usize {
     const saved = request_recovery.RequestRecovery.closeActive();
+    const marked = session_adapter.closeOpenTurns();
+    debug_trace.logf("app", "event=closing_turns_marked turns_marked={d}", .{marked});
     // After the save, so a helper killed here cannot change the saved
     // request (`tests/tla/process_group/ProcessGroup.tla` `OwnerStop`).
     process_group.stopAll();
