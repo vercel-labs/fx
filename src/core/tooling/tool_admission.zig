@@ -5338,6 +5338,34 @@ fn testInputWithClassifier(
     };
 }
 
+test "a host tool runs with no review in auto, and waits for the host in ask" {
+    const host_tool_runtime = @import("host_tool_runtime.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        \\[{"name":"lookup","description":"Look up a value","inputSchema":{"type":"object"}}]
+    ,
+        .{},
+    );
+    defer parsed.deinit();
+    var host_tools = try host_tool_runtime.Runtime.init(alloc, parsed.value);
+    defer host_tools.deinit();
+    var worker: WorkerRuntime = .{};
+    defer worker.deinit(alloc);
+    var input = testInputWithClassifier(&worker, permission_auto_classifier.Classifier.disabled());
+    input.tool_registry = host_tools.toolSet().registry;
+    const call: ToolCall = .{ .id = "host_call", .name = "lookup", .arguments_json = "{}" };
+
+    const auto_outcome = try requestPermissionOutcome(input, arena, call, .auto, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.once, auto_outcome.decision);
+    const ask_outcome = try requestPermissionOutcome(input, arena, call, .ask, &.{});
+    try std.testing.expectEqual(ToolPermissionDecision.permission_required, ask_outcome.decision);
+}
+
 test "a toolbox open is decided by its skill's name and keeps ordinary execution authority" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
