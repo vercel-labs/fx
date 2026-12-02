@@ -205,6 +205,18 @@ class CheckCliShapeTests(unittest.TestCase):
         self.assertEqual("if (c == ' ') {", check_cli_shape.code_only("if (c == '\"') {"))
         self.assertEqual('x = ""; {', check_cli_shape.code_only('x = "\'"; {'))
 
+    def test_code_only_reads_a_quote_inside_a_char_before_a_string(self) -> None:
+        self.assertEqual("if (c == ' ') f(\"\"); {", check_cli_shape.code_only("if (c == '\"') f(\"}\"); {"))
+
+    def test_code_only_ends_an_unclosed_literal_after_a_backslash(self) -> None:
+        self.assertEqual('x = ""', check_cli_shape.code_only('x = "a\\'))
+        self.assertEqual("x = ' '", check_cli_shape.code_only("x = 'a\\"))
+        self.assertEqual("", check_cli_shape.code_only("    \\\\ {"))
+
+    def test_code_only_never_crosses_a_line(self) -> None:
+        self.assertEqual('x = ""\ny = {', check_cli_shape.code_only('x = "a\ny = {'))
+        self.assertEqual("x = ' '\ny = {", check_cli_shape.code_only("x = 'a\ny = {"))
+
     def test_clean_tree_passes_and_test_blocks_are_ignored(self) -> None:
         self.assertEqual([], self.run_check())
 

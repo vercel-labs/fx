@@ -88,7 +88,7 @@ CLI_DIR = "src/core/cli"
 # so a quote inside one cannot start another. A string or char literal that is
 # not closed runs to the line's end: a closed-only pattern would retry from
 # each quote in the line, which is quadratic.
-LITERAL_OR_COMMENT = re.compile(r'"(?:[^"\\]|\\.?)*(?:"|$)|\'(?:[^\'\\]|\\.?)*(?:\'|$)|//.*')
+LITERAL_OR_COMMENT = re.compile(r'"(?:[^"\\\n]|\\.?)*(?:"|$)|\'(?:[^\'\\\n]|\\.?)*(?:\'|$)|//.*', re.MULTILINE)
 
 
 @dataclass(frozen=True)
