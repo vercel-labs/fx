@@ -8872,7 +8872,7 @@ test "ACP unanswered approval, approve path, direct call, and nested toolbox kee
                     _ = try agent_runtime.processAgentPrompt(&state.active_session.?.session_rt.agent, &deps, null, .{
                         .view = state.lifecycle_view,
                         .scope = .{ .kind = .acp, .workspace_root = ws, .session_id = "session_1" },
-                        .outcome_allocator = arena,
+                        .outcome_allocator = test_alloc,
                     }, config, job);
                 },
             }

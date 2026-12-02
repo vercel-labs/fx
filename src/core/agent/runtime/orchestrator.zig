@@ -7846,6 +7846,7 @@ fn prepareSkillCatalog(
 /// advertised. The result lives in `agent`; what the turn keeps or notes
 /// goes in `finalization`, so every save of the turn records it (D103).
 fn toolboxMenu(
+    alloc: Allocator,
     arena: Allocator,
     deps: *const AgentRuntimeDeps,
     config: Config,
@@ -7863,7 +7864,7 @@ fn toolboxMenu(
         finalization.toolbox_noted = execution.toolbox_noted;
     }
     if (!toolbox.isAdvertised(config.advertised_tool_names)) return null;
-    try agent.restoreToolboxMenu(arena, job.history, attempt);
+    try agent.restoreToolboxMenu(alloc, arena, job.history, attempt);
     // Once the conversation keeps its menu, each entry's kind and name are
     // all a request needs: the change hash and the change note read only
     // those, so the descriptions and the shared-name scan are skipped.
@@ -7885,7 +7886,7 @@ fn toolboxMenu(
     }
     // A skipped skill is told where the skills are listed, as the catalog did.
     const lead = if (kept) "" else (try skill_runtime.discoveryWarningMarker(arena, config.skill_catalog.diagnostics)) orelse "";
-    const decided = try keptToolboxMenu(arena, &agent.toolbox_menu, entries.items, lead, .{
+    const decided = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, entries.items, lead, .{
         .max_bytes = skill_runtime.skillListBudget(config.context_limits, context_window),
     });
     if (decided.shortened) {
@@ -7947,6 +7948,7 @@ fn appendSkillEntries(
 /// when it has one, so its bytes never change (`Toolbox.tla` MenuFixed),
 /// otherwise a new one rendered from `entries` and kept in `kept`.
 fn keptToolboxMenu(
+    alloc: Allocator,
     arena: Allocator,
     kept: *runtime_agent.ToolboxMenu,
     entries: []const toolbox.Entry,
@@ -7960,63 +7962,66 @@ fn keptToolboxMenu(
         return .{ .menu = menu, .note = try toolbox.renderChangeNote(arena, entries) };
     }
     const bounded = try toolbox.renderBounded(arena, entries, limits);
-    kept.keep(lead, bounded.menu, hash);
+    try kept.keep(alloc, lead, bounded.menu, hash);
     debug_trace.logf("toolbox", "menu kept bytes={d} entries={d} shortened={}", .{ bounded.menu.len, entries.len, bounded.shortened });
     // Only a new menu is news: a kept one shortens nothing again.
     return .{ .menu = kept.get().?, .note = null, .shortened = bounded.shortened };
 }
 
 test "a toolbox change noted before a compaction is noted again after it, and the menu stays" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var agent: runtime_agent.Agent = .{};
-    defer agent.deinit(std.testing.allocator);
+    defer agent.deinit(alloc);
     const first = [_]toolbox.Entry{ .{ .kind = .mcp_server, .name = "fixture" }, .{ .kind = .mcp_server, .name = "outside" } };
     const now = first[0..1];
 
-    const sent = try keptToolboxMenu(arena, &agent.toolbox_menu, &first, "", .{});
+    const sent = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{});
     const menu = try arena.dupe(u8, sent.menu);
-    try std.testing.expect((try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{})).note != null);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{})).note);
+    try std.testing.expect((try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note);
 
     // The compaction drops the turn that held the note.
-    agent.dropHistory(std.testing.allocator);
-    const after = try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{});
+    agent.dropHistory(alloc);
+    const after = try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{});
     try std.testing.expectEqualStrings(menu, after.menu);
     try std.testing.expect(std.mem.find(u8, after.note.?, "MCP servers: fixture") != null);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(arena, &agent.toolbox_menu, now, "", .{})).note);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, now, "", .{})).note);
 
     // Nothing changed since the menu: a compaction adds no note.
-    agent.dropHistory(std.testing.allocator);
-    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(arena, &agent.toolbox_menu, &first, "", .{})).note);
+    agent.dropHistory(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), (try keptToolboxMenu(alloc, arena, &agent.toolbox_menu, &first, "", .{})).note);
 }
 
 test "the toolbox menu stays as first sent, and each change is noted once" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kept: runtime_agent.ToolboxMenu = .{};
+    defer kept.clear(alloc);
     const first = [_]toolbox.Entry{.{ .kind = .skill, .name = "review", .description = "Review a change." }};
     const added = first ++ [_]toolbox.Entry{.{ .kind = .mcp_server, .name = "linear" }};
 
-    const sent = try keptToolboxMenu(arena, &kept, &first, "", .{});
+    const sent = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{});
     try std.testing.expectEqual(@as(?[]const u8, null), sent.note);
     try std.testing.expect(std.mem.find(u8, sent.menu, "- review") != null);
     const menu = try arena.dupe(u8, sent.menu);
 
     // A server added later leaves the menu's bytes alone and is noted.
-    const changed = try keptToolboxMenu(arena, &kept, &added, "", .{});
+    const changed = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{});
     try std.testing.expectEqualStrings(menu, changed.menu);
     try std.testing.expect(std.mem.find(u8, changed.note.?, "MCP servers: linear") != null);
 
     // The same change isn't noted twice.
-    const again = try keptToolboxMenu(arena, &kept, &added, "", .{});
+    const again = try keptToolboxMenu(alloc, arena, &kept, &added, "", .{});
     try std.testing.expectEqualStrings(menu, again.menu);
     try std.testing.expectEqual(@as(?[]const u8, null), again.note);
 
     // Going back is a change too, and the menu still doesn't move.
-    const back = try keptToolboxMenu(arena, &kept, &first, "", .{});
+    const back = try keptToolboxMenu(alloc, arena, &kept, &first, "", .{});
     try std.testing.expectEqualStrings(menu, back.menu);
     try std.testing.expect(back.note != null);
 }
@@ -8286,7 +8291,7 @@ fn processQueuedPromptInner(
         }
     }
     agent.restoreRequestTokenCalibration(job.history, job.model);
-    const toolbox_menu = try toolboxMenu(arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
+    const toolbox_menu = try toolboxMenu(lifecycle.outcome_allocator, arena, deps, config, agent, job, finalization, if (skill_section) |*section| section else null, request_capabilities.context_window, &within_turn_suffix);
     try appendStablePromptContext(arena, deps, config, toolbox_menu orelse if (skill_section) |section| section.text else null, &stable_prefix);
     // The session's start context, from SessionStart or SubagentStart, is the same in every request of the
     // session, so each turn of the session puts it in its stable instructions.
@@ -10825,7 +10830,7 @@ fn processQueuedPromptLoop(
                                 try runtimeContextTexts(arena, current_runtime_context.items)
                             else
                                 &.{},
-                            .toolbox_menu = try agent.compactionToolboxMenu(arena, compaction_history),
+                            .toolbox_menu = try agent.compactionToolboxMenu(lifecycle.outcome_allocator, arena, compaction_history),
                             // The effort this compaction's request named.
                             .reasoning_anchor = if (!takes_effort_updates) null else if (effort_anchor) |*anchor| anchor.label() else null,
                             .fold_every_turn = refold_kept != null,
