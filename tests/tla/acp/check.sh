@@ -91,6 +91,9 @@
 # The last member's input end keeps its queued prompts (LastInputEndKeepsQueue):
 # mutant-b-stale-follows is fx before the last leave looked at the members at that
 # moment, whose stale leaver withdrew them as a follower's and then closed at once.
+# mutant-b-wait-no-recheck is fx's last holder before it looked at the members
+# again after waiting for kept work: it closes on a client that joined during the
+# wait (StaysOpenWhileMember).
 #
 # AcpApprovals: approvals across the clients of one session. A turn's permission
 # question goes to every client that has the session open. The first valid answer
@@ -337,6 +340,7 @@ AcpSessionStaysOpen mutant-b-last-close-keeps-left-work LastCloseEndsQueuedWork
 AcpSessionStaysOpen mutant-b-last-close-keeps-left-work-others -
 AcpSessionStaysOpen mutant-b-stale-follows LastInputEndKeepsQueue
 AcpSessionStaysOpen mutant-b-stale-follows-others -
+AcpSessionStaysOpen mutant-b-wait-no-recheck StaysOpenWhileMember
 AcpSessionStaysOpen simulate-ideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-nonideal-a simulate -simulate num=20000 -depth 20 -seed 1
 AcpSessionStaysOpen simulate-ideal-b simulate -simulate num=20000 -depth 20 -seed 1

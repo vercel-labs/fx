@@ -44,6 +44,7 @@ const ROWS: Row[] = [
   { config: "mutant-b-last-close-keeps-left-work-others", expect: "-" },
   { config: "mutant-b-stale-follows", expect: "LastInputEndKeepsQueue" },
   { config: "mutant-b-stale-follows-others", expect: "-" },
+  { config: "mutant-b-wait-no-recheck", expect: "StaysOpenWhileMember" },
   { config: "simulate-ideal-a", expect: "simulate" },
   { config: "simulate-nonideal-a", expect: "simulate" },
   { config: "simulate-ideal-b", expect: "simulate" },

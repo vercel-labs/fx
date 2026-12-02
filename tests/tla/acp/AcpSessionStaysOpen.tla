@@ -146,7 +146,7 @@ Init ==
          askOpen |-> FALSE, askTo |-> "none", askEnd |-> "none",
          procAlive |-> TRUE, crashed |-> FALSE, modeSetBy |-> "none",
          joinsLeft |-> 2, promptsLeft |-> 3, asksLeft |-> 2,
-         saw |-> [c \in Clients |-> "none"]]
+         saw |-> [c \in Clients |-> "none"], pend |-> FALSE]
 
 \* A client joins the open session. A join never changes the queue. The mutant
 \* joinWithdraws empties the queue, and the left work in it, when a client joins a
@@ -229,7 +229,11 @@ LeaveOwn(c, kind) ==
             ELSE IF Mutant = "holderKeepsOpen" /\ s.saw[c] = "others" THEN x3
             ELSE IF Mutant = "staleClose" /\ s.saw[c] = "alone" THEN [x3 EXCEPT !.sess = FALSE]
             ELSE CloseIfLast(x3)
-  IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"]]
+  \* The mutant waitNoRecheck is fx's last holder before it looked at the members again after
+  \* its wait: it decides to close as it leaves, and closes once the kept work ends, even when a
+  \* client joined during the wait (pend; releaseMembershipAt in src/acp/server.zig).
+  IN [x4 EXCEPT !.saw = [s.saw EXCEPT ![c] = "none"],
+                !.pend = (Mutant = "waitNoRecheck" /\ x4.sess /\ rest = <<>>)]
 
 \* A member leaves, by session/close or by its input ending.
 Leave(c, kind) ==
@@ -276,7 +280,9 @@ Answer(c) ==
 \* (releaseMembershipAt in src/acp/server.zig).
 TurnFinish ==
   /\ s.procAlive /\ s.turn = "running" /\ ~s.askOpen
-  /\ s' = CloseIfLast(StartNext(s))
+  /\ s' = IF s.pend /\ StartNext(s).turn = "idle"
+          THEN [StartNext(s) EXCEPT !.sess = FALSE, !.pend = FALSE]
+          ELSE CloseIfLast(StartNext(s))
 
 \* A member sends session/cancel. The open question is cancelled, and the turn ends.
 CancelTurn(c) ==
